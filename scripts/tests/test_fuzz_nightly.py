@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
-from scripts.tests.imported_helpers import imported_helpers, pull_request_paths
+from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -1101,6 +1101,39 @@ class WorkflowPathTests(unittest.TestCase):
         for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
             with self.subTest(workflow=workflow):
                 self.assertEqual([], sorted(helpers - set(pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_script_it_runs(self) -> None:
+        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+            with self.subTest(workflow=workflow):
+                runs = scripts_run_by(workflow)
+                self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
+                self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
+
+    def read_written(self, reader, text: str):
+        with tempfile.TemporaryDirectory() as folder:
+            pathlib.Path(folder, "w.yml").write_text(text, encoding="utf-8")
+            with mock.patch("scripts.tests.imported_helpers.WORKFLOWS", pathlib.Path(folder)):
+                return reader("w.yml")
+
+    def test_the_workflow_readers_read_only_whole_header_lines(self) -> None:
+        # The deep review of #6247: these read raw header lines, so a comment
+        # after `pull_request:`, `paths:`, or `jobs:`, or a comment line in
+        # the list, failed a workflow that GitHub reads well. A header that
+        # YAML does not read as one, such as `pull_request:#pr`, still raises.
+        job = "  fuzz:\n    runs-on: x\n    steps:\n      - run: python3 scripts/fuzz_nightly.py\n"
+        commented = "on: # pr\n  pull_request: # pr\n    paths: # pr\n      - a # first\n      # - b\n      - \"c\"\n  workflow_dispatch:\n"
+        self.assertEqual(["a", "c"], self.read_written(pull_request_paths, f"{commented}jobs:\n{job}"))
+        for bad in ("on:\n  pull_request:#pr\n    paths:\n      - a\n", "on:\n  pull_request:\n    paths:\n      - a#pr more\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                self.read_written(pull_request_paths, f"{bad}jobs:\n{job}")
+        # The deep review of #6384: only spaces were counted, so a tab after
+        # the indent ended the list, and its entry dropped out unseen.
+        for line in ("    \t- b", "      \t- b"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                self.read_written(pull_request_paths, f"on:\n  pull_request:\n    paths:\n      - a\n{line}\njobs:\n{job}")
+        self.assertEqual({"scripts/fuzz_nightly.py"}, self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs: # every job\n{job}"))
+        with self.assertRaisesRegex(AssertionError, "no top-level 'jobs'"):
+            self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs:#every job\n{job}")
 
 
 if __name__ == "__main__":

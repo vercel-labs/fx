@@ -54,7 +54,7 @@ pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
 /// or in a notice that names it once the selection moved away.
 pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
     return switch (failure) {
-        .open_elsewhere => "This session is open in another fx. Close it there, then press enter to retry.",
+        .open_elsewhere => "This session is open in another fx. Fork it, or close it there and retry.",
         .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
         .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
         .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",

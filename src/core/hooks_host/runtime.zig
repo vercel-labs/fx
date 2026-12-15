@@ -1097,10 +1097,13 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
 fn copyEvent(alloc: std.mem.Allocator, ev: hooks.Event) std.mem.Allocator.Error!hooks.Event {
     const fields = try alloc.alloc(hooks.Field, ev.fields.len);
     for (ev.fields, fields) |source, *target| {
+        // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
         target.* = .{ .key = try alloc.dupe(u8, source.key), .value = try copyValue(alloc, source.value) };
     }
+    // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
     return .{
         .name = ev.name,
+        // check_alloc_literals: `alloc` is the job's arena, `job.arena.allocator()` in this function's only caller.
         .scope = .{
             .surface = ev.scope.surface,
             .session_id = try dupeOptional(alloc, ev.scope.session_id),

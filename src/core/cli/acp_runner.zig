@@ -60,6 +60,8 @@ pub const Config = struct {
     /// Grok and a configured provider) without a credential; the host adds one
     /// at its fetch edge. Gateway keeps `auth_mode`.
     provider_auth_mode: credentials.AuthMode = .local,
+    /// Returns an owned report for the session's Google account. Native fx only.
+    google_usage: ?*const fn (Allocator, []const u8, *const std.atomic.Value(bool)) anyerror![]u8 = null,
     /// For `minimal_kernel` runs: a settings-style providers object whose
     /// providers the run may use. Borrowed for the server's lifetime.
     configured_providers_json: ?[]const u8 = null,

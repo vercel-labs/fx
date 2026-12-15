@@ -135,7 +135,7 @@ test("TLC accepts actual committed/resumed logs and rejects corrupted or incompl
   }
 }, Math.max(120_000, repetitions * 120_000));
 
-test("TLC accepts real owned-process crash followed by interrupted recovery and commit", async () => {
+for (const lostIndex of [false, true]) test(`TLC accepts real owned-process crash followed by interrupted recovery and commit, lostIndex=${lostIndex}`, async () => {
   for (let iteration = 0; iteration < repetitions; iteration++) {
     const run = fixture("crash-resume");
     const gateway = startDynamicFakeGateway((body: string) => body.includes("TLC_RECOVERY_PROMPT")
@@ -158,7 +158,9 @@ test("TLC accepts real owned-process crash followed by interrupted recovery and 
       writeFileSync(join(run.root, "fault-boundary.json"), JSON.stringify({ pid: pending.child.pid, id, lines: before, gatewayRequests: gateway.requests.length }, null, 2));
       assert(pending.child.kill("SIGKILL"), "owned process was not killed");
       const killed = await pending.finished; expect(killed.signal).toBe("SIGKILL"); expect(killed.exitCode).toBe(null);
-      const resumed = await run.ask(gateway, ["--resume", id, "TLC_RECOVERY_PROMPT"]);
+      // Drop the unsynced index, not the published log. Resolve without knowing the id.
+      if (lostIndex) writeFileSync(join(run.sessionsRoot, "index.jsonl"), "");
+      const resumed = await run.ask(gateway, ["--resume", lostIndex ? "last" : id, "TLC_RECOVERY_PROMPT"]);
       expect(resumed.json.output).toBe("TLC_RECOVERED_ANSWER"); expect(resumed.json.session_id).toBe(id);
       expect(gateway.requests.at(-1).body).toContain("TLC_CRASH_PROMPT");
       expect(run.endedLines(id).some(line => line.kind === "turn_interrupted" && line.reason === "crash")).toBe(true);

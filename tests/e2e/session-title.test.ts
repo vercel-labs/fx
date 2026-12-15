@@ -813,6 +813,53 @@ test.skipIf(SKIP_TMUX)("tui /rename with no title keeps the old title and says w
   }
 }, 90_000);
 
+test.skipIf(SKIP_TMUX)("tui /rename with no title ends with its session, and its answer never reaches the next one", async () => {
+  const root = createFixtureRoot("tui-rename-session-switch");
+  const tracePath = join(root.root, "trace.log");
+  let releaseHeld!: () => void;
+  const held = new Promise<void>((resolve) => { releaseHeld = resolve; });
+  const gateway = startRenameGateway([fakeGatewayTitleDefault(), async () => {
+    await held;
+    return new Response("forbidden", { status: 403 });
+  }]);
+  let tui: TmuxSession | undefined;
+  try {
+    tui = await TmuxSession.create({
+      cmd: JSON.stringify(FX_BIN),
+      cwd: root.workspace,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath: join(root.root, "stderr.log"),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+    });
+    await tui.waitForStableComposer(15000);
+    await tui.sendText(FIRST_PROMPT);
+    await tui.waitForText("MAIN_ANSWER_1", 20000);
+    await tui.waitForPane(turnSettled, 15000);
+    await waitUntil(() => titleRequests(gateway).length === 1, "the first title request");
+
+    await tui.sendText("/rename");
+    await tui.waitForText("naming the session from its recent messages", 10000);
+    await waitUntil(() => titleRequests(gateway).length === 2, "the held /rename request");
+
+    await tui.sendText("/new");
+    await waitUntil(() => traceHas(tracePath, "event=title_rename_dropped reason=session_closed"), "the /rename request to end with its session");
+    releaseHeld();
+    // The new session asks for its own title; the old request does not hold it.
+    await tui.sendText("/rename");
+    await tui.waitForText("nothing to name yet: send a message first", 10000);
+    const pane = await tui.captureFullScrollback();
+    expect(pane).not.toContain("already naming the session");
+    expect(pane).not.toContain("the title model refused the request");
+    expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    releaseHeld();
+    await tui?.kill();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
 // Title requests made with a refreshable sign-in. Another fx process can
 // refresh the shared fx login after this one has read it, so the token it holds
 // in memory is rejected while the store already holds a newer one. The title

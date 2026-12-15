@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { joinStdout } from "./render-lab/joined-stdout";
 import { readWholeStdoutFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
+import type { TmuxSession } from "./tmux-helpers";
 
 const TAPE_MAGIC = Buffer.from("FXTP\x01", "binary");
 /// The magic, the first size (two u16), the start time (i64), and the byte
@@ -41,6 +42,20 @@ export async function writtenBytesHolding(
     if (Date.now() >= deadline) throw new Error(`the tape ${tapePath} did not hold ${what} within ${timeoutMs} ms`);
     await Bun.sleep(20);
   }
+}
+
+/// fx's writes through the echo of `marker`, which this types into the empty
+/// composer and then clears. fx records each write after the terminal takes
+/// it, in order, so once the tape holds the echo it holds every write fx made
+/// before it, such as the one that drew a screen state the test saw. A check
+/// for bytes that must not be there reads these when no bytes of its own
+/// mark the write it needs, such as a reply that streams in word by word.
+export async function writtenBytesThroughEcho(session: TmuxSession, tapePath: string, marker: string, timeoutMs: number): Promise<Buffer> {
+  await session.sendLiteral(marker);
+  const bytes = await writtenBytesHolding(tapePath, `the echo of ${marker}`, (written) => written.includes(Buffer.from(marker)), timeoutMs);
+  await session.sendKeys("C-u");
+  await session.waitForPane((pane) => !pane.includes(marker), timeoutMs);
+  return bytes;
 }
 
 /// `writtenBytes` for the tape of a session that has ended.

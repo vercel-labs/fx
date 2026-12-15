@@ -11,6 +11,7 @@ const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
+const google = @import("google.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 
@@ -70,12 +71,19 @@ pub const Grok = struct {
     value: grok.Usage,
 };
 
+/// A Google AI Ultra plan's monthly allowance, from a fetch that started at `at_ms`.
+pub const Google = struct {
+    at_ms: i64,
+    value: google.Usage,
+};
+
 pub const Entry = struct {
     today: ?Today = null,
     finished: ?Finished = null,
     budget: ?Budget = null,
     codex: ?Codex = null,
     grok: ?Grok = null,
+    google: ?Google = null,
 };
 
 /// An entry and the arena that owns its slices.
@@ -105,6 +113,7 @@ pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
         .budget = notAfter(Budget, stored.budget, now_ms),
         .codex = notAfter(Codex, stored.codex, now_ms),
         .grok = notAfter(Grok, stored.grok, now_ms),
+        .google = notAfter(Google, stored.google, now_ms),
     };
     return .{
         .today = newer(Today, s.today, fetched.today, todayKey),
@@ -112,6 +121,7 @@ pub fn merge(stored: Entry, fetched: Entry, now_ms: i64) Entry {
         .budget = newer(Budget, s.budget, fetched.budget, budgetKey),
         .codex = mergeCodex(s.codex, fetched.codex),
         .grok = mergeGrok(s.grok, fetched.grok),
+        .google = newer(Google, s.google, fetched.google, googleKey),
     };
 }
 
@@ -136,6 +146,10 @@ fn mergeGrok(stored: ?Grok, fetched: ?Grok) ?Grok {
 }
 
 fn grokKey(g: Grok) i64 {
+    return g.at_ms;
+}
+
+fn googleKey(g: Google) i64 {
     return g.at_ms;
 }
 
@@ -180,6 +194,7 @@ const Wire = struct {
     budget: ?Budget = null,
     codex: ?Codex = null,
     grok: ?Grok = null,
+    google: ?Google = null,
 };
 
 pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
@@ -193,6 +208,7 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
         .budget = entry.budget,
         .codex = entry.codex,
         .grok = entry.grok,
+        .google = entry.google,
     }, .{}, &out.writer);
     return out.toOwnedSlice();
 }
@@ -208,14 +224,22 @@ pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
         arena.deinit();
         return null;
     };
+    const decoded: Entry = .{
+        .today = wire.today,
+        .finished = wire.finished,
+        .budget = wire.budget,
+        .codex = wire.codex,
+        .grok = wire.grok,
+        .google = wire.google,
+    };
     if (wire.schema_version != schema_version or
         !std.mem.eql(u8, wire.identity, &identity) or
-        !validEntry(.{ .today = wire.today, .finished = wire.finished, .budget = wire.budget, .codex = wire.codex, .grok = wire.grok }))
+        !validEntry(decoded))
     {
         arena.deinit();
         return null;
     }
-    return .{ .arena = arena, .entry = .{ .today = wire.today, .finished = wire.finished, .budget = wire.budget, .codex = wire.codex, .grok = wire.grok } };
+    return .{ .arena = arena, .entry = decoded };
 }
 
 fn validRows(rows: []const report.ModelRow) bool {
@@ -237,6 +261,7 @@ fn validEntry(entry: Entry) bool {
     if (entry.budget) |b| if (!validMoney(b.value.limit) or !validMoney(b.value.spent)) return false;
     if (entry.codex) |c| if (!c.value.valid()) return false;
     if (entry.grok) |g| if (!g.value.valid()) return false;
+    if (entry.google) |g| if (!g.value.valid()) return false;
     return true;
 }
 
@@ -354,6 +379,7 @@ test "a usage cache file decodes or reads as absent on fuzzed bytes, and what de
             // Another schema, and a budget that is not a number of dollars.
             "{\"schema_version\":1,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
             head ++ ",\"budget\":{\"at_ms\":7,\"value\":{\"limit\":-1,\"spent\":2.5,\"period\":\"weekly\"}}}",
+            head ++ ",\"google\":{\"at_ms\":4,\"value\":{\"remaining_percent\":94.9,\"used_percent\":5.1,\"reset_time\":\"2027-01-01T08:00:00Z\",\"models\":[{\"model_id\":\"gemini-4-neon\",\"used_percent\":70}]}}}",
         }) ++ @import("fuzz_corpus").usage_cache.*),
     });
 }
@@ -649,10 +675,17 @@ test "decode reads every cache file exactly as std.json does" {
         \\"onDemandCap":{"val":5000},"onDemandUsed":{"val":300},"prepaidBalance":{"val":1250},
         \\"productUsage":[{"product":"PRODUCT_GROK_BUILD","usagePercent":61.2},{"product":"PRODUCT_CHAT"}]}}
     ;
+    const google_body =
+        \\{"remainingPercentage":94.9,"resetTime":"2027-01-01T08:00:00Z",
+        \\"modelUsages":[{"modelId":"gemini-4-hydrogen","usedPercentage":30.0},
+        \\{"modelId":"gemini-4-neon","usedPercentage":70.0}]}
+    ;
     var codex_usage = try codex.parse(testing.allocator, codex_body, 1_791_752_000_000);
     defer codex_usage.deinit();
     var grok_usage = try grok.parseBilling(testing.allocator, grok_body);
     defer grok_usage.deinit();
+    var google_usage = try google.parse(testing.allocator, google_body);
+    defer google_usage.deinit();
     const id = identityOf(.member, "acct_1", "team_1");
     const bytes = try encode(testing.allocator, id, .{
         .today = .{ .day = 20737, .at_ms = 9, .models = oneRow(1.5) },
@@ -660,6 +693,7 @@ test "decode reads every cache file exactly as std.json does" {
         .budget = .{ .at_ms = 7, .value = .{ .limit = 100, .spent = 2.5, .period = .weekly } },
         .codex = .{ .at_ms = 6, .value = codex_usage.usage },
         .grok = .{ .at_ms = 5, .value = grok_usage.usage },
+        .google = .{ .at_ms = 4, .value = google_usage.usage },
     });
     defer testing.allocator.free(bytes);
     try expectSameWire(bytes);

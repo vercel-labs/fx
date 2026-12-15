@@ -53,6 +53,7 @@
     "verify-auto-mode-reliability": 38,
     "verify-compaction-policy": 7,
     "verify-configured-providers": 231,
+    "verify-control-file-permissions": 14,
     "verify-doctor": 45,
     "verify-gateway-endpoint": 6,
     "verify-google-provider": 25,
@@ -86,6 +87,7 @@
     "verify-tui-host-switch": 473,
     "verify-tui-input-line-delete": 31,
     "verify-tui-input-navigation": 116,
+    "verify-tui-intercom": 15,
     "verify-tui-mcp-deny-rules": 8,
     "verify-tui-mcp-http-many-servers": 4,
     "verify-tui-monitor": 173,
@@ -107,6 +109,7 @@
     "verify-tui-transcript-window": 95,
     "verify-tui-usage": 53,
     "verify-ultrafast-fake-gateway": 42,
+    "verify-tui-wait-wakeups": 10,
     "verify-web-fetch-permission-progress": 1,
     "verify-web-search-permission-progress": 1,
     "verify-yolo-permission-mode": 23

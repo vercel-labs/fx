@@ -1415,9 +1415,10 @@ describe("tape helpers", () => {
     try {
       const tapePath = join(dir, "late.fxtape");
       writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "screen ")]));
-      timers.push(setTimeout(() => appendFileSync(tapePath, tapeFrameBytes(1, 4, "LATE_WRITE")), 300));
-      // One read misses the write, as the old checks did.
+      // One read misses the write, as the old checks did. It ends before the
+      // write is scheduled, so a slow read cannot see it.
       expect((await writtenBytes(tapePath, 1_000)).includes("LATE_WRITE")).toBe(false);
+      timers.push(setTimeout(() => appendFileSync(tapePath, tapeFrameBytes(1, 4, "LATE_WRITE")), 300));
       const held = await writtenBytesHolding(tapePath, "the late write", (bytes) => bytes.includes("LATE_WRITE"), 5_000);
       expect(held.toString()).toBe("screen LATE_WRITE");
 

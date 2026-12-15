@@ -75,6 +75,8 @@ pub const Files = struct {
 };
 
 /// Where one trace line goes. A line names the step and the outcome only (U12).
+/// `line` may be called from more than one thread at once, as a stop's kill
+/// and the run it stops are (`exec.sendKill`), so a sink takes its own lock.
 pub const Trace = struct {
     context: ?*anyopaque,
     line: *const fn (context: ?*anyopaque, text: []const u8) void,
@@ -105,7 +107,7 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
         else => return .unreadable,
     };
     defer file.close(io);
-    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .unreadable,
     };
@@ -359,13 +361,19 @@ const FakeFiles = struct {
 };
 
 /// A trace sink that keeps every line, for tests that check what was written.
+/// Its writers may run on more than one thread (`Trace`); a test reads
+/// `captured` once they have ended.
 pub const CaptureTrace = struct {
     buffer: [2048]u8 = undefined,
     len: usize = 0,
     overflow: bool = false,
+    mutex: std.Io.Mutex = .init,
 
     fn record(context: ?*anyopaque, text: []const u8) void {
         const self: *CaptureTrace = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.len + text.len + 1 > self.buffer.len) {
             self.overflow = true;
             return;
@@ -940,4 +948,23 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
 
 test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_cli_config, max_cli_config_bytes);
+}
+
+test "disk reads an auth file of exactly max_auth_file_bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"token\":\"vca_full\"}";
+    const full = try arena.alloc(u8, max_auth_file_bytes);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth.json", .data = full });
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const read = try disk.read(null, arena, path);
+    try std.testing.expect(read == .bytes);
+    try std.testing.expectEqual(max_auth_file_bytes, read.bytes.len);
+    try std.testing.expect((try parseAuthJson(arena, read.bytes, test_now)) != .missing);
 }

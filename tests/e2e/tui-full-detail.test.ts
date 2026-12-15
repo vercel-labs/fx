@@ -41,6 +41,24 @@ function textReply(text: string, input: number, output: number, gen: string): Re
   return fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: text }, finish("stop", input, output, gen)]);
 }
 
+/// A reply AI Gateway routed to `slug`, as its finish names it.
+function routedReply(text: string, slug: string, provider: string, gen: string): Response {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 7 }, outputTokens: { total: 2 } },
+      providerMetadata: { gateway: { generationId: gen, routing: { canonicalSlug: slug, finalProvider: provider } } },
+    },
+  ]);
+}
+
+/// The status line: the last row of the pane that holds text.
+function statusLine(pane: string): string {
+  return pane.split("\n").filter((row) => row.trim() !== "").at(-1) ?? "";
+}
+
 function shellStep(text: string, id: string, command: string, input: number, output: number, gen: string): Response {
   return fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: text },
@@ -119,13 +137,16 @@ function rateLimited(): Response {
   });
 }
 
-function setup(responses: (Response | ((body: string) => Response | Promise<Response>))[]) {
+function setup(
+  responses: (Response | ((body: string) => Response | Promise<Response>))[],
+  options: Parameters<typeof startFakeGateway>[1] = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  const gateway = startFakeGateway(responses);
+  const gateway = startFakeGateway(responses, options);
   const env: Record<string, string | undefined> = {
     HOME: home,
     TERM: "xterm-256color",
@@ -649,6 +670,95 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a reply to an AI Gateway alias names the model it was routed to, live and after a resume, and /new forgets it", async () => {
+    const env = setup([
+      routedReply("Routed to GPT.", "openai/gpt-5", "openai", genId(21)),
+      routedReply("Routed to Sonnet.", "anthropic/claude-sonnet-4.5", "anthropic", genId(22)),
+      routedReply("Routed again.", "openai/gpt-5", "openai", genId(23)),
+    ], { models: [{ id: "router/coding", type: "router", tags: ["tool-use"] }] });
+    const routerEnv = { ...env.env, FX_MODEL: "router/coding" };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, routerEnv);
+      expect(statusLine(await session.capturePane())).not.toContain("→");
+      await ask(session, "Route the first", "Routed to GPT.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // The router moves to another model: the status line follows the latest turn.
+      await ask(session, "Route the second", "Routed to Sonnet.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → sonnet 4.5"), TIMEOUT);
+      const routed = [["coding → gpt-5 via openai", genId(21)], ["coding → claude-sonnet-4.5 via anthropic", genId(22)]];
+      expectInOrder(await fullDetail(session), routed);
+
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, routerEnv);
+      expectInOrder(await fullDetail(session), routed);
+      await session.sendHexBytes(["1b"]);
+      await session.waitForComposer(TIMEOUT);
+      await ask(session, "Route once more", "Routed again.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      // A new session has no reply yet, so it names no routed model.
+      await session.sendText("/new");
+      await session.waitForPane((pane) => !pane.includes("Routed again.") && /\bcoding\b/.test(statusLine(pane)) && !statusLine(pane).includes("→"), TIMEOUT);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a switch to a configured provider with the same model id drops AI Gateway's routed model", async () => {
+    const env = setup(
+      [routedReply("Routed to GPT.", "openai/gpt-5", "openai", genId(24))],
+      { models: [{ id: "router/coding", type: "router", tags: ["tool-use"] }] },
+    );
+    // A configured provider that serves the same model id; the switch sends it no request.
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("unexpected request", { status: 500 }) });
+    mkdirSync(join(env.home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(env.home, ".fx", "settings.json"), JSON.stringify({
+      providers: {
+        myproxy: {
+          protocol: "openai-chat-completions",
+          base_url: `http://127.0.0.1:${proxy.port}/v1`,
+          auth: { type: "none" },
+          model_metadata: { "router/coding": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        },
+      },
+      models: { myproxy: "router/coding" },
+    }));
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_MODEL: "router/coding" });
+      await ask(session, "Route it", "Routed to GPT.");
+      await session.waitForPane((pane) => statusLine(pane).includes("coding → gpt-5"), TIMEOUT);
+      await session.sendText("/provider myproxy");
+      await session.waitForPane((pane) => /\bcoding\b/.test(statusLine(pane)) && !statusLine(pane).includes("→"), TIMEOUT);
+    } finally {
+      await session?.kill();
+      proxy.stop(true);
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+O draws no arrow to a routed model that reads as the model itself or as nothing", async () => {
+    const env = setup([
+      routedReply("Routed to the same name.", "openai/gpt-5", "openai", genId(25)),
+      routedReply("Routed to no name.", "openai/", "openai", genId(26)),
+    ], { models: [{ id: "vmc/gpt-5", type: "virtual", tags: ["tool-use"] }, { id: "vmc/team-alias", type: "virtual", tags: ["tool-use"] }] });
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_MODEL: "vmc/gpt-5" });
+      await ask(session, "Route to the same name", "Routed to the same name.");
+      await session.sendText("/model vmc/team-alias");
+      await session.waitForPane((pane) => statusLine(pane).includes("team-alias"), TIMEOUT);
+      await ask(session, "Route to no name", "Routed to no name.");
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [["gpt-5 via openai", genId(25)], ["team-alias via openai", genId(26)]]);
+      expect(rows.filter((row) => row.includes("→"))).toEqual([]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a call stopped with Esc shows as cancelled after the text it wrote, live and after a resume", async () => {
     // A whole paragraph, so it shows before the stop.
     const env = setup([stalledReply("PARTIAL_ANSWER_BEFORE_ESC\n\n")]);
@@ -902,6 +1012,46 @@ describe("Ctrl+O full detail", () => {
       const resumed = await fullDetail(session);
       expectNoClutter(resumed);
       expectInOrder(resumed, order);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a toolbox run of web_fetch shows no credential of its URL in Ctrl+O, carried or refused, live and after a resume", async () => {
+    // A field toolbox does not take, a URL outside `arguments`, spaces around
+    // the run's name, which toolbox keeps, and a run of toolbox that carries
+    // the fetch (FXC-4706). None of them runs, so nothing reaches the network.
+    const httpUrl = "http://alice:hunter2@example.com/a";
+    const httpsUrl = "https://alice:hunter2@example.com/p?token=tok_secret_99";
+    const runs = [
+      { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+      { id: "run_refused_https", input: { run: "web_fetch", arguments: { url: httpsUrl }, note: 1 } },
+      { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+      { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+      { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    ];
+    const runStep = fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: "Fetching through toolbox." },
+      ...runs.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+      finish("tool-calls", 40, 8, genId(60)),
+    ]);
+    const env = setup([runStep, textReply("TOOLBOX_FETCH_DONE", 60, 4, genId(61))]);
+    const expectHidden = (rows: string[]) => {
+      const text = rows.join("\n");
+      expect(text).toContain(HINT);
+      expect(text).not.toContain("hunter2");
+      expect(text).not.toContain("tok_secret_99");
+      expect(text).toContain("[redacted]@example.com");
+    };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await ask(session, "Fetch through toolbox", "TOOLBOX_FETCH_DONE");
+      expectHidden(await fullDetail(session));
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expectHidden(await fullDetail(session));
     } finally {
       await session?.kill();
       env.cleanup();

@@ -18,6 +18,7 @@ const provider_catalog = @import("provider_catalog.zig");
 const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
+const login_plan = @import("plan.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
@@ -324,7 +325,9 @@ pub const missing_chatgpt_credential_message = "fx needs a Codex subscription lo
 pub const missing_chatgpt_interactive_credential_message = "Codex needs a subscription login. Run /login, open Connections, then choose Codex subscription.";
 pub const missing_grok_credential_message = "fx needs a Grok subscription login for this model. Run fx login grok.";
 pub const missing_grok_interactive_credential_message = "Grok needs a subscription login. Run /login, open Connections, then choose Grok subscription.";
-pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run fx login google, fx login google --api-key, or set GEMINI_API_KEY.";
+pub const google_login_options = "fx login google, fx login google --api-key, or set GEMINI_API_KEY";
+pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run " ++ google_login_options ++ ".";
+pub const missing_google_interactive_credential_message = "Run /provider google to sign in with your Google AI Ultra plan or enter a Gemini API key, or set GEMINI_API_KEY.";
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
 pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
@@ -667,7 +670,7 @@ fn loadPreferredSource(
         },
         .google_subscription => switch (mode) {
             .stored => loadStoredGoogleCredential(alloc),
-            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed),
+            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed, null),
         },
         .vercel_oidc_token,
         .ai_gateway_api_key,
@@ -694,7 +697,7 @@ pub fn loadSource(
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
         .gemini_api_key => loadGeminiApiKeyCredential(alloc),
-        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
+        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed, null),
         .host_managed, .configured => null,
     };
 }
@@ -994,9 +997,10 @@ fn loadGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     mode: google_oauth.RefreshMode,
+    expected_account: ?[]const u8,
 ) !?Credential {
     try requireSourceStorage(.google_subscription);
-    var access = (try google_oauth.loadAccess(alloc, transport, mode)) orelse return null;
+    var access = (try google_oauth.loadAccess(alloc, transport, mode, expected_account)) orelse return null;
     defer access.deinit(alloc);
     const token = access.access_token;
     access.access_token = &.{};
@@ -1011,7 +1015,7 @@ fn loadGoogleCredential(
 }
 
 fn loadStoredGoogleCredential(alloc: std.mem.Allocator) !?Credential {
-    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored);
+    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored, null);
 }
 
 fn nonEmptyEnvValue(name: []const u8) ?[]const u8 {
@@ -1099,13 +1103,26 @@ pub fn refreshGrokCredential(
 
 /// Refreshes the saved Google plan login after Gemini rejected `rejected_token`.
 /// Null forces a refresh of the active account regardless of its current token.
+/// With `expected_account`, the active account read inside `google-auth.lock`
+/// must be that one, or it fails with `error.GoogleAccountChanged`.
 pub fn refreshGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     rejected_token: ?[]const u8,
+    expected_account: ?[]const u8,
 ) !?Credential {
     const mode: google_oauth.RefreshMode = if (rejected_token) |token| .{ .replace_rejected = token } else .force;
-    return loadGoogleCredential(alloc, transport, mode);
+    return loadGoogleCredential(alloc, transport, mode, expected_account);
+}
+
+/// Loads the saved Google plan login, refreshing it when due, for a caller
+/// that holds `expected_account`'s login (`refreshGoogleCredential`).
+pub fn loadGoogleCredentialForAccount(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    expected_account: ?[]const u8,
+) !?Credential {
+    return loadGoogleCredential(alloc, transport, .if_needed, expected_account);
 }
 
 fn refreshFxLoginCredentialLocked(
@@ -1232,36 +1249,25 @@ fn refreshFxSessionSteps(
         session.client_id,
         session.refresh_token,
     ) catch |err| {
-        if (err == error.InvalidOAuthResponse) {
-            debug_trace.logf("auth", "retiring fx login session reason={s}", .{@errorName(err)});
-            try retire_fx_session(alloc, mutation, session);
-            progress.login_deleted = true;
-            return error.NoRefreshToken;
-        }
-        if (refresh_rejection_requires_sign_in(err)) {
-            debug_trace.logf("auth", "retiring terminal fx login session reason={s}", .{@errorName(err)});
-            try retire_fx_session(alloc, mutation, session);
-            progress.login_deleted = true;
-        }
+        _ = try settleFailedFxRefresh(alloc, mutation, session, progress, fxRefreshFailure(err), null);
         return err;
     };
     defer refreshed.deinit(alloc);
     progress.step = .save;
 
+    // The issuer always rotates the refresh token, so a reply without one is
+    // not a usable reply. A later invalid_grant deletes the login if the
+    // issuer spent the saved token.
     const rotated_refresh_token = refreshed.refresh_token orelse {
-        debug_trace.logf("auth", "retiring fx login session reason=NoRefreshToken", .{});
-        try retire_fx_session(alloc, mutation, session);
-        progress.login_deleted = true;
-        return error.NoRefreshToken;
+        _ = try settleFailedFxRefresh(alloc, mutation, session, progress, .malformed_reply, null);
+        return error.InvalidOAuthResponse;
     };
     const expires_at_ms = oauth.expiryTimestampMs(
         io_mod.milliTimestamp(),
         refreshed.expires_in,
     ) catch |err| {
-        debug_trace.logf("auth", "retiring fx login session reason={s}", .{@errorName(err)});
-        try retire_fx_session(alloc, mutation, session);
-        progress.login_deleted = true;
-        return error.NoRefreshToken;
+        _ = try settleFailedFxRefresh(alloc, mutation, session, progress, fxRefreshFailure(err), rotated_refresh_token);
+        return err;
     };
 
     const replacement = oauth_session.Session{
@@ -1276,13 +1282,11 @@ fn refreshFxSessionSteps(
         .team_id = session.team_id,
     };
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "retiring fx login session after refresh save failed err={s}", .{@errorName(err)});
-        if (retire_fx_session(alloc, mutation, session)) |_| {
-            progress.login_deleted = true;
-        } else |cleanup_err| {
-            debug_trace.logf("auth", "fx login session retirement failed err={s}", .{@errorName(cleanup_err)});
-        }
-        return error.OAuthSessionCleanupUncertain;
+        debug_trace.logf("auth", "fx login refresh save failed err={s}", .{@errorName(err)});
+        const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
+        // The kept login holds the rotated token, so a later refresh can use it.
+        if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
+        return error.CredentialRefreshPersistenceUncertain;
     };
 
     secret.zeroAndFree(alloc, session.access_token);
@@ -1310,15 +1314,49 @@ const IssuerProgress = struct {
     login_deleted: bool = false,
 };
 
-fn refresh_rejection_requires_sign_in(err: anyerror) bool {
+/// The kind of failure `err` from the fx login's token request is, for
+/// `login_plan.afterFailedRefresh`.
+fn fxRefreshFailure(err: anyerror) login_plan.RefreshFailure {
     return switch (err) {
         error.InvalidGrant,
         error.AccessDenied,
         error.ExpiredToken,
         error.InvalidClient,
-        => true,
-        else => false,
+        => .issuer_refused,
+        error.InvalidOAuthResponse => .malformed_reply,
+        else => .temporary,
     };
+}
+
+/// Carries out what `login_plan.afterFailedRefresh` says for the saved fx login
+/// `session` after a refresh failed, and returns that plan. `rotated` is the
+/// refresh token the issuer rotated that nothing has saved, if any.
+fn settleFailedFxRefresh(
+    alloc: std.mem.Allocator,
+    mutation: *oauth_session.Mutation,
+    session: *const oauth_session.Session,
+    progress: *IssuerProgress,
+    failure: login_plan.RefreshFailure,
+    rotated: ?[]u8,
+) !login_plan.SavedLoginPlan {
+    const saved_login = login_plan.afterFailedRefresh(failure, rotated != null);
+    debug_trace.logf("auth", "fx login refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
+    switch (saved_login) {
+        .clear => {
+            try retire_fx_session(alloc, mutation, session);
+            progress.login_deleted = true;
+        },
+        .keep => {},
+        .keep_with_rotated_token => {
+            var kept = session.*;
+            kept.refresh_token = rotated.?;
+            mutation.save(alloc, kept) catch |err| {
+                debug_trace.logf("auth", "fx login rotated refresh token not saved err={s}", .{@errorName(err)});
+                return error.CredentialRefreshPersistenceUncertain;
+            };
+        },
+    }
+    return saved_login;
 }
 
 fn retire_fx_session(
@@ -2521,53 +2559,94 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
     }
 }
 
-test "an fx login refresh without a rotated refresh token retires the session" {
+test "an fx login refresh without a rotated refresh token keeps the saved login" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
+    const before = try fixture.readSaved();
+    defer alloc.free(before);
     var refresh = FxLoginRefreshProbe{
         .token_body = "{\"access_token\":\"new-access\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
     };
 
-    if (refreshFxLoginCredential(alloc, refresh.provider(), null)) |maybe_credential| {
-        if (maybe_credential) |credential_value| {
-            var credential = credential_value;
-            credential.deinit(alloc);
-        }
-        return error.TestExpectedMissingRefreshToken;
-    } else |err| {
-        try std.testing.expectEqual(error.NoRefreshToken, err);
-    }
-    try std.testing.expectEqual(@as(usize, 2), refresh.calls);
-
-    var persisted = try oauth_session.load(alloc);
-    defer if (persisted) |*session| session.deinit(alloc);
-    try std.testing.expect(persisted == null);
-}
-
-test "a malformed successful fx login refresh retires the session" {
-    const alloc = std.testing.allocator;
-    var fixture = try ExpiredFxLoginFixture.install(alloc);
-    defer fixture.deinit();
-    var refresh = FxLoginRefreshProbe{
-        .token_body = "{}",
-    };
-
+    // The same as a reply without its token fields: a later invalid_grant
+    // deletes the login if the issuer spent the saved token.
     try std.testing.expectError(
-        error.NoRefreshToken,
+        error.InvalidOAuthResponse,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
-
-    var persisted = try oauth_session.load(alloc);
-    defer if (persisted) |*session| session.deinit(alloc);
-    try std.testing.expect(persisted == null);
+    const after = try fixture.readSaved();
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(before, after);
 }
 
-test "an fx login refresh retires the consumed token when durable replacement fails" {
+test "a successful fx login refresh reply without its token fields keeps the session" {
+    const alloc = std.testing.allocator;
+    // JSON that is no token reply, as a captive portal or a proxy can answer.
+    const replies = [_][]const u8{
+        "{}",
+        "[]",
+        "{\"token_type\":\"Bearer\"}",
+        "{\"access_token\":\"fxsentinel-l1g7-5-new-access\",\"token_type\":\"Bearer\"}",
+        "{\"status\":\"ok\",\"portal\":\"https://login.example\"}",
+    };
+    for (replies) |reply| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        const before = try fixture.readSaved();
+        defer alloc.free(before);
+        var refresh = FxLoginRefreshProbe{
+            .token_body = reply,
+        };
+
+        try std.testing.expectError(
+            error.InvalidOAuthResponse,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        try std.testing.expectEqual(@as(usize, 2), refresh.calls);
+        const after = try fixture.readSaved();
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "an fx login refresh that rotates the token but gives an unusable lifetime keeps the session with the rotated token" {
+    const alloc = std.testing.allocator;
+    const rotated = "{\"access_token\":\"fxsentinel-l1g7-6-new-access\",\"refresh_token\":\"fxsentinel-l1g7-7-rotated-refresh\",\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"";
+    // No lifetime, zero, below zero, one whose milliseconds overflow, null,
+    // and one that is no integer.
+    const replies = [_][]const u8{
+        rotated ++ "}",
+        rotated ++ ",\"expires_in\":0}",
+        rotated ++ ",\"expires_in\":-1}",
+        rotated ++ ",\"expires_in\":9223372036854775807}",
+        rotated ++ ",\"expires_in\":null}",
+        rotated ++ ",\"expires_in\":\"3600\"}",
+    };
+    for (replies) |reply| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        var refresh = FxLoginRefreshProbe{ .token_body = reply };
+
+        try std.testing.expectError(
+            error.InvalidOAuthResponse,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
+        defer persisted.deinit(alloc);
+        try std.testing.expectEqualStrings("fxsentinel-l1g7-7-rotated-refresh", persisted.refresh_token);
+        try std.testing.expectEqualStrings("access", persisted.access_token);
+        try std.testing.expectEqualStrings("team-id", persisted.team_id.?);
+    }
+}
+
+test "an fx login refresh keeps the saved login when durable replacement fails" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
+    const before = try fixture.readSaved();
+    defer alloc.free(before);
     var refresh = FxLoginRefreshProbe{
         .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
         .auth_path_to_make_read_only = fixture.auth_path,
@@ -2576,18 +2655,44 @@ test "an fx login refresh retires the consumed token when durable replacement fa
     sign_in_trace.reset();
     defer sign_in_trace.reset();
     try std.testing.expectError(
-        error.OAuthSessionCleanupUncertain,
+        error.CredentialRefreshPersistenceUncertain,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
 
-    var persisted = try oauth_session.load(alloc);
-    defer if (persisted) |*session| session.deinit(alloc);
-    try std.testing.expect(persisted == null);
-    try expectIssuerFailure("step=save err=OAuthSessionCleanupUncertain", "login_deleted=true");
+    const after = try fixture.readSaved();
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings(before, after);
+    try expectIssuerFailure("step=save err=CredentialRefreshPersistenceUncertain", "login_deleted=false");
 }
 
-test "an fx login refresh whose save and delete both fail says the login was not deleted" {
+test "an fx login refresh whose first save fails keeps the login with the rotated token" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    var refresh = FxLoginRefreshProbe{
+        .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"fxsentinel-l1g7-8-rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
+    };
+    oauth_session.test_failing_saves = 1;
+    defer oauth_session.test_failing_saves = 0;
+
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    // The kept login can refresh again, so fx says the refresh failed for now.
+    try std.testing.expectError(
+        error.CredentialRefreshNotSaved,
+        refreshFxLoginCredential(alloc, refresh.provider(), null),
+    );
+    try std.testing.expectEqual(@as(usize, 0), oauth_session.test_failing_saves);
+    var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
+    defer persisted.deinit(alloc);
+    try std.testing.expectEqualStrings("fxsentinel-l1g7-8-rotated-refresh", persisted.refresh_token);
+    try std.testing.expectEqualStrings("access", persisted.access_token);
+    try std.testing.expectEqualStrings("team-id", persisted.team_id.?);
+    try expectIssuerFailure("step=save err=CredentialRefreshNotSaved", "login_deleted=false");
+}
+
+test "an fx login refresh whose every save fails says the login was not deleted" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
@@ -2599,11 +2704,11 @@ test "an fx login refresh whose save and delete both fail says the login was not
     sign_in_trace.reset();
     defer sign_in_trace.reset();
     try std.testing.expectError(
-        error.OAuthSessionCleanupUncertain,
+        error.CredentialRefreshPersistenceUncertain,
         refreshFxLoginCredential(alloc, refresh.provider(), null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
-    try expectIssuerFailure("step=save err=OAuthSessionCleanupUncertain", "login_deleted=false");
+    try expectIssuerFailure("step=save err=CredentialRefreshPersistenceUncertain", "login_deleted=false");
 }
 
 /// The one failed `issuer` record holds both parts, and no record holds a token.
@@ -2969,7 +3074,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     };
     var probe = RefreshProbe{};
     {
-        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token")).?;
+        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token", null)).?;
         defer refreshed.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), probe.calls);
         try std.testing.expectEqual(Source.google_subscription, refreshed.source);

@@ -985,8 +985,8 @@ class AddonRunTests(unittest.TestCase):
             with open(self.started) as started:
                 self.assertEqual("started", started.read())
             benchmark = int(self.pid.read_text())
-            process.send_signal(signal.SIGTERM)
             stopped = time.monotonic()
+            process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
@@ -1044,8 +1044,8 @@ class AddonRunTests(unittest.TestCase):
             os.close(reader)
             self.assertEqual(b"started", said)
             archive = int(archive_pid.read_text())
-            process.send_signal(signal.SIGTERM)
             stopped = time.monotonic()
+            process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:

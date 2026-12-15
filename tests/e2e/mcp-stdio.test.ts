@@ -4273,7 +4273,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         expect(rendered).toContain("local-value");
         if (surface === "TUI") await tui.sendKeys("1");
         else await tui.sendText("1");
-        await tui.waitForText(`${surface} terminal-safe elicitation complete.`, 20_000);
+        await tui.waitForScrollbackText(`${surface} terminal-safe elicitation complete.`, 20_000);
 
         expect(rendered).toContain("Line\\x0aInjected\\x1b]52;c;MCP_MESSAGE\\x07\\u{0085}");
         expect(rendered).toContain("Field\\x1b]52;c;MCP_FIELD\\x07");
@@ -4426,7 +4426,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         expect(review).toContain("- choice5: Collision\\x1b[2J (escape-raw)");
         expect(review).toContain("- choice6: Collision\\x1b[2J (escape-literal)");
         await choose(1);
-        await tui.waitForText(`${surface} collision form complete.`, 20_000);
+        await tui.waitForScrollbackText(`${surface} collision form complete.`, 20_000);
 
         const wire = readWire(root.wireLogPath);
         const calls = wire.filter((entry) => entry.message.method === "tools/call");
@@ -4615,7 +4615,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
             `${surface} raw round complete.`,
           );
           await answerRawForms(session, surface, [...steps]);
-          await session.waitForText(`${surface} raw round complete.`, 20_000);
+          await session.waitForScrollbackText(`${surface} raw round complete.`, 20_000);
 
           const lines = rawLinesOf(root);
           expect(lines).toHaveLength(2);
@@ -4798,7 +4798,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.waitForText("Complete URL: https://example.test/connect", 20_000);
       await tui.sendText("1");
       await answerRawForms(tui, "Ask", ["accept"]);
-      await tui.waitForText("Url and form complete.", 20_000);
+      await tui.waitForScrollbackText("Url and form complete.", 20_000);
       const lines = rawLinesOf(root);
       expect(lines).toHaveLength(2);
       expectRawRetry(lines[1], keys, ['{"action":"accept"}', RAW_ANSWER.accept("f1")], RAW_STATE);
@@ -4960,7 +4960,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       await tui.waitForText("- confirmed: true", 20_000);
       await tui.sendText("1");
-      await tui.waitForText("Interactive Ask elicitation complete.", 20_000);
+      await tui.waitForScrollbackText("Interactive Ask elicitation complete.", 20_000);
 
       expect(activeGateway.requests).toHaveLength(3);
       expect(activeGateway.requests[2]?.body).toContain(
@@ -5007,7 +5007,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.sendText("1");
       await tui.waitForText("- confirmed: true", 20_000);
       await tui.sendText("1");
-      await tui.waitForText("Interactive Ask elicitation complete.", 20_000);
+      await tui.waitForScrollbackText("Interactive Ask elicitation complete.", 20_000);
 
       // The answer went back to the server in the call's second round.
       const calls = readWire(root.wireLogPath).filter((entry) =>
@@ -5055,7 +5055,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           : "- choice: Legacy valid";
         await tui.waitForText(expectedValue, 20_000);
         await tui.sendText("1");
-        await tui.waitForText(`Legacy ${legacyVersion} elicitation complete.`, 20_000);
+        await tui.waitForScrollbackText(`Legacy ${legacyVersion} elicitation complete.`, 20_000);
 
         const wire = readWire(root.wireLogPath);
         const initialize = wire.filter((entry) => entry.message.method === "initialize");
@@ -5169,7 +5169,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         );
         expect(beforeRetry).toHaveLength(1);
         await tui.sendText("1");
-        await tui.waitForText("Legacy URL-required complete.", 20_000);
+        await tui.waitForScrollbackText("Legacy URL-required complete.", 20_000);
 
         expect(readFileSync(openLog, "utf8").trim()).toBe(targetUrl);
         expect(targetRequests).toBe(0);
@@ -5238,7 +5238,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       )).toHaveLength(1);
 
       writeFileSync(root.invalidationReleasePath, "two");
-      await tui.waitForText("Legacy multiple URL completion complete.", 20_000);
+      await tui.waitForScrollbackText("Legacy multiple URL completion complete.", 20_000);
       const calls = readWire(root.wireLogPath).filter((entry) =>
         entry.message.method === "tools/call"
       );
@@ -5303,7 +5303,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       expect(calls()).toHaveLength(1);
 
       writeFileSync(root.invalidationReleasePath, "valid");
-      await tui.waitForText("Legacy malformed completion complete.", 20_000);
+      await tui.waitForScrollbackText("Legacy malformed completion complete.", 20_000);
       const completedCalls = calls();
       expect(completedCalls).toHaveLength(2);
       expect(completedCalls[1]?.message.id).not.toBe(completedCalls[0]?.message.id);
@@ -5390,7 +5390,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await Bun.sleep(2_000);
       expect(await tui.capturePane()).toContain("I completed it / Retry");
       await tui.sendText("1");
-      await tui.waitForText("Legacy URL timeout handled.", 20_000);
+      await tui.waitForScrollbackText("Legacy URL timeout handled.", 20_000);
       const wire = readWire(root.wireLogPath);
       expect(wire.filter((entry) => entry.message.method === "tools/call"))
         .toHaveLength(2);
@@ -5485,7 +5485,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       expect(review).toContain("- color: Red");
       expect(review).toContain('- tags: ["b"]');
       await tui.sendText("1");
-      await tui.waitForText("Interactive Ask full form complete.", 20_000);
+      await tui.waitForScrollbackText("Interactive Ask full form complete.", 20_000);
 
       const calls = readWire(root.wireLogPath).filter((entry) =>
         entry.message.method === "tools/call"
@@ -5571,7 +5571,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         expect(trace).not.toContain(targetUrl);
         expect(trace).not.toContain("state=opaque");
         await tui.sendText("2");
-        await tui.waitForText("Interactive Ask URL elicitation complete.", 20_000);
+        await tui.waitForScrollbackText("Interactive Ask URL elicitation complete.", 20_000);
 
         expect(readFileSync(openLog, "utf8").trim().split("\n")).toEqual([
           targetUrl,
@@ -5640,7 +5640,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
         await tui.waitForText(`Complete URL: ${targetUrl}`, 20_000);
         await tui.sendText("2");
-        await tui.waitForText("Interactive Ask URL refusal complete.", 20_000);
+        await tui.waitForScrollbackText("Interactive Ask URL refusal complete.", 20_000);
 
         expect(existsSync(openLog)).toBe(false);
         expect(targetRequests).toBe(0);
@@ -6685,6 +6685,58 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
+  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+    const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
+    expect(seen).toContain("info=0");
+    expect(seen).toContain("exit=0");
+    const info = JSON.parse(readFileSync(join(root.workspace, "info.json"), "utf8"));
+    expect(info.ops).toEqual(["hello", "info", "status", "call", "list", "search", "help"]);
+    // `fx ask --no-save` runs with no chat.
+    expect(info.session_id).toBeNull();
+    expect(info.agent).toBeNull();
+  }, 120_000);
+
+  test("with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
+    const root = bridgeRoot("bridge-session-hello", { experimental: { child_cooperation: true } });
+    // Each request on its own connection, as the wire has it; each reply printed as one JSON string.
+    const speaker = [
+      "python3 - <<'PY' > replies.txt; echo \"speaker=$?\"",
+      "import json, os, socket",
+      "def ask(request):",
+      "    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+      "    conn.connect(os.environ['FX_MCP_CALL_SOCKET'])",
+      "    conn.sendall((json.dumps(request) + chr(10)).encode())",
+      "    data = b''",
+      "    while True:",
+      "        chunk = conn.recv(65536)",
+      "        if not chunk:",
+      "            break",
+      "        data += chunk",
+      "    conn.close()",
+      "    return data.decode()",
+      "token = os.environ['FX_MCP_CALL_TOKEN']",
+      "for version, sent in ((1, token), (2, token), (1, '0' * 64)):",
+      "    print(json.dumps(ask({'v': version, 'token': sent, 'op': 'hello'})))",
+      "PY",
+    ].join("\n");
+    const seen = await runBridgeCommand(root, speaker);
+    expect(seen).toContain("speaker=0");
+    const replies = readFileSync(join(root.workspace, "replies.txt"), "utf8").trim().split("\n").map((line) => {
+      const raw: string = JSON.parse(line);
+      const end = raw.indexOf("\n");
+      return { header: JSON.parse(raw.slice(0, end)), bytes: raw.slice(end + 1) };
+    });
+    expect(replies.map((reply) => [reply.header.status, reply.header.reason])).toEqual([["ok", undefined], ["refused", "unsupported_version"], ["refused", "unauthorized"]]);
+    const hello = JSON.parse(replies[0]!.bytes);
+    expect(replies[0]!.header.bytes).toBe(Buffer.byteLength(replies[0]!.bytes));
+    expect(hello.protocol).toBe(1);
+    expect(hello.ops).toEqual(["hello", "info", "status", "call", "list", "search", "help"]);
+    expect(hello.limits.status_bytes).toBe(200);
+    // hello names no session or agent; info does.
+    expect(hello.session_id).toBeUndefined();
+  }, 120_000);
+
   // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
   // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
   // host ends the call; with one, the user answers and the call finishes. fx mcp call itself never reports that the
@@ -6730,7 +6782,7 @@ describe("fx mcp call", () => {
         await press("1");
         await tui.waitForText("- f1: true", 20_000);
         await press(choice === "accepts" ? "1" : "4");
-        await tui.waitForText("BRIDGE_ASKS_DONE", 30_000);
+        await tui.waitForScrollbackText("BRIDGE_ASKS_DONE", 30_000);
         expect(seen).toContain("exit=0");
         expect(seen).toContain("fx mcp call: wrote 27 bytes of text in 1 lines");
         expect(seen).toContain("out=27");
@@ -7985,6 +8037,136 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  // fx ask in its terminal view, with no --json: its presentation draws the run's rows while the prompt waits.
+  // `line` runs it in the pane's shell.
+  const askInTerminalView = (root: ReturnType<typeof bridgeRoot>, line: (ask: string) => string) => {
+    const ask = `${shellQuote(FX_BIN)} ask --auto "Run the command."`;
+    return TmuxSession.create({
+      cmd: `/bin/sh -c ${shellQuote(line(ask))}`,
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+    });
+  };
+  const heldTtyCall = (reply: Parameters<typeof startFakeGateway>[0][number]) => startFakeGateway([
+    fakeGatewayToolCall("run_0", "shell", {
+      action: "run",
+      tty: true,
+      yield_time_ms: 0,
+      command: `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt`,
+    }),
+    reply,
+  ], {
+    models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+  });
+
+  test.skipIf(!tmuxAvailable())("fx ask in its terminal view exits at once when its run ends while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-exit", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The reply comes once the prompt shows, so the run pushes it while the prompt waits.
+    let promptShown: () => void = () => {};
+    const shown = new Promise<void>((resolve) => { promptShown = resolve; });
+    const valve = setTimeout(promptShown, 20_000);
+    gateway = heldTtyCall(async () => {
+      await shown;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_EXIT");
+    });
+    try {
+      tui = await askInTerminalView(root, (ask) => `${ask}; echo "__ASK_EXIT_$?__"`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      promptShown();
+      // The prompt stays unanswered: the run's end stops it, and the reply shows below it.
+      await tui.waitForText("__ASK_EXIT_0__", 10_000);
+      const screen = await tui.captureFullScrollback();
+      expect(screen.indexOf("BRIDGE_TTY_VIEW_EXIT")).toBeGreaterThan(screen.indexOf("Approve? [y/N]"));
+    } finally {
+      clearTimeout(valve);
+      promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+C ends fx ask in its terminal view while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-interrupt", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The run's reply never comes, so only the Ctrl+C ends it.
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    gateway = heldTtyCall(async () => {
+      await held;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_LATE");
+    });
+    try {
+      // The pane runs fx itself, so its end is fx's: a shell around it would end on the same Ctrl+C.
+      tui = await askInTerminalView(root, (ask) => `exec ${ask}`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      await tui.sendKeys("C-c");
+      await tui.waitForPane(() => tui!.paneStatus().dead, 10_000);
+    } finally {
+      release();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+Z and fg while a tty command's fx mcp call waits for the person's approval set fx ask's theme colors again below the prompt", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-resume", {
+      theme: "holly",
+      permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" },
+    });
+    mkdirSync(join(root.home, ".fx", "themes"), { recursive: true });
+    writeFileSync(
+      join(root.home, ".fx", "themes", "holly.json"),
+      JSON.stringify({ type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } }),
+    );
+    const themeBackground = "\x1b]11;#0b3d0b\x1b\\";
+    const themeForeground = "\x1b]10;#f4f0e0\x1b\\";
+    // The reply comes once fx ask runs again, so the run pushes it while the prompt waits.
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    gateway = heldTtyCall(async () => {
+      await released;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_RESUMED");
+    });
+    // The pane's raw output, from before fx ask starts.
+    const wire = join(root.root, "wire.log");
+    writeFileSync(wire, "");
+    try {
+      // An interactive shell, so Ctrl+Z stops fx ask and fg runs it again.
+      tui = await TmuxSession.create({
+        isolated: true,
+        cmd: "bash --norc --noprofile -i",
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ " },
+        width: 120,
+        height: 40,
+      });
+      await tui.waitForText("ready$", 20_000);
+      tui.startPaneOutputCapture(wire);
+      await tui.sendText(`${shellQuote(FX_BIN)} ask --auto "Run the command."`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      expect(await waitForFileText(wire, themeBackground, 10_000)).toBe(true);
+      await tui.sendKeys("C-z");
+      expect(await waitForFileText(wire, "Stopped", 10_000)).toBe(true);
+      const stopped = fileText(wire).lastIndexOf("Stopped");
+      await tui.sendText("fg");
+      release();
+      // The prompt stays unanswered: the run's end stops it, and the reply shows below it.
+      await tui.waitForText("BRIDGE_TTY_VIEW_RESUMED", 20_000);
+      // Typed ahead: the shell runs it once fx ask ends, with fx ask's exit status.
+      await tui.sendText('echo "__ASK_EXIT_$?__"');
+      expect(await waitForFileText(wire, "__ASK_EXIT_0__", 20_000)).toBe(true);
+      // The suspend gave the terminal its own colors back, so the frame below the prompt sets the theme's again.
+      const afterFg = fileText(wire).slice(stopped);
+      expect(afterFg).toContain("BRIDGE_TTY_VIEW_RESUMED");
+      expect(afterFg).toContain(themeBackground);
+      expect(afterFg).toContain(themeForeground);
+    } finally {
+      release();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
     const seen = shellOutput(await runBridgeCommand(root, [
@@ -8823,6 +9005,27 @@ describe("MCP deny rules by permission mode", () => {
       expect([mode, hidden(run, DENIED)]).toEqual([mode, []]);
     }
   }, 400_000);
+
+  // A subagent's first toolbox menu names the tools of a list fx holds, under
+  // the rules of the subagent's own mode, as the TUI's subagents' menus do
+  // (src/core/subagent/agent_adapter.zig childMenuTools).
+  test("an fx ask subagent's first menu names the tools of a list its parent loaded", async () => {
+    const run = await runPaths({ bin: FX_BIN, mode: "auto", agent: "child", rules: {}, only: [], parentFirst: [`open_small:${SMALL_TOOL}`], label: "child-menu" });
+    ok(run);
+    expect(run.childPrompt).toContain("- fixture (1 tool): echo\\n");
+  }, 240_000);
+
+  test("guard: an fx ask subagent in auto under a host in full access leaves a denied tool out of its first menu", async () => {
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { [SMALL_TOOL]: "deny" }, only: [],
+      parentFirst: [`open_small:${SMALL_TOOL}`], label: "child-menu-deny",
+    });
+    ok(run);
+    // The parent, in full access, loaded the list and found the tool.
+    expect(run.texts[`parent:p_open_small_${SMALL_TOOL}`]).toContain(`"name":"${SMALL_TOOL}"`);
+    expect(run.childPrompt).toContain("- fixture\\n");
+    expect(run.childPrompt).not.toContain("- fixture (1 tool)");
+  }, 240_000);
 
   test("fault: a server that is down answers the same in full access and in auto", async () => {
     const auto = await runPaths({ bin: FX_BIN, mode: "auto", rules: {}, down: true, readOnly: true, label: "down-auto" });

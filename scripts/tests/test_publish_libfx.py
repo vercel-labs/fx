@@ -11,7 +11,8 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import has_line, header_line, step_end, step_index, top_level_block, workflow_job
+from scripts.tests.git_env import run_git
+from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -166,6 +167,15 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     return any("npm_config_" in part.lower() for part in parts)
 
 
+def keeps_every_waiting_publish(workflow: str) -> bool:
+    """Whether the workflow's top-level `concurrency:` block keeps every
+    waiting run: `cancel-in-progress: false` and `queue: max`, each a whole
+    line at two spaces, so a deeper copy does not count. The block is read
+    with top_level_block, so a header with a comment after it is read as one."""
+    block = top_level_block(workflow, "concurrency")
+    return has_line(block, "cancel-in-progress: false", indent="  ") and has_line(block, "queue: max", indent="  ")
+
+
 def add_package(path: pathlib.Path, name: str) -> None:
     manifest = json.dumps({"name": name, "version": VERSION}).encode()
     with tarfile.open(path, "w:gz") as archive:
@@ -180,18 +190,23 @@ class PublishQueueTests(unittest.TestCase):
         # newer commit's dev publish could be replaced by an older one's, and
         # the forward-only check would then hold the dev tag until the next
         # run.
-        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
-        self.assertIsNotNone(block)
-        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false", indent="  "))
-        self.assertTrue(has_line(block.group(1), "queue: max", indent="  "))
+        self.assertTrue(keeps_every_waiting_publish(WORKFLOW_PATH.read_text(encoding="utf-8")))
 
     def test_a_deeper_queue_line_does_not_count(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE).group(1)
-        deeper = block.replace("  queue: max", "    queue: max", 1)
-        self.assertNotEqual(deeper, block)
-        self.assertFalse(has_line(deeper, "queue: max", indent="  "))
+        deeper = workflow.replace("\n  queue: max", "\n    queue: max", 1)
+        self.assertNotEqual(deeper, workflow)
+        self.assertFalse(keeps_every_waiting_publish(deeper))
+
+    def test_the_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so a workflow GitHub reads well failed. A `#`
+        # glued to the colon is no such key, as YAML reads it.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("\nconcurrency:\n", workflow)
+        self.assertTrue(keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency: # one queue\n", 1)))
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency:#one queue\n", 1))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):
@@ -426,6 +441,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+RESOLVE_STEP = "      - name: Resolve channel and version\n"
+
+
+def checkout_reads_requested_tag(job: str) -> bool:
+    """Whether a line before the step that resolves the channel, and so in
+    the checkout, names `inputs.tag`. The step is read from its whole name
+    line, and a comment that names the input is not the checkout's ref."""
+    return first_code_line(job, "inputs.tag", 0, step_index(job, RESOLVE_STEP)) != -1
+
+
 class StableTagDispatchTests(unittest.TestCase):
     """A stable publish can run by hand from a release tag that is no longer
     main's newest commit, as when main moves on before libfx is published."""
@@ -438,7 +463,7 @@ class StableTagDispatchTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = pathlib.Path(temp.name)
-        git = lambda *args: subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git = lambda *args: run_git(self.repo, *args)
         git("init", "-q")
         (self.repo / "src").mkdir()
         self.repo.joinpath(*self.source_file).write_text(f'pub const version = "{VERSION}";\n')
@@ -462,7 +487,16 @@ class StableTagDispatchTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", self.script], cwd=self.repo, env=env, capture_output=True, text=True)
 
     def test_the_checkout_uses_the_requested_tag(self) -> None:
-        self.assertIn("inputs.tag", self.job.split("Resolve channel and version")[0])
+        self.assertTrue(checkout_reads_requested_tag(self.job))
+
+    def test_a_comment_that_names_the_tag_is_not_the_checkout_ref(self) -> None:
+        # The deep review of #6122: the checkout's ref lost the input, and a
+        # comment before the step still named it.
+        resolve = step_index(self.job, RESOLVE_STEP)
+        before, after = self.job[:resolve], self.job[resolve:]
+        broken = before.replace("inputs.tag", "github.ref") + "      # The checkout reads inputs.tag.\n" + after
+        self.assertNotIn("inputs.tag", before.replace("inputs.tag", "github.ref"))
+        self.assertFalse(checkout_reads_requested_tag(broken))
 
     def test_a_stable_publish_from_its_own_tag_passes(self) -> None:
         result = self.run_script("stable", f"v{VERSION}")

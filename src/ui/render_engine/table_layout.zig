@@ -4,6 +4,8 @@
 //! and width always give the same layout.
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
+const line_break = @import("../../core/agent/presentation/payload.zig").table_cell_line_break;
 
 /// A word up to this many cells is never split: no column's kept word is
 /// capped below it, and a path, URL, or hash column keeps at least this many
@@ -45,9 +47,13 @@ pub const Column = struct {
     body_words: usize = 0,
     long_words: usize = 0,
 
-    pub fn addCell(column: *Column, cell: []const u8, is_body: bool) void {
-        const words = cellWords(cell);
-        column.natural = @max(column.natural, display_width.visibleWidthIgnoringAnsi(cell));
+    /// `cell` starts a new line at each `line_break`. The bytes each step of
+    /// its passes over the cell reads count as work for `checkpoint`, so a
+    /// pending key stops a huge cell (R2.1).
+    pub fn addCell(column: *Column, cell: []const u8, is_body: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+        const words = try countedCellWords(cell, checkpoint);
+        var lines = std.mem.splitScalar(u8, cell, line_break);
+        while (lines.next()) |line| column.natural = @max(column.natural, try countedVisibleWidth(line, checkpoint));
         column.word = @max(column.word, words.longest);
         column.piece = @max(column.piece, words.longest_piece);
         if (is_body) {
@@ -289,8 +295,25 @@ const CellWords = struct {
     }
 };
 
+/// `display_width.visibleWidthIgnoringAnsi` that counts the bytes each step
+/// reads as work for `checkpoint`.
+pub fn countedVisibleWidth(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !usize {
+    var scan: display_width.VisibleWidthScan = .{ .text = text };
+    while (scan.next()) |read| try build_checkpoint.consume(checkpoint, read);
+    return scan.width;
+}
+
 /// Measures every word of `text` in one pass, ignoring escapes.
 fn cellWords(text: []const u8) CellWords {
+    return countedCellWords(text, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+    };
+}
+
+/// `cellWords` that counts the bytes each step reads as work for
+/// `checkpoint`.
+fn countedCellWords(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) error{InputPending}!CellWords {
     var words: CellWords = .{};
     var word: usize = 0;
     var piece: usize = 0;
@@ -299,12 +322,14 @@ fn cellWords(text: []const u8) CellWords {
     // is not closing punctuation follows it.
     var piece_at_mark: ?usize = null;
     var index: usize = 0;
-    while (index < text.len) {
+    var step_start: usize = 0;
+    while (index < text.len) : (try build_checkpoint.consume(checkpoint, index - step_start)) {
+        step_start = index;
         if (text[index] == 0x1b) {
             index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
             continue;
         }
-        if (text[index] == ' ' or text[index] == '\t') {
+        if (text[index] == ' ' or text[index] == '\t' or text[index] == line_break) {
             words.addWord(word, piece);
             word = 0;
             piece = 0;

@@ -10,15 +10,19 @@ test {
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");
+    _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
+    _ = @import("core/agent/question_form.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
+    _ = @import("core/session_usage/session_usage.zig");
     _ = @import("usage/cache.zig");
+    _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/auth/oauth_session.zig");
@@ -39,6 +43,7 @@ test {
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
+    _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
@@ -88,11 +93,13 @@ test {
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("core/permissions/control_file_targets.zig");
     _ = @import("core/session/session_adapter.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
+    _ = @import("core/session/draft_file.zig");
     _ = @import("core/session/session_codec.zig");
     _ = @import("core/session/session_event.zig");
     _ = @import("core/session/session_summary_codec.zig");
@@ -102,6 +109,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/lexical_relevance.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/provider_order.zig");
@@ -151,6 +159,8 @@ test {
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
+    _ = @import("ui/terminal/paste_marks.zig");
+    _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");
@@ -172,4 +182,6 @@ test {
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/regex/regex_fuzz.zig");
+    _ = @import("core/mcp_host/saved_tool_names.zig");
+    _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
 }

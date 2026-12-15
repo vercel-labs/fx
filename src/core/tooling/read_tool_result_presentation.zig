@@ -491,8 +491,7 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
     if (std.mem.eql(u8, tool, "shell")) {
         // Only a run runs its command, and the shell drops a null placeholder
         // one before it runs (src/tools/shell/shell.zig elideKnownNullFields).
-        const action = tool_args.optionalStringArg(args, "action") orelse "run";
-        if (!std.mem.eql(u8, action, "run")) return null;
+        if (!tool_args.shellActionIsRun(args)) return null;
         return withTarget(naming.kind, tool_args.nullablePlaceholderStringArg(args, naming.field) orelse return null);
     }
     return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
@@ -542,6 +541,12 @@ test "a reopened record names its saved call by the argument that names it" {
         .{ .head = "T18 shell: stop s1 ls\n" ++ call_head ++ "{\"action\":\"stop\",\"session_id\":\"s1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T18 shell: run null\n" ++ call_head ++ "{\"action\":\"run\",\"command\":\"null\"}\n\nResult:\n", .kind = null },
         .{ .head = "T18 shell: git status\n" ++ call_head ++ "{\"command\":\"git status\"}\n\nResult:\n", .kind = .run, .target = "git status" },
+        // The shell refuses an action that is not a string, so the call ran nothing.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":null,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        // The shell refuses a call with no action whose command sits beside a session.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":\"shell-1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T19 read_file: \n" ++ call_head ++ "{\"path\":\"  \"}\n\nResult:\n", .kind = null },
         .{ .head = "T20 read_file: x\n" ++ call_head ++ "{\"path\":\"" ++ text_utils.repeat("a", types.OpenedRecord.max_target_bytes + 1) ++ "\"}\n\nResult:\n", .kind = null },
         .{ .head = "T21 read_file: x\n" ++ call_head ++ "not json\n\nResult:\n", .kind = null },

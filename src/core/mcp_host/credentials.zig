@@ -464,7 +464,7 @@ fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(alloc, &file, dropped_logins.max_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(alloc, &file, dropped_logins.max_file_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.DroppedLoginsUnreadable,
         else => return err,
     };
@@ -524,7 +524,7 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir) !?[]u8 {
     // The read buffer grows around the credentials, and is freed when the file is too large.
     // Its result comes straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
-    return try io_mod.readFileToEnd(wiping.allocator(), &file, max_store_bytes);
+    return try io_mod.readFileToEnd(wiping.allocator(), &file, max_store_bytes + 1);
 }
 
 const Entry = struct {
@@ -1468,7 +1468,7 @@ test "a store file too long to read gives back no block that still holds a crede
     defer testing.allocator.free(home);
     const store: Store = .{ .home = home, .backend = .file };
     // The credential comes first, so the read buffer holds it before the file runs past the limit.
-    const too_long = try testing.allocator.alloc(u8, max_store_bytes);
+    const too_long = try testing.allocator.alloc(u8, max_store_bytes + 1);
     defer testing.allocator.free(too_long);
     @memset(too_long, 'x');
     @memcpy(too_long[0..wipe_needle.len], wipe_needle);
@@ -1479,4 +1479,32 @@ test "a store file too long to read gives back no block that still holds a crede
     var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
     try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
     try scan.expectWiped();
+}
+
+test "the credential store and the dropped logins each read a file of exactly their limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
+
+    const store = try alloc.alloc(u8, max_store_bytes);
+    defer alloc.free(store);
+    @memset(store, ' ');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = file_name, .data = store });
+    const read = (try readFile(alloc, &dir)).?;
+    defer secret.zeroAndFree(alloc, read);
+    try testing.expectEqual(max_store_bytes, read.len);
+
+    var empty: std.Io.Writer.Allocating = .init(alloc);
+    defer empty.deinit();
+    const none: dropped_logins.Doc = .{};
+    try none.encode(&empty.writer);
+    const dropped = try alloc.alloc(u8, dropped_logins.max_file_bytes);
+    defer alloc.free(dropped);
+    @memcpy(dropped[0..empty.written().len], empty.written());
+    @memset(dropped[empty.written().len..], ' ');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = dropped_logins.file_name, .data = dropped });
+    var doc = try readDropped(alloc, &dir);
+    defer doc.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), doc.records.items.len);
 }

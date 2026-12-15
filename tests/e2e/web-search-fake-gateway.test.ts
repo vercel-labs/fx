@@ -548,6 +548,38 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx ask names a web_search call with a wide query on whole characters with an ellipsis",
+    async () => {
+      // FXC-4463: the label clips the query into 160 bytes, which hold fewer
+      // than its 117 columns of wide characters, and it was cut inside a
+      // character, shown as `\xe7`, with no "...".
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        outerSearchCall({ query: "\u754c".repeat(61) }),
+        outerText("The native search call was rejected."),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "Search the web for the latest Zig release."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code).toBe(0);
+        expect(result.stderr).toContain(`Searching ${"\u754c".repeat(52)}...\n`);
+        expect(result.stderr).not.toContain("\\x");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // A web search is the gateway's search tool inside the agent's own model
   // request, so provider_strict sends that request only to the listed
   // providers. The search backend itself is a search engine, not a model
@@ -628,7 +660,7 @@ describe("web_search Gateway fixture", () => {
         for (const request of [initial, continuing]) {
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
           expect(customProviderGuidanceState(request)).toEqual({
-            providerToolIndices: [9],
+            providerToolIndices: [8],
             guidanceMessageIndices: [1],
           });
           expect(
@@ -870,7 +902,7 @@ describe("web_search Gateway fixture", () => {
         );
         expect(findUnavailableCapabilityReferences(request)).toEqual([]);
         expect(customProviderGuidanceState(request)).toEqual({
-          providerToolIndices: [9],
+          providerToolIndices: [8],
           guidanceMessageIndices: [1],
         });
       } finally {

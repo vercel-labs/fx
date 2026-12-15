@@ -1233,7 +1233,7 @@ describe("custom connection options", () => {
       expect(f.requests.filter(request => request.path === responsesFake.path)).toHaveLength(1);
       // The server's own words still reach every place, without the secrets.
       expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
-      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("detail=invalid_api_key: refused");
       for (const place of [result.stdout, result.stderr, trace, saved]) {
@@ -1244,10 +1244,10 @@ describe("custom connection options", () => {
   }, 20000);
 
   test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
-    // The detail keeps its first 253 bytes, then "...". The key starts at
-    // byte 236 of it, so the cut takes all of the key but its last byte.
+    // The detail keeps its first 597 bytes, then "...". The key starts at
+    // byte 580 of it, so the cut takes all of the key but its last byte.
     const detailPrefix = "invalid_api_key: ";
-    const keyStart = 236;
+    const keyStart = 580;
     const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
     const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
     const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;
@@ -2315,10 +2315,10 @@ describe("custom connection command auth", () => {
     } finally { f.close(); }
   }, 25000);
 
-  test("4. helper non-zero exit names connection, program, stderr line, and omits helper args", async () => {
+  test("4. helper non-zero exit names connection, program, and exit status, and omits helper args and stderr", async () => {
     const f = fixture();
     try {
-      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session\\n' >&2\nexit 3`);
+      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session SEKRET-STDERR-5678\\n' >&2\nexit 3`);
       connection(f).auth = { type: "command", command: [helper, "--secret=SEKRET-ARG-1234"] };
       f.save();
 
@@ -2326,7 +2326,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("connection local");
       expect(result.stderr).toContain(helper);
-      expect(result.stderr).toContain("no session");
+      expect(result.stderr).toContain("the helper exited with status 3; run it yourself to sign in");
+      expect(result.stdout + result.stderr).not.toContain("SEKRET-STDERR-5678");
       expect(result.stdout + result.stderr).not.toContain("SEKRET-ARG-1234");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -2343,7 +2344,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stdout + result.stderr).not.toContain("\x1b");
       expect(result.stdout + result.stderr).not.toContain("\x07");
-      expect(result.stderr).toContain("bad session");
+      expect(result.stderr).toContain("the helper exited with status 3");
+      expect(result.stderr).not.toContain("bad session");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);

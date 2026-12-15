@@ -297,7 +297,14 @@ def skipped(why: str) -> tuple[list[str], list[str]]:
     return ["", "## PGSO size estimate", "", f"Skipped: {why}."], []
 
 
-def estimate_report(repo: str, measured: str, binary: pathlib.Path, gh: Gh) -> tuple[list[str], list[str]]:
+def estimate_report(
+    repo: str,
+    measured: str,
+    binary: pathlib.Path,
+    gh: Gh,
+    *,
+    output_json: pathlib.Path | None = None,
+) -> tuple[list[str], list[str]]:
     """The summary lines and annotations, or a skip with its reason. It never
     raises: the estimate is informational, so a fault in it, even a bug,
     ends in its own message and never fails the Binary Size job."""
@@ -305,11 +312,39 @@ def estimate_report(repo: str, measured: str, binary: pathlib.Path, gh: Gh) -> t
         size = binary.stat().st_size
         if size <= 0:
             raise EstimateError("the ReleaseSafe binary is empty")
-        return report(findings(repo, measured, size, gh))
+        found = findings(repo, measured, size, gh)
     except (EstimateError, OSError) as error:
         return skipped(display(str(error)))
     except Exception as error:  # noqa: BLE001: see the docstring; the message names the fault.
         return skipped(display(f"the estimate stopped on {type(error).__name__}: {error}"))
+    if output_json is not None and found:
+        write_ratios(output_json, measured, size, found)
+    return report(found)
+
+
+def write_ratios(path: pathlib.Path, measured: str, size: int, found: Sequence[Finding]) -> None:
+    """Writes each target's estimate and PGSO ratio for the size attribution.
+    The file is optional, so a failed write gives a notice and keeps the
+    estimate."""
+    payload = {
+        "measured_target": measured,
+        "release_safe_bytes": size,
+        "nightly_sha": found[0].nightly_sha,
+        "targets": {
+            item.target.name: {
+                "estimate_bytes": item.estimate_bytes,
+                "ratio": item.estimate_bytes / size,
+                "ceiling_mib": item.target.ceiling_mib,
+                "state": item.state,
+            }
+            for item in found
+        },
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as error:
+        print(f"::notice title=PGSO size estimate::could not write {display(str(path))}: {display(str(error))}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -317,9 +352,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--measured-target", required=True)
     parser.add_argument("--release-safe-binary", type=pathlib.Path, required=True)
+    parser.add_argument("--output-json", type=pathlib.Path, default=None)
     args = parser.parse_args(argv)
     deadline = Deadline(TOTAL_SECONDS)
-    lines, annotations = estimate_report(args.repo, args.measured_target, args.release_safe_binary, gh_runner(deadline))
+    lines, annotations = estimate_report(
+        args.repo,
+        args.measured_target,
+        args.release_safe_binary,
+        gh_runner(deadline),
+        output_json=args.output_json,
+    )
     for text in annotations:
         print(text)
     print("\n".join(lines))

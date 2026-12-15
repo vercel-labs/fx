@@ -44,8 +44,10 @@ pub const NetworkCall = struct {
     duration_ms: u32 = 0,
     status: u16 = 0,
     response_bytes: u32 = 0,
-    input_tokens: u32 = 0,
-    output_tokens: u32 = 0,
+    /// The input and output tokens the reply reported; null when it reported
+    /// none, so a reply without usage is not read as one that used no tokens.
+    input_tokens: ?u32 = null,
+    output_tokens: ?u32 = null,
     /// Input tokens the provider read from its prompt cache and wrote to it;
     /// null when the reply reported none.
     cache_read_tokens: ?u32 = null,
@@ -846,14 +848,17 @@ test "records from many threads keep both network rings bounded and in order" {
     const stats = lifetimeStats();
     try std.testing.expectEqual(@as(u64, thread_count * per_thread), stats.total_calls);
     try std.testing.expectEqual(@as(u64, thread_count * ((per_thread + 2) / 3)), stats.error_calls);
-    var window: [ring_capacity]NetworkCall = undefined;
-    try std.testing.expectEqual(ring_capacity, snapshot(&window));
-    try std.testing.expect(stepsAscendPerThread(&window));
-    for (&window) |*call| try std.testing.expect(isWholeStressCall(call));
-    var kept: [failure_ring_capacity]NetworkCall = undefined;
-    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
-    try std.testing.expect(stepsAscendPerThread(&kept));
-    for (&kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
+    // One slot past each ring, as the readers' buffer.
+    var window_buf: [ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(ring_capacity, snapshot(&window_buf));
+    const window = window_buf[0..ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(window));
+    for (window) |*call| try std.testing.expect(isWholeStressCall(call));
+    var kept_buf: [failure_ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept_buf));
+    const kept = kept_buf[0..failure_ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(kept));
+    for (kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
 }
 
 /// Whether each thread's calls appear in the order it made them.
@@ -892,6 +897,7 @@ fn stressCall(subagent_id: u64, step_id: u64) NetworkCall {
     for (text_fields) |field| {
         if (field.set != &NetworkCall.setError) field.set(&call, &text);
     }
+    call.setGatewayErrorMessage(&text);
     return call;
 }
 
@@ -914,9 +920,11 @@ fn stressText(subagent_id: u64, step_id: u64, text: []u8) bool {
 }
 
 /// Whether every field of `call` belongs to the many-threads test's call that
-/// its `subagent_id` and `step_id` name: its status, no error name, and each
-/// text field whole. So no slot mixes two calls, also two calls of one
-/// thread, and none keeps a call's ids without its text.
+/// its `subagent_id` and `step_id` name: its status, no error name, each text
+/// field whole, and the gateway error message a part of the call's own words
+/// from their start (its setter cuts them at its own limit). So no slot
+/// mixes two calls, also two calls of one thread, and none keeps a call's ids
+/// without its text.
 fn isWholeStressCall(call: *const NetworkCall) bool {
     var text: [stress_text_len]u8 = undefined;
     if (!stressText(call.subagent_id, call.step_id, &text)) return false;
@@ -926,7 +934,8 @@ fn isWholeStressCall(call: *const NetworkCall) bool {
         if (field.set == &NetworkCall.setError) continue;
         if (!std.mem.eql(u8, field.get(call), text[0..@min(text.len, field.limit)])) return false;
     }
-    return true;
+    const message = call.gatewayErrorMessage();
+    return message.len > 0 and std.mem.startsWith(u8, &text, message);
 }
 
 test "a many-threads slot must hold its own call's text, not another call's of the same thread" {
@@ -949,6 +958,13 @@ test "a many-threads slot must hold its own call's text, not another call's of t
     var mixed = call;
     mixed.setProvider(stressCall(3, 18).providerName());
     try std.testing.expect(!isWholeStressCall(&mixed));
+    // The gateway error message of another call, or none.
+    var other_message = call;
+    other_message.setGatewayErrorMessage(stressCall(3, 18).gatewayErrorMessage());
+    try std.testing.expect(!isWholeStressCall(&other_message));
+    var no_message = call;
+    no_message.setGatewayErrorMessage("");
+    try std.testing.expect(!isWholeStressCall(&no_message));
 }
 
 test "a gateway error message keeps its words on one line and cuts at a character" {

@@ -1,15 +1,49 @@
 name: Binary size report
 description: >-
-  Measure and smoke-test a head binary, compare it to its base binary, and keep
-  the evidence. Runs on a runner of the target's own platform, which supplies
-  `file` and `size` and runs the binary. The job puts head-fx, and base-fx when
-  there is a base, in $RUNNER_TEMP/fx-binary-size-evidence, and sets TARGET,
-  SECTION_FORMAT, EXPECTED_FILE, EVIDENCE_NAME, BASE_SHA, and HEAD_SHA.
+  Measure and smoke-test a head binary, compare it to its base binary, judge it
+  against the size budget, and keep the evidence. Runs on a runner of the
+  target's own platform, which supplies `file` and `size` and runs the binary.
+  The job puts head-fx, and base-fx when there is a base, in
+  $RUNNER_TEMP/fx-binary-size-evidence, and sets TARGET, SECTION_FORMAT,
+  EXPECTED_FILE, EVIDENCE_NAME, BASE_SHA, and HEAD_SHA.
 
 inputs:
   has-base:
     description: Whether base-fx is there to measure
     required: true
+  event-name:
+    description: GitHub event name (pull_request or push)
+    required: false
+    default: push
+  growth-label:
+    description: Whether the pull request carries the ci:size-growth label
+    required: false
+    default: "false"
+  changed-files:
+    description: Optional path to a git diff --name-status file for standalone ceiling checks
+    required: false
+    default: ""
+  ceilings:
+    description: Path to the checked-in ReleaseSafe size ceilings JSON
+    required: false
+    default: scripts/binary-size-ceilings.json
+
+outputs:
+  warning:
+    description: Whether any size warning or budget failure fired
+    value: ${{ steps.size.outputs.warning }}
+  needs_attribution:
+    description: Whether per-symbol growth attribution should run
+    value: ${{ steps.size.outputs.needs_attribution }}
+  would_fail:
+    description: Whether a budget failure occurred (even in warn-only mode)
+    value: ${{ steps.size.outputs.would_fail }}
+  delta_bytes:
+    description: Signed byte delta between head and base
+    value: ${{ steps.size.outputs.delta_bytes }}
+  status:
+    description: Report status (ok, warning, or fail)
+    value: ${{ steps.size.outputs.status }}
 
 runs:
   using: composite
@@ -59,9 +93,24 @@ runs:
       if: steps.base.outcome == 'success'
       id: size
       shell: bash
+      env:
+        EVENT_NAME: ${{ inputs.event-name }}
+        GROWTH_LABEL: ${{ inputs.growth-label }}
+        CHANGED_FILES: ${{ inputs.changed-files }}
+        CEILINGS_PATH: ${{ inputs.ceilings }}
       run: |
         set -euo pipefail
         evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+        extra_args=()
+        if [ "$GROWTH_LABEL" = "true" ]; then
+          extra_args+=(--growth-label)
+        fi
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$CHANGED_FILES" ]; then
+          extra_args+=(--changed-files "$CHANGED_FILES")
+        fi
+        set +e
+        # macOS runners have bash 3.2, which calls an empty array unbound
+        # under set -u, so its expansion below is guarded.
         python3 -m scripts.binary_size \
           --base-binary "$evidence_dir/base-fx" \
           --head-binary "$evidence_dir/head-fx" \
@@ -70,20 +119,40 @@ runs:
           --base-sha "$BASE_SHA" \
           --head-sha "$HEAD_SHA" \
           --target "$TARGET" \
-          --warning-bytes 52429 \
+          --warning-bytes 16384 \
+          --fail-bytes 32768 \
+          --ceilings "$CEILINGS_PATH" \
+          --event "$EVENT_NAME" \
+          ${extra_args[@]+"${extra_args[@]}"} \
           --output-json "$evidence_dir/report.json" \
           --output-markdown "$evidence_dir/report.md" \
           --github-output "$GITHUB_OUTPUT"
-        cat "$evidence_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+        rc=$?
+        set -e
+        if [ -f "$evidence_dir/report.md" ]; then
+          cat "$evidence_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$rc"
 
     - name: Annotate notable growth
-      if: steps.size.outputs.warning == 'true'
+      if: ${{ !cancelled() && steps.size.outputs.needs_attribution == 'true' }}
       shell: bash
       env:
         DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
+      # A ceiling breach alerts with no growth, and the symbol attribution
+      # runs only for the Linux (ELF) targets.
       run: |
+        set -euo pipefail
+        title="Binary size budget"
+        if [ "$DELTA_BYTES" -gt 0 ]; then
+          title="Binary size increase"
+        fi
+        evidence="the retained section report"
+        if [ "$SECTION_FORMAT" = "elf" ]; then
+          evidence="the retained section report and the symbol attribution report"
+        fi
         printf '%s\n' \
-          "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section report."
+          "::warning title=${title}::${TARGET} ReleaseSafe triggered a size budget alert (delta ${DELTA_BYTES} bytes); inspect ${evidence}."
 
     - name: Upload size evidence
       if: always()
@@ -101,7 +170,7 @@ runs:
         retention-days: 30
 
     - name: Upload binaries for investigation
-      if: steps.size.outputs.warning == 'true'
+      if: ${{ !cancelled() && steps.size.outputs.needs_attribution == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: binary-size-binaries-${{ env.EVIDENCE_NAME }}

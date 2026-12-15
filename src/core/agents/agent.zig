@@ -18,6 +18,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const turn_marks = @import("../session/turn_marks.zig");
 const child_run_mod = @import("child_run.zig");
 const mcp_call_agent = @import("mcp_call_agent.zig");
+const routed_model_mod = @import("routed_model.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 
@@ -62,6 +63,14 @@ pub const CancelNotice = struct {
     /// The line asks what fx can do differently. A cancel that stopped a
     /// request fx was retrying asks nothing.
     asks: bool = true,
+    /// The pinned "Cancelling…" entry of a `line` or `question` notice,
+    /// which the settle changes in place wherever later lines put it; 0
+    /// when the notice has none.
+    line: u32 = 0,
+    /// The later turn whose begin moved this notice below it, or 0 while it
+    /// has the slot. Once that turn ends, the notice releases its line's
+    /// pin, so no later output waits behind it for longer than one turn.
+    parked_after: u64 = 0,
 };
 
 test "a notice never names no turn" {
@@ -122,6 +131,10 @@ pub const Agent = struct {
     /// that can wait longer.
     worker_ended: std.Io.Event = .unset,
     worker: worker_runtime.WorkerRuntime = .{},
+    /// Set when the work the worker runs showed the text that ends its turn
+    /// on an error (`AgentRuntimeDeps.pushTurnFailureNotice`), so the worker
+    /// adds no line of its own that only repeats it. Worker thread only.
+    turn_failure_told: bool = false,
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
@@ -186,6 +199,7 @@ pub const Agent = struct {
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
     total_web_search_requests: u64 = 0,
+    routed_model: routed_model_mod.RoutedModel = .{},
     /// A top-level instance, every one alike, or a subagent.
     role: Role = .instance,
     /// Names this agent's screen for the app's whole run. Unlike the agent's

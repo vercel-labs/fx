@@ -193,6 +193,9 @@ pub const StreamChunkContext = struct {
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
+    /// This attempt published Running, which keeps steering waiting for the
+    /// step's tool calls until a Working ends it (`endToolsPhase`).
+    holds_tools_phase: bool = false,
     initial_line_prefix: std.ArrayList(u8) = .empty,
     provisional_statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{},
     response_language_expected: ?response_language.Script = null,
@@ -477,6 +480,20 @@ pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase)
         return;
     };
     stream_ctx.published_phase = phase;
+    switch (phase) {
+        .running => stream_ctx.holds_tools_phase = true,
+        .working => stream_ctx.holds_tools_phase = false,
+        .thinking, .generating, .waiting_for_subagent => {},
+    }
+}
+
+/// Ends the tools phase this attempt's Running began, once none of its tool
+/// calls runs here: the attempt failed, or its reply ended with no call for
+/// fx to run, as when the provider ran its tool. A steer then cuts the turn
+/// short again, as in a reply with no tool call (worker_runtime.zig
+/// `applyToolBoundaryPhaseLocked`, libfx_steering.zig `noteToolsPhaseEnded`).
+pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
+    if (stream_ctx.holds_tools_phase) publishTurnPhase(stream_ctx, .working);
 }
 
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
@@ -976,7 +993,6 @@ fn beginsFootnoteProjection(text: []const u8) bool {
 
 fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) !void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
 
     if (out.items.len > 0) {
         try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -984,9 +1000,6 @@ fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayLis
         out.clearRetainingCapacity();
     }
 
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.renderTablePayload(alloc, table, &compatibility);
     const sink = stream_ctx.semantic_presentation orelse return error.MissingTableSink;
     try sink.table(sink.ctx, table);
     stream_ctx.recordSemanticBoundary();
@@ -994,7 +1007,6 @@ fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayLis
 
 fn deliverSemanticCodeBlock(raw: *anyopaque, block: CodeBlockPayload, out: *std.ArrayList(u8)) !void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
 
     if (out.items.len > 0) {
         try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -1002,9 +1014,6 @@ fn deliverSemanticCodeBlock(raw: *anyopaque, block: CodeBlockPayload, out: *std.
         out.clearRetainingCapacity();
     }
 
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.renderCodeBlockPayload(alloc, block, &compatibility);
     const sink = stream_ctx.semantic_presentation orelse return error.MissingCodeBlockSink;
     try sink.code_block(sink.ctx, block);
     stream_ctx.recordSemanticBoundary();
@@ -1012,7 +1021,6 @@ fn deliverSemanticCodeBlock(raw: *anyopaque, block: CodeBlockPayload, out: *std.
 
 fn deliverSemanticThematicRule(raw: *anyopaque, out: *std.ArrayList(u8)) !void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
 
     if (out.items.len > 0) {
         try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -1020,9 +1028,6 @@ fn deliverSemanticThematicRule(raw: *anyopaque, out: *std.ArrayList(u8)) !void {
         out.clearRetainingCapacity();
     }
 
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.writeHorizontalRule(alloc, &compatibility);
     const sink = stream_ctx.semantic_presentation orelse return error.MissingThematicRuleSink;
     try sink.thematic_rule(sink.ctx);
     stream_ctx.recordSemanticBoundary();
@@ -1510,7 +1515,7 @@ test "a reasoning start says Thinking once and is the first output, with no thou
     };
     defer stream_ctx.deinit();
 
-    // The provider's admission says Working; a start with no text says Thinking.
+    // A step says Working as it begins; a start with no text says Thinking.
     publishTurnPhase(&stream_ctx, .working);
     onStreamReasoningStart(&stream_ctx);
     try std.testing.expect(stream_ctx.first_model_output_at_ms != null);
@@ -1595,8 +1600,8 @@ fn assert_frozen_ansi_span_fixture() !void {
 
     const expected_spans = [_][]const u8{
         "\x1b[1mbold\x1b[22m and \x1b[3mitalic\x1b[23m\n",
-        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
-        "\x1b]8;id=fx-2;https://example.com/docs\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/docs\x1b[24m\x1b[39m\x1b]8;;\x1b\\,\n",
+        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4m\x1b[38;5;75mdocs\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=fx-2;https://example.com/docs\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/docs\x1b[39m\x1b[24m\x1b]8;;\x1b\\,\n",
         oversized_line,
         "\x1b[2m\xe2\x94\x82 \x1b[22mconst x = **literal**;\n",
         "\x1b[1mName\x1b[22m \xe2\x94\x82 \x1b[1mAge\x1b[22m\n" ++

@@ -7,20 +7,39 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import top_level_block, workflow_files, workflow_jobs
+from scripts.tests import workflow_text
+from scripts.tests.job_files import files_job_runs
+from scripts.tests.workflow_text import TRIGGER_HEADER_LINE, top_level_block, workflow_files, workflow_jobs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-macos-need.sh"
 PLATFORM_LIST = "tests/e2e/macos-platform-tests.json"
+MACOS_WORKFLOW = ".github/workflows/macos.yml"
+DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 # Every workflow that a pull request `labeled` event starts, with the label that
 # starts its check. A new label-triggered workflow is added here on purpose.
 LABEL_WORKFLOW_LABELS = {
+    "arch-v2.yml": "architecture",
     "macos-label.yml": "ci:macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
     "tla-mods.yml": "ci:tla-mods",
 }
+
+
+def files_each_macos_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, tuple[frozenset[str], set[str]]]:
+    """Map each job of macos.yml to the detector outputs that start it and the
+    files of the repository at `root` it runs (`job_files.files_job_runs`). A
+    job that no output starts, the detector's own, counts as started by
+    `needed`: the files it runs decide the macOS check, so a change to them
+    is checked on macOS."""
+    workflow = (root / MACOS_WORKFLOW).read_text(encoding="utf-8")
+    runs: dict[str, tuple[frozenset[str], set[str]]] = {}
+    for job, body in workflow_jobs(workflow).items():
+        outputs = frozenset(DETECTOR_OUTPUT.findall(body)) or frozenset({"needed"})
+        runs[job] = (outputs, files_job_runs(root, body))
+    return runs
 
 
 def _type_word(item: str) -> str:
@@ -83,7 +102,7 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
         if indent == 2:
             # A trigger header holds a block below it, or `{}` for none. An
             # inline value, such as `{ types: [labeled] }`, raises.
-            trigger = re.fullmatch(r"  ([A-Za-z_]+):[ \t]*(\{\})?[ \t]*(?:#.*)?", line)
+            trigger = TRIGGER_HEADER_LINE.fullmatch(line)
             if trigger is None:
                 raise AssertionError(f"on: trigger must be a block or {{}}: {line!r}")
             current = trigger.group(1)
@@ -160,18 +179,15 @@ def _job_if(body: str, job: str) -> str | None:
 
 
 def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
-    """`workflow_jobs`, after a check that every line at 2-space indent in
-    `jobs:` is a plain `  id:` header and no line sits at 1 or 3 spaces. An
-    anchored, aliased, quoted, or flow-mapping job would join the job above it
-    or drop out, so it raises. Every 4-space key in a job is a plain word too,
-    so a quoted or spaced `needs` or `if` cannot hide from the check."""
-    for line in top_level_block(text, "jobs").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent in (1, 3) or (indent == 2 and not re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#.*)?", line)):
-            raise AssertionError(f"{name}: job header is not a plain id: {line!r}")
-    jobs = workflow_jobs(text)
+    """`workflow_jobs`, which raises on a line left of the job keys that is
+    not a plain `  id:` header (`JOB_HEADER_LINE`): an anchored, aliased,
+    quoted, or flow-mapping job would join the job above it or drop out.
+    Every 4-space key in a job is a plain word too, so a quoted or spaced
+    `needs` or `if` cannot hide from the check."""
+    try:
+        jobs = workflow_jobs(text)
+    except AssertionError as error:
+        raise AssertionError(f"{name}: {error}") from error
     for job_id, body in jobs.items():
         for line in body.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
@@ -371,6 +387,11 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/detect-macos-need.sh",
             "scripts/zig_platform_code.py",
             "scripts/child_process.py",
+            "scripts/clean_git.py",
+            "scripts/clean-git.sh",
+            "scripts/zig_facts.py",
+            "scripts/zig_facts.zig",
+            "scripts/__init__.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "scripts/unit_test_shards.py",
@@ -391,6 +412,105 @@ class DetectMacosNeedTests(unittest.TestCase):
                 self.commit(path)
                 self.assertIn(path, self.assert_needed())
                 self.base = self.git("rev-parse", "HEAD")
+
+    def test_size_report_files_the_build_job_tests_need_macos(self) -> None:
+        # The build job runs CompareStepShellTests with macOS bash 3.2. They
+        # run the action's script, which job_files.py does not find, since the
+        # test reads it as data rather than importing it.
+        for path in (
+            ".github/actions/binary-size-report/action.yml",
+            "scripts/tests/test_binary_size.py",
+            "scripts/binary_size.py",
+        ):
+            with self.subTest(path=path):
+                self.write(path, f"# {path}\n")
+                self.commit(path)
+                self.assertIn(path, self.assert_needed())
+                self.base = self.git("rev-parse", "HEAD")
+
+    def test_every_file_a_macos_job_runs_starts_the_macos_check(self) -> None:
+        runs = files_each_macos_job_runs()
+        self.assertIn("scripts/zig_platform_code.py", runs["detect"][1])
+        self.assertIn("scripts/unit_test_shards.py", runs["unit"][1])
+        # The detector reads the workflow, the platform list, and each file a
+        # macOS-only driver imports at both revisions, so the base holds them.
+        every_file = set().union(*(files for _, files in runs.values()))
+        for path in sorted(every_file | {MACOS_WORKFLOW, PLATFORM_LIST}):
+            self.write(path, (REPO_ROOT / path).read_text(encoding="utf-8"))
+        self.base = self.commit("the files macOS jobs run")
+        for job, (outputs, files) in sorted(runs.items()):
+            for path in sorted(files):
+                with self.subTest(job=job, path=path):
+                    with open(self.root / path, "a", encoding="utf-8") as changed:
+                        changed.write(f"\n# {job}\n")
+                    self.commit(path)
+                    code, found, text = self.detect(base="HEAD~1")
+                    self.assertEqual(0, code, text)
+                    self.assertTrue(any(found.get(output) == "true" for output in outputs), text)
+
+    def test_macos_job_files_follow_python_imports_sourced_scripts_and_working_directories(self) -> None:
+        self.write(MACOS_WORKFLOW, """\
+jobs:
+  detect:
+    steps:
+      - run: scripts/detect-macos-need.sh "$BASE" "$HEAD"
+  unit:
+    if: needs.detect.outputs.needed == 'true'
+    steps:
+      - run: python3 -m scripts.planner
+      - name: Run the shard
+        working-directory: tests/e2e
+        run: |
+          bun shards.ts
+          ./run-files.sh
+""")
+        self.write("scripts/__init__.py", "")
+        self.write("scripts/detect-macos-need.sh", "\n".join((
+            'helper="${BASH_SOURCE[0]}"',
+            'source "${helper%/*}/clean.sh"',
+            "python3 -m scripts.platform_code",
+            "case $path in scripts/named-as-data.sh) ;; esac",
+            "",
+        )))
+        self.write("scripts/clean.sh", "true\n")
+        self.write("scripts/named-as-data.sh", "true\n")
+        self.write("scripts/platform_code.py", "\n".join((
+            "from scripts import child",
+            "from scripts.git_tools import (",
+            "    run,",
+            "    environment,",
+            ")",
+            "",
+        )))
+        self.write("scripts/child.py", "from . import grandchild\n")
+        self.write("scripts/grandchild.py", "import json\n")
+        self.write("scripts/git_tools.py", "")
+        self.write("scripts/planner.py", "from scripts.facts import read\n")
+        self.write("scripts/facts.py", "")
+        self.write("tests/e2e/shards.ts", 'import { weights } from "./weights";\n')
+        self.write("tests/e2e/weights.ts", "export const weights = 1;\n")
+        self.write("tests/e2e/run-files.sh", "true\n")
+        self.write("tests/e2e/unrun.test.ts", "export {};\n")
+
+        self.assertEqual({
+            "detect": (frozenset({"needed"}), {
+                "scripts/detect-macos-need.sh",
+                "scripts/clean.sh",
+                "scripts/__init__.py",
+                "scripts/platform_code.py",
+                "scripts/child.py",
+                "scripts/grandchild.py",
+                "scripts/git_tools.py",
+            }),
+            "unit": (frozenset({"needed"}), {
+                "scripts/__init__.py",
+                "scripts/planner.py",
+                "scripts/facts.py",
+                "tests/e2e/shards.ts",
+                "tests/e2e/weights.ts",
+                "tests/e2e/run-files.sh",
+            }),
+        }, files_each_macos_job_runs(self.root))
 
     def test_listed_platform_test_needs_macos_and_nested_paths_do_not(self) -> None:
         self.write("tests/e2e/listed.test.ts", "test\n")
@@ -1600,6 +1720,11 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "on:\n  pull_request:\n      types: [labeled]\n",
             "on:\n  pull_request:\n   types: [labeled]\n",
             "on:\n  - push\n",
+            # The deep review of #6161: a `#` glued to the colon or to `{}`
+            # is no comment, as YAML reads it.
+            "on:\n  pull_request:#labeled\n    types: [labeled]\n",
+            "on:\n  workflow_dispatch: {}#manual\n",
+            "on:\n  workflow_dispatch:{}\n",
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 _workflow_triggers(bad)
@@ -1625,6 +1750,19 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 _job_if(bad, "j")
 
+    def test_f2_label_guard_reads_headers_with_the_shared_patterns(self) -> None:
+        # The deep review of #6193 (R1.8): the trigger and job header patterns
+        # were copies of workflow_text's. The guard now reads triggers with
+        # TRIGGER_HEADER_LINE, whose group 2 is `{}`, and jobs only through
+        # workflow_jobs, so a refusal names the workflow and the line.
+        self.assertIs(workflow_text.TRIGGER_HEADER_LINE, TRIGGER_HEADER_LINE)
+        self.assertEqual("{}", TRIGGER_HEADER_LINE.fullmatch("  workflow_dispatch: {} # manual").group(2))
+        self.assertIsNone(TRIGGER_HEADER_LINE.fullmatch("  pull_request: # labels").group(2))
+        self.assertEqual({"workflow_dispatch": set()}, _workflow_triggers("on:\n  workflow_dispatch: {}\n"))
+        text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n  model:\n    runs-on: x\n  evil:#note\n    runs-on: x\n"
+        with self.assertRaisesRegex(AssertionError, r"^tla-mods\.yml: .*'  evil:#note'"):
+            _label_workflow_jobs(text, "tla-mods.yml")
+
     def test_f2_label_guard_refuses_job_headers_it_cannot_split(self) -> None:
         # An anchored, aliased, quoted, or flow-mapping job would join the job
         # above it, or drop out, so the guard of another job stood for it.
@@ -1640,6 +1778,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "  model:\n" + guarded + "  evil: {runs-on: ubuntu-latest}\n",
             "  model:\n" + guarded + "  evil :\n    runs-on: ubuntu-latest\n",
             "  model:\n" + guarded + "   evil:\n    runs-on: ubuntu-latest\n",
+            # The deep review of #6161: a `#` glued to the colon makes no job
+            # header, so the job would join the one above it.
+            "  model:\n" + guarded + "  evil:#note\n    runs-on: ubuntu-latest\n",
         ):
             text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n" + jobs
             with self.subTest(jobs=jobs), self.assertRaises(AssertionError):

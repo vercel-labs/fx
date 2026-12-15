@@ -270,7 +270,7 @@ fn installAbnormalExitHandlersWithProgress(
 
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
-pub const ExitLastWords = struct {
+const ExitLastWords = struct {
     /// The notices no frame showed yet, one a line (`OwedNotices.take`).
     owed_notices: []const u8 = "",
     /// The prompts the exit drops that no session keeps (R3.8).
@@ -301,48 +301,54 @@ pub fn beginExit(words: ExitLastWords) void {
 pub const owed_notices_max_bytes = 2048;
 const owed_left_out_room = 64;
 
-/// The notices written to an agent's transcript that no frame has shown on that transcript, which the person has
-/// not seen, in the order written. Each keeps the screen of the agent whose transcript it went to, and a frame
-/// that paints an agent's transcript clears only that agent's (`painted`): a switch to another agent before a frame
-/// leaves them owed. The exit writes the ones left first among its last words, so an input pass that writes a
-/// notice and then ends fx, such as a second `/close` right after the first, does not lose it (R3.8).
+/// The notices written to the transcript on screen that no frame of that transcript has shown, so the person has
+/// not seen them, in the order written. A notice is owed only when it went to the transcript the person was looking
+/// at: a hidden agent's notice stays in that agent's transcript, and is owed to no one (`App.writeDomainNotice`). Each
+/// keeps its agent's screen, and a frame that paints a transcript clears only that agent's (`painted`): a switch to
+/// another agent before a frame leaves them owed. An agent that closes leaves its own for the exit (`closed`): no frame
+/// can show them any more, and a session log keeps no such notice, so the exit is the one place left to show them. The
+/// exit writes the ones left first among its last words, so an input pass that writes a notice and then ends fx, such
+/// as a second `/close` right after the first, does not lose it (R3.8).
 pub const OwedNotices = struct {
     const max_entries = 64;
     /// The closing reset for a body with a style of its own, so none reaches the lines after it.
     const style_reset = "\x1b[0m";
+    /// The screen of the notices that agents left when they closed. No agent has it, since screens count up from 0, so
+    /// no paint clears them, and only the exit writes them.
+    const closed_screen = std.math.maxInt(u64);
 
-    /// A notice's bytes in `bytes`, with its newline; `len` 0 for one that did not fit, which the exit counts.
+    /// A kept notice's bytes in `bytes`, with its newline.
     const Entry = struct { screen: u64, start: u16, len: u16 };
+    /// The notices of `screen` that were left out: one did not fit, or came after one that did not.
+    const LeftOut = struct { screen: u64, count: u32 };
 
     bytes: [owed_notices_max_bytes]u8 = undefined,
     used: usize = 0,
     entries: [max_entries]Entry = undefined,
     count: usize = 0,
-    /// Notices past `max_entries`, whose own entries are not kept.
-    untracked: usize = 0,
-    /// The screen every untracked notice went to, or null once they went to more than one: then no paint
-    /// can tell which it showed, so the count stays, and may count one a paint showed, but never drops one.
-    untracked_screen: ?u64 = null,
+    /// The exit only counts left-out notices, so their order does not matter and each screen keeps one count, which
+    /// its paint clears. A notice is kept only while none is left out, so none is written ahead of one that was not.
+    left_out: [max_entries]LeftOut = undefined,
+    left_out_len: usize = 0,
+    /// Left-out notices that no paint can clear, so they are counted until the exit and never dropped: those past
+    /// `max_entries` screens with left-out notices of their own, which no paint can tell apart, and those of an agent
+    /// that closed.
+    left_out_until_exit: usize = 0,
+    /// `take`'s copy, so a notice noted after it never writes into the text it returned.
+    taken: [owed_notices_max_bytes]u8 = undefined,
 
     /// A notice `body` went to the transcript of the agent on screen `screen`.
     pub fn note(self: *OwedNotices, screen: u64, body: []const u8) void {
+        std.debug.assert(screen != closed_screen);
         if (body.len == 0) return;
-        if (self.count == max_entries) {
-            if (self.untracked == 0) {
-                self.untracked_screen = screen;
-            } else if (self.untracked_screen != screen) {
-                self.untracked_screen = null;
-            }
-            self.untracked += 1;
-            return;
-        }
         const reset: []const u8 = if (std.mem.findScalar(u8, body, 0x1b) != null) style_reset else "";
         const size = body.len + reset.len + 1;
-        // Once one did not fit, none after it is written either, so none comes ahead of one left out.
-        const fits = !self.leftOut() and size <= owed_notices_max_bytes - owed_left_out_room - self.used;
-        self.entries[self.count] = .{ .screen = screen, .start = @intCast(self.used), .len = if (fits) @intCast(size) else 0 };
+        if (self.leftOut() or self.count == max_entries or size > owed_notices_max_bytes - owed_left_out_room - self.used) {
+            self.noteLeftOut(screen);
+            return;
+        }
+        self.entries[self.count] = .{ .screen = screen, .start = @intCast(self.used), .len = @intCast(size) };
         self.count += 1;
-        if (!fits) return;
         const line = self.bytes[self.used..][0..size];
         @memcpy(line[0..body.len], body);
         @memcpy(line[body.len..][0..reset.len], reset);
@@ -350,8 +356,23 @@ pub const OwedNotices = struct {
         self.used += size;
     }
 
+    fn noteLeftOut(self: *OwedNotices, screen: u64) void {
+        for (self.left_out[0..self.left_out_len]) |*left| {
+            if (left.screen != screen) continue;
+            left.count += 1;
+            return;
+        }
+        if (self.left_out_len == max_entries) {
+            self.left_out_until_exit += 1;
+            return;
+        }
+        self.left_out[self.left_out_len] = .{ .screen = screen, .count = 1 };
+        self.left_out_len += 1;
+    }
+
     /// A frame painted the transcript of the agent on screen `screen`, and that agent's notices with it.
     pub fn painted(self: *OwedNotices, screen: u64) void {
+        std.debug.assert(screen != closed_screen);
         var kept: usize = 0;
         var used: usize = 0;
         for (self.entries[0..self.count]) |entry| {
@@ -363,26 +384,44 @@ pub const OwedNotices = struct {
         }
         self.count = kept;
         self.used = used;
-        if (self.untracked_screen == screen) {
-            self.untracked = 0;
-            self.untracked_screen = null;
+        var left_kept: usize = 0;
+        for (self.left_out[0..self.left_out_len]) |left| {
+            if (left.screen == screen) continue;
+            self.left_out[left_kept] = left;
+            left_kept += 1;
+        }
+        self.left_out_len = left_kept;
+    }
+
+    /// The agent on screen `screen` closed, and its transcript with it, before a frame showed the notices it owed.
+    /// The person was looking at that screen when each was written, so they stay owed for the exit alone, in the order
+    /// written, and no paint clears them now. Its left-out notices are counted until the exit, which frees its slot
+    /// for another screen's count.
+    pub fn closed(self: *OwedNotices, screen: u64) void {
+        std.debug.assert(screen != closed_screen);
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.screen == screen) entry.screen = closed_screen;
+        }
+        for (self.left_out[0..self.left_out_len], 0..) |left, index| {
+            if (left.screen != screen) continue;
+            self.left_out_until_exit += left.count;
+            self.left_out[index] = self.left_out[self.left_out_len - 1];
+            self.left_out_len -= 1;
+            return;
         }
     }
 
     fn leftOut(self: *const OwedNotices) bool {
-        for (self.entries[0..self.count]) |entry| {
-            if (entry.len == 0) return true;
-        }
-        return false;
+        return self.left_out_len > 0 or self.left_out_until_exit > 0;
     }
 
-    /// The owed notices, one a line in the order written, and a line that counts the ones that did not fit.
+    /// The owed notices, one a line in the order written, and a line that counts the ones left out. The text is a
+    /// copy, valid until the next `take`, and the list starts empty again.
     pub fn take(self: *OwedNotices) []const u8 {
-        var left_out = self.untracked;
-        for (self.entries[0..self.count]) |entry| {
-            if (entry.len == 0) left_out += 1;
-        }
+        var left_out = self.left_out_until_exit;
+        for (self.left_out[0..self.left_out_len]) |left| left_out += left.count;
         var end = self.used;
+        @memcpy(self.taken[0..end], self.bytes[0..end]);
         if (left_out > 0) {
             // `note` keeps `owed_left_out_room` free for this line, which every count fits.
             var count_buf: [owed_left_out_room]u8 = undefined;
@@ -390,10 +429,14 @@ pub const OwedNotices = struct {
                 "1 more notice was not shown.\n"
             else
                 std.mem.print(&count_buf, "{d} more notices were not shown.\n", .{left_out}) catch "More notices were not shown.\n";
-            @memcpy(self.bytes[end..][0..line.len], line);
+            @memcpy(self.taken[end..][0..line.len], line);
             end += line.len;
         }
-        return self.bytes[0..end];
+        self.used = 0;
+        self.count = 0;
+        self.left_out_len = 0;
+        self.left_out_until_exit = 0;
+        return self.taken[0..end];
     }
 };
 
@@ -602,14 +645,7 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
         }
     }
-    if (prompts.unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.unconfirmed == 1) {
-            try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
-        } else {
-            try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{prompts.unconfirmed});
-        }
-    }
+    try writeUnconfirmedSentence(w, prompts.unconfirmed);
     if (prompts.subagent > 0) {
         if (w.end > 0) try w.writeAll(" ");
         if (prompts.subagent == 1) {
@@ -618,13 +654,30 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
         }
     }
-    if (prompts.subagent_unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.subagent_unconfirmed == 1) {
-            try w.writeAll("1 subagent prompt may not have reached the model.");
-        } else {
-            try w.print("{d} subagent prompts may not have reached the model.", .{prompts.subagent_unconfirmed});
-        }
+    try writeSubagentUnconfirmedSentence(w, prompts.subagent_unconfirmed);
+}
+
+/// Writes the sentence for `count` prompts of an instance that a model request carried with no response byte back,
+/// which its session log does not keep, after a space when `w` holds a sentence already; nothing for none. The exit
+/// line and a close's or a switch's notice share it.
+pub fn writeUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+    } else {
+        try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{count});
+    }
+}
+
+/// As `writeUnconfirmedSentence`, for a subagent's prompts.
+pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 subagent prompt may not have reached the model.");
+    } else {
+        try w.print("{d} subagent prompts may not have reached the model.", .{count});
     }
 }
 
@@ -825,7 +878,8 @@ pub const LaunchViewportConfig = struct {
 /// Places fx's first row, right before the first frame: where the launch
 /// cursor answer puts it, the row below the shell's text. Only when the
 /// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
-/// of the query does fx put it at the footer row, and it traces
+/// of the query, or answered the theme probe's later query first, does fx
+/// put it at the footer row, and it traces
 /// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
 /// `NoInventedRows`). The interactive terminal modes are already on
 /// (`bootstrapInteractiveApp`).
@@ -3245,26 +3299,105 @@ test "a frame of another agent's transcript leaves a notice owed, and the exit w
     try std.testing.expectEqualStrings("on the new agent\n", owed.take());
 }
 
-test "past the entry limit, a paint clears the count only of notices that all went to its own screen" {
+test "past the entry limit, each screen's left-out notices are counted on their own, so its paint clears exactly them" {
     var owed: OwedNotices = .{};
     for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
 
-    // Every untracked notice went to main's transcript: another agent's paint keeps them, main's clears them.
+    // Past the limit on main's transcript: another agent's paint keeps the count, main's clears it.
     owed.note(0, "past the limit on main");
     owed.painted(5);
+    owed.painted(3);
     try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
-    owed.painted(0);
-    try std.testing.expectEqualStrings("", owed.take());
 
-    // Untracked notices on two screens: no paint can tell which it showed, so the count stays and may count
-    // one that a paint showed, but never drops one.
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.painted(0);
+    const kept = owed.take();
+    try std.testing.expectEqual(@as(usize, OwedNotices.max_entries), std.mem.count(u8, kept, "tracked\n"));
+    try std.testing.expect(std.mem.find(u8, kept, "not shown") == null);
+
+    // Left out on two screens: each paint clears its own screen's, and the count holds the rest.
     for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
     owed.note(0, "past the limit on main");
     owed.note(3, "past the limit on another agent");
+    owed.note(3, "more on another agent");
     owed.painted(5);
     owed.painted(0);
-    owed.painted(3);
     try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "past the screen limit, left-out notices are counted until the exit, and a closed screen frees its count's slot" {
+    const filler = 1000;
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    // One screen more than the slots for left-out counts: no paint can clear the last screen's notice.
+    for (1..OwedNotices.max_entries + 2) |screen| owed.note(screen, "left out");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    // Every slot taken, then a screen closes: its count goes to the exit, and its slot takes the next screen's
+    // count, which that screen's paint clears.
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    for (1..OwedNotices.max_entries + 1) |screen| owed.note(screen, "left out");
+    owed.closed(3);
+    const next_screen = OwedNotices.max_entries + 1;
+    owed.note(next_screen, "left out after the close");
+    owed.note(next_screen, "more left out after the close");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+}
+
+test "a notice after a left-out one is counted, never written ahead of it, also once another screen painted" {
+    // The review's sequence: past the entry limit main's notice is left out, and a paint of the agent that filled
+    // the list empties it, but main's later notice must not be written ahead of its earlier one.
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "earlier");
+    owed.painted(5);
+    owed.note(0, "later");
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "a closed agent's owed notices stay for the exit, in the order written, and its left-out ones are counted until then" {
+    var owed: OwedNotices = .{};
+    // The person was looking at the agent on screen 7 when it wrote these, and it closed before a frame showed them.
+    owed.note(7, "first on the closed agent");
+    owed.note(0, "on main");
+    owed.note(7, "second on the closed agent");
+    owed.closed(7);
+    // No paint shows them now: neither main's nor one for the closed agent's screen.
+    owed.painted(7);
+    try std.testing.expectEqualStrings("first on the closed agent\non main\nsecond on the closed agent\n", owed.take());
+
+    // Past the entry limit on the agent that then closed: its left-out notice is counted at the exit, and a later
+    // notice on main, which main's paint showed, is never written ahead of it.
+    for (0..OwedNotices.max_entries) |_| owed.note(7, "tracked");
+    owed.note(7, "left out on the closed agent");
+    owed.closed(7);
+    owed.note(0, "later on main");
+    owed.painted(0);
+    const kept = owed.take();
+    try std.testing.expectEqual(@as(usize, OwedNotices.max_entries), std.mem.count(u8, kept, "tracked\n"));
+    try std.testing.expect(std.mem.endsWith(u8, kept, "tracked\n1 more notice was not shown.\n"));
+}
+
+test "take returns a copy and starts the list over, so a later notice never writes into the text it returned" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "first");
+    const text = owed.take();
+    // A notice after the take with no paint between, as the exit's own steps can write one.
+    owed.note(0, "second");
+    try std.testing.expectEqualStrings("first\n", text);
+    try std.testing.expectEqualStrings("second\n", owed.take());
+
+    // The take also starts the count of left-out notices over.
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(0, &too_long);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+    owed.note(0, "after");
+    try std.testing.expectEqualStrings("after\n", owed.take());
 }
 
 test "an owed notice with a style of its own ends with a reset, so the exit's next line has none" {

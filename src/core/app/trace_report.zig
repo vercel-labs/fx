@@ -164,9 +164,9 @@
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
 //!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
-//!   (web search calls
-//!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
+//!   `response_bytes`, `input_tokens` and `output_tokens` (each left out when
+//!   the reply reported no usage, so 0 is a reported zero),
+//!   `web_search_requests` (web search calls only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
 //!   gateway's ID for the generation), `served_by` (the provider that served
@@ -297,9 +297,12 @@
 //!   `high`, or `critical`, when the reviewer decided), `reason` (why no
 //!   decision came, or the error's name), `tool`, `origin` (`root` or
 //!   `subagent`), `reused`, `elapsed_ms` (left out for a reused hold),
-//!   `call_id`, `action_kind` (`command`, `shell_input`, `file_mutation`, or
-//!   `tool`; left out when no review started and the call's arguments stand
-//!   in for the action), `action` (masked; the first 240 bytes of the
+//!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
+//!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
+//!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
+//!   left out when no review started and the call's arguments stand in for
+//!   the action), `action` (masked; the first 240 bytes of the
 //!   command, file path, or tool arguments), `action_bytes`,
 //!   `action_omitted_bytes`, `rationale` (masked; the reviewer's, at most
 //!   1024 bytes), `rationale_bytes`, `rationale_omitted_bytes`. Reviews are
@@ -332,8 +335,8 @@
 //!   a `skill` per skill fx found: `name` (masked), `source`; then a
 //!   `skill_problem` per skill or skills folder fx could not load: `scope`
 //!   (`candidate` or `root`), `path` (masked), `source`, `cause`
-//!   (`invalid_metadata`, `linked_candidate_unavailable`, `unreadable`, or
-//!   `oversized`), and for invalid metadata `metadata`, what is wrong with it.
+//!   (`invalid_metadata`, `linked_candidate_unavailable`, `link_not_followed`,
+//!   `unreadable`, or `oversized`), and for invalid metadata `metadata`, what is wrong with it.
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
@@ -397,7 +400,8 @@
 //!   distinct secrets, or when the piece compare budget is spent while they are
 //!   masked.
 //! - `trace_log`, only when a debug trace log is set and not empty: `path`
-//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`,
+//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`
+//!   (true when the byte limit or the line limit left out an older line),
 //!   `lines`; then a `trace_log_line` per line, at most 80: `text` (masked).
 //! - `end`: `records`, the number of records before it.
 //!
@@ -2328,8 +2332,8 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .status = nzU64(call.status),
         .duration_ms = call.duration_ms,
         .response_bytes = call.response_bytes,
-        .input_tokens = call.input_tokens,
-        .output_tokens = call.output_tokens,
+        .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
+        .output_tokens = optU64(if (call.output_tokens) |t| @as(u64, t) else null),
         .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
         .cache_write_tokens = optU64(if (call.cache_write_tokens) |t| @as(u64, t) else null),
         .first_output_ms = optU64(if (call.first_output_ms) |ms| @as(u64, ms) else null),
@@ -3056,6 +3060,7 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
                 .elapsed_ms = attempt.elapsed_ms,
                 .@"error" = optText(attempt.errorName()),
                 .http_status = nzU64(attempt.http_status),
+                .gateway_reason = optMasked(attempt.gatewayReason()),
             });
         }
         try r.endArray();
@@ -3927,7 +3932,8 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     try r.writeRecord("trace_log", .{
         .path = maskedVal(path),
         .bytes = n,
-        .older_lines_cut = offset > 0,
+        // Either limit leaves out older lines: the byte read that starts after the file's start, or the line cap.
+        .older_lines_cut = offset > 0 or start > 0,
         .lines = lines.items.len - start,
     });
     for (lines.items[start..]) |line| {
@@ -4756,6 +4762,21 @@ test "trace last crash record masks a secret in the panic message in both places
     const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
     try std.testing.expect(std.mem.find(u8, try testString(shown, "message"), "abcdefghijklmnop") == null);
     try std.testing.expect(std.mem.find(u8, try testString(shown, "message"), "[redacted]") != null);
+}
+
+test "trace last crash record masks a standalone Google refresh token in the panic message" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var buf: [8192]u8 = undefined;
+    const token = "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz";
+    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "refresh failed for " ++ token);
+    try writeLastCrash(&w.records, record, crash_test_now_ms);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const crash = try trace.one("last_crash");
+    try std.testing.expectEqualStrings("refresh failed for [redacted]", try testString(crash, "message"));
+    const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
+    try std.testing.expectEqualStrings("refresh failed for [redacted]", try testString(shown, "message"));
 }
 
 test "trace last crash record names the time of the crash it includes" {
@@ -7409,7 +7430,16 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
+    var stopped: diagnostics.NetworkCall = .{
+        .started_at_ms = 3500,
+        .duration_ms = 9,
+        .status = 200,
+        .input_tokens = 0,
+        .output_tokens = 0,
+        .cache_read_tokens = 7_000,
+        .cache_write_tokens = 0,
+        .first_output_ms = 6,
+    };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -7461,6 +7491,10 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
     try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A reported zero stays zero, and a reply that reported no usage leaves
+    // the token counts out.
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "input_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "output_tokens"));
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
@@ -7472,6 +7506,8 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 12), try testInt(third, "turn_id"));
     try std.testing.expectEqual(@as(i64, 34), try testInt(third, "step_id"));
     try std.testing.expectEqual(@as(i64, 91), try testInt(third, "response_bytes"));
+    try expectAbsent(third, "input_tokens");
+    try expectAbsent(third, "output_tokens");
     try std.testing.expectEqualStrings("Invalid input", try testString(third, "gateway_error"));
     try std.testing.expectEqualStrings("path=prompt.0.content expected=string received=array", try testString(third, "gateway_schema"));
     try expectStartsWith(try testString(third, "request_shape"), "bytes=123 prompt_count=1 prompt.0 role=system content=array");
@@ -8680,14 +8716,40 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
 }
 
+test "a review record masks a secret in AI Gateway's reason" {
+    diagnostics.resetSession();
+    defer diagnostics.resetSession();
+    const sends = [_]diagnostics.AutoReviewAttempt{
+        .init(.permanent_failure, 5, "", 401, "Key sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 refused (HTTP 401)"),
+    };
+    diagnostics.recordAutoReview(.{
+        .outcome = .unavailable,
+        .call_id = "call_refused",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1_700_000_000_000,
+    });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeAutoReviews(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const items = (try trace.nth("auto_review", 0)).get("attempts").?.array.items;
+    const reason = try testString(items[0].object, "gateway_reason");
+    try std.testing.expect(std.mem.find(u8, reason, "sk-ant-api03-AbCdEf") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, "refused (HTTP 401)"));
+}
+
 test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
     const sends = [_]diagnostics.AutoReviewAttempt{
-        .init(.timed_out, 30_001, "Timeout", 0),
-        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0),
-        .init(.transient_failure, 40, "", 503),
-        .init(.answered, 900, "", 0),
+        .init(.timed_out, 30_001, "Timeout", 0, ""),
+        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0, ""),
+        .init(.transient_failure, 40, "", 503, "Provider overloaded. (HTTP 503)"),
+        .init(.answered, 900, "", 0, ""),
     };
     diagnostics.recordAutoReview(.{
         .outcome = .clear,
@@ -8721,9 +8783,12 @@ test "a review record lists each send to the reviewer" {
     try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
     try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
     try expectAbsent(items[2].object, "error");
+    // AI Gateway's own reason for a send it refused.
+    try std.testing.expectEqualStrings("Provider overloaded. (HTTP 503)", try testString(items[2].object, "gateway_reason"));
     try std.testing.expectEqualStrings("answered", try testString(items[3].object, "result"));
     try expectAbsent(items[3].object, "error");
     try expectAbsent(items[3].object, "http_status");
+    try expectAbsent(items[3].object, "gateway_reason");
     try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
     // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
@@ -8945,7 +9010,7 @@ test "trace skills records list each skill with its source and each load problem
     };
     const problems = [_]skill_runtime.SkillDiagnostic{
         .{ .path = "/Users/example/w/.agents/skills/broken/SKILL.md", .source = .workspace_agents, .scope = .candidate, .cause = .{ .invalid_metadata = .missing_name } },
-        .{ .path = "/Users/example/w/.claude/skills", .source = .workspace_claude, .scope = .root, .cause = .unreadable },
+        .{ .path = "/Users/example/w/.agents/skills", .source = .workspace_agents, .scope = .root, .cause = .unreadable },
     };
     const w = try TestWriter.create();
     defer w.destroy();
@@ -9125,6 +9190,59 @@ test "trace log tail leaves out a line its read starts inside" {
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 0), "text"), "after line 0 ");
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 76), "text"), "after line 76 ");
     try expectNotIn(w.out.written(), "AAAAAA");
+}
+
+test "trace log tail says older lines were cut when only the line cap drops them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const short_path = try alloc.print("{s}/short.log", .{dir});
+    defer alloc.free(short_path);
+    const whole_path = try alloc.print("{s}/whole.log", .{dir});
+    defer alloc.free(whole_path);
+
+    // 120 short lines fit far inside the byte read, so only the line cap drops
+    // the oldest 40; `trace_max_lines` lines fit both limits and drop nothing.
+    const short_lines = trace_max_lines + 40;
+    var short: std.Io.Writer.Allocating = .init(alloc);
+    defer short.deinit();
+    for (0..short_lines) |index| try short.writer.print("marker {d}\n", .{index});
+    try std.testing.expect(short.written().len < trace_tail_bytes);
+    var whole: std.Io.Writer.Allocating = .init(alloc);
+    defer whole.deinit();
+    for (0..trace_max_lines) |index| try whole.writer.print("marker {d}\n", .{index});
+    inline for (.{ .{ "short.log", &short }, .{ "whole.log", &whole } }) |entry| {
+        var file = try tmp.dir.createFile(io_mod.getIo(), entry[0], .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), entry[1].written());
+    }
+
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, short_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expectEqual(@as(i64, @intCast(short.written().len)), try testInt(summary, "bytes"));
+        try std.testing.expect(try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 40", try testString(try trace.nth("trace_log_line", 0), "text"));
+        try std.testing.expectEqualStrings("marker 119", try testString(try trace.nth("trace_log_line", trace_max_lines - 1), "text"));
+    }
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, whole_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expect(!try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 0", try testString(try trace.nth("trace_log_line", 0), "text"));
+    }
 }
 
 test "trace log tail keeps the newest lines, masked, and skips logs it cannot read" {
@@ -9849,7 +9967,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
             "{{\"type\":\"compaction_event\",\"at\":\"2023-11-14T22:13:20.500Z\",\"at_ms\":1700000000500,\"sequence\":7,\"event\":\"summary_transport_failed\",\"turn_id\":3,\"step_id\":2,\"subagent_id\":5,\"failed\":true,\"detail\":\"timeout on web\",\"truncated\":false}}\n" ++
             "{{\"type\":\"interrupted_turn\",\"in_flight_tool\":\"shell\",\"in_flight_args\":\"{{\\\"cmd\\\":\\\"echo ok\\\"}}\",\"in_flight_args_bytes\":17,\"completed_tools\":[\"read_file\",\"shell\"]}}\n" ++
             "{{\"type\":\"network_call\",\"at\":\"2023-11-14T22:13:21.000Z\",\"at_ms\":1700000001000,\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"provider\":\"gateway\",\"source\":\"subagent\",\"subagent_id\":9,\"error\":\"HttpError\",\"status\":502,\"duration_ms\":420,\"response_bytes\":2048,\"input_tokens\":1200,\"output_tokens\":300,\"cache_read_tokens\":500,\"cache_write_tokens\":100,\"first_output_ms\":85,\"web_search_requests\":2,\"stop_reason\":\"error\",\"provider_stop_reason\":\"server_error\",\"turn_id\":4,\"step_id\":1,\"generation_id\":\"gen_abc\",\"served_by\":\"edge-1\",\"effort\":\"high\",\"gateway_error\":\"bad gateway\",\"gateway_schema\":\"missing field\",\"request_shape\":\"messages=2\"}}\n" ++
-            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0,\"input_tokens\":0,\"output_tokens\":0}}\n" ++
+            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0}}\n" ++
             "{{\"type\":\"sign_in_event\",\"at\":\"2023-11-14T22:13:22.000Z\",\"at_ms\":1700000002000,\"sequence\":11,\"event\":\"refresh\",\"failed\":false,\"truncated\":false}}\n" ++
             "{{\"type\":\"model_catalog_event\",\"at\":\"2023-11-14T22:13:22.500Z\",\"at_ms\":1700000002500,\"sequence\":12,\"event\":\"load\",\"failed\":true,\"detail\":\"offline\",\"truncated\":true}}\n" ++
             "{{\"type\":\"tool_call\",\"at\":\"2023-11-14T22:13:23.000Z\",\"at_ms\":1700000003000,\"name\":\"read_file\",\"outcome\":\"succeeded\",\"duration_ms\":15,\"source\":\"parent\",\"call_id\":\"call_1\",\"args\":\"{{\\\"path\\\":\\\"a.txt\\\"}}\",\"args_bytes\":16,\"result_preview\":\"hello world\",\"result_bytes\":23,\"outcomes\":{{\"succeeded\":4,\"rejected\":1,\"command_failed\":0,\"tool_failed\":0,\"runtime_failed\":0}}}}\n" ++

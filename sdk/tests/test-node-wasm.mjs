@@ -10,6 +10,7 @@ const termScripts = [
   "test-term-table-stream.mjs",
   "test-term-lifecycle.mjs",
   "test-term-compaction.mjs",
+  "test-term-commit-order.mjs",
   "test-term-features.mjs",
   "test-term-history.mjs",
   "test-term-workspace.mjs",

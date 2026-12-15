@@ -274,6 +274,10 @@ pub const Owner = struct {
         context: *anyopaque,
         note_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
     } = null,
+    /// A person answers the parent's prompts, as in the terminal or an ACP
+    /// client, so a child's change that only a person may allow can reach one.
+    /// The host sets it; `fx ask` leaves it false, and such a change does not run.
+    person_at_root: bool = false,
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
     /// Signaled under `mutex` when a slot gains or loses a waiter, or its
@@ -388,6 +392,9 @@ pub const Owner = struct {
         };
     }
 
+    /// Sends main's message `text` into child `child_id`'s running work
+    /// `work_id`. When the turn takes it, the child's report rule becomes
+    /// `rule`, unless that is null; any other answer changes no rule.
     pub fn steer(
         self: *Owner,
         child_id: []const u8,
@@ -395,6 +402,7 @@ pub const Owner = struct {
         operation_id: []const u8,
         fingerprint: [32]u8,
         text: []const u8,
+        rule: ?reports.Rule,
     ) Allocator.Error!FeedbackResult {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -467,8 +475,28 @@ pub const Owner = struct {
         // parent's message as one, as it takes the user's Enter.
         if (worker.parent_may_continue.swap(false, .seq_cst)) worker.requestRecoveryContinue();
         self.feedback.appendAssumeCapacity(item);
+        // The turn's end reads the rule under this lock too (`slotMain`), so
+        // it sees the rule of every message the turn took, and a refused
+        // message changes no rule (`tests/tla/subagent/SteerQueue.tla`
+        // RefusalChangesNothing and AcceptedSetsRule).
+        if (rule) |value| self.setReportRule(child_id, value);
         debug_trace.eventf("subagent", "feedback_queued", .{}, "child_id={s} work_id={s} operation={s}", .{ child_id, work_id, operation_id });
         return .{ .receipt = .queued };
+    }
+
+    /// Sets child `child_id`'s report rule for a message that it took, into
+    /// its running turn or to wait for its next one. It takes the registry's
+    /// lock, which comes after the owner's, as at a work's end. The admission
+    /// that let the message in loaded the registry and found the child, and
+    /// a working child is not closed, so the set does not fail; if it did,
+    /// the message stands and the child keeps the rule it had, which the
+    /// trace says.
+    pub fn setReportRule(self: *Owner, child_id: []const u8, rule: reports.Rule) void {
+        var lock = self.state_store.acquireLock();
+        defer lock.release();
+        self.state_store.setReportRule(child_id, rule) catch |err| {
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={s}", .{ child_id, @tagName(rule), @errorName(err) });
+        };
     }
 
     pub fn hasRunningChild(self: *Owner, child_id: []const u8) bool {
@@ -1548,19 +1576,19 @@ test "child feedback deduplicates operations and bounds queued receipts" {
     }
     try std.testing.expect(worker.beginDirectProcessing(7));
     const fingerprint: [32]u8 = @splat(1);
-    try std.testing.expect((try owner.steer("child", "previous-work", "first", fingerprint, "same text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "previous-work", "first", fingerprint, "same text", null)) == .waiting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expect(owner.feedbackReplay("first", fingerprint) == null);
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text")).receipt);
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text")).receipt);
-    try std.testing.expect((try owner.steer("child", "work", "first", @as([32]u8, @splat(2)), "different")) == .conflict);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text", null)).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text", null)).receipt);
+    try std.testing.expect((try owner.steer("child", "work", "first", @as([32]u8, @splat(2)), "different", null)) == .conflict);
     try std.testing.expectEqual(@as(usize, 1), worker.queuedPromptCount());
     for (1..64) |index| {
         const id = try alloc.print("feedback-{d}", .{index});
         defer alloc.free(id);
-        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", id, fingerprint, "same text")).receipt);
+        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", id, fingerprint, "same text", null)).receipt);
     }
-    try std.testing.expect((try owner.steer("child", "work", "overflow", fingerprint, "same text")) == .capacity);
+    try std.testing.expect((try owner.steer("child", "work", "overflow", fingerprint, "same text", null)) == .capacity);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const result = try worker.takeSteeringBoundaryInto(alloc, arena.allocator(), 7, .model);
@@ -1570,7 +1598,7 @@ test "child feedback deduplicates operations and bounds queued receipts" {
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("first", fingerprint).?.receipt);
     // Once read, they no longer count: the limit is one moment's, not the
     // session's.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-read", fingerprint, "same text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-read", fingerprint, "same text", null)).receipt);
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("feedback-63", fingerprint).?.receipt);
 }
 
@@ -1596,11 +1624,11 @@ test "child feedback counts each child's unread messages alone, and a close forg
     for (0..max_unread_feedback) |index| {
         const id = try alloc.print("first-{d}", .{index});
         defer alloc.free(id);
-        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("first", "work", id, fingerprint, "text")).receipt);
+        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("first", "work", id, fingerprint, "text", null)).receipt);
     }
-    try std.testing.expect((try owner.steer("first", "work", "first-full", fingerprint, "text")) == .capacity);
+    try std.testing.expect((try owner.steer("first", "work", "first-full", fingerprint, "text", null)) == .capacity);
     // The other child's turn still takes messages.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("second", "work", "second-0", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("second", "work", "second-0", fingerprint, "text", null)).receipt);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1628,24 +1656,24 @@ test "a work whose turn has not begun answers starting until its worker processe
 
     // The work has not attached its worker yet, then has one that has not
     // begun the turn.
-    try std.testing.expect((try owner.steer("child", "work", "before-attach", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-attach", fingerprint, "text", null)) == .starting);
     slot.work_id = "work";
     slot.worker = &worker;
-    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text", null)) == .starting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
 
     // Once the worker processes the turn, the message joins it.
     try std.testing.expect(worker.beginDirectProcessing(1));
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text", null)).receipt);
 
     // A turn that runs with no worker leaves the message for the next turn.
     slot.worker = null;
-    try std.testing.expect((try owner.steer("child", "work", "no-worker", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "work", "no-worker", fingerprint, "text", null)) == .waiting);
     slot.worker = &worker;
 
     // A work that has ended still leaves a message for the next turn.
     slot.completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
-    try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text", null)) == .waiting);
 }
 
 test "a turn that begins on a starting work's worker wakes a message waiting for it at once" {
@@ -1670,7 +1698,7 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
     // The waiter reads the count before it asks, as `Runtime.executeManaged`
     // does, so a turn that begins after the ask still ends the wait.
     const seen = owner.startChanges();
-    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text", null)) == .starting);
     const Begin = struct {
         fn run(on: *worker_runtime.WorkerRuntime) void {
             _ = on.beginDirectProcessing(1);
@@ -1686,7 +1714,7 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
         return error.TestUnexpectedResult;
     }
     // The count moves after the turn began, so the turn is there to join.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text", null)).receipt);
 }
 
 test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
@@ -1739,14 +1767,14 @@ test "a steer into a child whose restart was asked is refused and never queued" 
 
     phase.ask();
     worker.noteRestartAsked();
-    try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text")) == .restarting);
+    try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text", null)) == .restarting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), owner.feedback.items.len);
 
     // Once the restart is cancelled, the same child takes the message again.
     _ = phase.takeBack();
     worker.noteRestartCancelled();
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text", null)).receipt);
 }
 
 test "a stopped turn that is still ending takes no message, and its stop counts the unread ones once" {
@@ -1770,22 +1798,22 @@ test "a stopped turn that is still ending takes no message, and its stop counts 
     const fingerprint: [32]u8 = @splat(1);
 
     // The parent's stop counts the message its turn never read, once.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("parent-stopped", "work", "unread", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("parent-stopped", "work", "unread", fingerprint, "text", null)).receipt);
     try std.testing.expectEqual(@as(?usize, 1), owner.stop("parent-stopped"));
     try std.testing.expectEqual(@as(?usize, 0), owner.stop("parent-stopped"));
     // A message sent while the stopped turn ends waits for the next turn.
-    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-stop", fingerprint, "text")) == .stopping);
+    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-stop", fingerprint, "text", null)) == .stopping);
     // The stop dropped the unread message from the worker's queue, and the later one never joined it.
     try std.testing.expectEqual(@as(usize, 0), parent_worker.queuedPromptCount());
 
     // So does one sent while the user's stop ends the turn.
     owner.noteUserStop("user-stopped");
-    try std.testing.expect((try owner.steer("user-stopped", "work", "after-user-stop", fingerprint, "text")) == .stopping);
+    try std.testing.expect((try owner.steer("user-stopped", "work", "after-user-stop", fingerprint, "text", null)) == .stopping);
     try std.testing.expectEqual(@as(usize, 0), user_worker.queuedPromptCount());
 
     // Once the work has ended, the child takes it as before.
     owner.slots.items[0].completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
-    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-end", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-end", fingerprint, "text", null)) == .waiting);
     try std.testing.expectEqual(@as(?usize, null), owner.stop("parent-stopped"));
 }
 
@@ -1823,7 +1851,7 @@ fn checkFeedbackAllocation(alloc: Allocator) !void {
         try owner.slots.append(alloc, slot);
     }
     try std.testing.expect(worker.beginDirectProcessing(1));
-    const result = try owner.steer("child", "work", "message", @as([32]u8, @splat(1)), "feedback");
+    const result = try owner.steer("child", "work", "message", @as([32]u8, @splat(1)), "feedback", null);
     try std.testing.expectEqual(types.SteeringDelivery.queued, result.receipt);
 }
 
@@ -1989,6 +2017,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             turn.approval_note_fn = hook.note_fn;
         }
     }
+    turn.person_at_root = owner.person_at_root;
     turn.live_metrics = &slot.metrics;
     turn.turn_marks = &slot.turn_marks;
     turn.host_turn = slot.work_turn;

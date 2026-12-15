@@ -1258,6 +1258,7 @@ pub const UsageSnapshot = struct {
         const s = self.snapshot;
         if (s.scope == .codex) return self.renderCodexText(alloc);
         if (s.scope == .grok) return self.renderGrokText(alloc);
+        if (isGoogleUsage(s)) return self.renderGoogleText(alloc);
         const v = s.of(self.period);
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -1273,8 +1274,8 @@ pub const UsageSnapshot = struct {
                 .no_gateway_sign_in => "Usage needs an AI Gateway sign-in: run fx login or set an API key.",
                 .no_team => "Usage needs a team: run fx login and pick one.",
                 .unsupported_provider => "Usage isn't shown for this provider yet; it reads AI Gateway.",
-                .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
-                .google_plan => "Google doesn't report how much of your monthly Google AI Ultra plan allowance is left. fx tells you when you reach it.",
+                .refresh_needed, .google_refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
             }}),
         }
         if (v.budget) |b| {
@@ -1422,6 +1423,58 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
+    /// A Google AI Ultra plan: the monthly allowance and per-model usage shares.
+    fn renderGoogleText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
+        const s = self.snapshot;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+
+        try out.writer.writeAll("Usage: Google AI Ultra plan");
+        if (s.fetchedAtMs()) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
+        try out.writer.writeByte('\n');
+        switch (s.status) {
+            .ready => {},
+            .fetching => if (s.google_usage == null) try out.writer.writeAll("Fetching usage from Google.\n"),
+            .failed => |f| try writeUsageFailure(&out.writer, f, "Google"),
+            .unavailable => |u| try out.writer.print("{s}\n", .{switch (u) {
+                .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
+                .google_refresh_needed, .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                else => "Google plan usage is unavailable.",
+            }}),
+        }
+        const u = s.google_usage orelse return try out.toOwnedSlice();
+        var used_buf: [16]u8 = undefined;
+        var left_buf: [16]u8 = undefined;
+        try out.writer.print("{s} used, {s} left this month", .{
+            usage.google.formatPercent(&used_buf, u.used_percent),
+            usage.google.formatPercent(&left_buf, u.remaining_percent),
+        });
+        if (u.resetsAtMs()) |at| {
+            try out.writer.writeAll(", resets ");
+            if (local_time.local(at)) |reading| {
+                var date_buf: [24]u8 = undefined;
+                try out.writer.print("{s} ", .{formatDate(&date_buf, &reading)});
+                try writeClock(&out.writer, &reading);
+            } else try out.writer.writeAll("unknown");
+        }
+        try out.writer.writeByte('\n');
+        if (u.models.len > 0) {
+            try out.writer.writeAll("Share of usage by model\n");
+            for (u.models) |model| {
+                var share_buf: [16]u8 = undefined;
+                try out.writer.writeAll("- ");
+                try writeTerminalSafe(&out.writer, alloc, model.model_id);
+                try out.writer.print("  {s}\n", .{usage.google.formatPercent(&share_buf, model.used_percent)});
+            }
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn isGoogleUsage(s: *const usage.Snapshot) bool {
+        if (s.scope == .google) return true;
+        return s.status == .unavailable and (s.status.unavailable == .google_api_key or s.status.unavailable == .google_refresh_needed);
+    }
+
     pub fn renderJson(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         const v = s.of(self.period);
@@ -1432,16 +1485,22 @@ pub const UsageSnapshot = struct {
         try j.fields(.{
             .kind = strVal("usage"),
             .schema_version = u64Val(2),
-            .source = strVal(switch (s.scope orelse .member) {
+            .source = strVal(if (isGoogleUsage(s))
+                "google"
+            else switch (s.scope orelse .member) {
                 .codex => "chatgpt",
                 .grok => "grok",
+                .google => "google",
                 .member, .api_key => "ai_gateway",
             }),
             .period = v.period.label(),
             .status = @tagName(s.status),
             .reason = optStr(switch (s.status) {
                 .failed => |f| @tagName(f),
-                .unavailable => |u| @tagName(u),
+                .unavailable => |u| switch (u) {
+                    .google_refresh_needed => "refresh_needed",
+                    else => @tagName(u),
+                },
                 .ready, .fetching => null,
             }),
             .fetched_at_ms = optI64Null(s.fetchedAtMsFor(self.period)),
@@ -1472,6 +1531,8 @@ pub const UsageSnapshot = struct {
         try text_utils.writeJsonCompact(s.codex_usage, j.w);
         try j.key("grok");
         try text_utils.writeJsonCompact(s.grok_usage, j.w);
+        try j.key("google");
+        try text_utils.writeJsonCompact(s.google_usage, j.w);
         try j.endObj();
         return try out.toOwnedSlice();
     }
@@ -7627,10 +7688,114 @@ test "usage text and JSON render a Grok plan's allowance and credits" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings("grok", root.get("source").?.string);
     try std.testing.expect(root.get("codex").? == .null);
+    try std.testing.expect(root.get("google").? == .null);
     const grok = root.get("grok").?.object;
     try std.testing.expectEqual(@as(f64, 42.7), grok.get("used_percent").?.float);
     try std.testing.expectEqualStrings("weekly", grok.get("period").?.string);
     try std.testing.expectEqualStrings("SuperGrok", grok.get("settings").?.object.get("plan").?.string);
+}
+
+test "usage text and JSON render a Google AI Ultra plan's allowance and unavailable key mode" {
+    const alloc = std.testing.allocator;
+    var views: [usage.Period.all.len]usage.View = undefined;
+    for (&views, usage.Period.all) |*v, period| {
+        v.* = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .period = period,
+            .models = &.{},
+            .totals = .{},
+            .today_current = false,
+            .finished_current = false,
+            .fetched_at_ms = null,
+            .budget = null,
+        };
+    }
+    const at = 20737 * std.time.ms_per_day + 8 * std.time.ms_per_hour + 14 * std.time.ms_per_min;
+    var snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .ready,
+        .label = "Google AI Ultra plan",
+        .now_ms = at,
+        .scope = .google,
+        .google_usage = .{
+            .remaining_percent = 94.9,
+            .used_percent = 5.1,
+            .reset_time = "2027-01-01T08:00:00Z",
+            .models = &.{
+                .{ .model_id = "gemini-4-neon", .used_percent = 70.0 },
+                .{ .model_id = "gemini-4-hydrogen", .used_percent = 30.0 },
+            },
+        },
+        .google_at_ms = at,
+    };
+    defer snapshot.deinit();
+
+    const text = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "Usage: Google AI Ultra plan, updated 08:14 UTC\n" ++
+            "5.1% used, 94.9% left this month, resets Jan 1, 2027 08:00 UTC\n" ++
+            "Share of usage by model\n" ++
+            "- gemini-4-neon  70%\n" ++
+            "- gemini-4-hydrogen  30%\n",
+        text,
+    );
+
+    const json = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .json);
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("google", root.get("source").?.string);
+    try std.testing.expectEqualStrings("ready", root.get("status").?.string);
+    try std.testing.expect(root.get("codex").? == .null);
+    try std.testing.expect(root.get("grok").? == .null);
+    const google = root.get("google").?.object;
+    try std.testing.expectEqual(@as(f64, 94.9), google.get("remaining_percent").?.float);
+    try std.testing.expectEqual(@as(f64, 5.1), google.get("used_percent").?.float);
+    try std.testing.expectEqualStrings("2027-01-01T08:00:00Z", google.get("reset_time").?.string);
+    const models = google.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("gemini-4-neon", models[0].object.get("model_id").?.string);
+    try std.testing.expectEqual(@as(i64, 70), models[0].object.get("used_percent").?.integer);
+
+    // Key mode is unavailable, reports source "google", never mentions AI Gateway, and sets google: null.
+    var key_snap = snapshot;
+    key_snap.scope = null;
+    key_snap.status = .{ .unavailable = .google_api_key };
+    key_snap.google_usage = null;
+    key_snap.google_at_ms = null;
+    const key_text = try (UsageSnapshot{ .snapshot = &key_snap }).render(alloc, .text);
+    defer alloc.free(key_text);
+    try std.testing.expect(std.mem.find(u8, key_text, "Gemini API key") != null);
+    try std.testing.expect(std.mem.find(u8, key_text, "AI Gateway") == null);
+    const key_json = try (UsageSnapshot{ .snapshot = &key_snap }).render(alloc, .json);
+    defer alloc.free(key_json);
+    const key_parsed = try std.json.parseFromSlice(std.json.Value, alloc, key_json, .{});
+    defer key_parsed.deinit();
+    try std.testing.expectEqualStrings("google", key_parsed.value.object.get("source").?.string);
+    try std.testing.expectEqualStrings("unavailable", key_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("google_api_key", key_parsed.value.object.get("reason").?.string);
+    try std.testing.expect(key_parsed.value.object.get("google").? == .null);
+
+    // Failed fetch with no cache keeps source "google" and emits no estimate.
+    var failed = snapshot;
+    failed.status = .{ .failed = .bad_response };
+    failed.google_usage = null;
+    failed.google_at_ms = null;
+    const failed_text = try (UsageSnapshot{ .snapshot = &failed }).render(alloc, .text);
+    defer alloc.free(failed_text);
+    try std.testing.expect(std.mem.find(u8, failed_text, "Refresh failed: unexpected Google response.\n") != null);
+    try std.testing.expect(std.mem.find(u8, failed_text, "% used") == null);
+    const failed_json = try (UsageSnapshot{ .snapshot = &failed }).render(alloc, .json);
+    defer alloc.free(failed_json);
+    const failed_parsed = try std.json.parseFromSlice(std.json.Value, alloc, failed_json, .{});
+    defer failed_parsed.deinit();
+    try std.testing.expectEqualStrings("google", failed_parsed.value.object.get("source").?.string);
+    try std.testing.expectEqualStrings("failed", failed_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("bad_response", failed_parsed.value.object.get("reason").?.string);
+    try std.testing.expect(failed_parsed.value.object.get("google").? == .null);
 }
 
 test "usage text and JSON render a Codex plan's limits" {

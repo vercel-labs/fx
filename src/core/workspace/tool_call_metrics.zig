@@ -927,11 +927,15 @@ test "records from many threads keep both rings bounded and in order" {
     };
     // One reader for each ring, so each takes its snapshots as fast as the
     // lock lets it, and a snapshot taken without the lock overlaps writes.
+    // Each buffer has one slot past its ring, so a ring that held more than
+    // its capacity shows it.
     const WindowReader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
-            var window: [ring_capacity]ToolCallMetric = undefined;
+            var window: [ring_capacity + 1]ToolCallMetric = undefined;
             while (!done.load(.acquire)) {
-                const calls = window[0..snapshot(&window)];
+                const n = snapshot(&window);
+                if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
+                const calls = window[0..@min(n, ring_capacity)];
                 if (!idsAscendPerThread(ToolCallMetric, calls)) _ = errors.fetchAdd(1, .monotonic);
                 for (calls) |*call| {
                     if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args(), call.result() })) _ = errors.fetchAdd(1, .monotonic);
@@ -944,7 +948,7 @@ test "records from many threads keep both rings bounded and in order" {
             while (!done.load(.acquire)) {
                 const kept_n = snapshotFailures(kept_buf);
                 if (kept_n > failure_ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                const calls = kept_buf[0..kept_n];
+                const calls = kept_buf[0..@min(kept_n, failure_ring_capacity)];
                 if (!idsAscendPerThread(FailedToolCall, calls)) _ = errors.fetchAdd(1, .monotonic);
                 for (calls) |*call| {
                     if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() })) _ = errors.fetchAdd(1, .monotonic);
@@ -953,7 +957,7 @@ test "records from many threads keep both rings bounded and in order" {
         }
     };
 
-    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity);
+    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity + 1);
     defer std.testing.allocator.free(kept_buf);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);

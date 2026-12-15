@@ -57,11 +57,16 @@ pub const Input = struct {
     }
 };
 
+/// The fields monitor takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "action", "command", "every", "prompt", "until", "label", "id" };
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "monitor" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     const args = parsed.value.object;
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
@@ -651,7 +656,8 @@ fn expectRefused(args: []const u8, needle: []const u8) !void {
 }
 
 test "monitor decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"action\":\"list\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"action\":\"list\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -663,7 +669,8 @@ test "monitor decode parses its arguments in the scratch allocator and leaves on
 }
 
 test "monitor start with a 64 KB label cuts it and leaves only its input in the turn" {
-    const arguments = "{\"action\":\"start\",\"command\":\"x\",\"label\":\"" ++ text_utils.repeat("a", 64 * 1024) ++ "\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"action\":\"start\",\"command\":\"x\",\"label\":\"" ++ text_utils.repeat("a", 64 * 1024) ++ "\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {

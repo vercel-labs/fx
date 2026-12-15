@@ -172,6 +172,9 @@ pub fn Runtime(comptime App: type) type {
                 .owner = kept.owner,
                 .buffer_limit = kept.buffer_limit,
                 .key_entries_opened = app.terminal_input_runtime.pending_clipboard_key_entries,
+                // A paste event that began while a key entry held the
+                // composer read nothing (`refusePasteEventOverKeyEntry`).
+                .key_entry_held = false,
             };
 
             switch (outcome) {
@@ -302,6 +305,10 @@ pub fn Runtime(comptime App: type) type {
                 try dropPasteEvent(app, capture.owner);
                 return;
             }
+            if (capture.key_entry_held) {
+                try refusePasteEventOverKeyEntry(app);
+                return;
+            }
             // Only a paste into the composer closes the menus over it. A
             // sign-in's paste keeps its entry open, and a prompt takes a
             // paste as its own input, as with a bracketed paste.
@@ -366,6 +373,18 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
                 return;
             };
+        }
+
+        /// A paste event for the composer while a key entry holds it, such as
+        /// the inline `/provider` key field while its key saves, reads
+        /// nothing: the clipboard may hold that key, and a reply that came
+        /// after the entry let the composer go would land there
+        /// (`RULES.md` R4.8). It is refused before any read, as Ctrl+V is
+        /// (`app_input_runtime` `refuseCtrlVOverKeyEntry`).
+        fn refusePasteEventOverKeyEntry(app: *App) !void {
+            const late: provider_picker_runtime.LateComposerWrite = .entry_holds_composer;
+            debug_trace.logf("clipboard", "paste event read refused reason={t}", .{late});
+            try input_paste_runtime.PasteEditRuntime(App).noticeKeyFieldHoldsComposer(app, input_paste_runtime.keyFieldPasteNotice(late));
         }
 
         fn dropPasteEvent(app: *App, owner: paste_framing.Owner) !void {

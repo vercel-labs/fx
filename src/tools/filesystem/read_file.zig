@@ -11,6 +11,7 @@ const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,11 +38,26 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "start_line", "line_count" };
+
+/// read_file's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
+
+/// `limit`, the line count other read tools take, means line_count. Nothing
+/// else is guessed: a typo, or `offset`, whose base could be 0 or 1, gets
+/// decode's correction instead.
+fn repairCountAlias(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    return tool_repair.moveAlias(arena, object, "limit", "line_count");
+}
+
 /// Decodes read_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     // Check the line fields before allocating the input, so a rejected call
     // leaves nothing to free.
@@ -577,7 +593,8 @@ fn longLineText(alloc: Allocator, line_count: usize) ![]u8 {
 }
 
 test "read_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -586,6 +603,39 @@ test "read_file decode parses its arguments in the scratch allocator and leaves 
     };
     try std.testing.expectEqualStrings("notes.txt", input.path);
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "read_file refuses a field it does not take before reading, and names its fields" {
+    const alloc = std.testing.allocator;
+    const fields_note = "; its fields are path, start_line, line_count";
+    for ([_][2][]const u8{
+        .{ "{\"path\":\"a.txt\",\"line_cout\":1}", "read_file has no field \"line_cout\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"line_count\":2,\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"offset\":5}", "read_file has no field \"offset\"" ++ fields_note },
+    }) |case| {
+        switch (try decode(.{ .allocator = alloc }, case[0])) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expectEqualStrings(case[1], text);
+            },
+        }
+    }
+    // A null asks for nothing, so it changes no range.
+    switch (try decode(.{ .allocator = alloc }, "{\"path\":\"a.txt\",\"offset\":null,\"line_count\":3}")) {
+        .input => |erased| {
+            defer erased.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 3), erased.as(Input).line_count);
+        },
+        .failure => |text| {
+            alloc.free(text);
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
 test "read_file reads workspace-relative path" {

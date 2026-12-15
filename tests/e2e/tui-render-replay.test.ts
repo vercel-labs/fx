@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -19,7 +20,15 @@ import {
   assertPaneContains,
   assertSingleFooter,
 } from "./tui-render-assertions";
-import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  hasEmptyComposer,
+  shellQuote,
+  startDynamicFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+  turnSettled,
+} from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
@@ -364,7 +373,7 @@ describe("tui: render record/replay", () => {
       await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
       await session.sendKeys("C-u");
       await session.sendText("/allowlist");
-      await session.waitForText("* allowlist: effective", 5_000);
+      await session.waitForText("» allowlist: effective", 5_000);
       await session.sendKeys("-l 'replay_input_tail_visible'");
       await session.waitForText(inputTail, 5_000);
       await session.resizeWindow(64, 24);
@@ -504,7 +513,7 @@ describe("tui: render record/replay", () => {
       await session.resizeWindow(72, 24);
       await session.sendKeys("C-u");
       await session.sendText("/allowlist");
-      await session.waitForText("* allowlist: effective", 5_000);
+      await session.waitForText("» allowlist: effective", 5_000);
       const trace = await waitForTrace(
         launched.tracePath,
         (text) =>
@@ -692,18 +701,30 @@ function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
   return joinStdout(frames.slice(inputIndex + 1, nextInput >= 0 ? nextInput : undefined)).text;
 }
 
-/// `payload` opens a synchronized update, hides the cursor, ends the update,
-/// and shows the cursor again, in that order. Each marker is searched for
-/// after the one before it, so the rest of a frame begun before the input,
-/// which can end and show the cursor before the paint begins, does not count.
+/// The first frame of `payload` opens a synchronized update, hides the
+/// cursor, ends the update, and shows the cursor again, in that order, and
+/// does not hide it again after that, so the frame leaves it shown. The
+/// frame runs from the first `\x1b[?2026h` to the next one, or to the end,
+/// so a later frame cannot complete a broken one, and the rest of a frame
+/// begun before the input, which holds no `\x1b[?2026h`, does not count.
+/// `firstPaintAfter` in `render-lab/joined-stdout.ts` also starts at the
+/// first frame after the input.
 function expectCursorShownAfterSyncEnd(payload: string): void {
-  const markers = ["\x1b[?2026h", "\x1b[?25l", "\x1b[?2026l", "\x1b[?25h"];
-  let from = 0;
-  for (const marker of markers) {
-    const at = payload.indexOf(marker, from);
-    expect({ marker, found: at >= 0 }).toEqual({ marker, found: true });
-    from = at + marker.length;
-  }
+  const begin = payload.indexOf("\x1b[?2026h");
+  expect(begin).toBeGreaterThanOrEqual(0);
+  const next = payload.indexOf("\x1b[?2026h", begin + 1);
+  const frame = payload.slice(begin, next < 0 ? undefined : next);
+  const hide = frame.indexOf("\x1b[?25l");
+  const end = frame.indexOf("\x1b[?2026l");
+  const show = frame.indexOf("\x1b[?25h");
+  const shownAtEnd = show >= 0 && frame.indexOf("\x1b[?25l", show) < 0;
+  expect({ frame, hide: hide > 0, end: end > hide, show: show > end, shownAtEnd }).toEqual({
+    frame,
+    hide: true,
+    end: true,
+    show: true,
+    shownAtEnd: true,
+  });
 }
 
 // FXC-4005: these checks read the 2026 markers in each write on its own, so a
@@ -764,6 +785,45 @@ describe("tui: render tape checks over the joined writes", () => {
       const frames = readTapeFrames(tapeOf([before!, { kind: 2, payload: "w" }, { kind: 1, payload: `${after!.payload}${paint}` }, { kind: 2, payload: "h" }]));
       expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 1));
     }
+  });
+
+  // FXC-4352: the check found each marker after the one before it across all
+  // the writes after the input, so a later frame completed a broken paint.
+  test("the composer cursor check refuses a broken paint, alone, twice, or before a valid frame", () => {
+    const BEGIN = "\x1b[?2026h";
+    const HIDE = "\x1b[?25l";
+    const SHOW = "\x1b[?25h";
+    const valid = `${COMMIT}w${END}${SHOW}`;
+    const refuses = (payload: string): boolean => {
+      try {
+        expectCursorShownAfterSyncEnd(payload);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const broken: [string, string][] = [
+      ["noHide", `${BEGIN}w${END}${SHOW}`],
+      ["noEnd", `${COMMIT}w${SHOW}`],
+      ["noShow", `${COMMIT}w${END}`],
+      ["showInside", `${COMMIT}w${SHOW}${END}`],
+      ["showInsideAndAfter", `${COMMIT}w${SHOW}${END}${SHOW}`],
+      ["hideBefore", `${HIDE}${BEGIN}w${END}${SHOW}`],
+      ["endBeforeHide", `${BEGIN}w${END}${HIDE}${SHOW}`],
+      ["hideAfterShow", `${COMMIT}w${END}${SHOW}${HIDE}`],
+    ];
+    for (const [name, paint] of broken) {
+      for (const [shape, payload] of [["alone", paint], ["twice", paint + paint], ["before a valid frame", paint + valid]]) {
+        expect({ name, shape, refused: refuses(payload) }).toEqual({ name, shape, refused: true });
+      }
+    }
+    // No frame begins at all.
+    expect(refuses(`w${END}${SHOW}`)).toBe(true);
+    // Only the first frame after the input is the paint: a broken one after
+    // it is another check's.
+    expect(refuses(valid)).toBe(false);
+    expect(refuses(valid + valid)).toBe(false);
+    expect(refuses(`${valid}${COMMIT}x${SHOW}${END}`)).toBe(false);
   });
 
   test("a nested synchronized update after the first frame commit is found wherever a write cut it", () => {
@@ -847,4 +907,143 @@ describe("tui: render tape checks over the joined writes", () => {
       expect({ cut, failures: failures.length }).toEqual({ cut, failures: flagged });
     }
   });
+});
+
+/// The text the terminal draws while it underlines or links, as fx wrote it:
+/// each run of printed characters between two escape sequences or line ends,
+/// with the link it carries, if any.
+function underlinedOrLinkedRuns(stdout: string): { text: string; link: string | null }[] {
+  const runs: { text: string; link: string | null }[] = [];
+  const sequence = /\x1b\[([0-9;:?<>=]*)[ -\/]*([@-~])|\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b./gy;
+  let underline = false;
+  let link: string | null = null;
+  let run = "";
+  const endRun = () => {
+    if (run.trim() !== "" && (underline || link !== null)) runs.push({ text: run, link });
+    run = "";
+  };
+  for (let at = 0; at < stdout.length;) {
+    if (stdout[at] === "\x1b") {
+      sequence.lastIndex = at;
+      const match = sequence.exec(stdout);
+      if (!match) break;
+      endRun();
+      if (match[2] === "m") {
+        for (const parameter of (match[1] || "0").split(";")) {
+          const code = parameter.split(":")[0];
+          if (code === "" || code === "0" || code === "24") underline = false;
+          else if (code === "4") underline = true;
+        }
+      } else if (match[3]?.startsWith("8;")) {
+        const uri = match[3].slice(match[3].indexOf(";", 2) + 1);
+        link = uri === "" ? null : uri;
+      }
+      at = sequence.lastIndex;
+      continue;
+    }
+    if (stdout[at] === "\r" || stdout[at] === "\n") endRun();
+    else run += stdout[at];
+    at += 1;
+  }
+  endRun();
+  return runs;
+}
+
+// rauchg's report: while a reply streamed on a full screen, fx drew the top
+// row with the style of the span open on the row being written at the
+// bottom, a heading's underline or a link with its address, and that row
+// then went into scrollback with it.
+describe.skipIf(SKIP)("tui: streamed Markdown styles stay on their own rows", () => {
+  const HEADINGS = [
+    "What we learned from the experiment",
+    ...Array.from({ length: 12 }, (_, n) => `What step ${n + 1} of the rollout makes worse`),
+  ];
+  const fillerLink = (n: number) => `https://example.com/filler/${n}`;
+  const FILLER = Array.from(
+    { length: 60 },
+    (_, n) => `- filler line ${n} with **bold ${n}** and a [link ${n}](${fillerLink(n)}) end`,
+  ).join("\n");
+  const REPLY = [
+    `### ${HEADINGS[0]}`,
+    "",
+    "1. **Externalizing *every* WAL span (T = 0) actually hurts cold recovery (490 ms vs. 420 ms inline auto_vacuum = 2).** Turning 100 tiny 1-3 KiB OLTP commits into 100 separate Blob GETs is slower than reading 24 packed SQLite chunks.",
+    "2. **Externalizing directly from SQLite publish() (Option 1) has a painful write-latency tax.** Writing the WAL Blob and then the SQLite pointer row requires **2 serial Blob PUTs per commit**, plus orphan-Blob GC.",
+    "3. **Storing only 96-byte pointers eliminates control-DB bloat even with zero SQLite pruning.** See [the RFC](https://example.com/rfc) for the numbers.",
+    ...HEADINGS.slice(1).flatMap((heading, n) => [
+      "",
+      `### ${heading}`,
+      "",
+      `${n + 1}. **Cost ${n + 1} of the design.** It adds *more* work in this step.`,
+      `${n + 2}. Plain words about the step, with nothing styled in them.`,
+    ]),
+  ].join("\n");
+
+  function streamed(text: string, chunkChars: number, delayMs: number): Response {
+    const encoder = new TextEncoder();
+    const events: object[] = [];
+    for (let at = 0; at < text.length; at += chunkChars) {
+      events.push({ type: "text-delta", id: "answer_1", delta: text.slice(at, at + chunkChars) });
+    }
+    events.push({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } });
+    let next = 0;
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        if (next === events.length) {
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+          return;
+        }
+        await Bun.sleep(delayMs);
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(events[next++])}\n\n`));
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }
+
+  test("no row of a reply streamed on a full screen draws with another row's underline or link", async () => {
+    const replies = [streamed(FILLER, 9, 10), streamed(REPLY, 7, 15)];
+    const gateway = startDynamicFakeGateway(() => replies.shift() ?? new Response("unexpected request", { status: 500 }));
+    const workDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-render-styles-")));
+    workDirs.push(workDir);
+    const home = join(workDir, "home");
+    mkdirSync(home);
+    const tapePath = join(workDir, "render.fxtape");
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workDir,
+        width: 134,
+        height: 47,
+        env: {
+          HOME: home,
+          TERM: "xterm-256color",
+          AI_GATEWAY_API_KEY: "fake-render-styles-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "full-access",
+          FX_RECORD: tapePath,
+        },
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("fill the screen");
+      await session.waitForPane((pane) => pane.includes("filler line 59") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      await session.sendText("so what did we learn?");
+      await session.waitForPane((pane) => pane.includes("Plain words about the step") && pane.includes("Cost 12 of the design") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+
+      const frames = await readWholeTape(tapePath, TIMEOUT);
+      const stdout = Buffer.concat(frames.filter((frame) => frame.kind === 1).map((frame) => frame.payload)).toString("utf8");
+      const linkLabels = new Map<string, string>([["https://example.com/rfc", "the RFC"]]);
+      for (let n = 0; n < 60; n += 1) linkLabels.set(fillerLink(n), `link ${n}`);
+      const strays = underlinedOrLinkedRuns(stdout).filter(({ text, link }) => {
+        const piece = text.trim();
+        if (link !== null) return !(linkLabels.get(link) ?? "").includes(piece);
+        return !HEADINGS.some((heading) => heading.includes(piece)) && ![...linkLabels.values()].some((label) => label.includes(piece));
+      });
+      expect(strays).toEqual([]);
+    } finally {
+      gateway.stop();
+    }
+  }, 90_000);
 });

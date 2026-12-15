@@ -25,6 +25,10 @@ pub const Config = struct {
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
+    /// Where the menu a conversation makes first reads those servers' tool
+    /// names; a server it names no tools of is listed by name. Null lists
+    /// every server by name.
+    toolbox_mcp_tools: ?toolbox.MenuTools = null,
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},
@@ -56,10 +60,28 @@ pub const Config = struct {
     /// waits for one closes without a new login, so the request tries the
     /// saved login once more.
     recovery_sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person switches provider while a
+    /// request waits for their answer, so the request ends instead of
+    /// resending on the old provider.
+    recovery_end_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person picks another model for a
+    /// waiting subagent request, which then goes on with it at once.
+    recovery_model_pick_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that restarts between steps, which only the TUI does
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set once fx exits. A cancel that this exit makes while the turn's
+    /// request waits to be sent again leaves the turn open, as a closed
+    /// window does, so the next launch goes on with it and nothing the
+    /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
+    /// Null where a turn's request cannot wait for the person.
+    exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set by the turn while its request waits to be sent again, so the
+    /// exit that `exit_flag` names leaves the turn's workspace captures
+    /// running until it saves its start capture
+    /// (`WorkerRuntime.requestShutdown`). Null where `exit_flag` is.
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,

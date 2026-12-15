@@ -859,8 +859,10 @@ fn wireConfig(a: Allocator, config: engine.Config) Allocator.Error!wire.ServerCo
     var env: collections.List(wire.ServerConfig.Entry) = .empty;
     if (stdio.environ_map) |map| {
         var it = map.iterator();
+        // check_alloc_literals: `a` is `arena.allocator()` in this function's only caller.
         while (it.next()) |entry| try env.append(a, .{ .name = try a.dupe(u8, entry.key_ptr.*), .value = try a.dupe(u8, entry.value_ptr.*) });
     }
+    // check_alloc_literals: `a` is `arena.allocator()` in this function's only caller.
     return .{
         .argv = try a.dupe([]const u8, stdio.argv),
         .env = env.items,
@@ -873,6 +875,7 @@ fn wireConfig(a: Allocator, config: engine.Config) Allocator.Error!wire.ServerCo
             .refresh_ms = t.refresh_ms,
             .refused_ms = t.refused_ms,
         } else null,
+        // check_alloc_literals: `a` is `arena.allocator()` in this function's only caller.
         .auth = .{
             .client_id = if (config.auth.client_id) |v| try a.dupe(u8, v) else null,
             .client_secret = if (config.auth.client_secret) |v| try a.dupe(u8, v) else null,

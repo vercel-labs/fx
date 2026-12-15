@@ -12,6 +12,7 @@ import unittest
 from scripts.pgso import nightly_bisect, stale
 from scripts.pgso.nightly_bisect import BAD, GOOD, SKIP
 from scripts.pgso.model import PgsoError
+from scripts.tests.workflow_text import trigger_blocks
 
 
 def shas(count: int) -> list[str]:
@@ -27,8 +28,10 @@ def run_bisect(commits: list[str], verdict, width: int) -> tuple[nightly_bisect.
         outcome = nightly_bisect.plan(commits, results, width)
         if outcome.status != "probe":
             return outcome, rounds, probes
-        assert outcome.probes and len(outcome.probes) <= width, outcome
-        assert not set(outcome.probes) & set(results), "a commit is probed twice"
+        if not outcome.probes or len(outcome.probes) > width:
+            raise AssertionError(outcome)
+        if set(outcome.probes) & set(results):
+            raise AssertionError("a commit is probed twice")
         rounds += 1
         probes += len(outcome.probes)
         for sha in outcome.probes:
@@ -257,11 +260,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(f"round-{nightly_bisect.ROUNDS + 1}:", self.dispatch)
 
     def test_it_runs_only_on_request(self) -> None:
-        for text in (self.dispatch, self.round):
-            triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-            self.assertEqual([], [word for word in ("schedule", "push", "pull_request") if f"  {word}:" in triggers])
-        self.assertIn("  workflow_dispatch:\n", self.dispatch)
-        self.assertIn("  workflow_call:\n", self.round)
+        self.assertEqual(["workflow_dispatch"], list(trigger_blocks(self.dispatch)))
+        self.assertEqual(["workflow_call"], list(trigger_blocks(self.round)))
+
+    def test_the_trigger_read_sees_every_form_of_on(self) -> None:
+        # The gate of #6193: the triggers were the text between `\non:\n` and
+        # `\npermissions:`. A trigger that only a whole-line read sees as one
+        # is refused instead of dropped.
+        self.assertEqual(["workflow_dispatch", "push"], list(trigger_blocks("on: # manual\n  workflow_dispatch:\n  push: # main\n    branches: [main]\njobs:\n")))
+        for bad in ("on: [workflow_dispatch, push]\n", "on:\n  workflow_dispatch:\n  push:#main\n", "on:\n  - push\n", 'on:\n  "push":\n', "on:\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                trigger_blocks(bad + "jobs:\n")
 
     def test_the_artifacts_have_the_names_the_planner_reads(self) -> None:
         self.assertIn(f"name: {nightly_bisect.COMMITS_ARTIFACT}\n", self.dispatch)

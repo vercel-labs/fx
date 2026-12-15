@@ -26,7 +26,6 @@ import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
 import { LEGACY_REMOTE_TOOL_RESULT, startLegacyStreamableHttpFixture as startLegacyStreamableHttpFixtureOnce } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture as startModernMcpHttpFixtureOnce } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
-import { readWholeStdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -38,6 +37,7 @@ import {
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { writtenBytesHolding } from "./tape-writes";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -3838,8 +3838,11 @@ describe("MCP login", () => {
     const shown = (await transcript()).join("\n");
     expect(shown).toContain("Didn't open? Open the sign-in page.");
     expect(shown).not.toContain("/authorize?");
-    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 10_000)).map((frame) => frame.payload)).toString("utf8");
-    const link = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/.exec(written);
+    // fx records a write after the terminal takes it, so the tape can still
+    // lack the link the screen shows.
+    const signInLink = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/;
+    const written = (await writtenBytesHolding(tapePath, "the sign-in link", (bytes) => signInLink.test(bytes.toString("utf8")), 10_000)).toString("utf8");
+    const link = signInLink.exec(written);
     expect(link).not.toBeNull();
     const address = link![1];
     expect(new URL(address).searchParams.get("state")).toBeTruthy();
@@ -3970,8 +3973,11 @@ describe("MCP login", () => {
     expect(address).toContain("/authorize?marks=a");
     expect(address).toContain("code_challenge_method=S256");
     expect(address).not.toContain("...");
-    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 10_000)).map((frame) => frame.payload)).toString("utf8");
-    expect(written.split("\u0301").length - 1).toBeGreaterThanOrEqual(letters * marks);
+    // fx records a write after the terminal takes it, so the tape can still
+    // lack the address the screen shows.
+    const markCount = (bytes: Buffer) => bytes.toString("utf8").split("\u0301").length - 1;
+    const written = await writtenBytesHolding(tapePath, "every mark of the address", (bytes) => markCount(bytes) >= letters * marks, 10_000);
+    expect(markCount(written)).toBeGreaterThanOrEqual(letters * marks);
     expect(tui.isAlive()).toBe(true);
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
@@ -4006,8 +4012,11 @@ describe("MCP login", () => {
 
     // The label is one link to the whole address, which the screen doesn't spell out.
     expect(await tui.capturePane()).not.toContain("/authorize?");
-    const written = Buffer.concat((await readWholeStdoutFrames(tapePath, 15_000)).map((frame) => frame.payload)).toString("utf8");
-    const link = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\Open the sign-in page/.exec(written);
+    // fx records a write after the terminal takes it, so the tape can still
+    // lack the link the screen shows.
+    const openLink = /\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\Open the sign-in page/;
+    const written = (await writtenBytesHolding(tapePath, "the sign-in page's link", (bytes) => openLink.test(bytes.toString("utf8")), 15_000)).toString("utf8");
+    const link = openLink.exec(written);
     expect(link).not.toBeNull();
     const address = link![1];
     expect(address).toContain("/authorize?");

@@ -498,6 +498,7 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_mods: bool = false,
+    exclude_child_cooperation: bool = false,
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
@@ -509,12 +510,31 @@ pub const TopLevelRegistry = struct {
         return copy;
     }
 
+    /// The registry without `fx session current` and `fx session info`, as
+    /// help and completion show it while the `child_cooperation` experiment is
+    /// off.
+    pub fn withoutChildCooperation(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_child_cooperation = true;
+        return copy;
+    }
+
     pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
         return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
-        return self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        // `current`, `info`, and `status` are the session command's last
+        // subcommands, so leaving them out takes no copy.
+        if (self.exclude_child_cooperation and spec.kind == .session) {
+            while (subcommands.len > 0) {
+                const last = subcommands[subcommands.len - 1].name(self.blob);
+                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
+                subcommands = subcommands[0 .. subcommands.len - 1];
+            }
+        }
+        return subcommands;
     }
 
     pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {
@@ -1476,6 +1496,34 @@ pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]cons
     const spec = registry.lookup(prefix[0..command_end]) orelse return prefix;
     if (!spec.has_args) return null;
     return prefix;
+}
+
+/// What Enter sends for `text` while the `/` menu shows completions: the
+/// `selected_index`th completion, or `text` itself when none matches. Words
+/// after a command that `text` names exactly are that command's own, so a
+/// completion that names a command alone never replaces them: `/rename
+/// name` stays a title even though every word of it matches `/rename`.
+/// Borrows `text` or the registry.
+pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
+    const count = slashCompletionCount(registry, text);
+    if (count == 0) return text;
+    const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
+    if (keepsTypedArguments(registry, text, completion)) return text;
+    return completion;
+}
+
+/// Whether `completion`, which names a command alone, would drop the words
+/// typed after the command that `text` names exactly. Enter and Tab keep
+/// them then.
+pub fn keepsTypedArguments(registry: SlashRegistry, text: []const u8, completion: []const u8) bool {
+    return namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null;
+}
+
+fn namesCommandWithArguments(registry: SlashRegistry, text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const command_end = std.mem.findAny(u8, trimmed, " \t\r\n") orelse return false;
+    if (registry.lookup(trimmed[0..command_end]) == null) return false;
+    return std.mem.trim(u8, trimmed[command_end..], " \t\r\n").len > 0;
 }
 
 pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
@@ -2773,6 +2821,24 @@ test "slash completion ranks exact prefix and substring command matches" {
 
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/missing"));
     try std.testing.expect(nthSlashCompletion(registry, "/missing", 0) == null);
+}
+
+test "Enter keeps the words typed after a command a completion would drop" {
+    const specs = [_]SlashSpec{
+        .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = "rename session", .presentation_category = .session, .has_args = true, .accepts_payload = true },
+        .{ .kind = .model, .command = "/model", .help_entry = "/model <id>", .completion_description = "choose model", .presentation_category = .model },
+    };
+    const registry = SlashRegistry.fromSpecs(&specs);
+
+    // Every word of `name` matches `/rename`, so the menu still offers it.
+    try std.testing.expect(slashCompletionCount(registry, "/rename name") > 0);
+    for ([_][]const u8{ "/rename name", "/rename \"\"", "/rename re a e", "  /rename me" }) |typed| {
+        try std.testing.expectEqualStrings(typed, resolveSlashSubmission(registry, typed, 0));
+    }
+    // A prefix still becomes the command it completes, and so do spaces alone.
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/ren", 0));
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/rename ", 0));
+    try std.testing.expectEqualStrings("/missing title", resolveSlashSubmission(registry, "/missing title", 0));
 }
 
 test "slash completion exposes interactive resume" {

@@ -178,6 +178,13 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
     return error.NotATerminal;
 }
 
+/// A pipe, regular file, or /dev/null needs no terminal watcher. Keep watching
+/// on a failed stat: a revoked terminal can already have lost its mode.
+pub fn canHangUp(fd: std.posix.fd_t) bool {
+    const mode = fdMode(fd) orelse return true;
+    return isCharacterDeviceMode(mode) and !isNullDevice(fd);
+}
+
 /// Whether `fd` is a terminal that hung up, checked at once and without a wait
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Linux reports such a pty
 /// as not a terminal, so Linux polls only a character device that is not one and

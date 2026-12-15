@@ -167,6 +167,8 @@ pub fn InterruptRuntime(comptime App: type) type {
             // HeldNoticesSettle). Running tool rows still say "Cancelling…"
             // when a mark is due: that is only their status, which the
             // turn's drained end replaces with how each call ended.
+            // The "Cancelling…" line's entry, which the settle changes in place.
+            var line_entry: u32 = 0;
             if (tool_active) {
                 if (mark_due) {
                     _ = try shell_runtime.presentActiveToolCancelling(app.alloc, &app.shell);
@@ -176,16 +178,17 @@ pub fn InterruptRuntime(comptime App: type) type {
             } else if (comptime @hasField(App, "metrics")) {
                 if (cancelled_turn != null) {
                     if (mark_due)
-                        try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
+                        line_entry = try shell_runtime.writeTurnCancelling(app.alloc, &app.shell, &app.metrics, question)
                     else
                         try shell_runtime.writeTurnCancellation(app.alloc, &app.shell, &app.metrics, true, question);
                 }
             }
             if (comptime @hasField(AppAgent, "cancel_notice")) {
-                if (mark_due) if (cancelled_turn) |turn| app_worker_runtime.takeCancelNotice(agent, .{
+                if (mark_due) if (cancelled_turn) |turn| try app_worker_runtime.takeCancelNoticeOnScreen(app, agent, .{
                     .turn = turn,
                     .shown_on = if (tool_active) .tool_rows else .line,
                     .asks = question == .ask,
+                    .line = line_entry,
                 });
             }
             if (tool_active) {
@@ -306,7 +309,7 @@ const ScheduledCompactionApp = struct {
     } = .{},
     shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
 
-    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+    fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
 };
@@ -343,7 +346,7 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
         } = .{},
         shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -361,13 +364,13 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
 test "a hook check that finished is not active work while it waits for the tick" {
     // A change whose check is done but not yet taken: it still waits, and Esc can no longer stop it.
     const FinishedGate = struct {
-        pub fn isPending(_: *const @This()) bool {
+        fn isPending(_: *const @This()) bool {
             return true;
         }
-        pub fn cancelable(_: *const @This()) bool {
+        fn cancelable(_: *const @This()) bool {
             return false;
         }
-        pub fn cancel(_: *@This()) bool {
+        fn cancel(_: *@This()) bool {
             return false;
         }
     };
@@ -378,7 +381,7 @@ test "a hook check that finished is not active work while it waits for the tick"
         } = .{},
         hook_gate: FinishedGate = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -394,7 +397,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
             worker: worker_runtime.WorkerRuntime = .{},
         } = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -789,8 +792,9 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
                 return 0;
             }
 
-            pub fn writeTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !void {
+            pub fn writeTurnCancelling(self: *@This(), _: std.mem.Allocator, _: anytype, _: anytype) !u32 {
                 self.cancelling_lines += 1;
+                return @intCast(self.cancelling_lines);
             }
         } = .{},
 

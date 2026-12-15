@@ -6,12 +6,14 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
+from scripts import zig_text
 from scripts.pgso import pipeline
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
@@ -22,14 +24,86 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.toolchain import Toolchain
 
 
+def _zig_function_exists(symbol: str, src: pathlib.Path | None = None) -> bool:
+    """Whether `symbol`, such as `ui.full_transcript_screen.CommandByteReader.peekRun`,
+    names a function in a Zig file under `src/`: the longest dotted prefix that
+    is a file, then the containers in it, then the function.
+    """
+    src = src or pathlib.Path(__file__).resolve().parents[3] / "src"
+    parts = symbol.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        path = src.joinpath(*parts[:end]).with_suffix(".zig")
+        if path.is_file():
+            text = zig_text.read(path)
+            *containers, fn = parts[end:]
+            indent = ""
+            for name in containers:
+                start = re.search(rf"^{indent}(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
+                if start is None:
+                    return False
+                close = text.find(f"\n{indent}}};", start.end())
+                text = text[start.end() : close if close != -1 else len(text)]
+                indent += "    "
+            return re.search(rf"^{indent}(?:pub )?(?:noinline |inline )?fn {re.escape(fn)}\(", text, re.M) is not None
+    return False
+
+
+class ZigFunctionExistsTests(unittest.TestCase):
+    def test_finds_a_function_only_at_the_scope_its_name_gives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "ui").mkdir()
+            (src / "ui" / "screen.zig").write_text(
+                "const Reader = struct {\n"
+                "    pub fn peekRun(self: *Reader) void {}\n"
+                "    noinline fn openInto(out: *Reader) void {}\n"
+                "    const Inner = struct {\n"
+                "        fn deep() void {}\n"
+                "    };\n"
+                "};\n"
+                "\n"
+                "pub inline fn top() void {}\n",
+                encoding="utf-8",
+            )
+            found = {
+                symbol: _zig_function_exists(symbol, src)
+                for symbol in [
+                    "ui.screen.Reader.peekRun",
+                    "ui.screen.peekRun",
+                    "ui.screen.Reader.openInto",
+                    "ui.screen.top",
+                    "ui.screen.Reader.deep",
+                    "ui.screen.Reader.Inner.deep",
+                    "ui.screen.Inner.deep",
+                ]
+            }
+        self.assertEqual(
+            found,
+            {
+                "ui.screen.Reader.peekRun": True,
+                "ui.screen.peekRun": False,
+                "ui.screen.Reader.openInto": True,
+                "ui.screen.top": True,
+                "ui.screen.Reader.deep": False,
+                "ui.screen.Reader.Inner.deep": True,
+                "ui.screen.Inner.deep": False,
+            },
+        )
+
+
 def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
-    """Locate LLVM 22 `opt`, `llvm-as`, `llvm-profdata`, and `libLLVM` if installed."""
+    """Locate LLVM 22 `opt`, `llvm-as`, `llvm-profdata`, and `libLLVM` if installed.
+
+    It looks only in the folder `FX_PGSO_TEST_LLVM_BIN` names, the Homebrew
+    installs, and `PATH`, and runs `opt --version` on what it finds there.
+    A shared temp folder such as /tmp is never searched, since another
+    account on the host could put an `opt` there (vercel-labs/fx/156).
+    """
     candidates: list[pathlib.Path] = []
     if env_bin := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
         candidates.append(pathlib.Path(env_bin))
     candidates.extend(
         [
-            pathlib.Path("/tmp/llvm/bin"),
             pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
             pathlib.Path("/usr/local/opt/llvm@22/bin"),
         ]
@@ -51,6 +125,39 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
             if lib.exists():
                 return opt, llvm_as, profdata, lib
     return None
+
+
+class LlvmToolDiscoveryTests(unittest.TestCase):
+    """Discovery runs `opt --version` on what it finds, so it must look only
+    where the developer chose or a trusted install put LLVM, never in a
+    folder that another account on the host can write (vercel-labs/fx/156)."""
+
+    def _programs_discovery_runs(self, environ: dict[str, str]) -> list[str]:
+        ran: list[str] = []
+
+        def fake_run(argv, **_kwargs):
+            ran.append(str(argv[0]))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        with (
+            mock.patch.dict(os.environ, environ, clear=True),
+            mock.patch.object(pathlib.Path, "is_file", return_value=True),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertIsNone(_find_llvm_tools())
+        return ran
+
+    def test_discovery_never_runs_a_tool_from_a_shared_temp_folder(self) -> None:
+        ran = self._programs_discovery_runs({})
+        shared = {pathlib.Path("/tmp"), pathlib.Path("/var/tmp"), pathlib.Path(tempfile.gettempdir())}
+        for program in ran:
+            parents = set(pathlib.Path(program).parents)
+            self.assertFalse(parents & shared, f"discovery ran {program} from a shared temp folder")
+
+    def test_discovery_tries_the_configured_folder_first(self) -> None:
+        ran = self._programs_discovery_runs({"FX_PGSO_TEST_LLVM_BIN": "/opt/example-llvm/bin"})
+        self.assertEqual("/opt/example-llvm/bin/opt", ran[0])
 
 
 class ColdPreMinsizeUnitTests(unittest.TestCase):
@@ -2764,8 +2871,8 @@ elif cmd == "inspect":
         resume_fns = [
             "ui.transcript.full_transcript_worker.Task.run",
             "ui.full_transcript_screen.appendStoredResultContent",
-            "ui.full_transcript_screen.CommandByteReader.next",
-            "core.session.command_replay_store.Reader.nextByte",
+            "ui.full_transcript_screen.CommandByteReader.peekRun",
+            "core.session.command_replay_store.Reader.peekRun",
             "ui.render_engine.assistant_wrap.wrapAssistantTextWithBaseGutter",
             "core.shared.text_utils.IncrementalTerminalSafeEncoder.append",
             "core.tooling.command_output_content.CanonicalOutput.append",
@@ -2775,7 +2882,7 @@ elif cmd == "inspect":
             "callees": {
                 "hot_fn": [],
                 "ui.full_transcript_screen.appendStoredResultContent": [
-                    "ui.full_transcript_screen.CommandByteReader.next",
+                    "ui.full_transcript_screen.CommandByteReader.peekRun",
                     "small_resume_helper",
                     "large_cold_helper",
                 ],
@@ -2789,6 +2896,9 @@ elif cmd == "inspect":
                 "cold_other": 80,
             },
         }
+        named = {*resume_fns, *prep_info["callees"]["ui.full_transcript_screen.appendStoredResultContent"]}
+        missing = sorted(fn for fn in named if "." in fn and not _zig_function_exists(fn))
+        self.assertEqual(missing, [], "the fixture names functions that src/ no longer has")
         k_roots, cold_mark = mod.initial_cold_mark(
             {"hot_fn"},
             set(),

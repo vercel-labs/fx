@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const hand_off = @import("hand_off.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
@@ -136,10 +139,10 @@ pub fn sanitizeGeneratedTitle(alloc: Allocator, raw: []const u8) !?[]u8 {
 /// `max_recent_excerpt_bytes`. Null when the history holds no message with
 /// text, so there is nothing to name yet. Caller owns the result.
 pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTurn) !?[]u8 {
+    if (!hasRecentMessages(history)) return null;
     var pieces: [max_recent_messages]Piece = undefined;
     var count: usize = 0;
     var used: usize = 0;
-    var has_message = false;
     var index = history.len;
     collect: while (index > 0) {
         index -= 1;
@@ -167,11 +170,9 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
             pieces[count] = piece;
             count += 1;
             used += cost;
-            if (history[index] != .compacted_summary) has_message = true;
         }
         if (history[index] == .compacted_summary) break;
     }
-    if (!has_message) return null;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -185,6 +186,26 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
         if (count > 0) out.appendSliceAssumeCapacity("\n\n");
     }
     return try out.toOwnedSlice(alloc);
+}
+
+/// Whether `history` holds a message a bare `/rename` can name the session
+/// from: one with text since the newest compaction summary, other than a
+/// slash command alone. `recentMessagesExcerpt` is null exactly when it is
+/// not, and ACP checks it before reading a sign-in. Allocates nothing.
+pub fn hasRecentMessages(history: []const types.HistoryTurn) bool {
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        switch (history[index]) {
+            .assistant => |entry| if (userPiece(entry.user) != null or textPiece("Assistant", entry.assistant) != null) return true,
+            .interrupted => |entry| {
+                if (userPiece(entry.user) != null) return true;
+                if (entry.assistant) |text| if (textPiece("Assistant", text) != null) return true;
+            },
+            .compacted_summary => return false,
+        }
+    }
+    return false;
 }
 
 const Piece = struct {
@@ -211,6 +232,12 @@ fn textPiece(label: []const u8, text: []const u8) ?Piece {
     if (!std.unicode.utf8ValidateSlice(trimmed)) return null;
     return .{ .label = label, .text = capUtf8(trimmed, max_recent_message_bytes) };
 }
+
+/// Why a bare `/rename` sends no title request, for its notices in the
+/// terminal app and over ACP.
+pub const nothing_to_name_text = "nothing to name yet: send a message first";
+pub const no_title_model_text = "this provider has no title model";
+pub const needs_sign_in_text = "the title model needs a sign-in that this provider takes";
 
 /// Why a request the person asked for gave no title, as one clause for a
 /// notice such as `kept "Old title": <reason> (<detail>)`.
@@ -506,6 +533,9 @@ pub const Task = struct {
     /// Set when status == .unavailable; both are static and never freed.
     failure_reason: ?FailureReason = null,
     failure_detail: []const u8 = "",
+    /// Set once an ended owner handed the running task off
+    /// (`session_persistence.TitleGenerationLoad`).
+    hand_off: hand_off.HandOff = undefined,
 
     pub const Init = struct {
         observer: ?*observation.Observer = null,
@@ -579,9 +609,13 @@ pub const Task = struct {
     }
 
     /// Joins the worker thread once; bounded by the task deadline from spawn.
-    /// Clears the handle so `destroy` never double-joins.
+    /// Clears the handle so `destroy` never double-joins. The input loop
+    /// guard reports the join unless the task ended.
     pub fn join(self: *Task) void {
         if (self.thread) |thread| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.isDone());
+            defer finished_wait.end();
+            input_loop_guard.noteBlockingWork(.thread_join);
             thread.join();
             self.thread = null;
         }
@@ -631,7 +665,7 @@ pub const Task = struct {
     /// Cancels, joins, frees every owned copy, and destroys the task.
     pub fn destroy(self: *Task) void {
         self.cancel();
-        if (self.thread) |thread| thread.join();
+        self.join();
         const alloc = std.heap.c_allocator;
         alloc.free(self.session_id);
         alloc.free(self.model);
@@ -655,6 +689,8 @@ pub const Task = struct {
     }
 
     fn threadMain(self: *Task) void {
+        // After `done`: wakes an exit that waits for handed-off tasks.
+        defer hand_off.noteTaskEnded();
         defer self.done.store(true, .release);
         debug_trace.logf("session", "event=title_generation_started session={s}", .{self.session_id});
         const alloc = std.heap.c_allocator;
@@ -952,6 +988,38 @@ test "recentMessagesExcerpt has nothing to name in a chat with no message" {
     try std.testing.expect(try recentMessagesExcerpt(alloc, &only_commands) == null);
     const only_summary = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("older work"), .removed_turn_count = 3, .compaction_count = 1 } }};
     try std.testing.expect(try recentMessagesExcerpt(alloc, &only_summary) == null);
+}
+
+fn testInterruptedTurn(user: []const u8, reply: ?[]const u8) types.HistoryTurn {
+    return .{ .interrupted = .{ .user = .{ .text = @constCast(user) }, .assistant = if (reply) |text| @constCast(text) else null } };
+}
+
+test "hasRecentMessages answers as recentMessagesExcerpt does" {
+    const alloc = std.testing.allocator;
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("older work"), .removed_turn_count = 3, .compaction_count = 1 } };
+    const Case = struct { history: []const types.HistoryTurn, has: bool };
+    const cases = [_]Case{
+        .{ .history = &.{}, .has = false },
+        .{ .history = &.{testAssistantTurn("/status", "  ")}, .has = false },
+        .{ .history = &.{summary}, .has = false },
+        .{ .history = &.{ testAssistantTurn("before the summary", "gone"), summary }, .has = false },
+        .{ .history = &.{ summary, testAssistantTurn("/status", "") }, .has = false },
+        .{ .history = &.{testAssistantTurn("fix the resize test", "")}, .has = true },
+        .{ .history = &.{ summary, testAssistantTurn("/status", "a reply") }, .has = true },
+        // A turn the person stopped counts as any other: by its message, or
+        // by the reply it got before the stop.
+        .{ .history = &.{testInterruptedTurn("/status", null)}, .has = false },
+        .{ .history = &.{testInterruptedTurn("  ", "  ")}, .has = false },
+        .{ .history = &.{testInterruptedTurn("fix the resize test", null)}, .has = true },
+        .{ .history = &.{testInterruptedTurn("/status", "a partial reply")}, .has = true },
+        .{ .history = &.{ testInterruptedTurn("before the summary", "gone"), summary }, .has = false },
+    };
+    for (cases) |case| {
+        const excerpt = try recentMessagesExcerpt(alloc, case.history);
+        defer if (excerpt) |text| alloc.free(text);
+        try std.testing.expectEqual(excerpt != null, hasRecentMessages(case.history));
+        try std.testing.expectEqual(case.has, hasRecentMessages(case.history));
+    }
 }
 
 test "recentMessagesExcerpt stops at a compaction summary and names its author" {
@@ -1368,4 +1436,60 @@ test "joinOrCancel with zero grace drops a pending title without waiting and kee
             try std.testing.expect(std.mem.find(u8, line, "event=title_generation_dropped") == null);
         }
     }
+}
+
+test "joining a title request on the input loop is reported while it runs, and not once it ended" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    // Holds the request, also past its cancel, until the guard reported a
+    // wait, so the join below finds it running; bounded, so a join the guard
+    // misses fails the count instead of holding the test.
+    const ReportWait = struct {
+        seen: u32,
+        entered: std.atomic.Value(bool) = .init(false),
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.entered.store(true, .release);
+            const until = io_mod.awakeMilliTimestamp() + 5_000;
+            while (input_loop_guard.reportCountForTest() == self.seen and io_mod.awakeMilliTimestamp() < until) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        }
+    };
+    var held: ReportWait = .{ .seen = input_loop_guard.reportCountForTest() };
+    const running = try Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .context = &held, .stream_fn = ReportWait.stream },
+    });
+    try running.spawn();
+    var spins: u64 = 0;
+    while (!held.entered.load(.acquire) and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    input_loop_guard.enter();
+    running.destroy();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    const Fast = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Fast Title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const ended = try Task.create(.{
+        .session_id = "session-2",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = Fast.stream },
+    });
+    try ended.spawn();
+    spins = 0;
+    while (!ended.isDone() and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    input_loop_guard.enter();
+    ended.destroy();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
 }

@@ -19,7 +19,13 @@ STEP_END = re.compile(
 )
 TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?: |$)", re.MULTILINE)
 JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
-JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\n", re.MULTILINE)
+JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?(?:\n|\Z)", re.MULTILINE)
+# A whole job header line: a plain id at two spaces, its colon, and maybe a
+# comment after whitespace. A `#` glued to the colon is part of the key.
+JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
+# A whole trigger header line in `on:`: a plain name at two spaces, maybe
+# `{}` (group 2), and maybe a comment after whitespace.
+TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
@@ -37,16 +43,50 @@ def workflow_jobs(workflow: str) -> dict[str, str]:
     """Map each job id to the text of its body. Jobs are read only inside the
     top-level `jobs:` block, which ends at the next top-level key. A workflow
     with no job at two-space indent is an error, so a check over every job
-    cannot pass on none."""
+    cannot pass on none. So is a line left of the job keys that is not a
+    whole job header or a comment, such as `  lint:#note`, which YAML does
+    not read as job `lint`: read as part of the job above, it would hide
+    that job's own lines from a check."""
     block = header_line("", "jobs").search(workflow)
     if block is None:
         raise AssertionError("the workflow has no jobs: block")
     later_key = TOP_LEVEL_KEY.search(workflow, block.end())
     body = workflow[block.end() : len(workflow) if later_key is None else later_key.start()]
+    for line in body.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip(" ")) < 4 and JOB_HEADER_LINE.fullmatch(line) is None:
+            raise AssertionError(f"the jobs: block has a line that is no job header: {line!r}")
     parts = JOB_HEADER.split(body)
     found = dict(zip(parts[1::2], parts[2::2]))
     if not found:
         raise AssertionError("the workflow's jobs: block has no job at two-space indent")
+    return found
+
+
+def trigger_blocks(workflow: str) -> dict[str, str]:
+    """Map each trigger of the workflow's top-level `on:` block to the text
+    below its header line. `on:` must be a block mapping, and each line left
+    of a trigger's settings must be a whole trigger header or a comment, so a
+    trigger written another way raises instead of dropping out of a check."""
+    if re.search(r"(?m)^on:[ \t]*[^ \t#\n]", workflow):
+        raise AssertionError("on: must be a block mapping")
+    found: dict[str, str] = {}
+    current: str | None = None
+    for line in top_level_block(workflow, "on").splitlines(keepends=True):
+        text = line.rstrip("\n")
+        if text.strip() and not text.lstrip().startswith("#") and len(text) - len(text.lstrip(" ")) < 4:
+            header = TRIGGER_HEADER_LINE.fullmatch(text)
+            if header is None or header.group(1) in found:
+                raise AssertionError(f"on: has a line that is no trigger header: {text!r}")
+            current = header.group(1)
+            found[current] = ""
+        elif current is not None:
+            found[current] += line
+        elif text.strip() and not text.lstrip().startswith("#"):
+            raise AssertionError(f"on: has a setting before any trigger: {text!r}")
+    if not found:
+        raise AssertionError("on: has no trigger")
     return found
 
 
@@ -89,12 +129,13 @@ def step_or_empty(workflow: str, name_line: str) -> str:
 def run_script(step: str, key_indent: str) -> str:
     """Return the script of `step`'s `run: |` block, dedented: the lines
     below the whole line `run: |` at `key_indent`, which may end in a
-    comment, up to the first line with content at that indent or less. A
+    comment after whitespace, as `has_line` reads a comment (`run: |#note` is
+    no such line), up to the first line with content at that indent or less. A
     deeper copy of the line, such as one in another key's block scalar, and a
     commented-out one do not count, so a step that lost its `run:` raises
     ValueError instead of reading another block. A line left of the block's
     own indent but right of `key_indent`, which YAML refuses, raises too."""
-    header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|[ \t]*(?:#.*)?\n", step)
+    header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|(?:[ \t]+(?:#.*)?)?\n", step)
     if header is None:
         raise ValueError(f"no step line {key_indent + 'run: |'!r}")
     lines = []
@@ -116,8 +157,16 @@ def first_code_line(text: str, needle: str, start: int = 0, end: int | None = No
     """Return where the first line of `text[start:end]` that names `needle`
     starts, or -1. A comment line, YAML's or the shell's, does not count; any
     other line does, in any form or at any indent, so a second real use of a
-    step or command is found where a whole-line read would miss it."""
+    step or command is found where a whole-line read would miss it. `start`
+    and `end` must each be a line start, such as a step's start from
+    `step_index`, or the text's end; any other offset, a negative one or one
+    past the end too, raises ValueError, since a line cut there could not be
+    read as code or comment, and a missing step's -1 must not read as the
+    text's end."""
     stop = len(text) if end is None else end
+    for offset in (start, stop):
+        if offset < 0 or offset > len(text) or (offset not in (0, len(text)) and text[offset - 1] != "\n"):
+            raise ValueError(f"offset {offset} is not a line start")
     for found in re.finditer(r"(?m)^.*$", text[:stop]):
         if found.start() < start:
             continue
@@ -176,6 +225,56 @@ def has_line(text: str, line: str, indent: str | None = None) -> bool:
     `indent`, the line must have exactly that indent."""
     start = "[ \t]*" if indent is None else re.escape(indent)
     return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
+
+
+def space_indent(line: str) -> int:
+    """The number of spaces that indent `line`. YAML refuses a tab in an
+    indent, as read_workflow does, so a tab there raises instead of ending a
+    block early and dropping its later lines out of a check."""
+    lead = line[: len(line) - len(line.lstrip(" \t"))]
+    if "\t" in lead:
+        raise AssertionError(f"a tab in the indent: {line!r}")
+    return len(lead)
+
+
+def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
+    """The `permissions:` key at exactly `indent` in `text`, or None when there
+    is none: its one-line value under `""`, or each `key: value` line of its
+    block, two spaces deeper, up to the next line at `indent` or less that is
+    not a comment. A comment after whitespace is not part of a value. A line
+    that starts with the key but is no whole header, such as
+    `permissions:#note`, which YAML does not read as the key, a second
+    `permissions:` key, a block line under a one-line value, a block line that
+    is not one `key: value`, such as `contents: #note`, whose value YAML reads
+    as empty, a tab in a block line's indent, and a key that appears twice in
+    the block, all of which YAML refuses, raise."""
+    found: dict[str, str] | None = None
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(f"{indent}permissions:"):
+            continue
+        header = re.fullmatch(rf"{indent}permissions:(?:[ \t]+(.*?))?[ \t]*", line)
+        if header is None:
+            raise AssertionError(f"not a whole permissions: header: {line!r}")
+        if found is not None:
+            raise AssertionError(f"a second permissions: key: {line!r}")
+        value = header.group(1) or ""
+        value = "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
+        found = {"": value} if value else {}
+        for entry in lines[index + 1 :]:
+            if not entry.strip() or entry.lstrip().startswith("#"):
+                continue
+            if space_indent(entry) <= len(indent):
+                break
+            if value:
+                raise AssertionError(f"a permissions: line under a one-line value: {entry!r}")
+            pair = re.fullmatch(rf"{indent}  ([A-Za-z_-]+):[ \t]+([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", entry)
+            if pair is None:
+                raise AssertionError(f"a permissions: line that is not one key: value: {entry!r}")
+            if pair.group(1) in found:
+                raise AssertionError(f"a permissions: key that appears twice: {entry!r}")
+            found[pair.group(1)] = pair.group(2)
+    return found
 
 
 def comment_out(text: str, line: str) -> str:
@@ -253,7 +352,8 @@ class _Reader:
 
     def node(self, indent: int) -> object:
         line = self.peek()
-        assert line is not None and line[0] == indent
+        if line is None or line[0] != indent:
+            raise self.fail(f"expected a line at column {indent}")
         if line[1] == "-" or line[1].startswith("- "):
             return self.sequence(indent)
         return self.mapping(indent)

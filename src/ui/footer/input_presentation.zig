@@ -595,11 +595,11 @@ pub fn composeHintRow(
             hint_is_model_line = false;
         }
     }
-    // The right side reads status, then the hidden subagents' count, then the
-    // agent indicator, as in "update ready: ctrl+g to reload · 1 subagent
-    // working · fx 1/3 ↓". When the row is short the count gives way first:
-    // the status names a key to press, and the count also shows in the wait
-    // row and the agent list.
+    // The right side reads status, then the background work, then the agent
+    // indicator, as in "update ready: ctrl+g to reload · 1 subagent working ·
+    // 1 monitor · fx 1/3 ↓". When the row is short the background work first
+    // drops its verb, then gives way as one, so no count hides another. It
+    // gives way before the status, which names a key to press.
     var note_buf: [max_status_line_len]u8 = undefined;
     const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
     const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and ctx.gate_status.len == 0 and
@@ -618,11 +618,20 @@ pub fn composeHintRow(
         ctx.trace_status
     else
         ctx.mcp_status;
+    var whole_background_buf: [max_background_note_len]u8 = undefined;
+    const whole_background = backgroundNote(ctx.background, .whole, &whole_background_buf);
+    var short_background_buf: [max_background_note_len]u8 = undefined;
+    const short_background = backgroundNote(ctx.background, .short, &short_background_buf);
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
-    const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, ctx.working_note, ctx.agent_label });
-    var without_count_buf: [max_status_line_len + 192]u8 = undefined;
-    const without_count: ?[]const u8 = if (status_text.len > 0 and ctx.working_note.len > 0)
-        joinStatusParts(&without_count_buf, &.{ status_text, ctx.agent_label })
+    const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, whole_background, ctx.agent_label });
+    var short_buf: [max_status_line_len + 192]u8 = undefined;
+    const with_short_background: ?[]const u8 = if (short_background.len < whole_background.len)
+        joinStatusParts(&short_buf, &.{ status_text, short_background, ctx.agent_label })
+    else
+        null;
+    var without_background_buf: [max_status_line_len + 192]u8 = undefined;
+    const without_background: ?[]const u8 = if (status_text.len > 0 and whole_background.len > 0)
+        joinStatusParts(&without_background_buf, &.{ status_text, ctx.agent_label })
     else
         null;
     // The armed clear indicator outranks the question suppression: a
@@ -650,10 +659,14 @@ pub fn composeHintRow(
         .{ .text = indicated_text, .kind = .status, .red = red_note };
     var beside_buf: [max_status_line_len]u8 = undefined;
     var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
-    // The count gives way first, whatever the tone of the status beside it.
-    if (right.kind == .status and (!layout.right_shown or layout.left_cut)) {
-        if (without_count) |text| {
-            right.text = text;
+    // The background work gives way first, whatever the tone of the status
+    // beside it: it drops its verb before it cuts the model line. Beside a
+    // status it never cuts the model line; alone, its last form may, as far
+    // as `layoutHintRow` lets any status.
+    if (right.kind == .status) {
+        for ([_]?[]const u8{ with_short_background, without_background }) |fallback| {
+            if (layout.right_shown and !layout.left_cut) break;
+            right.text = fallback orelse continue;
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
     }
@@ -698,6 +711,29 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
+/// Room for the background note: two counts of up to 20 digits and their words.
+const max_background_note_len: usize = 96;
+
+/// How the right side names the background work: whole, or without the
+/// subagents' verb when the row is short.
+const BackgroundForm = enum { whole, short };
+
+/// The background work as the right side names it, such as "2 subagents
+/// working · 1 monitor", or "2 subagents · 1 monitor" in its short form;
+/// empty when nothing runs. `buf` holds the text.
+fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: []u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
+    if (work.working_subagents > 0) {
+        writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
+        if (form == .whole) writer.writeAll(" working") catch return "";
+    }
+    if (work.monitors > 0) {
+        if (writer.end > 0) writer.writeAll(" · ") catch return "";
+        writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
+    }
+    return writer.buffered();
+}
+
 /// Decides how `hint_line` and `right` share `width` columns. The right text
 /// keeps one blank column before it, and the left hint gets the rest. The model
 /// line is built again for that space in `beside_buf`, so the permission label
@@ -734,8 +770,8 @@ fn layoutHintRow(
 }
 
 /// A status note cut to the room the row leaves beside the model line's shortest form and the agent label after
-/// it, ending in "…", so a long note, such as a path, still shows instead of giving way whole. The hidden
-/// subagents' count is not counted: it gives way first. `buf` holds a cut note.
+/// it, ending in "…", so a long note, such as a path, still shows instead of giving way whole. The background
+/// work is not counted: it gives way first. `buf` holds a cut note.
 fn fitStatusNote(note: []const u8, agent_label: []const u8, width: u16, buf: []u8) []const u8 {
     const label_width = if (agent_label.len == 0) 0 else display_width.visibleWidth(agent_label) + display_width.visibleWidth(" · ");
     const taken = @as(usize, min_hint_columns) + 1 + label_width;
@@ -1385,7 +1421,7 @@ test "composer skill token shows only its name" {
         .raw_end = "$review".len,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     }};
     const source = visual_layout.Source{
         .input = "$review",
@@ -2365,11 +2401,12 @@ test "compose hint row keeps the subagent count beside the update notice when it
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.agent_label = "main ↓";
-    ctx.working_note = "1 subagent working";
+    ctx.background = .{ .working_subagents = 1 };
     var left_buf: [256]u8 = undefined;
     var right_buf: [256]u8 = undefined;
 
     const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const short = "update ready: ctrl+g to reload · 1 subagent · main ↓";
     const notice_only = "update ready: ctrl+g to reload · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
         .{ .width = 200, .left = "ask · gpt-5.1", .right = both },
@@ -2377,9 +2414,11 @@ test "compose hint row keeps the subagent count beside the update notice when it
         // The permission label gives way first, as it does for any status.
         .{ .width = 73, .left = "gpt-5.1", .right = both },
         .{ .width = 68, .left = "gpt-5.1", .right = both },
-        // The count gives way before it would cut the model name, and the
-        // update notice, which names its key, stays.
-        .{ .width = 67, .left = "ask · gpt-5.1", .right = notice_only },
+        // The count drops its verb before it would cut the model name.
+        .{ .width = 67, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 60, .left = "gpt-5.1", .right = short },
+        // Then it gives way, and the update notice, which names its key, stays.
+        .{ .width = 59, .left = "ask · gpt-5.1", .right = notice_only },
         .{ .width = 48, .left = "gpt-5.1", .right = notice_only },
         // Too short for the notice too: the model line has the row, as before.
         .{ .width = 40, .left = "ask · gpt-5.1", .right = "" },
@@ -2401,14 +2440,14 @@ test "compose hint row keeps the subagent count beside the update notice when it
 
     // Without subagents the notice shows as it always has.
     ctx.upgrade_status = "update ready: ctrl+g to reload";
-    ctx.working_note = "";
+    ctx.background = .{};
     var no_count = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
     defer no_count.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(notice_only, hintRowRightText(no_count.items, &right_buf));
 
     // The count joins any other status the same way.
     ctx.upgrade_status = "";
-    ctx.working_note = "2 subagents working";
+    ctx.background = .{ .working_subagents = 2 };
     ctx.mcp_status = "connecting to 1 MCP server…";
     var mcp = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
     defer mcp.deinit(std.testing.allocator);
@@ -2431,17 +2470,21 @@ test "compose hint row drops the subagent count before it cuts a long model name
     // Eleven columns, wider than `min_hint_columns`, so a status may cut it.
     ctx.model = "openai/gpt-6-astra";
     ctx.agent_label = "main ↓";
-    ctx.working_note = "1 subagent working";
+    ctx.background = .{ .working_subagents = 1 };
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var left_buf: [256]u8 = undefined;
     var right_buf: [256]u8 = undefined;
 
     const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const short = "update ready: ctrl+g to reload · 1 subagent · main ↓";
     const notice_only = "update ready: ctrl+g to reload · main ↓";
     const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
         .{ .width = 72, .left = "gpt-6-astra", .right = both },
-        // Ten columns beside both would cut the model name, so the count goes.
-        .{ .width = 71, .left = "ask · gpt-6-astra", .right = notice_only },
+        // Ten columns beside both would cut the model name, so the count
+        // drops its verb, then goes.
+        .{ .width = 71, .left = "ask · gpt-6-astra", .right = short },
+        .{ .width = 64, .left = "gpt-6-astra", .right = short },
+        .{ .width = 63, .left = "ask · gpt-6-astra", .right = notice_only },
         .{ .width = 51, .left = "gpt-6-astra", .right = notice_only },
         // With no count left to drop, the notice may cut the model name.
         .{ .width = 50, .left = "gpt-6-ast…", .right = notice_only },
@@ -2460,7 +2503,7 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    ctx.working_note = "1 subagent working";
+    ctx.background = .{ .working_subagents = 1 };
     var right_buf: [256]u8 = undefined;
 
     const statuses = [_]struct { gate: []const u8, hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
@@ -2489,6 +2532,195 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     var short = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 50);
     defer short.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("update ready: ctrl+g to reload", hintRowRightText(short.items, &right_buf));
+}
+
+test "the background note names the working subagents and the monitors, whole and short" {
+    var buf: [max_background_note_len]u8 = undefined;
+    const cases = [_]struct { work: render_input.BackgroundWork, whole: []const u8, short: []const u8 }{
+        .{ .work = .{}, .whole = "", .short = "" },
+        .{ .work = .{ .working_subagents = 1 }, .whole = "1 subagent working", .short = "1 subagent" },
+        .{ .work = .{ .working_subagents = 3 }, .whole = "3 subagents working", .short = "3 subagents" },
+        .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
+        .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
+        .{ .work = .{ .working_subagents = 2, .monitors = 1 }, .whole = "2 subagents working · 1 monitor", .short = "2 subagents · 1 monitor" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.whole, backgroundNote(case.work, .whole, &buf));
+        try std.testing.expectEqualStrings(case.short, backgroundNote(case.work, .short, &buf));
+    }
+
+    // The largest counts still fit, whatever the width of `usize`.
+    const most = std.math.maxInt(usize);
+    var want_buf: [max_background_note_len]u8 = undefined;
+    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .monitors = most };
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want_buf, "{d} subagents working · {d} monitors", .{ most, most }),
+        backgroundNote(largest, .whole, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want_buf, "{d} subagents · {d} monitors", .{ most, most }),
+        backgroundNote(largest, .short, &buf),
+    );
+}
+
+test "alone on the right, the counts drop their verb before they cut a model name wider than the floor" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    // Eleven columns, wider than `min_hint_columns`.
+    ctx.model = "openai/gpt-6-astra";
+    ctx.agent_label = "main ↓";
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const whole = "1 subagent working · 1 monitor · main ↓";
+    const short = "1 subagent · 1 monitor · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 57, .left = "ask · gpt-6-astra", .right = whole },
+        .{ .width = 51, .left = "gpt-6-astra", .right = whole },
+        // The whole counts would cut the model name, so they drop the verb.
+        .{ .width = 50, .left = "ask · gpt-6-astra", .right = short },
+        .{ .width = 43, .left = "gpt-6-astra", .right = short },
+        // Only the short form may cut the model name, down to the floor.
+        .{ .width = 42, .left = "gpt-6-ast…", .right = short },
+        .{ .width = 40, .left = "gpt-6-a…", .right = short },
+        .{ .width = 39, .left = "ask · gpt-6-astra", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+    }
+}
+
+test "the whole counts never cut the model line, with effort and context, at any width" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var left_buf: [512]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+    for ([_][]const u8{ "openai/gpt-5.1", "google/gemini-3.8-flash" }) |model| {
+        var ctx = testRenderContext(&input);
+        ctx.model = model;
+        ctx.effort = types.ReasoningEffort.literal("high");
+        ctx.model_supports_effort = true;
+        ctx.statusline = .{ .context_used = 602_000, .context_total = 1_000_000 };
+        ctx.agent_label = "main ↓";
+        ctx.background = .{ .working_subagents = 2, .monitors = 1 };
+        var shown_short = false;
+        for (0..220) |width| {
+            var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
+            defer row.deinit(std.testing.allocator);
+            const right = hintRowRightText(row.items, &right_buf);
+            const cut = std.mem.endsWith(u8, hintRowLeftText(row.items, &left_buf), "…");
+            if (std.mem.find(u8, right, "working") != null) try std.testing.expect(!cut);
+            if (std.mem.startsWith(u8, right, "2 subagents · ")) shown_short = true;
+        }
+        try std.testing.expect(shown_short);
+    }
+}
+
+test "compose hint row shows the monitors on the right beside the subagents, never in the model line" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    ctx.background = .{ .monitors = 2 };
+    var alone = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer alone.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ask · gpt-5.1", hintRowLeftText(alone.items, &left_buf));
+    try std.testing.expectEqualStrings("2 monitors", hintRowRightText(alone.items, &right_buf));
+
+    // With both running, both show, and a short row first drops the verb.
+    ctx.agent_label = "main ↓";
+    ctx.background = .{ .working_subagents = 2, .monitors = 1 };
+    const whole = "2 subagents working · 1 monitor · main ↓";
+    const short = "2 subagents · 1 monitor · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 120, .left = "ask · gpt-5.1", .right = whole },
+        .{ .width = 54, .left = "ask · gpt-5.1", .right = whole },
+        .{ .width = 48, .left = "gpt-5.1", .right = whole },
+        .{ .width = 47, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 40, .left = "gpt-5.1", .right = short },
+        // Too short for the short form too: the model line has the row, as before.
+        .{ .width = 39, .left = "ask · gpt-5.1", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+}
+
+test "compose hint row keeps both counts beside the update notice, shortens them, then lets them give way together" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    ctx.background = .{ .working_subagents = 2, .monitors = 1 };
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const whole = "update ready: ctrl+g to reload · 2 subagents working · 1 monitor · main ↓";
+    const short = "update ready: ctrl+g to reload · 2 subagents · 1 monitor · main ↓";
+    const notice_only = "update ready: ctrl+g to reload · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 120, .left = "ask · gpt-5.1", .right = whole },
+        .{ .width = 81, .left = "gpt-5.1", .right = whole },
+        .{ .width = 80, .left = "ask · gpt-5.1", .right = short },
+        .{ .width = 73, .left = "gpt-5.1", .right = short },
+        .{ .width = 72, .left = "ask · gpt-5.1", .right = notice_only },
+        .{ .width = 47, .left = "gpt-5.1", .right = notice_only },
+        .{ .width = 46, .left = "ask · gpt-5.1", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+    }
+}
+
+test "compose hint row never shows one background count without the other, at any width" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var right_buf: [256]u8 = undefined;
+    for ([_][]const u8{ "", "update ready: ctrl+g to reload" }) |notice| {
+        for ([_][]const u8{ "", "main ↓" }) |label| {
+            var ctx = testRenderContext(&input);
+            ctx.upgrade_status = notice;
+            ctx.agent_label = label;
+            ctx.background = .{ .working_subagents = 1, .monitors = 3 };
+            for (0..220) |width| {
+                var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
+                defer row.deinit(std.testing.allocator);
+                const right = hintRowRightText(row.items, &right_buf);
+                const subagents = std.mem.find(u8, right, "1 subagent") != null;
+                const monitors = std.mem.find(u8, right, "3 monitors") != null;
+                try std.testing.expectEqual(subagents, monitors);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+            }
+        }
+    }
+}
+
+test "a hidden agent's waiting note takes the subagents' count's place and keeps the monitors beside it" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.waiting_note = "helper needs approval";
+    ctx.background = .{ .monitors = 1 };
+    var right_buf: [256]u8 = undefined;
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
 }
 
 test "compose hint row shows a status note in place of the trace status, in red when it says something failed" {
@@ -2546,7 +2778,7 @@ test "compose hint row cuts a status note to leave room for the agent label and 
     var right_buf: [512]u8 = undefined;
     ctx.status_note = "Trace saved at /Users/example/.fx/traces/fx-trace-2026-12-12-185952-cb5dae1b0061.jsonl. Review and redact it before sharing.";
     ctx.agent_label = "main ↓";
-    ctx.working_note = "1 subagent working";
+    ctx.background = .{ .working_subagents = 1 };
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer row.deinit(std.testing.allocator);
     const right = hintRowRightText(row.items, &right_buf);
@@ -2568,7 +2800,7 @@ test "a warning status note shows while a subagent works: the subagents' count g
         ctx.status_note = note;
         ctx.status_note_warns = true;
         ctx.agent_label = "main ↓";
-        ctx.working_note = "1 subagent working";
+        ctx.background = .{ .working_subagents = 1 };
         var left_buf: [256]u8 = undefined;
         var right_buf: [512]u8 = undefined;
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
@@ -2603,11 +2835,11 @@ fn hintRowRightPart(row: []const u8) []const u8 {
 test "a pending ctrl+c keeps its whole cue beside a warning note, with or without a subagent working" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
-    for ([_][]const u8{ "", "1 subagent working" }) |working| {
+    for ([_]usize{ 0, 1 }) |working| {
         var ctx = testRenderContext(&input);
         ctx.ctrl_c_pending = true;
         ctx.agent_label = "main ↓";
-        ctx.working_note = working;
+        ctx.background = .{ .working_subagents = working };
         ctx.status_note_warns = true;
         var left_buf: [256]u8 = undefined;
         var right_buf: [512]u8 = undefined;

@@ -1,7 +1,9 @@
 //! What `fx ask --json` and `--stream-events` show of one tool call: its
-//! arguments, its result, and its times. Arguments and results are masked as
-//! every client sees a call (`execution_memory.redactToolArgumentsJson`) and
-//! bounded, so a large write or output cannot grow the JSON without limit.
+//! arguments, its result, its command, and its times. A JSON object fx parses
+//! is masked by key; free text, whose language fx does not know, gets the
+//! display mask and is cut before its first line with a secret-named word
+//! (`maskFreeText`). Every string is bounded, so a large write or output
+//! cannot grow the JSON without limit.
 
 const std = @import("std");
 const execution_memory = @import("../agent/execution_memory.zig");
@@ -79,649 +81,340 @@ fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Val
     }
 }
 
-/// Whether a JSON member's value hides by its key: fx's one key rule
-/// (`text_utils.isSecretKey`) on the member's own name, so a compound name
-/// such as `api_token` or `AWS_SECRET_ACCESS_KEY` hides too, whatever the
-/// value nests. A flag or null holds no secret, a count stays (`isCountKey`),
-/// and a value already masked stays as it is.
+/// Whether a JSON member's value hides by its key: the key holds a name or a
+/// part of fx's key rule, with any separator (`text_utils.hasSecretKeyPart`),
+/// so `x-api-key`, `db_passwd`, and `awsAccessKeyId` hide too, whatever the
+/// value nests. A flag or null holds no secret, a count stays (`text_utils.isCountKey`),
+/// and a value that is the mask and nothing else stays as it is; a value that
+/// only begins with the mask, such as `[redacted]:tail`, hides.
 fn hidesMemberValue(key: []const u8, value: std.json.Value) bool {
-    if (!text_utils.isSecretKey(key)) return false;
+    if (!text_utils.hasSecretKeyPart(key)) return false;
     return switch (value) {
         .bool, .null => false,
-        .integer, .float, .number_string => !isCountKey(key),
-        .string => |text| !std.ascii.startsWithIgnoreCase(text, field_mask),
+        .integer, .float, .number_string => !text_utils.isCountKey(key),
+        .string => |text| !std.ascii.eqlIgnoreCase(text, field_mask),
         .array, .object => true,
     };
 }
 
 fn writeBoundString(alloc: Allocator, writer: *std.Io.Writer, text: []const u8) !void {
-    const fields_masked = try maskSecretFields(alloc, text);
-    defer alloc.free(fields_masked);
-    const valid = try text_utils.dupeValidUtf8(alloc, fields_masked);
-    defer alloc.free(valid);
-    const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
-    if (kept.len == valid.len) return text_utils.writeJsonCompact(valid, writer);
-    var marked: std.Io.Writer.Allocating = .init(alloc);
-    defer marked.deinit();
-    try marked.writer.print("{s}…[{d} more bytes]", .{ kept, valid.len - kept.len });
-    try text_utils.writeJsonCompact(marked.written(), writer);
+    const shown = try maskFreeText(alloc, text);
+    defer alloc.free(shown);
+    try text_utils.writeJsonCompact(shown, writer);
 }
 
 const field_mask = "[redacted]";
-/// Longest key `maskSecretFields` reads; a longer run of key bytes is no key.
-const field_key_max_bytes = 64;
 
-/// `text` with the value of each field whose key names a secret
-/// (`text_utils.isSecretKey`, fx's one key rule) replaced by `[redacted]`:
-/// `key: value`, `key = value`, and `"key": "value"`, as YAML, TOML, .env,
-/// and JSON write them, also inside a JSON string as `\"key\":\"value\"`.
-/// Any JSON whitespace may sit around the separator, also a line break and
-/// the `12<tab>` line number `read_file` puts in front of a line, so a field
-/// split over lines hides too. A key that ends its line hides the block
-/// indented under it, as YAML nests a value and pretty JSON wraps one, and a
-/// YAML `|` or `>` block hides whole. The text mask catches secret-shaped
-/// values and `KEY=value`; a file or a command's output can also hold an
-/// opaque value under such a key, and this JSON leaves fx for scripts and CI
-/// logs. A count, digits under a key that ends in `tokens`, such as
-/// `max_tokens: 1200`, stays. Text that is one JSON object or array, such as
-/// a command's result, is masked by its structure (`maskJsonDocument`), so
-/// no guess about its escapes decides where a value ends. The caller owns
-/// the returned text.
-fn maskSecretFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
-    return maskFieldsNested(alloc, text, 0);
-}
-
-/// Deepest JSON inside JSON strings that `maskSecretFields` reads by its
-/// structure; deeper text is masked as text.
-const json_mask_max_nesting = 8;
-
-fn maskFieldsNested(alloc: Allocator, text: []const u8, nesting: usize) Allocator.Error![]u8 {
-    if (nesting < json_mask_max_nesting) {
-        if (try maskJsonDocument(alloc, text, nesting)) |masked| return masked;
-    }
-    return maskTextFields(alloc, text);
-}
-
-fn maskTextFields(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var written: usize = 0;
-    var at: usize = 0;
-    while (at < text.len) {
-        const value = secretFieldValueAt(text, at) orelse {
-            at += 1;
-            continue;
-        };
-        const end = coveredFieldsEnd(text, value);
-        try out.appendSlice(alloc, text[written..value.start]);
-        try out.appendSlice(alloc, field_mask);
-        written = end;
-        at = end;
-    }
-    try out.appendSlice(alloc, text[written..]);
-    return out.toOwnedSlice(alloc);
-}
-
-/// Where a mask over `value` ends so that it leaves no secret bare: past the
-/// value of each secret field whose key starts inside it. A mask that took a
-/// field's key by mistake then takes its value too, so a wrong guess about
-/// where a value ends masks more, never less. A lookup reads at most its
-/// value and `text_max_bytes` past it, and the lookups together may read
-/// `coverage_budget_factor` times the mask's bytes and `text_max_bytes`
-/// each; past that, the mask runs to the text's end, so text built to make
-/// them read it again and again is masked, not read.
-fn coveredFieldsEnd(text: []const u8, value: FieldValue) usize {
-    var budget = coverage_budget_factor * (value.end - value.start + text_max_bytes);
-    var end = value.end;
-    var at = value.start + 1;
-    while (at < end) : (at += 1) {
-        const inner = secretFieldValueAt(text, at) orelse continue;
-        const cost = inner.end - at + text_max_bytes;
-        if (cost > budget) return text.len;
-        budget -= cost;
-        end = @max(end, inner.end);
-    }
-    return end;
-}
-
-const coverage_budget_factor = 4;
-
-/// `text` masked by its JSON structure, or null when it is not one JSON
-/// object or array within `json_depth.max_depth`. A member whose key names a
-/// secret hides its whole value (`hidesMemberValue`), and every other string
-/// is masked as the text it holds (`maskFieldsNested`), so a `\n` in it is a
-/// line break and JSON in it is read the same way. Bytes outside a masked
-/// value stay as they are. The caller owns the returned text.
-fn maskJsonDocument(alloc: Allocator, text: []const u8, nesting: usize) Allocator.Error!?[]u8 {
-    const first = skipJsonSpace(text, 0);
-    if (first >= text.len or (text[first] != '{' and text[first] != '[')) return null;
-    if (json_depth.exceeds(text)) return null;
-    if (!try std.json.validate(alloc, text)) return null;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    const masked = writeMaskedJson(alloc, &out.writer, text, first, nesting) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
-    if (!masked) {
-        out.deinit();
-        return null;
-    }
-    return try out.toOwnedSlice();
-}
-
-/// Writes `text`, valid JSON from `first`, as `maskJsonDocument` says, and
-/// whether it could read every string it met.
-fn writeMaskedJson(alloc: Allocator, writer: *std.Io.Writer, text: []const u8, first: usize, nesting: usize) !bool {
-    var written: usize = 0;
-    var at = first;
-    while (at < text.len) {
-        if (text[at] != '"') {
-            at += 1;
-            continue;
-        }
-        const string_end = jsonStringEnd(text, at);
-        const after = skipJsonSpace(text, string_end);
-        if (after < text.len and text[after] == ':') {
-            const value_start = skipJsonSpace(text, after + 1);
-            const value_end = jsonValueEnd(text, value_start);
-            const key = try decodeJsonString(alloc, text[at..string_end]) orelse return false;
-            defer alloc.free(key);
-            if (try hidesJsonMember(alloc, key, text[value_start..value_end])) {
-                try writer.writeAll(text[written..value_start]);
-                try text_utils.writeJsonCompact(field_mask, writer);
-                written = value_end;
-                at = value_end;
-            } else {
-                at = value_start;
-            }
-            continue;
-        }
-        const decoded = try decodeJsonString(alloc, text[at..string_end]) orelse return false;
-        defer alloc.free(decoded);
-        const masked = try maskFieldsNested(alloc, decoded, nesting + 1);
-        defer alloc.free(masked);
-        if (!std.mem.eql(u8, masked, decoded)) {
-            try writer.writeAll(text[written..at]);
-            try text_utils.writeJsonCompact(masked, writer);
-            written = string_end;
-        }
-        at = string_end;
-    }
-    try writer.writeAll(text[written..]);
-    return true;
-}
-
-/// Whether the member `key` hides `value_json`, by `hidesMemberValue`; a
-/// value fx cannot read under a secret key hides.
-fn hidesJsonMember(alloc: Allocator, key: []const u8, value_json: []const u8) Allocator.Error!bool {
-    if (!text_utils.isSecretKey(key)) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, value_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return true,
-    };
-    defer parsed.deinit();
-    return hidesMemberValue(key, parsed.value);
-}
-
-/// The text a JSON string token holds, or null when it is no valid string.
-/// The caller owns the returned text.
-fn decodeJsonString(alloc: Allocator, token: []const u8) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, token, .{}) catch |err| switch (err) {
+/// A shell call's `command_result` object as `command_result` shows it:
+/// masked and bounded as `boundArguments` says, so its `command` is free
+/// text cut as `maskFreeText` says. Its `cwd` is the folder the command ran
+/// in, a path fx chose, not text the command wrote: it gets the display mask
+/// and the length limit, but no cut, so a folder such as `token-service`
+/// still shows. Null when it is not a JSON object. The caller owns the
+/// returned text.
+pub fn showCommandResult(alloc: Allocator, command_result_json: []const u8) Allocator.Error!?[]u8 {
+    if (json_depth.exceeds(command_result_json)) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, command_result_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     defer parsed.deinit();
-    if (parsed.value != .string) return null;
-    return try alloc.dupe(u8, parsed.value.string);
+    if (parsed.value != .object) return null;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    writeCommandResult(alloc, &out.writer, parsed.value.object) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
 }
 
-fn skipJsonSpace(text: []const u8, start: usize) usize {
-    var at = start;
-    while (at < text.len) : (at += 1) {
-        switch (text[at]) {
-            ' ', '\t', '\r', '\n' => {},
-            else => break,
+fn writeCommandResult(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap) !void {
+    try writer.writeByte('{');
+    var entries = object.iterator();
+    var first = true;
+    while (entries.next()) |entry| {
+        if (!first) try writer.writeByte(',');
+        first = false;
+        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
+        try writer.writeByte(':');
+        const value = entry.value_ptr.*;
+        if (std.mem.eql(u8, entry.key_ptr.*, "cwd") and value == .string) {
+            const masked = try execution_memory.maskTextForDisplay(alloc, value.string);
+            defer alloc.free(masked);
+            const valid = try text_utils.dupeValidUtf8(alloc, masked);
+            defer alloc.free(valid);
+            try text_utils.writeJsonCompact(text_utils.utf8PrefixByBytes(valid, text_max_bytes), writer);
+        } else if (hidesMemberValue(entry.key_ptr.*, value)) {
+            try text_utils.writeJsonCompact(field_mask, writer);
+        } else {
+            try writeBoundValue(alloc, writer, value);
         }
     }
-    return at;
+    try writer.writeByte('}');
 }
 
-/// Past the closing quote of the JSON string whose opening quote is at `at`.
-fn jsonStringEnd(text: []const u8, at: usize) usize {
-    var end = at + 1;
-    while (end < text.len) {
-        switch (text[end]) {
-            '\\' => end += 2,
-            '"' => return end + 1,
-            else => end += 1,
-        }
+/// The start of the marker that ends free text cut before a secret-named
+/// field.
+pub const secret_cut_marker = "…[cut before a secret-named field";
+
+/// What fx shows of free text, text whose language fx does not know, such
+/// as a file, a command's output, or a string argument: only the lines
+/// before the first line that holds a secret-named word (`secretLineStart`),
+/// found on the text's own bytes, then the display mask every client gets
+/// (`execution_memory.maskTextForDisplay`) on those lines, at most
+/// `text_max_bytes`. A cut ends with a marker that counts the bytes it hid:
+/// the secret marker when the text stops at a secret-named line, and
+/// `…[N more bytes]` when it stops at the length limit first.
+///
+/// Where a secret's value ends depends on the text's language: YAML, TOML,
+/// Python, and JSON inside a JSON string end the same bytes in different
+/// places. So fx never reads quotes, brackets, or escapes here to find that
+/// end; nothing on or after a secret-named word's line leaves at all. Text
+/// before it holds no secret key, and a secret value there with no key
+/// around it gets the display mask, as every client's view does. The caller
+/// owns the returned text.
+pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const shown = try showFreeText(alloc, text);
+    defer alloc.free(shown.text);
+    return switch (shown.cut) {
+        .none => alloc.dupe(u8, shown.text),
+        .length => alloc.print("{s}…[{d} more bytes]", .{ shown.text, shown.hidden }),
+        .secret => alloc.print("{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden }),
+    };
+}
+
+/// Whether `text` holds a secret-named word, as `maskFreeText` reads words;
+/// a stream that shows text a line at a time asks this of each line.
+pub fn holdsSecretWord(text: []const u8) bool {
+    return secretLineStart(text) != null;
+}
+
+/// Free text as `maskFreeText` shows it, before its marker.
+const ShownText = struct {
+    /// The masked lines shown, at most `text_max_bytes`. Owned by the caller.
+    text: []u8,
+    cut: Cut,
+    /// The bytes after `text`: masked bytes of the lines before the cut, and
+    /// the text's own bytes after it.
+    hidden: usize,
+
+    const Cut = enum { none, length, secret };
+};
+
+fn showFreeText(alloc: Allocator, text: []const u8) Allocator.Error!ShownText {
+    const valid = try text_utils.dupeValidUtf8(alloc, text);
+    defer alloc.free(valid);
+    // The cut is found on the text's own words: a display mask can rewrite a
+    // span that holds one, such as a cookie header around `api_key:`.
+    const secret_at = secretLineStart(valid);
+    const before = valid[0..(secret_at orelse valid.len)];
+    const masked = try execution_memory.maskTextForDisplay(alloc, before);
+    defer alloc.free(masked);
+    var kept: []const u8 = masked;
+    if (secret_at != null) {
+        // A mask over the whole text can span the cut, such as a key block
+        // that the cut splits. The lines from where the two masks differ are
+        // left out, so no part of such a span shows.
+        const masked_whole = try execution_memory.maskTextForDisplay(alloc, valid);
+        defer alloc.free(masked_whole);
+        const same = std.mem.findDiff(u8, masked, masked_whole) orelse masked.len;
+        if (same < masked.len) kept = masked[0..lineStartBefore(masked, same)];
     }
-    return text.len;
+    const shown = text_utils.utf8PrefixByBytes(kept, text_max_bytes);
+    const hidden = (masked.len - shown.len) + (valid.len - before.len);
+    const cut: ShownText.Cut = if (shown.len < kept.len)
+        .length
+    else if (secret_at != null)
+        .secret
+    else
+        .none;
+    return .{ .text = try alloc.dupe(u8, shown), .cut = cut, .hidden = hidden };
 }
 
-/// Past the end of the JSON value that starts at `start`, in valid JSON.
-fn jsonValueEnd(text: []const u8, start: usize) usize {
-    if (start >= text.len) return text.len;
-    switch (text[start]) {
-        '"' => return jsonStringEnd(text, start),
-        '{', '[' => {
-            var depth: usize = 0;
-            var end = start;
-            while (end < text.len) {
-                switch (text[end]) {
-                    '"' => {
-                        end = jsonStringEnd(text, end);
-                        continue;
-                    },
-                    '{', '[' => depth += 1,
-                    '}', ']' => {
-                        depth -= 1;
-                        if (depth == 0) return end + 1;
-                    },
-                    else => {},
-                }
-                end += 1;
-            }
-            return text.len;
-        },
-        else => {
-            var end = start;
-            while (end < text.len) : (end += 1) {
-                switch (text[end]) {
-                    ',', '}', ']', ' ', '\t', '\r', '\n' => break,
-                    else => {},
-                }
-            }
-            return end;
-        },
-    }
-}
-
-const FieldValue = struct { start: usize, end: usize };
-
-fn isFieldKeyByte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
-}
-
-/// The length of the quote at `at`: `"`, `'`, or the `\"` a JSON string
-/// writes for a quote inside it; zero for none.
-fn quoteLenAt(text: []const u8, at: usize) usize {
-    if (at >= text.len) return 0;
-    if (text[at] == '"' or text[at] == '\'') return 1;
-    if (text[at] == '\\' and at + 1 < text.len and text[at + 1] == '"') return 2;
-    return 0;
-}
-
-/// The length of the line break at `at`: `\n`, `\r\n`, or the `\n` and
-/// `\r\n` escapes a JSON string writes for them; zero for none.
-fn lineBreakLenAt(text: []const u8, at: usize) usize {
-    if (at >= text.len) return 0;
-    if (text[at] == '\n') return 1;
-    if (std.mem.startsWith(u8, text[at..], "\r\n")) return 2;
-    if (std.mem.startsWith(u8, text[at..], "\\n")) return 2;
-    if (std.mem.startsWith(u8, text[at..], "\\r\\n")) return 4;
-    return 0;
-}
-
-/// The length of the tab at `at`, raw or as the `\t` escape; zero for none.
-fn tabLenAt(text: []const u8, at: usize) usize {
-    if (at >= text.len) return 0;
-    if (text[at] == '\t') return 1;
-    if (std.mem.startsWith(u8, text[at..], "\\t")) return 2;
-    return 0;
-}
-
-/// The length of the line number `read_file` writes at a line's start, such
-/// as `12<tab>` or, padded to the widest number, `7  <tab>`; zero for none.
-fn lineNumberLenAt(text: []const u8, start: usize) usize {
-    var at = start;
-    while (at < text.len and text[at] == ' ') at += 1;
-    const digits_start = at;
-    while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
-    if (at == digits_start) return 0;
-    while (at < text.len and text[at] == ' ') at += 1;
-    const tab_len = tabLenAt(text, at);
-    if (tab_len == 0) return 0;
-    return at + tab_len - start;
-}
-
-/// Past spaces and tabs on one line.
-fn skipLineSpace(text: []const u8, start: usize) usize {
-    var at = start;
-    while (at < text.len) {
-        if (text[at] == ' ') {
-            at += 1;
-        } else if (tabLenAt(text, at) > 0) {
-            at += tabLenAt(text, at);
-        } else break;
-    }
-    return at;
-}
-
-/// Past any JSON whitespace, line breaks, and the line numbers after them.
-fn skipFieldSpace(text: []const u8, start: usize) usize {
-    var at = skipLineSpace(text, start);
-    while (lineBreakLenAt(text, at) > 0) {
-        at += lineBreakLenAt(text, at);
-        at += lineNumberLenAt(text, at);
-        at = skipLineSpace(text, at);
-    }
-    return at;
-}
-
-/// Where the line that holds `start` ends: its line break, or the text's end.
-fn lineEndAt(text: []const u8, start: usize) usize {
-    var at = start;
-    while (at < text.len) {
-        if (lineBreakLenAt(text, at) > 0) return at;
-        // A JSON escape is two bytes; stepping over it keeps `\\n` text apart from a break.
-        at += if (text[at] == '\\' and at + 1 < text.len) 2 else 1;
-    }
-    return text.len;
-}
-
-/// Where the line that holds `at` starts, past its line number.
-fn lineContentStart(text: []const u8, at: usize) usize {
+/// The start of the line that holds `text[at]`.
+fn lineStartBefore(text: []const u8, at: usize) usize {
     var start = at;
     while (start > 0) : (start -= 1) {
-        if (text[start - 1] == '\n') break;
-        if (start >= 2 and text[start - 2] == '\\' and text[start - 1] == 'n') break;
+        if (text[start - 1] == '\n' or text[start - 1] == '\r') break;
     }
-    return start + lineNumberLenAt(text, start);
+    return start;
 }
 
-fn indentAt(text: []const u8, content_start: usize) usize {
-    var indent: usize = 0;
-    var at = content_start;
+/// The start of the first line of `text` that holds a secret-named word
+/// (`text_utils.hasSecretKeyPart`), or null when no line does. A word is a
+/// run of letters, digits, `_`, `-`, and `.`, each written as itself, as a
+/// JSON `\uXXXX` escape, or as a URL `%XX` escape, so `\u0061pi_key` and
+/// `api%5Fkey` name a secret.
+///
+/// An escape need not be one: `%4api_key` is a literal key in JSON, and
+/// decoding it would read `Jpi_key`; `%4a\u0070i_key` holds a literal `%4a`
+/// and a JSON escape at once; in `\\u004api\u005fkey` the first two
+/// backslashes are a literal backslash, as JSON reads them, while JSON inside
+/// a JSON string writes one escape with two, and each level of nesting doubles
+/// every run, while each level's writer can also add escapes of its own, with
+/// one backslash. So the text is read once for each choice: URL escapes
+/// decoded or not, and JSON escapes not decoded, decoded as JSON at nesting
+/// level 1, 2, or 3 reads them (`readEscapeRun`), or decoded after any run.
+/// The earliest line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a JSON
+/// string writes for them, so a command's JSON result cuts at its own lines.
+/// At most ten linear passes, and one for text with no backslash or `%`; no
+/// lookahead past an escape.
+fn secretLineStart(text: []const u8) ?usize {
+    // A reading that decodes an encoding differs only where the text holds
+    // that encoding's first byte, so text without one skips those readings.
+    const has_json_escape = std.mem.findScalar(u8, text, '\\') != null;
+    const has_url_escape = std.mem.findScalar(u8, text, '%') != null;
+    var earliest: ?usize = null;
+    for ([_]JsonEscapes{ .as_is, .{ .level = 1 }, .{ .level = 2 }, .{ .level = 3 }, .any_run }) |json| {
+        if (json != .as_is and !has_json_escape) continue;
+        for ([_]bool{ false, true }) |url| {
+            if (url and !has_url_escape) continue;
+            const start = secretLineStartRead(text, .{ .json = json, .url = url }) orelse continue;
+            earliest = @min(start, earliest orelse start);
+        }
+    }
+    return earliest;
+}
+
+/// How one read of `secretLineStart` takes a JSON `\uXXXX` escape: as its
+/// bytes, as JSON nested `level` deep reads it, or as an escape after any
+/// run of backslashes.
+const JsonEscapes = union(enum) { as_is, level: u6, any_run };
+
+/// How a run of backslashes before `uXXXX` reads in one read of the text.
+const EscapeRun = enum {
+    /// Literal backslashes: the `u` starts a word.
+    literal,
+    /// An escape whose byte goes on the word before the run.
+    joins,
+    /// An escape with a literal backslash left before its byte, which
+    /// starts a word.
+    starts_word,
+};
+
+/// How a run of `run` backslashes before a `u` reads in the read `json`.
+/// Each JSON decode turns each pair of backslashes into one, and the last
+/// backslash of an odd run, with the `u` and its digits, into the escape's
+/// byte. So the run decodes at the decode after it was halved once for each
+/// factor of two it holds, when that is within `level` decodes. A backslash
+/// left before the byte then stays, since a byte an escape wrote starts no
+/// escape, so the byte joins the word before only when the run is a power
+/// of two. The test "the scan finds a secret-named word whenever the
+/// oracle's escape readings do" pins this against the fuzz oracle's decoder.
+fn readEscapeRun(run: usize, json: JsonEscapes) EscapeRun {
+    return switch (json) {
+        .as_is => .literal,
+        .any_run => .joins,
+        .level => |level| if (@ctz(run) >= level)
+            .literal
+        else if (std.math.isPowerOfTwo(run))
+            .joins
+        else
+            .starts_word,
+    };
+}
+
+/// Which escapes `secretLineStart` decodes in one read of the text.
+const Escapes = struct { json: JsonEscapes, url: bool };
+
+fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
+    var line_start: usize = 0;
+    var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
+    var window_len: usize = 0;
+    var at: usize = 0;
     while (at < text.len) {
-        if (text[at] == ' ') {
-            at += 1;
-        } else if (tabLenAt(text, at) > 0) {
-            at += tabLenAt(text, at);
-        } else break;
-        indent += 1;
+        const break_len = lineBreakLenAt(text, at);
+        if (break_len > 0) {
+            at += break_len;
+            line_start = at;
+            window_len = 0;
+            continue;
+        }
+        const decoded = wordByteAt(text, at, escapes) orelse {
+            window_len = 0;
+            at = pastNonWordByte(text, at, escapes);
+            continue;
+        };
+        if (decoded.starts_word) window_len = 0;
+        if (window_len == window.len) {
+            @memmove(window[0 .. window.len - 1], window[1..]);
+            window_len -= 1;
+        }
+        window[window_len] = decoded.byte;
+        window_len += 1;
+        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) return line_start;
+        at += decoded.len;
     }
-    return indent;
+    return null;
 }
 
-/// The lines after the one that holds `from` that are indented deeper than
-/// the line of the key at `key_at`, as one span from `from`; null for none.
-fn indentedBlockAfter(text: []const u8, key_at: usize, from: usize) ?FieldValue {
-    const key_indent = indentAt(text, lineContentStart(text, key_at));
-    var line_end = lineEndAt(text, from);
-    var block_end: ?usize = null;
-    while (line_end < text.len) {
-        const line_start = line_end + lineBreakLenAt(text, line_end);
-        const content_start = line_start + lineNumberLenAt(text, line_start);
-        const after_indent = skipLineSpace(text, content_start);
-        line_end = lineEndAt(text, after_indent);
-        if (after_indent == line_end) continue;
-        if (indentAt(text, content_start) <= key_indent) break;
-        block_end = line_end;
+/// Where the read goes on from a byte at `at` that starts no word byte. A
+/// run of backslashes is passed at once. A read at a nesting level passes a
+/// run that is no escape there whole, as its literal backslashes; other
+/// reads stop at its last backslash, which can start a `\n` escape.
+fn pastNonWordByte(text: []const u8, at: usize, escapes: Escapes) usize {
+    if (text[at] != '\\') return at + 1;
+    const run_end = backslashRunEnd(text, at);
+    if (escapes.json == .level and readEscapeRun(run_end - at, escapes.json) == .literal) return run_end;
+    return @max(at + 1, run_end - 1);
+}
+
+/// One byte of a word, how many bytes of the text spell it, and whether it
+/// starts a word rather than going on the one before.
+const WordByte = struct { byte: u8, len: usize, starts_word: bool = false };
+
+/// The word byte at `at`, written as itself or with an escape that
+/// `escapes` decodes, as `secretLineStart` says, or null when none starts
+/// there.
+fn wordByteAt(text: []const u8, at: usize, escapes: Escapes) ?WordByte {
+    const byte = text[at];
+    if (isWordByte(byte)) return .{ .byte = byte, .len = 1 };
+    if (escapes.url and byte == '%' and at + 3 <= text.len) {
+        const value = hexValue(text[at + 1 .. at + 3]) orelse return null;
+        return if (isWordByte(@intCast(value))) .{ .byte = @intCast(value), .len = 3 } else null;
     }
-    return .{ .start = from, .end = block_end orelse return null };
-}
-
-/// Whether a YAML block scalar starts at `at`: `|` or `>`, maybe with its
-/// chomping and indent marks, alone on the rest of its line.
-fn isBlockScalarAt(text: []const u8, at: usize) bool {
-    if (at >= text.len or (text[at] != '|' and text[at] != '>')) return false;
-    var end = at + 1;
-    while (end < text.len and (text[end] == '-' or text[end] == '+' or std.ascii.isDigit(text[end]))) end += 1;
-    const rest = skipLineSpace(text, end);
-    return rest >= text.len or lineBreakLenAt(text, rest) > 0;
-}
-
-/// A field's key and the separator after it.
-const FieldKey = struct { key: []const u8, separator: usize };
-
-/// The field whose key starts at `at`, whatever the key names, or null.
-fn fieldKeyAt(text: []const u8, at: usize) ?FieldKey {
-    if (at > 0 and isFieldKeyByte(text[at - 1])) return null;
-    const key_quote_len = quoteLenAt(text, at);
-    const key_start = at + key_quote_len;
-    var key_end = key_start;
-    while (key_end < text.len and isFieldKeyByte(text[key_end])) key_end += 1;
-    if (key_end == key_start or key_end - key_start > field_key_max_bytes) return null;
-    var after_key = key_end;
-    if (key_quote_len > 0) {
-        if (!std.mem.eql(u8, text[at..key_start], text[key_end..@min(text.len, key_end + key_quote_len)])) return null;
-        after_key += key_quote_len;
+    if (escapes.json != .as_is and byte == '\\') {
+        const run_end = backslashRunEnd(text, at);
+        const run = readEscapeRun(run_end - at, escapes.json);
+        if (run == .literal) return null;
+        if (run_end + 5 > text.len or text[run_end] != 'u') return null;
+        const code = hexValue(text[run_end + 1 .. run_end + 5]) orelse return null;
+        if (code >= 0x80 or !isWordByte(@intCast(code))) return null;
+        return .{ .byte = @intCast(code), .len = run_end + 5 - at, .starts_word = run == .starts_word };
     }
-    const separator = skipFieldSpace(text, after_key);
-    if (separator >= text.len or (text[separator] != ':' and text[separator] != '=')) return null;
-    return .{ .key = text[key_start..key_end], .separator = separator };
+    return null;
 }
 
-/// The value of the secret field whose key starts at `at`, or null.
-fn secretFieldValueAt(text: []const u8, at: usize) ?FieldValue {
-    const field = fieldKeyAt(text, at) orelse return null;
-    const key = field.key;
-    if (!text_utils.isSecretKey(key)) return null;
-    const value = fieldValueAfter(text, at, skipLineSpace(text, field.separator + 1)) orelse return null;
-    if (std.ascii.startsWithIgnoreCase(text[value.start..], field_mask)) return null;
-    if (isCountKey(key) and isDigits(text[value.start..value.end])) return null;
+/// The value of `digits`, ASCII hex digits only, or null when one is not.
+fn hexValue(digits: []const u8) ?u16 {
+    var value: u16 = 0;
+    for (digits) |digit| value = value * 16 + (std.fmt.charToDigit(digit, 16) catch return null);
     return value;
 }
 
-/// The value that starts at `value_at`, after the separator of the key at
-/// `key_at` and the spaces on its line.
-fn fieldValueAfter(text: []const u8, key_at: usize, value_at: usize) ?FieldValue {
-    if (value_at >= text.len) return null;
-    if (lineBreakLenAt(text, value_at) > 0) {
-        if (indentedBlockAfter(text, key_at, value_at)) |block| return block;
-        // A JSON value wrapped to a line of the same depth.
-        const next = skipFieldSpace(text, value_at);
-        if (quoteLenAt(text, next) == 0 and (next >= text.len or !std.ascii.isDigit(text[next]))) return null;
-        return fieldValueAt(text, key_at, next);
-    }
-    if (isBlockScalarAt(text, value_at)) {
-        return indentedBlockAfter(text, key_at, value_at) orelse fieldValueAt(text, key_at, value_at);
-    }
-    if (text[value_at] == '{' or text[value_at] == '[') return bracketedValueAt(text, value_at);
-    return fieldValueAt(text, key_at, value_at);
-}
-
-/// The quoted string or the one bare word at `at`, the value of the key at
-/// `key_at`. A bare word ends at space, a separator, or a quote or
-/// backslash, so a value inside a JSON string never takes the escape after
-/// it. A quoted string runs to where it closes (`quotedEnd`); one that never
-/// closes masks its first line and the lines indented deeper than its key,
-/// as YAML continues a value, so it fails closed without taking the fields
-/// after it.
-fn fieldValueAt(text: []const u8, key_at: usize, at: usize) ?FieldValue {
-    if (at >= text.len) return null;
-    const quote_len = quoteLenAt(text, at);
-    if (quote_len > 0) {
-        const start = at + quote_len;
-        const close = quotedEnd(text, start, text[at..start], .at_value_end);
-        var end = close.end;
-        if (!close.closed) {
-            if (indentedBlockAfter(text, key_at, end)) |block| end = block.end;
-        }
-        if (end == start) return null;
-        return .{ .start = start, .end = end };
-    }
+fn backslashRunEnd(text: []const u8, at: usize) usize {
     var end = at;
-    while (end < text.len) : (end += 1) {
-        switch (text[end]) {
-            ' ', '\t', '\r', '\n', ',', ';', '}', ']', '"', '\'', '\\' => break,
-            else => {},
-        }
-    }
-    if (end == at) return null;
-    return .{ .start = at, .end = end };
+    while (end < text.len and text[end] == '\\') end += 1;
+    return end;
 }
 
-/// Where a quoted string ends: at its closing quote, or, when it never
-/// closes, at the end of its first line.
-const QuoteEnd = struct { end: usize, closed: bool };
-
-/// Which quote closes a string. A field's value closes only where a value
-/// can end; inside a JSON object or array, which also holds keys, any
-/// quote that no escape hides closes it, as JSON reads it.
-const Closing = enum { at_value_end, at_any_quote };
-
-/// Where the string that `quote` opened before `start` closes. For a field's
-/// value (`.at_value_end`), a quote closes it only where a value can end
-/// (`endsValueAt`), so the opening quote of a field after an unclosed value
-/// never does. Its own line is
-/// read whole; a YAML quoted value may run over lines, folded or after a
-/// backslash, so the lines after are searched too, within `text_max_bytes`
-/// of the first line's end, and a value that closes there is one value
-/// whatever its lines read like. In `"` a backslash escapes the byte after
-/// it; in `'`, as YAML and TOML read it, a backslash is a byte and `''` is
-/// a quote.
-fn quotedEnd(text: []const u8, start: usize, quote: []const u8, closing: Closing) QuoteEnd {
-    if (quote.len == 2) {
-        const end = innerQuotedEnd(text, start);
-        return .{ .end = end, .closed = std.mem.startsWith(u8, text[end..], quote) };
-    }
-    const quote_byte = quote[0];
-    var first_line_end: ?usize = null;
-    var end = start;
-    while (end < text.len) {
-        if (first_line_end) |line_end| {
-            if (end - line_end > text_max_bytes) break;
-        }
-        const byte = text[end];
-        if (byte == quote_byte) {
-            if (quote_byte == '\'' and end + 1 < text.len and text[end + 1] == '\'') {
-                end += 2;
-                continue;
-            }
-            if (closing == .at_any_quote or endsValueAt(text, end + 1)) return .{ .end = end, .closed = true };
-            end += 1;
-            continue;
-        }
-        if (quote_byte == '"' and byte == '\\' and end + 1 < text.len) {
-            if (isLineBreakByte(text[end + 1]) and first_line_end == null) first_line_end = end + 1;
-            end += 2;
-            continue;
-        }
-        if (isLineBreakByte(byte) and first_line_end == null) first_line_end = end;
-        end += 1;
-    }
-    return .{ .end = first_line_end orelse text.len, .closed = false };
+fn isWordByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
 }
 
-fn isLineBreakByte(byte: u8) bool {
-    return byte == '\n' or byte == '\r';
-}
-
-/// Whether a value can end at `at`: only space up to a line end, a
-/// separator, a closing bracket, a comment, or the text's end.
-fn endsValueAt(text: []const u8, at: usize) bool {
-    const next = skipLineSpace(text, at);
-    if (next >= text.len) return true;
-    return switch (text[next]) {
-        '\n', '\r', ',', '}', ']', '#' => true,
-        else => false,
-    };
-}
-
-/// Where a string inside a JSON string, opened by `\"`, closes. The outer
-/// escapes are read first: `\\` is a backslash and `\"` a quote, so the
-/// inner string's own escaped quote, `\\\"`, does not close it. It closes
-/// at a quote no inner backslash escapes, or at an escaped line break or the
-/// outer string's end, where it never closed.
-fn innerQuotedEnd(text: []const u8, start: usize) usize {
-    var end = start;
-    var inner_escape = false;
-    while (end < text.len) {
-        if (text[end] == '"' or text[end] == '\n') return end;
-        if (text[end] == '\\' and end + 1 < text.len) {
-            const decoded: u8 = switch (text[end + 1]) {
-                'n', 'r' => return end,
-                '\\' => '\\',
-                '"' => '"',
-                else => 0,
-            };
-            if (decoded == '"' and !inner_escape) return end;
-            inner_escape = decoded == '\\' and !inner_escape;
-            end += 2;
-            continue;
-        }
-        inner_escape = false;
-        end += 1;
-    }
-    return text.len;
-}
-
-/// The JSON object or array, or the YAML or TOML flow collection, that
-/// starts at `at`, to its closing bracket. A `#` at a line's start or after
-/// space starts a comment to the line's end, as YAML and TOML read it, so a
-/// quote in a comment opens no string. The bracket that closes the
-/// collection counts only where a value can end (`endsValueAt`), or, in
-/// JSON inside a JSON string, which writes its quotes as `\"`, before a
-/// `\n` escape. One inside a string that a wrong quote pairing left open
-/// is read as text, so a mistake masks more, never less. A collection that
-/// never closes, or holds a string that never closes, runs to the text's
-/// end, so no line is read twice.
-fn bracketedValueAt(text: []const u8, at: usize) FieldValue {
-    var depth: usize = 0;
-    var end = at;
-    var in_json_string = false;
-    while (end < text.len) {
-        const quote_len = quoteLenAt(text, end);
-        if (quote_len > 0) {
-            if (quote_len == 2) in_json_string = true;
-            const close = quotedEnd(text, end + quote_len, text[end .. end + quote_len], .at_any_quote);
-            if (!close.closed) break;
-            end = @min(text.len, close.end + quote_len);
-            continue;
-        }
-        if (startsCommentAt(text, end)) {
-            end = lineEndAt(text, end);
-            continue;
-        }
-        switch (text[end]) {
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                if (depth == 1 and !endsCollectionAt(text, end + 1, in_json_string)) {
-                    end += 1;
-                    continue;
-                }
-                depth -|= 1;
-                if (depth == 0) return .{ .start = at, .end = end + 1 };
-            },
-            else => {},
-        }
-        end += 1;
-    }
-    return .{ .start = at, .end = text.len };
-}
-
-fn endsCollectionAt(text: []const u8, at: usize, in_json_string: bool) bool {
-    if (endsValueAt(text, at)) return true;
-    return in_json_string and lineBreakLenAt(text, skipLineSpace(text, at)) > 0;
-}
-
-fn startsCommentAt(text: []const u8, at: usize) bool {
-    if (text[at] != '#') return false;
-    if (at == 0) return true;
-    return switch (text[at - 1]) {
-        ' ', '\t', '\n', '\r' => true,
-        else => false,
-    };
-}
-
-fn isCountKey(key: []const u8) bool {
-    return std.ascii.endsWithIgnoreCase(key, "tokens");
-}
-
-fn isDigits(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |byte| {
-        if (!std.ascii.isDigit(byte)) return false;
-    }
-    return true;
+/// The length of the line break at `at`: `\n` or `\r`, or the `\n` and
+/// `\r` escapes a JSON string writes for them; zero for none.
+fn lineBreakLenAt(text: []const u8, at: usize) usize {
+    if (text[at] == '\n' or text[at] == '\r') return 1;
+    if (text[at] == '\\' and at + 1 < text.len and (text[at + 1] == 'n' or text[at + 1] == 'r')) return 2;
+    return 0;
 }
 
 /// What the model read from a call, as `result` shows it.
 pub const ResultPreview = struct {
-    /// The masked result, cut to at most `text_max_bytes` at a
-    /// character boundary. Owned by the caller.
+    /// The masked result as `maskFreeText` cuts it: at most
+    /// `text_max_bytes` at a character boundary, and before its first line
+    /// with a secret-named word, with a marker. Owned by the caller.
     text: []u8,
     /// The size of the whole result the model read, in bytes.
     bytes: usize,
@@ -738,23 +431,21 @@ pub const ResultPreview = struct {
     }
 };
 
-/// `result_text` masked and cut as `ResultPreview` says. It is masked whole
-/// before the cut, so a cut never leaves part of a secret the mask missed.
-/// A result can hold a file or a command's output, so its secret fields are
-/// masked too (`maskSecretFields`).
+/// `result_text` as `result` shows it: as `maskFreeText` shows free text,
+/// since a result is free text, with the secret marker after a secret cut
+/// and no marker after a length cut, and the size of the whole result. It
+/// is truncated when any of its bytes is not shown.
 pub fn previewResult(alloc: Allocator, result_text: []const u8) Allocator.Error!ResultPreview {
-    const masked = try execution_memory.maskTextForDisplay(alloc, result_text);
-    defer alloc.free(masked);
-    const fields_masked = try maskSecretFields(alloc, masked);
-    defer alloc.free(fields_masked);
-    const valid = try text_utils.dupeValidUtf8(alloc, fields_masked);
-    defer alloc.free(valid);
-    const kept = text_utils.utf8PrefixByBytes(valid, text_max_bytes);
-    return .{
-        .text = try alloc.dupe(u8, kept),
-        .bytes = result_text.len,
-        .truncated = kept.len < valid.len,
+    const shown = try showFreeText(alloc, result_text);
+    errdefer alloc.free(shown.text);
+    const text = switch (shown.cut) {
+        .none, .length => shown.text,
+        .secret => blk: {
+            defer alloc.free(shown.text);
+            break :blk try alloc.print("{s}" ++ secret_cut_marker ++ "; {d} more bytes]", .{ shown.text, shown.hidden });
+        },
     };
+    return .{ .text = text, .bytes = result_text.len, .truncated = shown.cut != .none };
 }
 
 /// When fx started and ended a call, in milliseconds since the Unix epoch.
@@ -790,7 +481,8 @@ test "maskArguments masks secrets and keeps the shape and other values" {
     const alloc = std.testing.allocator;
     const shown = (try maskArguments(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777 make\",\"token\":\"secret-value-123456\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}")).?;
     defer alloc.free(shown);
-    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted] make\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+    // The command names API_KEY, so none of it shows.
+    try std.testing.expectEqualStrings("{\"command\":\"…[cut before a secret-named field; 23 more bytes]\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
 }
 
 test "boundArguments cuts each long string at a character boundary and says how much it cut" {
@@ -832,10 +524,11 @@ test "boundArguments gives null for arguments it cannot read as a JSON object" {
 
 test "previewResult masks the result, cuts it at a character boundary, and counts every byte" {
     const alloc = std.testing.allocator;
-    const short = try previewResult(alloc, "ok API_KEY=FAKEVALUE77777");
+    const short = try previewResult(alloc, "ok sk-proj-FAKEVALUE7777777777777777");
     defer short.deinit(alloc);
-    try std.testing.expectEqualStrings("ok API_KEY=[redacted]", short.text);
-    try std.testing.expectEqual(@as(usize, 25), short.bytes);
+    try std.testing.expect(std.mem.find(u8, short.text, "FAKEVALUE") == null);
+    try std.testing.expect(std.mem.startsWith(u8, short.text, "ok "));
+    try std.testing.expectEqual(@as(usize, 36), short.bytes);
     try std.testing.expect(!short.truncated);
 
     const long_text = text_utils.repeat("é", text_max_bytes);
@@ -848,8 +541,10 @@ test "previewResult masks the result, cuts it at a character boundary, and count
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try short.writeJson(&out.writer);
-    try std.testing.expectEqualStrings("{\"text\":\"ok API_KEY=[redacted]\",\"bytes\":25,\"truncated\":false}", out.written());
+    const plain = try previewResult(alloc, "ok done");
+    defer plain.deinit(alloc);
+    try plain.writeJson(&out.writer);
+    try std.testing.expectEqualStrings("{\"text\":\"ok done\",\"bytes\":7,\"truncated\":false}", out.written());
 }
 
 test "writeTimes writes ISO 8601 UTC times and a duration that is never negative" {
@@ -868,71 +563,6 @@ test "writeTimes writes ISO 8601 UTC times and a duration that is never negative
     try std.testing.expectEqualStrings(",\"started_at\":null,\"ended_at\":null,\"duration_ms\":0", out.written());
 }
 
-test "maskSecretFields masks opaque values under secret-named keys in YAML, TOML, .env, and JSON" {
-    const alloc = std.testing.allocator;
-    const read_file_output =
-        "<path>config.yaml</path>\n<content>\n" ++
-        "1\tapi_key: opaque-value-one\n" ++
-        "2\tclient_secret: \"opaque two\"\n" ++
-        "3\taccess_token = opaque3\n" ++
-        "4\tname: demo\n" ++
-        "</content>";
-    const masked = try maskSecretFields(alloc, read_file_output);
-    defer alloc.free(masked);
-    try std.testing.expectEqualStrings(
-        "<path>config.yaml</path>\n<content>\n" ++
-            "1\tapi_key: [redacted]\n" ++
-            "2\tclient_secret: \"[redacted]\"\n" ++
-            "3\taccess_token = [redacted]\n" ++
-            "4\tname: demo\n" ++
-            "</content>",
-        masked,
-    );
-
-    const json = try maskSecretFields(alloc, "{\"api_key\": \"opaque\", \"access_token\":\"x1\", \"max_tokens\": 1200, \"token\": 77, \"name\": \"demo\"}");
-    defer alloc.free(json);
-    try std.testing.expectEqualStrings("{\"api_key\": \"[redacted]\", \"access_token\":\"[redacted]\", \"max_tokens\": 1200, \"token\": \"[redacted]\", \"name\": \"demo\"}", json);
-}
-
-test "maskSecretFields masks fields inside a JSON string and leaves it valid JSON" {
-    const alloc = std.testing.allocator;
-    const shell_result = "{\"state\":\"completed\",\"output_delta\":\"{\\\"client_secret\\\":\\\"opaque\\\"}\\napi_key: opaque2\\n\"}";
-    const masked = try maskSecretFields(alloc, shell_result);
-    defer alloc.free(masked);
-    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("{\"client_secret\":\"[redacted]\"}\napi_key: [redacted]\n", parsed.value.object.get("output_delta").?.string);
-}
-
-test "maskSecretFields leaves text without secret fields, and masked text, as it is" {
-    const alloc = std.testing.allocator;
-    const plain = [_][]const u8{
-        "the token is required",
-        "name: demo, path = /tmp/x",
-        "api_key:",
-        "password: [redacted]",
-        "mytoken_count",
-        "input_tokens: 12",
-    };
-    for (plain) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expectEqualStrings(text, masked);
-    }
-}
-
-test "previewResult and argument strings mask secret fields" {
-    const alloc = std.testing.allocator;
-    const preview = try previewResult(alloc, "1\tclient_secret: opaque-client-value\n");
-    defer preview.deinit(alloc);
-    try std.testing.expectEqualStrings("1\tclient_secret: [redacted]\n", preview.text);
-
-    const shown = (try maskArguments(alloc, "write_file", "{\"path\":\".env\",\"content\":\"access_token: opaque-access-value\\n\"}")).?;
-    defer alloc.free(shown);
-    try std.testing.expectEqualStrings("{\"path\":\".env\",\"content\":\"access_token: [redacted]\\n\"}", shown);
-}
-
 test "boundArguments hides the value of every member whose key names a secret, nested too" {
     const alloc = std.testing.allocator;
     const shown = (try boundArguments(alloc,
@@ -944,256 +574,308 @@ test "boundArguments hides the value of every member whose key names a secret, n
     , shown);
 }
 
-test "maskSecretFields reads any JSON whitespace between a secret key and its value" {
-    const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "{\n  \"api_key\":\n    \"opaque-1\",\n  \"client_secret\" :\r\n\t\"opaque-2\"\n}",
-        "<path>c.json</path>\n<content>\n1\t{\n2\t  \"api_key\":\n3\t    \"opaque-3\"\n4\t}\n</content>",
-        "{\"output_delta\":\"{\\n  \\\"api_key\\\":\\n    \\\"opaque-4\\\"\\n}\\n\"}",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-    }
-    const escaped = try maskSecretFields(alloc, cases[2]);
-    defer alloc.free(escaped);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, escaped, .{});
-    defer parsed.deinit();
-    const numbered = try maskSecretFields(alloc, cases[1]);
-    defer alloc.free(numbered);
-    try std.testing.expect(std.mem.endsWith(u8, numbered, "\n4\t}\n</content>"));
-}
+/// One shape for each secret-masking finding that a guess about where a
+/// value ends let through (vercel-labs/fx/132 to /165). With the cut, none
+/// of their bytes can leave, whatever the language.
+const finding_shapes = [_][]const u8{
+    "api_key:\n    \"opaque-132\"\n",
+    "1\tapi_key: opaque-134\n",
+    "client_secret: \"\\\n  opaque-144\"\n",
+    "secret_path: 'C:\\opaque-145\\'\napi_key: 'opaque-145b'\n",
+    "private_key: \"" ++ text_utils.repeat("x", text_max_bytes + 10) ++ "opaque-146\"\n",
+    "client_secret: 'part-one\n  token: opaque-148a opaque-148b\n  opaque-148c'\n",
+    "{\"secrets\": {\"child\": {\"a\": \"b\"}, \"other\": \"opaque-149\"}}\n",
+    "secrets: [  # the team's keys\n  'abc]opaque-150',\n  opaque-150b\n]\n",
+    "client_secret = \"\"\"part-one\"\\nopaque-151\"\"\"\n",
+    "{\"output_delta\":\"api_key = 'opaque-152a'\\nclient_secret = ',opaque-152b'\\n\"}\n",
+    "client_secret = 'abc\\', opaque-158'\n",
+    "secrets: ['C:\\', 'x], y', opaque-159]\n",
+    "client_secret: 'part-one\n  part-two\\''\n  opaque-165\n",
+    "{\"o\":\"{\\\"client_secret\\\":\\\"opaque-json-in-json\\\"}\"}\n",
+    "opaque-before x-api-key: y\n",
+    // Deep review of #5908: B3 to B6.
+    "client_secret = \"\"\"\nopaque-toml-line-1\nopaque-toml-line-2\n\"\"\"\n",
+    "client_secret: \"api_key: x\nopaque-inner-leak\n]\n",
+    "api_key: \"x\\\nopaque-after-bs\n",
+    "api_tokens:\n- opaque-seq-1\n- opaque-seq-2\n",
+    "api_key: | # keep secret\n  opaque-commented-block\n",
+    "\"secrets\":\n{\n  \"a\": \"opaque-wrapped-obj\"\n}\n",
+    "api_token: \"ghp_123456789012345678901234567890123456:opaque-prefix-tail\"\n",
+    // Deep review of #6150: B1, B2, and F1.
+    "client_secret: 'part1\n  C:\\''\n  opaque-yaml-line3\n",
+    "client_secret = 'part1\\\n  part2\\', \\\n  opaque-py-line3\n",
+    "client_secret='abc\\', opaque-unspaced-single'\n",
+    "api_key=\"abc\\\", opaque-unspaced-double\"\n",
+    "  \"password\": 'it\\'s, opaque-pw',\n",
+    "{\"output_delta\":\"client_secret = 'abc\\\\', opaque-cutjson'\\n",
+};
 
-test "maskSecretFields hides the indented block under a secret key" {
+test "free text stops before the first line with a secret-named word, for every shape the findings found" {
     const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "api_key: |\n  opaque-5\n  opaque-6\nname: demo\n",
-        "deploy_token:\n  value: opaque-7\n  more: opaque-8\nname: demo\n",
-        "1\tsecret: >-\n2\t  opaque-9\n3\tname: demo\n",
-        "8  \tname: demo\n9  \tdeploy_token:\n10 \t  opaque-10\n11 \t  opaque-11\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
-    }
-}
+    inline for (finding_shapes) |shape| {
+        const text = "head: ok\n" ++ shape ++ "tail: opaque-tail\n";
+        const preview = try previewResult(alloc, text);
+        defer preview.deinit(alloc);
+        std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{preview.text});
+            return err;
+        };
+        try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+        try std.testing.expect(preview.truncated);
 
-test "maskSecretFields hides a JSON-in-JSON secret whole across its escaped quotes and keeps the JSON valid" {
-    const alloc = std.testing.allocator;
-    // A shell result: its output is a JSON string holding JSON, whose secret
-    // holds an escaped quote.
-    const shell_result = "{\"output_delta\":\"{\\\"client_secret\\\":\\\"head\\\\\\\"LEAK_TAIL_999\\\",\\\"name\\\":\\\"demo\\\"}\"}";
-    const masked = try maskSecretFields(alloc, shell_result);
-    defer alloc.free(masked);
-    try std.testing.expect(std.mem.find(u8, masked, "LEAK_TAIL") == null);
-    try std.testing.expect(std.mem.find(u8, masked, "head") == null);
-    var outer = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
-    defer outer.deinit();
-    var inner = try std.json.parseFromSlice(std.json.Value, alloc, outer.value.object.get("output_delta").?.string, .{});
-    defer inner.deinit();
-    try std.testing.expectEqualStrings("[redacted]", inner.value.object.get("client_secret").?.string);
-    try std.testing.expectEqualStrings("demo", inner.value.object.get("name").?.string);
-}
-
-test "maskSecretFields ends a quoted value at its line, also after a backslash, and keeps the next line" {
-    const alloc = std.testing.allocator;
-    const masked = try maskSecretFields(alloc, "1\tapi_key: \"opaque-head\\\n2\tpublic_name: visible_demo\n");
-    defer alloc.free(masked);
-    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-    try std.testing.expect(std.mem.find(u8, masked, "2\tpublic_name: visible_demo\n") != null);
-}
-
-test "maskSecretFields hides a quoted value continued over lines to its closing quote" {
-    const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "1\tclient_secret: \"\\\n2\t  opaque-continued\"\n3\tname: demo\n",
-        "client_secret: \"part-one\n  opaque-folded\"\nname: demo\n",
-        "api_key: 'first\n  opaque-single'\nname: demo\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
+        var arguments: std.Io.Writer.Allocating = .init(alloc);
+        defer arguments.deinit();
+        try arguments.writer.writeAll("{\"content\":");
+        try text_utils.writeJsonCompact(text, &arguments.writer);
+        try arguments.writer.writeByte('}');
+        const shown = (try boundArguments(alloc, arguments.written())).?;
+        defer alloc.free(shown);
+        std.testing.expect(std.mem.find(u8, shown, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{shown});
+            return err;
+        };
+        try std.testing.expect(std.mem.startsWith(u8, shown, "{\"content\":\"head: ok\\n" ++ secret_cut_marker));
     }
 }
 
-test "maskSecretFields hides a long quoted secret on one line whole, closed or not" {
+test "free text reads a secret-named word that a JSON or URL escape spells" {
     const alloc = std.testing.allocator;
-    const long = text_utils.repeat("k", text_max_bytes + 904);
-    const cases = [_][]const u8{
-        "private_key: \"" ++ long ++ "\"\nname: demo\n",
-        "private_key: \"" ++ long,
-        "{\"private_key\": \"" ++ long ++ "\", \"name\": \"demo\"}",
+    const shapes = [_][]const u8{
+        "{\"output_delta\":\"{\\\"\\\\u0061pi_key\\\": \\\"opaque-a\\\"}\\n\"}",
+        "{\"\\u0061pi_key\": \"opaque-b\"}",
+        "{\"cl\\u0069ent_s\\u0065cret\": \"opaque-c\"}",
+        "https://example.com/p?api%5Fkey=opaque-d",
+        "%54OKEN=opaque-e",
+        "{\"%4api_key\": \"opaque-g\"}",
+        "{\"\\u004api_key\": \"opaque-h\"}",
+        "x\\\\%4api_key: opaque-i",
+        "{\"%4a\\u0070i_key\": \"opaque-j\"}",
+        "{\"output_delta\":\"{\\\"%4a\\\\u0070i_key\\\": \\\"opaque-k\\\"}\"}",
     };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "kkk") == null);
+    inline for (shapes) |shape| {
+        const preview = try previewResult(alloc, "head: ok\n" ++ shape);
+        defer preview.deinit(alloc);
+        std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{preview.text});
+            return err;
+        };
+        try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
     }
-    const shown = (try maskArguments(alloc, "write_file", "{\"path\":\"k.pem\",\"content\":\"private_key: \\\"" ++ long ++ "\\\"\\n\"}")).?;
+    const shown = (try boundArguments(alloc, "{\"content\":\"head: ok\\n{\\\"\\\\u0061pi_key\\\": \\\"opaque-f\\\"}\"}")).?;
     defer alloc.free(shown);
-    try std.testing.expect(std.mem.find(u8, shown, "kkk") == null);
-    const preview = try previewResult(alloc, "1\tprivate_key: \"" ++ long ++ "\"\n");
-    defer preview.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, preview.text, "kkk") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
 }
 
-test "maskSecretFields reads a YAML single-quoted value's backslash as a byte and never swallows the next secret field" {
+test "free text without a secret-named word shows whole, and the cut counts the bytes it hides" {
     const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "secret_path: 'C:\\opaque-path\\'\napi_key: 'opaque-145'\nname: demo\n",
-        "1\tsecret_path: 'it''s opaque-quoted'\n2\tname: demo\n",
-        "client_secret: \"open\napi_key: \"opaque-next\"\nname: demo\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
-    }
+    const plain = try maskFreeText(alloc, "name: demo\nregion: us-east-1\n");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("name: demo\nregion: us-east-1\n", plain);
+
+    const cut = try maskFreeText(alloc, "name: demo\r\ndb_password = x\n");
+    defer alloc.free(cut);
+    try std.testing.expectEqualStrings("name: demo\r\n" ++ secret_cut_marker ++ "; 16 more bytes]", cut);
+
+    const escaped = try maskFreeText(alloc, "{\"output\":\"ok\\nAPI_TOKEN=x\\n\"}");
+    defer alloc.free(escaped);
+    try std.testing.expectEqualStrings("{\"output\":\"ok\\n" ++ secret_cut_marker ++ "; 15 more bytes]", escaped);
 }
 
-test "maskSecretFields hides a closed multi-line quoted secret whole, also when a line inside it reads like a field" {
+test "showCommandResult cuts a command that names a secret and keeps the other fields" {
     const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "client_secret: 'part-one\n  token: opaque-a opaque-b\n  opaque-c'\nname: demo\n",
-        "1\tclient_secret: \"part-one\\\n2\t  api_key: opaque-d opaque-e\n3\t  opaque-f\"\n4\tname: demo\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-        try std.testing.expect(std.mem.find(u8, masked, "name: demo") != null);
-    }
+    const shown = (try showCommandResult(alloc, "{\"kind\":\"command\",\"command\":\"printf 'client_secret: opaque' > .env\",\"cwd\":\"/tmp\",\"exit_code\":0,\"timed_out\":false}")).?;
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+    try std.testing.expectEqualStrings("{\"kind\":\"command\",\"command\":\"…[cut before a secret-named field; 37 more bytes]\",\"cwd\":\"/tmp\",\"exit_code\":0,\"timed_out\":false}", shown);
+    try std.testing.expect(try showCommandResult(alloc, "not json") == null);
 }
 
-test "maskSecretFields hides a whole secret object whose child object holds strings, and its siblings" {
+test "free text masking reads each byte once, also on 256 KiB built to be slow" {
     const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "{\"secrets\": {\"child\": {\"a\": \"b\"}, \"other\": \"opaque-x\"}, \"name\": \"demo\"}",
-        "{\n  \"client_secrets\": {\n    \"child\": {\"a\": \"b\"},\n    \"other\": \"opaque-y\"\n  },\n  \"name\": \"demo\"\n}\n",
-        "{'secrets': {'child': {'a': 'b'}, 'other': 'opaque-z'}, 'name': 'demo'}",
-        "{\\\"secrets\\\": {\\\"child\\\": {\\\"a\\\": \\\"b\\\"}, \\\"other\\\": \\\"opaque-w\\\"}, \\\"name\\\": \\\"demo\\\"}",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-            std.debug.print("leaked: {s}\n", .{masked});
-            return err;
-        };
-        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
-    }
-}
-
-test "maskSecretFields reads a comment in a secret array as a comment, so its apostrophe pairs with no quote" {
-    const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "secrets: [  # the team's keys\n  'abc]opaque-p',\n  opaque-q\n]\nname: demo\n",
-        "api_tokens = [ # it's here\n  'x]opaque-r',\n  'opaque-s',\n]\nname = \"demo\"\n",
-        "1\tsecrets: [  # team's\n2\t  'a]opaque-t',\n3\t  opaque-u\n4\t]\n5\tname: demo\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-            std.debug.print("leaked: {s}\n", .{masked});
-            return err;
-        };
-        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
-    }
-}
-
-test "maskSecretFields keeps masking a secret collection past a closing bracket where no value can end" {
-    const alloc = std.testing.allocator;
-    const masked = try maskSecretFields(alloc, "secrets: [it's, 'a]opaque-v', opaque-w]\nname: demo\n");
-    defer alloc.free(masked);
-    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-        std.debug.print("leaked: {s}\n", .{masked});
-        return err;
-    };
-}
-
-test "maskSecretFields ends a secret object at its bracket before an escaped line break" {
-    const alloc = std.testing.allocator;
-    const masked = try maskSecretFields(alloc, "{\\n  \\\"secrets\\\": {\\\"a\\\": \\\"opaque-x\\\"}\\n  \\\"name\\\": \\\"demo\\\"\\n}");
-    defer alloc.free(masked);
-    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-    try std.testing.expect(std.mem.find(u8, masked, "\\\"name\\\": \\\"demo\\\"") != null);
-}
-
-test "maskSecretFields hides a TOML triple-quoted secret whole when a quote inside it comes before a \\n escape" {
-    const alloc = std.testing.allocator;
-    const cases = [_][]const u8{
-        "client_secret = \"\"\"part-one\"\\nopaque-x\"\"\"\nname = \"demo\"\n",
-        "secrets = ['a]\\nopaque-y', 'opaque-z']\nname = \"demo\"\n",
-    };
-    for (cases) |text| {
-        const masked = try maskSecretFields(alloc, text);
-        defer alloc.free(masked);
-        std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-            std.debug.print("leaked: {s}\n", .{masked});
-            return err;
-        };
-        try std.testing.expect(std.mem.find(u8, masked, "demo") != null);
-    }
-}
-
-test "maskSecretFields masks a JSON result by its structure, each string as the text it holds" {
-    const alloc = std.testing.allocator;
-    const shell_result = "{\"output_delta\":\"api_key = 'opaque-a'\\nclient_secret = ',opaque-b'\\nname = 'demo'\\n\",\"exit_code\":0}";
-    const masked = try maskSecretFields(alloc, shell_result);
-    defer alloc.free(masked);
-    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-        std.debug.print("leaked: {s}\n", .{masked});
-        return err;
-    };
-    try std.testing.expect(std.mem.find(u8, masked, "name = 'demo'") != null);
-    try std.testing.expect(std.mem.endsWith(u8, masked, ",\"exit_code\":0}"));
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, masked, .{});
-    parsed.deinit();
-
-    const pretty = "{\n  \"client_secrets\": {\"a\": [\"opaque-c\", {\"b\": \"opaque-d\"}]},\n  \"max_tokens\": 12,\n  \"name\": \"demo\"\n}";
-    const masked_pretty = try maskSecretFields(alloc, pretty);
-    defer alloc.free(masked_pretty);
-    try std.testing.expectEqualStrings("{\n  \"client_secrets\": \"[redacted]\",\n  \"max_tokens\": 12,\n  \"name\": \"demo\"\n}", masked_pretty);
-}
-
-test "maskSecretFields grows a mask over a secret field whose key it covers, so no secret value is left bare" {
-    const alloc = std.testing.allocator;
-    const cut_result = "{\"output_delta\":\"api_key = 'opaque-a'\\nclient_secret = ',opaque-b'\\nname = 'demo'\\n";
-    const masked = try maskSecretFields(alloc, cut_result);
-    defer alloc.free(masked);
-    std.testing.expect(std.mem.find(u8, masked, "opaque") == null) catch |err| {
-        std.debug.print("leaked: {s}\n", .{masked});
-        return err;
-    };
-}
-
-test "maskSecretFields stays linear on many nested secret collections, closed or not, and masks them" {
-    const alloc = std.testing.allocator;
-    const units = [_][]const u8{ "a_token: [ ", "a_token: [ 'x\n", "a_token: [ ]x\n", "{\"a_token\": [\"x\", " };
+    const units = [_][]const u8{ "a_token: [ ", "a_token: [ 'x\n", "plain words only\n", "{\"a_token\": [\"x\", " };
     for (units) |unit| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(alloc);
         while (text.items.len < 256 * 1024) try text.appendSlice(alloc, unit);
         try text.appendSlice(alloc, "opaque-tail");
-        const masked = try maskSecretFields(alloc, text.items);
-        defer alloc.free(masked);
-        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        const preview = try previewResult(alloc, text.items);
+        defer preview.deinit(alloc);
+        if (std.mem.find(u8, unit, "token") != null) try std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null);
+        try std.testing.expect(preview.text.len <= text_max_bytes + cut_marker_max_bytes);
     }
 }
 
-test "maskSecretFields masks an unclosed quoted secret's first line and the lines indented under its key" {
+test "boundArguments hides members named by the key rule with any separator, and a value that only begins with the mask" {
     const alloc = std.testing.allocator;
-    const masked = try maskSecretFields(alloc, "client_secret: \"opaque-g\n  opaque-h\nname: demo\n");
-    defer alloc.free(masked);
-    try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
-    try std.testing.expect(std.mem.find(u8, masked, "\nname: demo\n") != null);
+    const shown = (try boundArguments(alloc,
+        \\{"x-api-key":"opaque-x1","db_passwd":"opaque-p2","private-key":"opaque-k3","awsAccessKeyId":"opaque-a4","databaseUrl":"opaque-d5","api_token":"[redacted]:opaque-tail","token":"[REDACTED]","max_tokens":12,"has_token":true,"path":"x"}
+    )).?;
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+    try std.testing.expectEqualStrings(
+        \\{"x-api-key":"[redacted]","db_passwd":"[redacted]","private-key":"[redacted]","awsAccessKeyId":"[redacted]","databaseUrl":"[redacted]","api_token":"[redacted]","token":"[REDACTED]","max_tokens":12,"has_token":true,"path":"x"}
+    , shown);
+}
+
+test "free text is cut on its own words before the display mask runs, so a mask cannot erase a secret-named word" {
+    const alloc = std.testing.allocator;
+    const preview = try previewResult(alloc, "head: ok\nCookie: \"sid=1; api_key: \"opaque-cookie\"\nname: demo\n");
+    defer preview.deinit(alloc);
+    std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
+        std.debug.print("leaked: {s}\n", .{preview.text});
+        return err;
+    };
+    try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+}
+
+test "a length cut before the first secret-named line ends without the secret marker" {
+    const alloc = std.testing.allocator;
+    const text = text_utils.repeat("a", text_max_bytes + 100) ++ "\napi_key: opaque-late\n";
+    const preview = try previewResult(alloc, text);
+    defer preview.deinit(alloc);
+    try std.testing.expectEqualStrings(text_utils.repeat("a", text_max_bytes), preview.text);
+    try std.testing.expect(preview.truncated);
+    const shown = try maskFreeText(alloc, text);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings(text_utils.repeat("a", text_max_bytes) ++ "…[122 more bytes]", shown);
+}
+
+test "free text reads a key whose literal backslashes sit beside a real JSON escape" {
+    const alloc = std.testing.allocator;
+    const shapes = [_][]const u8{
+        "{\"\\\\u004api\\u005fkey\": \"opaque-combo2\"}",
+        "{\"%4api\\u005fkey\": \"opaque-combo1\"}",
+        "{\"output_delta\":\"{\\\"\\\\\\\\u004api\\\\u005fkey\\\": \\\"opaque-combo3\\\"}\"}",
+    };
+    inline for (shapes) |shape| {
+        const preview = try previewResult(alloc, "head: ok\n" ++ shape);
+        defer preview.deinit(alloc);
+        std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
+            std.debug.print("leaked: {s}\n", .{preview.text});
+            return err;
+        };
+    }
+}
+
+/// Free text and the same text in a string argument both stop before
+/// `shape`'s line and show none of it.
+fn expectCutBeforeShape(alloc: Allocator, comptime shape: []const u8) !void {
+    const text = "head: ok\n" ++ shape;
+    const preview = try previewResult(alloc, text);
+    defer preview.deinit(alloc);
+    try std.testing.expectStringStartsWith(preview.text, "head: ok\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null);
+
+    var arguments: std.Io.Writer.Allocating = .init(alloc);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"content\":");
+    try text_utils.writeJsonCompact(text, &arguments.writer);
+    try arguments.writer.writeByte('}');
+    const shown = (try boundArguments(alloc, arguments.written())).?;
+    defer alloc.free(shown);
+    try std.testing.expectStringStartsWith(shown, "{\"content\":\"head: ok\\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+}
+
+test "free text reads a key that mixes literal backslashes with JSON escapes, at each nesting level" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: B1. JSON reads `{"\\u004a\u0070i_key": 1}` as the
+    // key `\u004api_key`. JSON inside a JSON string doubles each run, and its
+    // own writer can spell a byte with an escape of its own, such as `\u0069`.
+    const shapes = [_][]const u8{
+        "{\"\\\\u004a\\u0070i_key\": \"opaque-same-enc\"}",
+        "{\"output_delta\":\"{\\\"\\\\\\\\u004a\\\\u0070i_key\\\": \\\"opaque-nested-same-enc\\\"}\"}",
+        "{\"output_delta\":\"{\\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\\": \\\"opaque-outer-escape\\\"}\"}",
+        "{\"o\":\"{\\\"p\\\":\\\"{\\\\\\\"\\\\\\\\\\\\\\\\u004a\\\\\\\\u0070i_\\u006bey\\\\\\\": \\\\\\\"opaque-level-3\\\\\\\"}\\\"}\"}",
+    };
+    inline for (shapes) |shape| try expectCutBeforeShape(alloc, shape);
+}
+
+test "the scan finds a secret-named word whenever the oracle's escape readings do, for every run before each escape" {
+    // Each of `a`, `p`, and `i` in `api_key` is written as itself or as an
+    // escape after a run of one to eight backslashes. `a` is spelled
+    // `\u004a`, so a run that leaves it literal shows the `a` that ends
+    // `u004a`, and a run that decodes it shows `J`.
+    const max_run = 8;
+    const letters = [_][]const u8{ "a", "p", "i" };
+    const escapes = [_][]const u8{ "u004a", "u0070", "u0069" };
+    var buf: [128]u8 = undefined;
+    for (0..max_run + 1) |run_a| for (0..max_run + 1) |run_p| for (0..max_run + 1) |run_i| {
+        const runs = [_]usize{ run_a, run_p, run_i };
+        @memcpy(buf[0.."x: ".len], "x: ");
+        var len: usize = "x: ".len;
+        for (runs, letters, escapes) |run, letter, escape| {
+            if (run == 0) {
+                buf[len] = letter[0];
+                len += 1;
+                continue;
+            }
+            @memset(buf[len .. len + run], '\\');
+            len += run;
+            @memcpy(buf[len .. len + escape.len], escape);
+            len += escape.len;
+        }
+        @memcpy(buf[len .. len + "_key".len], "_key");
+        len += "_key".len;
+        const text = buf[0..len];
+        if (!try escapeReadingsHoldSecretWord(std.testing.allocator, text)) continue;
+        std.testing.expect(holdsSecretWord(text)) catch |err| {
+            std.debug.print("missed: {s}\n", .{text});
+            return err;
+        };
+    };
+}
+
+test "free text reads only ASCII hex digits in an escape" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: B2. `std.fmt.parseInt` reads `+04a` and `0_4a`
+    // as 0x4a; an escape holds four hex digits and nothing else.
+    try std.testing.expectEqual(@as(?u16, null), hexValue("+04a"));
+    try std.testing.expectEqual(@as(?u16, null), hexValue("0_4a"));
+    try std.testing.expectEqual(@as(?u16, null), hexValue("+4"));
+    try std.testing.expectEqual(@as(?u16, 0x4a), hexValue("004A"));
+    try expectCutBeforeShape(alloc, "{\"\\u+04a\\u0070i_key\": \"opaque-plus\"}");
+    try expectCutBeforeShape(alloc, "{\"\\u0_4a\\u0070i_key\": \"opaque-under\"}");
+}
+
+test "free text reads a key that mixes a URL escape with a JSON escape in either order" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: F1.
+    try expectCutBeforeShape(alloc, "x: \\\\u004a%70i_key: opaque-reverse");
+    try expectCutBeforeShape(alloc, "\\u0061pi%5Fkey=opaque-both");
+    try expectCutBeforeShape(alloc, "%4a\\u0070i_key=opaque-forward");
+}
+
+test "the fuzz oracle reads escapes on its own, apart from the scan" {
+    const alloc = std.testing.allocator;
+    const secret = [_][]const u8{
+        "api_key",
+        "\\u0061pi_key",
+        "%4a\\u0070i_key",
+        "\\\\u004a%70i_key",
+        "{\"\\\\u004a\\u0070i_key\": 1}",
+        "\\\\\\\\u004a\\\\u0070\\u0069_key",
+        "\\u0061pi%5Fkey",
+        "\\u+04a\\u0070i_key",
+    };
+    for (secret) |text| try std.testing.expect(try escapeReadingsHoldSecretWord(alloc, text));
+    const plain = [_][]const u8{
+        "name: demo",
+        "\\u004api",
+        "%4api",
+        // A byte an escape wrote never starts another escape: `\u0025` is a
+        // `%`, and `\u005c` a backslash, both taken as they are.
+        "api\\u00255Fkey",
+        "\\u005cu0061pi_key",
+    };
+    for (plain) |text| try std.testing.expect(!try escapeReadingsHoldSecretWord(alloc, text));
+}
+
+test "showCommandResult keeps a working folder whose name holds a secret-named word" {
+    const alloc = std.testing.allocator;
+    const shown = (try showCommandResult(alloc, "{\"kind\":\"command\",\"command\":\"make\",\"cwd\":\"/Users/example/token-service\",\"exit_code\":0}")).?;
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("{\"kind\":\"command\",\"command\":\"make\",\"cwd\":\"/Users/example/token-service\",\"exit_code\":0}", shown);
 }
 
 test "durationMs never overflows on clocks at the ends of i64" {
@@ -1205,8 +887,8 @@ test "durationMs never overflows on clocks at the ends of i64" {
 /// The most bytes of a call's arguments or result the `ask_tool_call_json`
 /// fuzz target reads: past the cut, so a round reaches it.
 const fuzz_input_bytes = text_max_bytes + 512;
-/// Room for the `…[N more bytes]` a cut string ends with.
-const cut_marker_max_bytes = 64;
+/// Room for the marker a cut string ends with, the secret cut's the longest.
+const cut_marker_max_bytes = secret_cut_marker.len + "; 18446744073709551615 more bytes]".len;
 
 fn expectStringsWithinCut(value: std.json.Value) !void {
     switch (value) {
@@ -1217,10 +899,137 @@ fn expectStringsWithinCut(value: std.json.Value) !void {
     }
 }
 
+/// The part of a shown string before the secret cut's marker, the last one,
+/// so a marker the input wrote itself does not end the check early.
+fn beforeSecretCut(text: []const u8) []const u8 {
+    const at = std.mem.findLast(u8, text, secret_cut_marker) orelse return text;
+    return text[0..at];
+}
+
+/// Shown text holds no name or part of the key rule: on the whole string,
+/// without the line scan, so a word the scan split or skipped still fails;
+/// in every escape reading the scan makes; and in every escape reading of
+/// the oracle's own (`escapeReadingsHoldSecretWord`), so a word the scan
+/// misread still fails.
+fn expectNoSecretWordIn(alloc: Allocator, text: []const u8) !void {
+    const shown = beforeSecretCut(text);
+    try std.testing.expect(!text_utils.hasSecretKeyPart(shown));
+    try std.testing.expect(!holdsSecretWord(shown));
+    const holds = escapeReadingsHoldSecretWord(alloc, shown) catch |err| switch (err) {
+        // The fuzz target's fixed buffer ran out: this round checks nothing more.
+        error.OutOfMemory => return,
+    };
+    try std.testing.expect(!holds);
+}
+
+/// Every string in `value` holds no secret-named word before its cut, as
+/// `expectNoSecretWordIn` checks.
+fn expectNoSecretWordShown(alloc: Allocator, value: std.json.Value) !void {
+    switch (value) {
+        .string => |text| try expectNoSecretWordIn(alloc, text),
+        .array => |array| for (array.items) |item| try expectNoSecretWordShown(alloc, item),
+        .object => |object| for (object.values()) |item| try expectNoSecretWordShown(alloc, item),
+        else => {},
+    }
+}
+
+/// The JSON decodes the oracle reads, as many as the scan's levels.
+const oracle_json_levels = 3;
+
+/// Whether `text` holds a name or part of the key rule in one of the
+/// readings the scan must cover, written apart from the scan so that the
+/// fuzz target checks it: `text` decoded as JSON zero to three times, each
+/// time as a JSON parser decodes a string, then with URL escapes decoded or
+/// not. A byte that an escape wrote is taken as it is by every later decode,
+/// as the scan takes it: `\u005c` is a backslash that starts no escape.
+fn escapeReadingsHoldSecretWord(alloc: Allocator, text: []const u8) Allocator.Error!bool {
+    const bytes = try alloc.dupe(u8, text);
+    defer alloc.free(bytes);
+    const written = try alloc.alloc(bool, text.len);
+    defer alloc.free(written);
+    @memset(written, false);
+    const url_read = try alloc.alloc(u8, text.len);
+    defer alloc.free(url_read);
+    var len = text.len;
+    var decodes: usize = 0;
+    while (true) : (decodes += 1) {
+        if (text_utils.hasSecretKeyPart(bytes[0..len])) return true;
+        if (text_utils.hasSecretKeyPart(oracleUrlDecode(url_read, bytes[0..len], written[0..len]))) return true;
+        if (decodes == oracle_json_levels) return false;
+        len = oracleJsonDecode(bytes[0..len], written[0..len]);
+    }
+}
+
+/// Decodes the JSON string escapes in `bytes` in place, as a JSON parser
+/// does, and marks each byte an escape wrote in `written`. A pair of
+/// backslashes stays a backslash that a later decode reads, and an escape
+/// that is not one stays as its bytes. Returns the decoded length.
+fn oracleJsonDecode(bytes: []u8, written: []bool) usize {
+    var in: usize = 0;
+    var out: usize = 0;
+    while (in < bytes.len) {
+        var byte = bytes[in];
+        var from_escape = written[in];
+        var len: usize = 1;
+        if (byte == '\\' and !from_escape and in + 1 < bytes.len and !written[in + 1]) {
+            switch (bytes[in + 1]) {
+                '\\' => len = 2,
+                '"', '/' => {
+                    byte = bytes[in + 1];
+                    from_escape = true;
+                    len = 2;
+                },
+                'b', 'f', 'n', 'r', 't' => {
+                    byte = ' ';
+                    from_escape = true;
+                    len = 2;
+                },
+                'u' => if (in + 6 <= bytes.len and std.mem.findScalar(bool, written[in + 2 .. in + 6], true) == null) {
+                    if (oracleHex(bytes[in + 2 .. in + 6])) |code| {
+                        byte = if (code < 0x80) @intCast(code) else ' ';
+                        from_escape = true;
+                        len = 6;
+                    }
+                },
+                else => {},
+            }
+        }
+        bytes[out] = byte;
+        written[out] = from_escape;
+        out += 1;
+        in += len;
+    }
+    return out;
+}
+
+/// `bytes` with each URL `%XX` escape of its own bytes that spells a word
+/// byte decoded, and any other escape read as a space, written to `out`.
+fn oracleUrlDecode(out: []u8, bytes: []const u8, written: []const bool) []const u8 {
+    var in: usize = 0;
+    var len: usize = 0;
+    while (in < bytes.len) : (len += 1) {
+        if (bytes[in] == '%' and in + 3 <= bytes.len and std.mem.findScalar(bool, written[in .. in + 3], true) == null) {
+            if (oracleHex(bytes[in + 1 .. in + 3])) |value| {
+                out[len] = if (isWordByte(@intCast(value))) @intCast(value) else ' ';
+                in += 3;
+                continue;
+            }
+        }
+        out[len] = bytes[in];
+        in += 1;
+    }
+    return out[0..len];
+}
+
+fn oracleHex(digits: []const u8) ?u16 {
+    for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
+    return std.fmt.parseInt(u16, digits, 16) catch null;
+}
+
 /// Fuzzed bytes as a call's arguments and as its result: arguments show as
-/// null or as a JSON object whose strings are all within the cut, secret
-/// fields masked once stay the same when masked again, and a result shows
-/// as valid UTF-8 within the cut that counts every byte.
+/// null or as a JSON object whose strings are all within the cut and show
+/// no secret-named word, and a result shows as valid UTF-8 within the cut
+/// that counts every byte and shows no secret-named word.
 fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
     var input_buf: [fuzz_input_bytes]u8 = undefined;
     const input = input_buf[0..smith.slice(&input_buf)];
@@ -1234,13 +1043,12 @@ fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
         };
         try std.testing.expect(parsed == .object);
         try expectStringsWithinCut(parsed);
+        try expectNoSecretWordShown(alloc, parsed);
     }
-    const fields_masked = maskSecretFields(alloc, input) catch return;
-    const masked_again = maskSecretFields(alloc, fields_masked) catch return;
-    try std.testing.expectEqualStrings(fields_masked, masked_again);
     const preview = previewResult(alloc, input) catch return;
-    try std.testing.expect(preview.text.len <= text_max_bytes);
+    try std.testing.expect(preview.text.len <= text_max_bytes + cut_marker_max_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.text));
+    try expectNoSecretWordIn(alloc, preview.text);
     try std.testing.expectEqual(input.len, preview.bytes);
 }
 
@@ -1262,9 +1070,19 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "client_secret: 'a\n  token: b c\n  d'\nx: \"e\n  y: f\nname: g\n",
             "{\"secrets\": {\"c\": {\"a\": \"b\"}, \"o\": \"x\"}, \"n\": 1}",
             "secrets: [ # it's\n  'a]b',\n  c\n]\nn: 1\n",
+            "client_secret = 'a\\', b'\nn = 'c'\n",
+            "secrets: ['C:\\', 'x], y', z]\nn: 1\n",
             "client_secret = \"\"\"a\"\\nb\"\"\"\nn = 1\n",
             "{\"o\":\"api_key = 'a'\\nclient_secret = ',b'\\n\",\"t\":[{\"token\":7}]}",
             "{\"o\":\"{\\\"secrets\\\":{\\\"a\\\":\\\"b\\\"}}\"}",
+            "client_secret: 'a\n  b\\''\n  c\nn: 1\n",
+            "ok\\nx-api-key: v\\r\\nnext\n",
+            "{\"o\":\"{\\\"\\\\u0061pi_key\\\": 1}\"}",
+            "a?api%5Fkey=v&x=\\\\\\\\n",
+            "{\"%4api_key\": \"v\"}\n{\"\\u004api_key\": 1}",
+            "{\"%4a\\u0070i_key\": \"v\"}",
+            "{\"o\":\"{\\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\\": \\\"v\\\"}\"}",
+            "x: \\\\u004a%70i_key: v\n\\u+04a\\u0070i_key: w",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }

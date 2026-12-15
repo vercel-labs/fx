@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
@@ -19,7 +20,7 @@ import unittest
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_text
-from scripts.tests.git_env import PlainGitModule
+from scripts.tests.git_env import PlainGitModule, run_git
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -35,15 +36,18 @@ FRONT_DOORS = {
     "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
+    "live-steering": ("src/core/live_steering", "live_steering.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
+    "session-usage": ("src/core/session_usage", "session_usage.zig"),
+    "task-snapshot": ("src/core/task_snapshot", "task_snapshot.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
     "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "recovery", "team-readiness")
-ACTING = ("continuation", "hooks", "recovery", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
+ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
     "src/core/workspace/file_index.zig",
@@ -87,6 +91,9 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
+    # The files an own-imports rule allows besides its own, each of which
+    # must be in the tree (#6216's review).
+    *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules if isinstance(rule, check_boundaries.OwnImports) for path in rule.paths),
 )
 # The files and folders the reach rules ban, each of which must be in the
 # tree; a folder gets a placeholder file.
@@ -125,7 +132,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 
 # Chains far past any limit the facts could keep, with the name that counts last.
@@ -188,7 +195,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
+        for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -381,10 +388,11 @@ class BoundaryCheckTests(unittest.TestCase):
         # a missing folder instead of the missing repository.
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
-        # mods-store reads the files it names without git, so it has no git
-        # error to show. The #5561 deep review: the reach, door and start
-        # rules needed their named files before git was asked.
-        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
+        # The #5561 deep review: the reach, door and start rules needed their
+        # named files before git was asked. Since #6286's review the tree
+        # asks git before any rule path is checked, so every rule shows it,
+        # mods-store too, which reads the files it names without git.
+        for name in sorted(check_boundaries.RULES):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
@@ -842,6 +850,26 @@ class ScanTests(unittest.TestCase):
                 repo.write({f"{folder}/plain.zig": text})
                 result = repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_session_usage_module_takes_an_allocator_but_makes_no_heap_and_does_no_io(self) -> None:
+        repo = Repo(self)
+        taken = 'const std = @import("std");\npub fn decode(arena: std.mem.Allocator) void {\n    _ = arena;\n}\n'
+        formats = 'const std = @import("std");\npub fn format(buffer: []u8) void {\n    var writer: std.Io.Writer = .fixed(buffer);\n    _ = &writer;\n}\n'
+        repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats})
+        result = repo.check("session-usage")
+        self.assertEqual(0, result.returncode, result.stderr)
+        for path, text, line, shown in (
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nconst heap = std.heap.page_allocator;\n', 2, "const heap = std.heap.page_allocator;"),
+            ("src/core/session_usage/decimal.zig", formats + "fn now() i64 {\n    return std.time.timestamp();\n}\n", 7, "    return std.time.timestamp();"),
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nfn read(io: std.Io) void {\n    _ = io;\n}\n', 2, "fn read(io: std.Io) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nfn open(file: std.Io.File) void {\n    _ = file;\n}\n', 2, "fn open(file: std.Io.File) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nconst W = std.Io.Writers;\n', 2, "const W = std.Io.Writers;"),
+        ):
+            with self.subTest(path=path, shown=shown):
+                repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats, path: text})
+                result = repo.check("session-usage")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
 
     def test_the_scan_stops_at_the_first_test_and_skips_comments(self) -> None:
         for name in ACTING:
@@ -1401,6 +1429,116 @@ class GatewayRoutingTests(unittest.TestCase):
         self.assertNotIn(b"model_capabilities.zig:", result.stderr)
 
 
+class LiveSteeringTests(unittest.TestCase):
+    """State.step is the live steering module's only operation."""
+
+    DOOR = "src/core/live_steering/live_steering.zig"
+
+    def check(self, files: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+        repo = Repo(self)
+        repo.write(files)
+        return repo.check("live-steering")
+
+    def test_the_one_operation_its_types_constants_and_tests_pass(self) -> None:
+        door = (
+            'const std = @import("std");\n'
+            "const delivery = @import(\"delivery.zig\");\n"
+            "pub const max_inputs: usize = 64;\n"
+            "pub const max_effects: usize = max_inputs + 1;\n"
+            "pub const Id = u64;\n"
+            "pub const Event = union(enum) { accept: Id, close };\n"
+            "pub const State = struct {\n"
+            "    count: usize = 0,\n"
+            "    pub fn step(self: *State, event: Event) usize {\n"
+            "        return delivery.decide(self.count, event == .close);\n"
+            "    }\n"
+            "    fn helper() void {}\n"
+            "};\n"
+            "// pub fn second() void {}\n"
+            'const text = "pub fn second() void {}";\n'
+            'test "x" {\n'
+            "    _ = std;\n"
+            "}\n"
+        )
+        inner = "pub fn decide(count: usize, closing: bool) usize {\n    return if (closing) 0 else count;\n}\n"
+        result = self.check({self.DOOR: door, "src/core/live_steering/delivery.zig": inner})
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_second_public_function_is_found_at_any_depth(self) -> None:
+        door = (
+            "pub const State = struct {\n"
+            "    pub fn step(self: *State) void {\n"
+            "        _ = self;\n"
+            "    }\n"
+            "    pub fn peek(self: *const State) usize {\n"
+            "        _ = self;\n"
+            "        return 0;\n"
+            "    }\n"
+            "};\n"
+            "pub fn decide() void {}\n"
+            "pub const Decision = struct {\n"
+            "    pub inline fn effects() void {}\n"
+            "};\n"
+        )
+        result = self.check({self.DOOR: door})
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"State.step is the only operation", result.stderr)
+        for line in (5, 10, 12):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
+        self.assertNotIn(f"{self.DOOR}:2: ".encode(), result.stderr)
+
+    def test_a_re_export_is_a_second_operation(self) -> None:
+        door = (
+            "const delivery = @import(\"delivery.zig\");\n"
+            "pub const State = struct {\n"
+            "    pub fn step(self: *State) void {\n"
+            "        _ = self;\n"
+            "    }\n"
+            "};\n"
+            "pub const decide = State.step;\n"
+            "pub const Queue = delivery.Queue;\n"
+            "pub const inner = @import(\"delivery.zig\");\n"
+            "pub const pointer = &State.step;\n"
+        )
+        result = self.check({self.DOOR: door, "src/core/live_steering/delivery.zig": "pub const Queue = struct {};\n"})
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (7, 8, 9, 10):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
+
+    def test_a_method_on_a_type_in_a_private_file_is_found(self) -> None:
+        inner = (
+            "pub fn decide() void {}\n"
+            "pub const Queue = struct {\n"
+            "    pub fn push(queue: *Queue) void {\n"
+            "        _ = queue;\n"
+            "    }\n"
+            "    pub inline fn pop() void {}\n"
+            "};\n"
+        )
+        result = self.check({self.DOOR: "", "src/core/live_steering/delivery.zig": inner})
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"has no public methods", result.stderr)
+        self.assertIn(b"src/core/live_steering/delivery.zig:3: ", result.stderr)
+        self.assertIn(b"src/core/live_steering/delivery.zig:6: ", result.stderr)
+        self.assertNotIn(b"src/core/live_steering/delivery.zig:1: ", result.stderr)
+
+    def test_an_import_of_a_private_file_from_outside_is_found(self) -> None:
+        result = self.check({
+            self.DOOR: "",
+            "src/core/live_steering/delivery.zig": "",
+            "src/core/app/host.zig": 'const delivery = @import("../live_steering/delivery.zig");\n',
+        })
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/app/host.zig:1:@import", result.stderr)
+
+    def test_a_wait_or_a_clock_in_its_code_is_found(self) -> None:
+        door = "fn wait(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\nconst t = std.time.Instant;\n"
+        result = self.check({self.DOOR: door})
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 4):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
+
+
 class SessionStoreTests(unittest.TestCase):
     def test_the_rule_lists_no_site_that_reaches_a_store(self) -> None:
         # Sink PR 3a listed the snapshot store's sites, and sink PR 3b moved
@@ -1927,7 +2065,8 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                     module, door = rule.module, rule.module
                 else:
                     continue
-                sources = tree.files(".", f":(exclude){module}", f":(exclude){check_boundaries.UNIT_TEST_LIST}", f":(exclude){check_boundaries.FUZZ_ROOT}")
+                excluded = (module, check_boundaries.UNIT_TEST_LIST, check_boundaries.FUZZ_ROOT)
+                sources = tree.files(".", *(check_boundaries.pathspec(path, exclude=True) for path in excluded))
                 tree.load(sources)
                 with self.subTest(name, door=door):
                     imported = any(door in found.paths() for source in sources for found in tree.imports(source))
@@ -2905,9 +3044,33 @@ def peak_kilobytes(command: list[str]) -> int:
     process's own peak from before its exec, which hides the child's."""
     result = subprocess.run([sys.executable, "-c", PEAK_SCRIPT, *command], capture_output=True, text=True, check=True)
     code, peak = map(int, result.stdout.split())
-    assert code == 0, command
+    # A raise, not an assert, so `python3 -O` keeps the check.
+    if code != 0:
+        raise AssertionError(f"{command} exited with status {code}")
     # Linux counts KB, macOS bytes.
     return peak // 1024 if sys.platform == "darwin" else peak
+
+
+def facts_peak_kilobytes(folder: str, name: str, text: str, *flags: str) -> int:
+    """The most memory zig_facts held, in KB, reading `text` as the file
+    `name`.zig in `folder` with `flags`. Each fact record it writes must have
+    no error: a run that stops at one of its limits, such as
+    max_joined_bytes, reads less than the file, so its memory would pass a
+    test that the whole run fails (#6116's review)."""
+    path = pathlib.Path(folder) / f"{name}.zig"
+    path.write_text(text)
+    listing = pathlib.Path(folder) / f"{name}.list"
+    listing.write_bytes(path.name.encode() + b"\0")
+    out = pathlib.Path(folder) / f"{name}.out"
+    peak = peak_kilobytes([str(zig_facts.tool()), folder, str(listing), str(out), *flags])
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    # Raises, not asserts, so `python3 -O` keeps the checks.
+    if not records:
+        raise AssertionError(f"zig_facts wrote no fact for {name}.zig")
+    for record in records:
+        if record["error"] is not None:
+            raise AssertionError(f"zig_facts gave {name}.zig an error: {zig_facts.text(record['error'])}")
+    return peak
 
 
 class ResolveMemoryTests(unittest.TestCase):
@@ -2916,16 +3079,12 @@ class ResolveMemoryTests(unittest.TestCase):
     about as much memory as one that names it once."""
 
     def test_a_long_chain_named_many_times_holds_no_more_memory(self) -> None:
-        tool = str(zig_facts.tool())
         chain = 'const std = @import("std");\nconst p0 = std.process;\n' + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 2000))
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for calls in (1, 1000):
-                path = pathlib.Path(folder) / f"calls_{calls}.zig"
-                path.write_text(chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n")
-                listing = pathlib.Path(folder) / f"calls_{calls}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"calls_{calls}.out")]))
+                text = chain + "fn f(io: std.Io) !void {\n" + "    _ = try p1999.spawn(io, .{});\n" * calls + "}\n"
+                peaks.append(facts_peak_kilobytes(folder, f"calls_{calls}", text))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
@@ -3279,16 +3438,12 @@ class FieldWalkMemoryTests(unittest.TestCase):
     about as much memory as one that names it once."""
 
     def test_a_long_branch_chain_named_by_many_fields_holds_no_more_memory(self) -> None:
-        tool = str(zig_facts.tool())
         chain = "const c = true;\nconst b0 = 0;\n" + "".join(f"const b{i} = if (c) b{i - 1} else {i};\n" for i in range(1, 2000))
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for calls in (1, 6000):
-                path = pathlib.Path(folder) / f"fields_{calls}.zig"
-                path.write_text(chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n")
-                listing = pathlib.Path(folder) / f"fields_{calls}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"fields_{calls}.out")]))
+                text = chain + "fn f(w: anytype) void {\n" + "    _ = @field(w, b1999);\n" * calls + "}\n"
+                peaks.append(facts_peak_kilobytes(folder, f"fields_{calls}", text))
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
@@ -3429,16 +3584,8 @@ class JoinScratchMemoryTests(unittest.TestCase):
     file with little or nothing for them to read."""
 
     def growth(self, small: str, large: str) -> int:
-        tool = str(zig_facts.tool())
-        peaks = []
         with tempfile.TemporaryDirectory() as folder:
-            for name, text in (("small", small), ("large", large)):
-                path = pathlib.Path(folder) / f"{name}.zig"
-                path.write_text(text)
-                listing = pathlib.Path(folder) / f"{name}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
-        return peaks[1] - peaks[0]
+            return facts_peak_kilobytes(folder, "large", large) - facts_peak_kilobytes(folder, "small", small)
 
     def test_a_long_join_of_many_names_holds_no_more_memory(self) -> None:
         # Each part of a `++` built a new list of all the names so far.
@@ -3615,15 +3762,10 @@ class ObjectScratchMemoryTests(unittest.TestCase):
     def test_many_branch_objects_hold_no_more_memory_than_name_objects(self) -> None:
         # `(a orelse a).x` and `(a).x orelse a` parse to the same nodes and
         # give the same names; only the first walks a branch for x's object.
-        tool = str(zig_facts.tool())
         peaks = []
         with tempfile.TemporaryDirectory() as folder:
             for name, line in (("names", "    _ = (a).x orelse a;\n"), ("branches", "    _ = (a orelse a).x;\n")):
-                path = pathlib.Path(folder) / f"{name}.zig"
-                path.write_text("fn f(a: anytype) void {\n" + line * 150000 + "}\n")
-                listing = pathlib.Path(folder) / f"{name}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out"), "--names"]))
+                peaks.append(facts_peak_kilobytes(folder, name, "fn f(a: anytype) void {\n" + line * 150000 + "}\n", "--names"))
         self.assertLess(peaks[1] - peaks[0], 8 * 1024, peaks)
 
 
@@ -3648,22 +3790,45 @@ class TreeViewKeepTests(unittest.TestCase):
         self.assertIsNotNone(facts.code)
 
 
+# What each list of paths in a rule may hold, as each rule's docstring says
+# and in the order the scans read them: "file", a file only, or "place", a
+# folder or a file that ends in `.zig`. The test keeps its own copy, so a
+# wrong kind in check_boundaries fails it (#6098's review).
+RULE_PATH_KINDS = {
+    check_boundaries.NoReach: (("banned", "place"), ("step_banned", "place")),
+    check_boundaries.Scan: (("allowed", "place"), ("allowed_in", "file")),
+    check_boundaries.DoorScan: (("allowed", "place"), ("allowed_in", "file"), ("allowed_decls", "file")),
+    check_boundaries.FieldSwitchScan: (("allowed", "place"),),
+    check_boundaries.TargetPickScan: (("picks_allowed_in", "file"),),
+    check_boundaries.StartDoor: (("allowed", "file"), ("exceptions", "file")),
+    check_boundaries.OwnImports: (("paths", "file"),),
+}
+
+# The scan of each kind of rule above.
+RULE_SCANS = {
+    check_boundaries.NoReach: check_boundaries.no_reach,
+    check_boundaries.Scan: check_boundaries.scan,
+    check_boundaries.DoorScan: check_boundaries.door_scan,
+    check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
+    check_boundaries.TargetPickScan: check_boundaries.target_pick_scan,
+    check_boundaries.StartDoor: check_boundaries.start_door,
+    check_boundaries.OwnImports: check_boundaries.own_imports,
+}
+
+
+def entry_path(entry: str | tuple[str, ...]) -> str:
+    """The path of an entry of a list of paths: the entry, or its first item."""
+    return entry if isinstance(entry, str) else entry[0]
+
+
 class NeedOnceTests(unittest.TestCase):
     """Every scan needs each file and folder its rule's own lists name once,
-    in the rule's order, however many entries name it (#6060's review). The
-    files of its sources are needed by Tree.sources, which this leaves out."""
+    in the rule's order, each as its list may hold it (#6060's and #6098's
+    reviews). The files of its sources are needed by Tree.sources, which this
+    leaves out."""
 
-    def test_each_scan_needs_each_path_once(self) -> None:
+    def test_each_scan_needs_each_path_once_as_its_list_holds_it(self) -> None:
         cb = check_boundaries
-        # Each scan and the fields of paths it needs; each field is doubled.
-        kinds = {
-            cb.Scan: (cb.scan, ("allowed", "allowed_in")),
-            cb.NoReach: (cb.no_reach, ("banned", "step_banned")),
-            cb.DoorScan: (cb.door_scan, ("allowed", "allowed_in", "allowed_decls")),
-            cb.StartDoor: (cb.start_door, ("allowed", "exceptions")),
-            cb.FieldSwitchScan: (cb.field_switch_scan, ("allowed",)),
-            cb.TargetPickScan: (cb.target_pick_scan, ("picks_allowed_in",)),
-        }
         tree = cb.Tree(ROOT)
         real = tree.need
         real_sources = tree.sources
@@ -3680,15 +3845,23 @@ class NeedOnceTests(unittest.TestCase):
         seen: set[type] = set()
         for name, rules in cb.RULES.items():
             for rule in rules:
-                if type(rule) not in kinds:
+                if type(rule) not in RULE_PATH_KINDS:
                     continue
-                run, fields = kinds[type(rule)]
-                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field in fields})
-                needed: list[str] = []
+                kinds = RULE_PATH_KINDS[type(rule)]
+                # Each list doubled: each path must still be needed once.
+                doubled = dataclasses.replace(rule, **{field: getattr(rule, field) * 2 for field, _kind in kinds})
+                expected = list(
+                    dict.fromkeys(
+                        (entry_path(entry), kind == "place" and not entry_path(entry).endswith(".zig"))
+                        for field, kind in kinds
+                        for entry in getattr(rule, field)
+                    )
+                )
+                needed: list[tuple[str, bool]] = []
 
                 def need(path: str, folder: bool = False) -> None:
                     if not listing:
-                        needed.append(path)
+                        needed.append((path, folder))
                     real(path, folder)
 
                 with (
@@ -3696,10 +3869,77 @@ class NeedOnceTests(unittest.TestCase):
                     mock.patch.object(tree, "need", need),
                     mock.patch.object(tree, "sources", sources),
                 ):
-                    run(tree, doubled)
-                    self.assertEqual(list(dict.fromkeys(needed)), needed)
+                    RULE_SCANS[type(rule)](tree, doubled)
+                    self.assertEqual(expected, needed)
                     seen.add(type(rule))
-        self.assertEqual(set(kinds), seen)
+        self.assertEqual(set(RULE_PATH_KINDS), seen)
+
+
+class PathKindTests(unittest.TestCase):
+    """A folder in a list of a rule that names files only fails the check,
+    as it did before #6098; a folder in a list that may hold folders does
+    not (#6098's review)."""
+
+    folder = "src/core/recovery"
+    # The entries of these lists are (path, name) or (path, function,
+    # reason); the others' entries are paths.
+    widths = {"allowed_in": 2, "allowed_decls": 2, "picks_allowed_in": 2, "exceptions": 3}
+
+    def with_folder(self, rule: object, field: str) -> object:
+        width = self.widths.get(field, 1)
+        entry = self.folder if width == 1 else (self.folder, *(["f"] * (width - 1)))
+        return dataclasses.replace(rule, **{field: (entry,)})
+
+    def rules(self) -> list[tuple[str, object]]:
+        found = {}
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                found.setdefault(type(rule), (name, rule))
+        self.assertTrue(set(RULE_PATH_KINDS) <= set(found))
+        return [found[kind] for kind in RULE_PATH_KINDS]
+
+    def test_a_folder_in_a_list_of_files_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "file":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                        RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(7, checked)
+
+    def test_a_folder_named_as_a_place_and_as_a_file_fails_the_check(self) -> None:
+        # The same folder in a list of places and a list of files of one
+        # rule: it is needed once as each, and the file check fails.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            kinds = RULE_PATH_KINDS[type(rule)]
+            places = [field for field, kind in kinds if kind == "place"]
+            files = [field for field, kind in kinds if kind == "file"]
+            for place in places:
+                for field in files:
+                    checked += 1
+                    both = self.with_folder(self.with_folder(rule, place), field)
+                    with self.subTest(name, place=place, file=field):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
+                            RULE_SCANS[type(rule)](tree, both)
+        self.assertEqual(3, checked)
+
+    def test_a_folder_in_a_list_of_places_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rule in self.rules():
+            for field, kind in RULE_PATH_KINDS[type(rule)]:
+                if kind != "place":
+                    continue
+                checked += 1
+                with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
+                    RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
+        self.assertEqual(5, checked)
 
 
 class ScratchListMemoryTests(unittest.TestCase):
@@ -3710,16 +3950,8 @@ class ScratchListMemoryTests(unittest.TestCase):
     compared with one of the same size that does not use the list."""
 
     def growth(self, base: str, variant: str) -> int:
-        tool = str(zig_facts.tool())
-        peaks = []
         with tempfile.TemporaryDirectory() as folder:
-            for name, text in (("base", base), ("variant", variant)):
-                path = pathlib.Path(folder) / f"{name}.zig"
-                path.write_text(text)
-                listing = pathlib.Path(folder) / f"{name}.list"
-                listing.write_bytes(path.name.encode() + b"\0")
-                peaks.append(peak_kilobytes([tool, folder, str(listing), str(pathlib.Path(folder) / f"{name}.out")]))
-        return peaks[1] - peaks[0]
+            return facts_peak_kilobytes(folder, "variant", variant) - facts_peak_kilobytes(folder, "base", base)
 
     def test_many_calls_through_an_import_hold_no_more_memory(self) -> None:
         # Each call's callee is resolved; through an import, to a list of
@@ -3752,7 +3984,502 @@ class ScratchListMemoryTests(unittest.TestCase):
             hub = "".join(f'const h{m} = ({names}if (c) j{m % 100} else h{(m + 1) % hubs}) ++ "";\n' for m in range(hubs))
             return "const c = true;\n" + ring + hub + "fn f(w: anytype) void {\n    _ = @field(w, j0);\n}\n"
 
-        self.assertLess(self.growth(cycle(1), cycle(200)), 4 * 1024)
+        self.assertLess(self.growth(cycle(1), cycle(130)), 4 * 1024)
+
+
+class PlainRulePathTests(unittest.TestCase):
+    """A rule path written so that `inside` can never match it, such as one
+    that ends in `/`, fails the check: it guarded nothing while the folder
+    it names was there (#6145's gate, item 18)."""
+
+    def scan_rule(self) -> check_boundaries.Scan:
+        return next(rule for rule in check_boundaries.RULES["indexer"] if isinstance(rule, check_boundaries.Scan))
+
+    def test_a_place_that_ends_in_a_slash_fails_the_check(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        rule = dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery/",))
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^src/core/recovery/ is named in a boundary rule"):
+            check_boundaries.scan(tree, rule)
+
+    def test_each_path_inside_cannot_match_fails_wherever_a_rule_names_it(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        scan = self.scan_rule()
+        front = next(rule for rule in check_boundaries.RULES["recovery"] if isinstance(rule, check_boundaries.FrontDoor))
+        for written in ("src/core/recovery/", "./src/core/recovery", "src/core//recovery", "src/core/agents/../recovery"):
+            cases = {
+                "Scan.allowed": (check_boundaries.scan, dataclasses.replace(scan, allowed=(written,))),
+                "Scan.sources": (check_boundaries.scan, dataclasses.replace(scan, sources=written)),
+                "FrontDoor.folder": (check_boundaries.front_door, dataclasses.replace(front, folder=written)),
+            }
+            for where, (run, rule) in cases.items():
+                with self.subTest(written=written, where=where):
+                    with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written: write src/core/recovery$"):
+                        run(tree, rule)
+
+    def test_the_same_folder_written_plainly_is_accepted(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        check_boundaries.scan(tree, dataclasses.replace(self.scan_rule(), allowed=("src/core/recovery",)))
+
+
+class PlainRulePathAllowTests(unittest.TestCase):
+    """A rule may name a path only when each part between its slashes is a
+    name other than `.` and `..`: the spelling git, import_path, and
+    real_path give each file. `.`, `..`, `../x`, `/x`, and `//x` are each
+    their own normal form, and each named a folder or a file that is there,
+    but no file of the tree matches them, so the rule guarded nothing
+    (#6170's review)."""
+
+    # Each form, for a list of folders or files and for a list of files.
+    place_forms = (".", "..", f"../{ROOT.name}/src/ui", str(ROOT / "src/ui"), "/" + str(ROOT / "src/ui"))
+    file_forms = (".", "..", f"../{ROOT.name}/src/main.zig", str(ROOT / "src/main.zig"), "/" + str(ROOT / "src/main.zig"))
+
+    # Each path field of each kind of rule: whether it holds files only, and
+    # the shape of its value: a path, a list of paths, or a list of tuples
+    # whose first item is the path, with this many items.
+    fields = {
+        check_boundaries.NoReach: (("folder", "place", 0), ("banned", "place", 1), ("step_banned", "place", 1)),
+        check_boundaries.FrontDoor: (("folder", "place", 0), ("door", "file", 0)),
+        check_boundaries.NameFrontDoor: (("module", "file", 0),),
+        check_boundaries.OwnImports: (("sources", "place", 0), ("paths", "file", 1)),
+        check_boundaries.Scan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2)),
+        check_boundaries.DoorScan: (("sources", "place", 0), ("allowed", "place", 1), ("allowed_in", "file", 2), ("allowed_decls", "file", 2)),
+        check_boundaries.FieldSwitchScan: (("sources", "place", 0), ("allowed", "place", 1)),
+        check_boundaries.TargetPickScan: (("sources", "place", 0), ("picks_allowed_in", "file", 2)),
+        check_boundaries.StartDoor: (("sources", "place", 0), ("allowed", "file", 1), ("exceptions", "file", 3)),
+    }
+    scans = {
+        **RULE_SCANS,
+        check_boundaries.FrontDoor: check_boundaries.front_door,
+        check_boundaries.NameFrontDoor: check_boundaries.name_front_door,
+        check_boundaries.OwnImports: check_boundaries.own_imports,
+    }
+
+    def value(self, written: str, width: int) -> object:
+        if width == 0:
+            return written
+        if width == 1:
+            return (written,)
+        return ((written, *(["f"] * (width - 1))),)
+
+    def test_each_form_fails_in_each_path_field_of_each_kind_of_rule(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        rules = {}
+        for rules_of_name in check_boundaries.RULES.values():
+            for rule in rules_of_name:
+                rules.setdefault(type(rule), rule)
+        self.assertEqual(set(self.fields), set(rules) & set(self.fields))
+        checked = 0
+        for kind, fields in self.fields.items():
+            for field, holds, width in fields:
+                for written in self.place_forms if holds == "place" else self.file_forms:
+                    checked += 1
+                    rule = dataclasses.replace(rules[kind], **{field: self.value(written, width)})
+                    with self.subTest(f"{kind.__name__}.{field}", written=written):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written$"):
+                            self.scans[kind](tree, rule)
+        self.assertEqual(5 * 22, checked)
+
+    def test_a_hint_is_given_only_when_it_passes_the_rule(self) -> None:
+        tree = check_boundaries.Tree(ROOT)
+        for written, hint in (
+            ("src/core/recovery/", ": write src/core/recovery"),
+            ("src/core/agents/../recovery", ": write src/core/recovery"),
+            ("./", ""),
+            ("src/core/../..", ""),
+            ("/" + str(ROOT / "src/ui") + "/", ""),
+        ):
+            with self.subTest(written=written):
+                with self.assertRaisesRegex(check_boundaries.CheckError, f"^{re.escape(written)} is named in a boundary rule but no path matches it as written{re.escape(hint)}$"):
+                    tree.need(written, folder=True)
+
+    def test_an_empty_path_fails_and_is_shown_quoted(self) -> None:
+        with self.assertRaisesRegex(check_boundaries.CheckError, '^"" is named in a boundary rule but no path matches it as written$'):
+            check_boundaries.Tree(ROOT).need("", folder=True)
+
+
+class RulePathAsWrittenTests(unittest.TestCase):
+    """git reads a rule path as written, a rule path that leads through a
+    link fails the check, and so does one with a NUL byte (#6216's
+    test-review: each passed before and guarded nothing, or crashed)."""
+
+    def test_a_path_with_a_nul_byte_fails_the_check(self) -> None:
+        with self.assertRaisesRegex(check_boundaries.CheckError, "is named in a boundary rule but no path matches it as written$"):
+            check_boundaries.Tree(ROOT).need("src/ui\0x", folder=True)
+
+    def test_git_lists_a_folder_named_with_a_colon_as_written(self) -> None:
+        # git reads a pathspec that starts with `:` as magic, which listed
+        # no file here.
+        repo = Repo(self)
+        repo.write({":ui/a.zig": "", "a/c.zig": ""})
+        self.assertEqual([":ui/a.zig"], check_boundaries.Tree(repo.path).sources(":ui"))
+
+    def test_a_rule_path_that_leads_through_a_link_fails_the_check(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/core/agents/a.zig": ""})
+        os.symlink("src/core/agents", repo.path / "link_agents")
+        os.symlink("src/core/agents/a.zig", repo.path / "link_a.zig")
+        tree = check_boundaries.Tree(repo.path)
+        for written, folder, real in (("link_agents", True, "src/core/agents"), ("link_a.zig", False, "src/core/agents/a.zig")):
+            with self.subTest(written=written):
+                with self.assertRaisesRegex(check_boundaries.CheckError, f"^{written} is named in a boundary rule but leads through a link, so no path matches it as written: write {re.escape(real)}$"):
+                    tree.need(written, folder=folder)
+        tree.need("src/core/agents", folder=True)
+
+
+class PeakHelperTests(unittest.TestCase):
+    """The memory helpers fail when the run they measure fails, also under
+    `python3 -O`, which drops an `assert` statement (#6167's review)."""
+
+    def test_an_error_record_fails_the_measure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(AssertionError, "^zig_facts gave bad.zig an error: "):
+                facts_peak_kilobytes(folder, "bad", "const a = ;\n")
+
+    def test_a_run_that_writes_no_record_fails_the_measure(self) -> None:
+        def writes_nothing(command: list[str]) -> int:
+            pathlib.Path(command[3]).write_text("")
+            return 0
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch(f"{__name__}.peak_kilobytes", writes_nothing):
+            with self.assertRaisesRegex(AssertionError, "^zig_facts wrote no fact for empty.zig$"):
+                facts_peak_kilobytes(folder, "empty", "const a = 1;\n")
+
+    def test_a_command_that_fails_fails_the_measure(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "exited with status 3"):
+            peak_kilobytes([sys.executable, "-c", "raise SystemExit(3)"])
+
+    def test_each_failure_holds_under_python_dash_o(self) -> None:
+        # Under -O an assert statement is not run, so each check must raise
+        # on its own. Each script exits 0 only when the helper raises, and
+        # prints the message it raised with.
+        calls = (
+            ("with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'bad', 'const a = ;\\n')", r"^zig_facts gave bad\.zig an error: "),
+            ("t.peak_kilobytes([sys.executable, '-c', 'raise SystemExit(3)'])", r"exited with status 3$"),
+            # A run that writes no record: the stub writes an empty out file.
+            (
+                "t.peak_kilobytes = lambda command: pathlib.Path(command[3]).write_text('')\n"
+                "with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'empty', 'const a = 1;\\n')",
+                r"^zig_facts wrote no fact for empty\.zig$",
+            ),
+        )
+        for call, message in calls:
+            script = (
+                "import pathlib, sys, tempfile\n"
+                "from scripts.tests import test_check_boundaries as t\n"
+                "try:\n" + "".join(f"    {line}\n" for line in call.splitlines()) + "except AssertionError as error:\n"
+                "    print(error)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n"
+            )
+            with self.subTest(call=call):
+                result = subprocess.run([sys.executable, "-O", "-B", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=600)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertRegex(result.stdout.strip(), message)
+
+
+class RulePathAsWrittenGapTests(unittest.TestCase):
+    """The two cases #6216's gate found untested: a folder named with a colon
+    in a list of sources, which git lists through the other branch of
+    Tree.sources, and a link that leads out of the repository, which has no
+    real path a rule may name, so it gets no hint."""
+
+    def test_git_lists_a_colon_folder_in_a_list_of_sources_as_written(self) -> None:
+        repo = Repo(self)
+        repo.write({":ui/a.zig": "", "b.zig": ""})
+        self.assertEqual([":ui/a.zig", "b.zig"], check_boundaries.Tree(repo.path).sources((":ui", "b.zig")))
+
+    def test_a_link_out_of_the_repository_fails_with_no_hint(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a.zig": ""})
+        outside = repo.path.parent / "outside"
+        outside.mkdir()
+        os.symlink(outside, repo.path / "out_link")
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^out_link is named in a boundary rule but leads through a link, so no path matches it as written$"):
+            check_boundaries.Tree(repo.path).need("out_link", folder=True)
+
+
+class PathspecDoorTests(unittest.TestCase):
+    """Every git pathspec the check builds comes from `pathspec`, which reads
+    a rule path as written, to list it or to leave it out (#6216's review:
+    an exclude without `literal` read `src/a*` as a pattern and left out
+    other folders, so their crossings were not read)."""
+
+    def test_no_code_but_pathspec_builds_a_pathspec(self) -> None:
+        source = (ROOT / "scripts" / "check_boundaries.py").read_text()
+        tree = ast.parse(source)
+        door = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pathspec")
+        found = [
+            f"{number}: {line.strip()}"
+            for number, line in enumerate(source.splitlines(), 1)
+            if re.search(r"[\"']:\(", line) and not door.lineno <= number <= door.end_lineno
+        ]
+        self.assertEqual([], found)
+
+    def test_git_reads_only_pathspecs(self) -> None:
+        # A pathspec built some other way, by `+`, `%`, `format`, or a
+        # constant, or a path given to git as it is, is caught by its call:
+        # git lists files only through Tree.listing, and every argument it
+        # gets is a pathspec() call or ".", the whole tree.
+        tree = ast.parse((ROOT / "scripts" / "check_boundaries.py").read_text())
+        methods = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Tree").body
+        method = {node.name: {id(inner) for inner in ast.walk(node)} for node in methods if isinstance(node, ast.FunctionDef)}
+        found = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            owner = node.func.value.id if isinstance(node.func.value, ast.Name) else None
+            # Tree.files hands its own pathspecs on to Tree.listing.
+            if node.func.attr in ("files", "listing") and id(node) not in method["files"]:
+                for argument in node.args:
+                    whole_tree = isinstance(argument, ast.Constant) and argument.value == "."
+                    built = isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name) and argument.func.id == "pathspec"
+                    if not whole_tree and not built:
+                        found.append(f"{node.lineno}: {node.func.attr}() gets {ast.unparse(argument)}")
+                self.assertEqual([], node.keywords, f"{node.lineno}: {node.func.attr}() takes only pathspecs")
+            starts = owner in ("child_process", "subprocess") or (owner == "os" and node.func.attr.startswith(("system", "popen", "exec", "spawn", "posix_spawn")))
+            if starts and id(node) not in method["listing"]:
+                found.append(f"{node.lineno}: {ast.unparse(node.func)} runs a process outside Tree.listing")
+        self.assertEqual([], found)
+
+    def test_a_front_door_with_a_pattern_in_its_folder_reads_every_other_folder(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a*/door.zig": "", "src/a*/inner.zig": "", "src/ab/bad.zig": 'const inner = @import("../a*/inner.zig");\n'})
+        found = check_boundaries.front_door(check_boundaries.Tree(repo.path), check_boundaries.FrontDoor("src/a*", "door.zig", "only the door"))
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("src/ab/bad.zig:1:"), found)
+
+    def test_a_name_door_with_a_pattern_in_its_module_reads_every_other_file(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "mod*.zig": 'pub const tool_name = "v";\n',
+                "modx.zig": 'fn f(x: []const u8) bool {\n    return @import("std").mem.eql(u8, x, "v");\n}\n',
+            }
+        )
+        rule = check_boundaries.NameFrontDoor("mod*.zig", "tool_name", "v", "use the constant")
+        found = check_boundaries.name_front_door(check_boundaries.Tree(repo.path), rule)
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("modx.zig:"), found)
+
+
+class RulePathDoorTests(unittest.TestCase):
+    """Every path field of every kind of rule goes through Tree.need, which
+    checks a rule path's form, a NUL byte, that it is there, and that it does
+    not lead through a link (#6216's review: OwnImports.paths skipped the
+    link check). A field that skips a check fails here."""
+
+    # The path each check gets, for a list of folders or files and for a
+    # list of files, and the message it must fail with.
+    checks = {
+        "form": (("src/ui/", "src/main.zig/"), "no path matches it as written"),
+        "nul": (("src/ui\0x", "src/main.zig\0"), "no path matches it as written"),
+        "missing": (("src/no_such_folder", "src/no_such_file.zig"), "is not in the tree"),
+        "link": (("src/ui", "src/main.zig"), "leads through a link"),
+    }
+
+    def test_each_check_fails_in_each_path_field_of_each_kind_of_rule(self) -> None:
+        forms = PlainRulePathAllowTests()
+        tree = check_boundaries.Tree(ROOT)
+        real = tree.real
+        rules = {}
+        for rules_of_name in check_boundaries.RULES.values():
+            for rule in rules_of_name:
+                rules.setdefault(type(rule), rule)
+        checked = 0
+        for kind, fields in forms.fields.items():
+            for field, holds, width in fields:
+                for check, (paths, message) in self.checks.items():
+                    written = paths[0] if holds == "place" else paths[1]
+                    linked = written
+                    if kind is check_boundaries.FrontDoor and field == "door":
+                        # The door is a name in its folder.
+                        folder = rules[kind].folder
+                        written = {"form": "door.zig/", "nul": "door.zig\0", "missing": "no_such.zig", "link": rules[kind].door}[check]
+                        linked = f"{folder}/{written}"
+                    rule = dataclasses.replace(rules[kind], **{field: forms.value(written, width)})
+
+                    def leads_away(path: str, linked: str = linked) -> str | None:
+                        # Only the path under test leads through a link.
+                        return f"{path}_real" if check == "link" and path == linked else real(path)
+
+                    checked += 1
+                    with self.subTest(f"{kind.__name__}.{field}", check=check), mock.patch.object(tree, "real", leads_away):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, re.escape(message)):
+                            forms.scans[kind](tree, rule)
+        self.assertEqual(4 * 22, checked)
+
+    # The fields of each kind of rule that name no path. Every other field
+    # must be in the path fields' table, so a new field is one or the other.
+    not_paths = {
+        check_boundaries.NoReach: {"message", "step_message"},
+        check_boundaries.FrontDoor: {"message"},
+        check_boundaries.NameFrontDoor: {"constant", "value", "message"},
+        check_boundaries.OwnImports: {"message", "names", "own"},
+        check_boundaries.Scan: {"patterns", "message", "view", "globals", "outside_tests", "multiline"},
+        check_boundaries.DoorScan: {"matches", "patterns", "message", "alias", "alias_writes"},
+        check_boundaries.FieldSwitchScan: {"message", "fields", "switch_on"},
+        check_boundaries.TargetPickScan: {"message", "picks", "alias_kinds", "store_calls", "store_fields", "wrapped_not_alias_kinds", "field_name_kinds"},
+        check_boundaries.StartDoor: {"message"},
+    }
+
+    def test_every_field_of_every_kind_of_rule_is_in_the_path_table_or_names_no_path(self) -> None:
+        table = PlainRulePathAllowTests.fields
+        kinds = {type(rule) for rules in check_boundaries.RULES.values() for rule in rules}
+        self.assertEqual(kinds, set(table))
+        self.assertEqual(kinds, set(self.not_paths))
+        for kind in kinds:
+            paths = {field for field, _holds, _width in table[kind]}
+            with self.subTest(kind.__name__):
+                self.assertEqual({field.name for field in dataclasses.fields(kind)}, paths | self.not_paths[kind])
+                self.assertEqual(set(), paths & self.not_paths[kind])
+                self.assertLessEqual({field for field, _kind in check_boundaries.RULE_PATHS.get(kind, ())}, paths)
+
+    def test_an_allowed_import_path_that_leads_through_a_link_fails_the_check(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/real/ok.zig": "", "src/mod/x.zig": 'const ok = @import("../link_ok.zig");\n'})
+        os.symlink("real/ok.zig", repo.path / "src/link_ok.zig")
+        rule = check_boundaries.OwnImports("src/mod", "only its own files", paths=("src/link_ok.zig",))
+        with self.assertRaisesRegex(check_boundaries.CheckError, "^src/link_ok.zig is named in a boundary rule but leads through a link, so no path matches it as written: write src/real/ok.zig$"):
+            check_boundaries.own_imports(check_boundaries.Tree(repo.path), rule)
+
+
+class GitFirstTests(unittest.TestCase):
+    """Outside a repository every rule shows git's error, whatever the order
+    it checks its paths in: the tree asks git before any rule path is
+    checked (#6286's review: own_imports needed its allowed paths before it
+    asked git, so it named a missing file)."""
+
+    def test_own_imports_outside_a_repository_shows_git_s_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            rule = check_boundaries.OwnImports("src/hooks", "only its own files", paths=("src/core/regex/regex.zig",))
+            with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                check_boundaries.own_imports(check_boundaries.Tree(pathlib.Path(folder)), rule)
+
+    def test_every_rule_of_every_kind_outside_a_repository_shows_git_s_error(self) -> None:
+        scans = PlainRulePathAllowTests.scans
+        kinds = set()
+        with tempfile.TemporaryDirectory() as folder:
+            for name, rules in check_boundaries.RULES.items():
+                for rule in rules:
+                    kinds.add(type(rule))
+                    with self.subTest(name, kind=type(rule).__name__):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                            scans[type(rule)](check_boundaries.Tree(pathlib.Path(folder)), rule)
+        self.assertEqual(set(scans), kinds)
+
+    def test_no_code_but_tree_plain_checks_a_rule_path_s_form(self) -> None:
+        # Tree.plain asks git first, so a form check anywhere else could
+        # come before git's error again.
+        tree = ast.parse((ROOT / "scripts" / "check_boundaries.py").read_text())
+        door = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Tree")
+        door = next(node for node in door.body if isinstance(node, ast.FunctionDef) and node.name == "plain")
+        inside = {id(node) for node in ast.walk(door)}
+        found = [
+            f"{node.lineno}: {ast.unparse(node)}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "need_plain" and id(node) not in inside
+        ]
+        self.assertEqual([], found)
+
+
+    def test_outside_a_repository_a_bad_rule_path_still_shows_git_s_error(self) -> None:
+        # However a form check is written, it cannot come before git's
+        # error: each path field of each kind of rule, with a path no file
+        # matches or a NUL byte, still shows git's error.
+        forms = PlainRulePathAllowTests()
+        rules = {}
+        for rules_of_name in check_boundaries.RULES.values():
+            for rule in rules_of_name:
+                rules.setdefault(type(rule), rule)
+        written = {"place": ("src/ui/", "src/ui\0x"), "file": ("src/main.zig/", "src/main.zig\0")}
+        checked = 0
+        with tempfile.TemporaryDirectory() as folder:
+            for kind, fields in forms.fields.items():
+                for field, holds, width in fields:
+                    bad = ("door.zig/", "door.zig\0") if (kind, field) == (check_boundaries.FrontDoor, "door") else written[holds]
+                    for path in bad:
+                        checked += 1
+                        rule = dataclasses.replace(rules[kind], **{field: forms.value(path, width)})
+                        with self.subTest(f"{kind.__name__}.{field}", path=path):
+                            with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                                forms.scans[kind](check_boundaries.Tree(pathlib.Path(folder)), rule)
+        self.assertEqual(2 * 22, checked)
+
+    def test_a_file_that_cannot_be_read_elsewhere_fails_only_a_rule_that_reads_it(self) -> None:
+        # Asking git first reads nothing in the tree: a link loop outside a
+        # rule's files does not fail a rule that names only its files
+        # (#6321's test review).
+        repo = Repo(self)
+        repo.write({"src/mod/a.zig": 'const std = @import("std");\n'})
+        (repo.path / "src/loop").mkdir()
+        os.symlink("a.zig", repo.path / "src/loop/a.zig")
+        rule = check_boundaries.OwnImports(("src/mod/a.zig",), "only its own files")
+        self.assertEqual([], check_boundaries.own_imports(check_boundaries.Tree(repo.path), rule))
+
+
+class CleanGitTests(unittest.TestCase):
+    """The check's git lists this tree alone, whatever the shell set
+    (#6286's review): GIT_LITERAL_PATHSPECS made git read `:(literal)` as
+    part of a name and list nothing, so a rule passed on no files, and
+    GIT_DIR or a personal ignore file would list other files than the
+    tree's."""
+
+    def test_git_literal_pathspecs_lists_a_folder_s_files(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/a*/inner.zig": "", "src/ab/other.zig": ""})
+        with mock.patch.dict(os.environ, {"GIT_LITERAL_PATHSPECS": "1"}):
+            self.assertEqual(["src/a*/inner.zig"], check_boundaries.Tree(repo.path).sources("src/a*"))
+
+    def test_git_dir_at_another_repository_lists_this_tree(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/mine.zig": ""})
+        other = repo.path.parent / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / "src" / "probe").mkdir(parents=True)
+        (other / "src" / "probe" / "theirs.zig").write_text("")
+        git(other, "add", "-A")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+            self.assertEqual(["src/probe/mine.zig"], check_boundaries.Tree(repo.path).listing(check_boundaries.pathspec("src/probe")))
+
+    def test_a_personal_ignore_file_hides_no_file(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/mine.zig": ""})
+        config = repo.path.parent / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text("mine.zig\n")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.assertEqual(["src/probe/mine.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
+
+
+class RepositoryExcludeTests(unittest.TestCase):
+    """The check reads a file that only the clone's own .git/info/exclude
+    hides: that file is personal to one clone, so a rule would pass there on
+    a file it never read (#6308's review). A committed .gitignore still
+    applies."""
+
+    def test_a_file_only_the_clone_s_own_exclude_hides_is_read(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/hidden.zig": "", "src/probe/ignored.zig": "", "src/probe/.gitignore": "ignored.zig\n"})
+        (repo.path / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        (repo.path / ".git" / "info" / "exclude").write_text("hidden.zig\n")
+        self.assertEqual(["src/probe/hidden.zig"], check_boundaries.Tree(repo.path).files(check_boundaries.pathspec("src/probe")))
+
+
+class TestGitHelperTests(unittest.TestCase):
+    """The tests' own git stages every file a case writes, whatever the
+    developer's config holds (#6334's review: a personal ignore file kept a
+    fixture out of `git add`)."""
+
+    def test_a_file_a_personal_ignore_names_is_staged(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/probe/x.zig": ""})
+        config = repo.path.parent / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text("x.zig\n")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            git(repo.path, "add", "-A")
+        self.assertEqual("src/probe/x.zig", run_git(repo.path, "ls-files", "--cached", "--", "src/probe").strip())
 
 
 if __name__ == "__main__":

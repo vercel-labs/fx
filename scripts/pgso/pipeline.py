@@ -53,7 +53,9 @@ from scripts.pgso.model import (
     size_gate,
     text_lines,
     write_text,
+    write_text_replacing,
 )
+from scripts.pgso import outliner_suffix
 from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
@@ -994,8 +996,13 @@ def rewrite_sparse_constants(
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
+        cold_memops_options: tuple[str, ...] = (
+            ("--fixed-helpers",)
+            if toolchain.target == "x86_64-linux" and paths.selector in ("fx", "unit_tests")
+            else ()
+        )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops, options=cold_memops_options),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -3198,15 +3205,290 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
+_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+
+
+def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
+    """Record a clean fallback to unmodified `llc -filetype=obj` and emit one warning."""
+    record = {
+        "applied": False,
+        "fallback": True,
+        "fallback_reason": reason,
+        "selector": paths.selector,
+        "rewritten_helpers": 0,
+        "rewritten_call_sites": 0,
+        "saved_text_bytes_estimate": 0,
+        "cold_func_descs": 0,
+    }
+    try:
+        write_text(
+            paths.logs / "outliner-suffix.json",
+            json.dumps(record, indent=2, sort_keys=True) + "\n",
+            "outliner-suffix summary",
+        )
+    except PipelineCancelled:
+        raise
+    except (PgsoError, OSError) as write_err:
+        emit_progress(f"warning: could not write outliner-suffix fallback summary: {write_err}")
+    emit_progress(f"warning: outliner-suffix fallback ({paths.selector}): {' '.join(reason.split())}")
+
+
+def _outliner_suffix_applied(logs_dir: pathlib.Path) -> bool:
+    summary_path = logs_dir / "outliner-suffix.json"
+    try:
+        if not checked_is_file(summary_path):
+            return False
+        raw = json.loads(read_text(summary_path, "outliner-suffix summary"))
+    except (OSError, PgsoError, ValueError, TypeError):
+        return False
+    return isinstance(raw, Mapping) and bool(raw.get("applied")) and not bool(raw.get("fallback"))
+
+
+def run_with_outliner_suffix_fallback(
+    paths: PipelinePaths,
+    build_and_verify: Callable[[bool], T],
+) -> T:
+    """Run `build_and_verify(True)` with outliner suffix sharing; on any downstream
+    `PgsoError` when the pass applied, rebuild once with `build_and_verify(False)`
+    and record the fallback reason. `PipelineCancelled` always propagates."""
+    try:
+        return build_and_verify(True)
+    except PipelineCancelled:
+        raise
+    except PgsoError as error:
+        if not _outliner_suffix_applied(paths.logs):
+            raise
+        reason = f"downstream verification failed: {error}"
+        result = build_and_verify(False)
+        _record_outliner_suffix_fallback(paths, reason)
+        return result
+
+
+def emit_candidate_object(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    production_flags: bool = False,
+    enable_outliner_suffix: bool = True,
+    extra_llc_flags: Sequence[str] = (),
+    log_stem: str = "candidate-object",
+) -> None:
+    """Emit `paths.profile_use_object`, applying AArch64 outliner suffix sharing
+    when enabled and falling back cleanly to unmodified `llc -filetype=obj`."""
+    obj_argv = candidate_object_argv(toolchain, paths, production_flags=production_flags)
+    if extra_llc_flags:
+        obj_argv = (*obj_argv[:-3], *extra_llc_flags, *obj_argv[-3:])
+
+    production = production_flags or paths.selector in ("fx", "unit_tests")
+    if enable_outliner_suffix and production and toolchain.target in _AARCH64_TARGETS:
+        is_macos = toolchain.target == "aarch64-macos"
+        raw_asm = paths.profile_use_object.with_suffix(".outliner-raw.s")
+        rewritten_asm = paths.profile_use_object.with_suffix(".outliner-suffix.s")
+        staged_obj = paths.profile_use_object.with_suffix(".outliner-suffix.o")
+        try:
+            llvm_mc = getattr(toolchain, "llvm_mc", None)
+            if llvm_mc is None:
+                raise outliner_suffix.OutlinerSuffixError("llvm-mc is not configured on toolchain")
+            triple, cpu = outliner_suffix.parse_ir_target_info(paths.profile_use_ir)
+            asm_argv = (obj_argv[0], "-filetype=asm", *obj_argv[2:-1], str(raw_asm))
+            run_checked(
+                asm_argv, cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / f"{log_stem}-asm.json", require_empty_stderr=True,
+            )
+            _require_nonempty_file(raw_asm, "candidate assembly")
+            summary = outliner_suffix.rewrite_assembly(
+                raw_asm, rewritten_asm, is_macos=is_macos,
+                ir_path=paths.profile_use_ir if is_macos else None,
+            )
+            expected_cold = set(summary.pop("expected_cold_symbols"))
+            if int(summary["rewritten_helpers"]) == 0:
+                raise outliner_suffix.OutlinerSuffixError("no eligible outliner suffix helpers")
+            mc_argv = [str(llvm_mc), f"-triple={triple}"]
+            if is_macos and cpu:
+                mc_argv.append(f"-mcpu={cpu}")
+            mc_argv.extend(("-filetype=obj", str(rewritten_asm), "-o", str(staged_obj)))
+            run_checked(
+                tuple(mc_argv), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / f"{log_stem}-mc.json", require_empty_stderr=True,
+            )
+            _require_nonempty_file(staged_obj, "rewritten candidate object")
+            if is_macos:
+                outliner_suffix.verify_macho_cold_symbols(staged_obj, expected=expected_cold)
+            move_file(staged_obj, paths.profile_use_object, "rewritten candidate object")
+            summary["selector"] = paths.selector
+            write_text(
+                paths.logs / "outliner-suffix.json",
+                json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                "outliner-suffix summary",
+            )
+            return
+        except PipelineCancelled:
+            raise
+        except Exception as error:
+            _record_outliner_suffix_fallback(paths, f"{type(error).__name__}: {error}")
+        finally:
+            remove_file(raw_asm, "candidate raw assembly", missing_ok=True)
+            remove_file(rewritten_asm, "candidate rewritten assembly", missing_ok=True)
+            remove_file(staged_obj, "candidate staged object", missing_ok=True)
+
+    run_checked(
+        obj_argv,
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / f"{log_stem}.json",
+        require_empty_stderr=True,
+    )
+    _require_nonempty_file(paths.profile_use_object, "candidate object")
+
+
+ZEROEXT_I16_TIMEOUT_S = 300
+
+
+def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathlib.Path) -> dict:
+    result = run_checked(
+        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
+        log_path=paths.logs / "zeroext-i16-run.json",
+        require_empty_stderr=True,
+    )
+    _require_bitcode_header(staged)
+    summary = json.loads(result.stdout)
+    if not isinstance(summary, dict) or summary.get("pass") != "zeroext-i16":
+        raise PgsoError("missing zeroext-i16 pass summary")
+    functions, calls = summary.get("functions"), summary.get("calls")
+    if type(functions) is not int or type(calls) is not int or not 0 <= functions <= calls:
+        raise PgsoError("invalid zeroext-i16 pass counts")
+    run_checked(
+        (str(toolchain.opt), "-passes=verify", "-disable-output", str(staged)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
+        log_path=paths.logs / "zeroext-i16-verify.json",
+        require_empty_stderr=True,
+    )
+    return summary
+
+
+ZEROEXT_FALLBACK_LOG = "zeroext-i16-fallback.json"
+
+
+def _write_zeroext_record(log: pathlib.Path, record: dict) -> None:
+    alternate = log.with_name(ZEROEXT_FALLBACK_LOG)
+    text = json.dumps(record, sort_keys=True) + "\n"
+    try:
+        write_text(log, text, "zeroext-i16 summary")
+    except PipelineCancelled:
+        raise
+    except PgsoError:
+        if not record["fallback"]:
+            raise
+        # The failed write may have left a previous success at the usual path.
+        write_text_replacing(alternate, text, "zeroext-i16 fallback summary")
+    else:
+        remove_file(alternate, "stale zeroext-i16 fallback summary", missing_ok=True)
+
+
+def run_with_zeroext_i16(
+    toolchain: Toolchain, paths: PipelinePaths, build: Callable[[PipelinePaths], T]
+) -> T:
+    """Use a separate module until both verification and code generation succeed."""
+    if toolchain.target not in ("aarch64-linux", "aarch64-macos"):
+        return build(paths)
+    staged = paths.candidate / f"{paths.binary_name}.zeroext-{uuid.uuid4().hex}.bc"
+    log = paths.logs / "zeroext-i16.json"
+    try:
+        summary = _stage_zeroext_i16(toolchain, paths, staged)
+        result = build(dataclasses.replace(paths, profile_use_bitcode=staged))
+        summary.update(applied=True, fallback=False, fallback_reason=None)
+        _write_zeroext_record(log, summary)
+        move_file(staged, paths.profile_use_bitcode, "zeroext-i16 bitcode")
+        return result
+    except PipelineCancelled:
+        raise
+    except Exception as error:
+        reason = str(error) or type(error).__name__
+        emit_progress(f"warning: zeroext-i16 fallback ({paths.selector}): {' '.join(reason.split())}")
+        record = {"applied": False, "fallback": True, "fallback_reason": reason}
+        try:
+            _write_zeroext_record(log, record)
+        except PipelineCancelled:
+            raise
+        except PgsoError as log_error:
+            emit_progress(f"warning: could not log zeroext-i16 fallback: {log_error}")
+    finally:
+        if not _removed(staged):
+            emit_progress(f"warning: could not remove staged zeroext-i16 bitcode: {staged}")
+    return build(paths)
+
+
+def _zeroext_record(logs: pathlib.Path) -> dict | None:
+    log = logs / ZEROEXT_FALLBACK_LOG
+    try:
+        if not checked_is_file(log):
+            log = logs / "zeroext-i16.json"
+        if not present(log):
+            return None
+        record = json.loads(read_text(log, "zeroext-i16 summary"))
+        if not isinstance(record, dict) or not isinstance(record.get("fallback"), bool):
+            raise PgsoError("invalid zeroext-i16 summary")
+        return record
+    except PipelineCancelled:
+        raise
+    except (OSError, PgsoError, ValueError) as error:
+        return {"applied": False, "fallback": True, "fallback_reason": str(error)}
+
+
+def zeroext_i16_evidence(paths: PipelinePaths) -> dict:
+    fx = _zeroext_record(paths.logs)
+    benchmarks = {}
+    fallbacks = ["fx"] if fx and fx["fallback"] else []
+    for selector in ARTIFACT_LAYOUTS:
+        if selector in ("fx", "unit_tests"):
+            continue
+        record = _zeroext_record(paths.root / "heavy" / selector / "logs")
+        if record is not None:
+            benchmarks[selector] = record
+            if record["fallback"]:
+                fallbacks.append(selector)
+    return {"fx": fx, "benchmarks": benchmarks, "fallbacks": fallbacks, "any_fallback": bool(fallbacks)}
+
+
 def link_candidate(
     toolchain: Toolchain,
     paths: PipelinePaths,
     *,
     require_release_safe_evidence: bool = True,
     production_flags: bool = False,
+    enable_outliner_suffix: bool = True,
 ) -> pathlib.Path:
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
     toolchain.platform.prepare_candidate_bitcode(toolchain, paths)
+
+    def build(candidate: PipelinePaths) -> pathlib.Path:
+        return _link_prepared_candidate(
+            toolchain,
+            candidate,
+            require_release_safe_evidence,
+            production_flags,
+            enable_outliner_suffix=enable_outliner_suffix,
+        )
+
+    if paths.selector == "fx" or production_flags:
+        return run_with_zeroext_i16(toolchain, paths, build)
+    return build(paths)
+
+
+def _link_prepared_candidate(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    require_release_safe_evidence: bool,
+    production_flags: bool,
+    *,
+    enable_outliner_suffix: bool = True,
+) -> pathlib.Path:
     run_checked(
         (
             str(toolchain.opt),
@@ -3225,19 +3507,12 @@ def link_candidate(
     if require_release_safe_evidence:
         verify_release_safe_ir(paths.profile_use_ir)
 
-    run_checked(
-        candidate_object_argv(
-            toolchain,
-            paths,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "candidate-object.json",
-        require_empty_stderr=True,
+    emit_candidate_object(
+        toolchain,
+        paths,
+        production_flags=production_flags,
+        enable_outliner_suffix=enable_outliner_suffix,
     )
-    _require_nonempty_file(paths.profile_use_object, "candidate object")
     toolchain.platform.link_candidate_binary(toolchain, paths)
     return paths.candidate_binary
 

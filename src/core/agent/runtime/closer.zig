@@ -183,6 +183,9 @@ var host_finish: std.atomic.Value(?Finish) = .init(null);
 
 /// Set by `start` on the host's main thread, and read only there.
 var started = false;
+/// Test-only: the closer thread `start` spawned, joined in `resetForTest` so
+/// one test's closer never outlives its reset into the next test.
+var closer_thread_for_test: ?std.Thread = null;
 
 const hold_poll_ms: u64 = 50;
 var held_claims_for_test: std.atomic.Value(u32) = .init(0);
@@ -490,7 +493,11 @@ pub fn start(finish: Finish) bool {
         _ = std.c.close(wake[1]);
         return false;
     };
-    thread.detach();
+    if (comptime builtin.is_test) {
+        closer_thread_for_test = thread;
+    } else {
+        thread.detach();
+    }
     host_finish.store(finish, .release);
     wake_write.store(wake[1], .release);
     started = true;
@@ -531,7 +538,18 @@ pub fn installAll(finish: Finish) Installed {
 }
 
 /// Owns the read end of the wake pipe.
+/// Set only on the closer thread, where the host's `Finish` runs as plain
+/// code and not in a signal handler.
+threadlocal var on_closer_thread = false;
+
+/// Whether the caller runs on the closer thread, so a `Finish` may trace.
+/// Async-signal-safe: one thread-local load.
+pub fn onCloserThread() bool {
+    return on_closer_thread;
+}
+
 fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
+    on_closer_thread = true;
     defer _ = std.c.close(wake_read);
     if (!waitForWake(wake_read, null)) return;
     var claim = end_claim.load(.seq_cst);
@@ -654,6 +672,10 @@ pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const write_end = wake_write.swap(-1, .seq_cst);
     if (write_end >= 0) _ = std.c.close(write_end);
+    if (closer_thread_for_test) |thread| {
+        closer_thread_for_test = null;
+        thread.join();
+    }
     host_finish.store(null, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
@@ -961,6 +983,31 @@ test "a close fx starts on its own thread during the host's exit ends fx alone: 
     // A close signal then changes nothing.
     handler(.TERM);
     try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
+}
+
+test "resetForTest joins the closer thread before the next test starts" {
+    const Entered = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn show() bool {
+            _ = calls.fetchAdd(1, .seq_cst);
+            return true;
+        }
+    };
+    defer resetAll();
+    for (0..16) |_| {
+        resetAll();
+        Entered.calls.store(0, .seq_cst);
+        try std.testing.expect(start(TestFinish.finish));
+        // Waiting for the notice proves the closer thread is inside `watchExit`
+        // when `resetAll` closes the wake pipe.
+        beginExit(TestExitFinish.finish, .{ .after_ms = 0, .show = Entered.show });
+        waitForCount(&Entered.calls, 1);
+        resetAll();
+        // Give any unjoined closer thread a turn to wake on pipe EOF and run
+        // its exit path; after `resetAll` returns, nothing may touch counters.
+        for (0..64) |_| std.Thread.yield() catch {};
+        try std.testing.expectEqual(@as(u32, 0), exit_watches_left_for_test.load(.seq_cst));
+    }
 }
 
 test "a close fx starts on its own thread while the host's exit runs its own save and stop holds" {

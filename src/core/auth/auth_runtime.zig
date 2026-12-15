@@ -325,24 +325,10 @@ pub fn refreshCredentialForAccount(
 ) !?credentials.Credential {
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
-    if (mode != .stored and source == .google_subscription) {
-        if (expected_account_id) |expected| {
-            if (try credentials.loadStoredSource(alloc, source)) |stored_val| {
-                var stored = stored_val;
-                defer stored.deinit(alloc);
-                const actual = stored.accountId() orelse {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_missing source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                };
-                if (!std.mem.eql(u8, expected, actual)) {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_changed source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                }
-            }
-        }
-    }
-
-    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+    // A Google login checks `expected_account_id` on the record it reads
+    // inside google-auth.lock, before any token request, never on a read taken
+    // before the lock (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
+    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token, expected_account_id) catch |err| {
         // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
@@ -450,6 +436,7 @@ fn loadCredentialForRefresh(
     source: credentials.Source,
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
+    expected_account_id: ?[]const u8,
 ) !?credentials.Credential {
     // The key file is all there is: a reload or a stored read reads it
     // again, and nothing can make a new key or needs one before a refusal.
@@ -474,8 +461,8 @@ fn loadCredentialForRefresh(
             .stored => credentials.loadStoredSource(alloc, source),
         },
         .google_subscription => switch (mode) {
-            .if_needed, .reload => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
-            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token),
+            .if_needed, .reload => credentials.loadGoogleCredentialForAccount(alloc, transport, expected_account_id),
+            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token, expected_account_id),
             .stored => credentials.loadStoredSource(alloc, source),
         },
         else => null,
@@ -1234,6 +1221,15 @@ pub const PromptCredentialRefreshPoll = union(enum) {
     }
 };
 
+/// Joins a task's worker thread. The input loop guard reports the join
+/// unless the task already set `done`, its last step.
+fn joinWorker(thread: std.Thread, done: *const std.atomic.Value(bool)) void {
+    const finished_wait = input_loop_guard.beginFinishedWait(done.load(.acquire));
+    defer finished_wait.end();
+    input_loop_guard.noteBlockingWork(.thread_join);
+    thread.join();
+}
+
 /// Refreshes the prompt's credential on its own thread. A refresh is never
 /// cut off once it starts (`oauth_transport.Request` `outlives_cancel`): an
 /// issuer that rotates the refresh token has already retired the stored one,
@@ -1293,7 +1289,7 @@ const PromptCredentialRefreshTask = struct {
     }
 
     fn takeResult(self: *PromptCredentialRefreshTask) PromptCredentialRefreshPoll {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         const result: PromptCredentialRefreshPoll = if (self.credential) |credential|
             .{ .ready = credential }
@@ -1309,7 +1305,7 @@ const PromptCredentialRefreshTask = struct {
 
     /// Waits for the refresh to end and frees the task.
     fn deinit(self: *PromptCredentialRefreshTask) void {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         if (self.credential) |*credential| credential.deinit(std.heap.c_allocator);
         self.credential = null;
@@ -1721,7 +1717,7 @@ const StartupCredentialTask = struct {
     }
 
     fn takeOutcome(self: *StartupCredentialTask) StartupCredentialOutcome {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         const outcome = self.outcome;
         self.outcome = .{ .resolved = .{} };
@@ -1946,7 +1942,7 @@ pub const ProviderPreparation = struct {
     pub fn deinit(self: *ProviderPreparation) void {
         if (self.thread) |thread| {
             self.requestCancel();
-            thread.join();
+            joinWorker(thread, &self.done);
         }
         if (self.credential) |*credential| credential.deinit(self.alloc);
         if (self.input.candidate) |*credential| credential.deinit(self.alloc);
@@ -1994,6 +1990,20 @@ const PreparationTestCatalog = struct {
         return .{ .catalog = catalog };
     }
 };
+
+/// Frees a preparation that `leaveProviderPreparationForExit` left running,
+/// once it ends; the caller releases its catalog first. A preparation the
+/// runtime still holds, as when the exit kept it, is left for the runtime's
+/// deinit, so it is freed once.
+fn finishPreparationLeftForExit(runtime: *const Runtime, task: *ProviderPreparation) void {
+    if (runtime.provider_preparation == task) return;
+    for (runtime.cancelled_provider_preparations.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+    task.deinit();
+}
 
 fn waitForPreparationTest(flag: *const std.atomic.Value(bool)) !void {
     const deadline = io_mod.milliTimestamp() + 5000;
@@ -2058,6 +2068,8 @@ test "provider preparation at exit is cancelled and left running instead of wait
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
     var catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    // Released before a failed check waits for the task.
+    defer catalog.release.store(true, .release);
     const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
     try runtime.beginProviderPreparation(alloc, .{
         .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
@@ -2069,14 +2081,15 @@ test "provider preparation at exit is cancelled and left running instead of wait
     const task = runtime.provider_preparation.?;
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expect(!runtime.providerPreparationPending());
     try std.testing.expect(task.cancel_requested.load(.seq_cst));
     try std.testing.expect(!task.done.load(.acquire));
-
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
 }
 
 test "a cancelled provider switch ends at once while its sign-in refresh finishes and saves the new login" {
@@ -2162,13 +2175,14 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     try std.testing.expect(runtime.takeCancelledProviderPreparation());
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!task.done.load(.acquire));
-
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
 }
 
 test "provider preparation retains cancellation when a result wins the transport race" {
@@ -2252,7 +2266,7 @@ const InventoryRefreshTask = struct {
     }
 
     fn deinit(self: *InventoryRefreshTask) void {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         const alloc = self.alloc;
         alloc.destroy(self);
     }
@@ -2844,8 +2858,14 @@ pub const StatusSnapshot = struct {
                 .cli => credentials.missing_grok_credential_message,
                 .interactive => credentials.missing_grok_interactive_credential_message,
             },
-            .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
-            .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
+            .gemini_api_key => switch (surface) {
+                .cli => credentials.missing_google_credential_message,
+                .interactive => credentials.missing_google_interactive_credential_message,
+            },
+            .google_subscription => switch (surface) {
+                .cli => "Sign in to your Google AI Ultra plan with fx login google.",
+                .interactive => "Sign in to your Google AI Ultra plan with /provider google plan.",
+            },
             .host_managed => automatic_help,
             .configured => profile_paths.displayText(configured_or_mod_help),
         };
@@ -3275,7 +3295,9 @@ pub const Runtime = struct {
         // No worker can start now, so the tokens stay kept and the next start
         // revokes them.
         _ = self.sign_in_flow.cancel(alloc);
+        self.sign_in_flow.awaitRetired(null);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
         self.sign_in_flow.deinit(alloc);
         if (self.team_sign_in) |*request| request.deinit(alloc);
         self.team_sign_in = null;
@@ -3522,6 +3544,16 @@ pub const Runtime = struct {
         return std.meta.activeTag(task.input.intent);
     }
 
+    /// Whether the preparation that runs changes the provider: a provider
+    /// switch, or a team pick that turns AI Gateway on.
+    pub fn providerPreparationSwitchesProvider(self: *const Self) bool {
+        const task = self.provider_preparation orelse return false;
+        return switch (task.input.intent) {
+            .provider => true,
+            .team => |team| team.activate_gateway,
+        };
+    }
+
     pub fn cancelProviderPreparation(self: *Self) bool {
         const task = self.provider_preparation orelse return false;
         task.requestCancel();
@@ -3575,7 +3607,7 @@ pub const Runtime = struct {
     pub fn takeProviderPreparation(self: *Self) ?*ProviderPreparation {
         const task = self.provider_preparation orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.thread) |thread| thread.join();
+        if (task.thread) |thread| joinWorker(thread, &task.done);
         task.thread = null;
         self.provider_preparation = null;
         return task;
@@ -3656,7 +3688,7 @@ pub const Runtime = struct {
         const task = self.inventory_refresh_task orelse return null;
         if (!task.done.load(.acquire)) return null;
         if (task.thread) |thread| {
-            thread.join();
+            joinWorker(thread, &task.done);
             task.thread = null;
         }
         self.inventory_refresh_task = null;
@@ -4059,6 +4091,8 @@ pub const Runtime = struct {
         source: credentials.Source,
     ) !bool {
         self.exitSignInStage(alloc);
+        // Before the start, so the attempt's late tokens are revoked as it.
+        self.sign_in_flow.source = source;
         const started = switch (source) {
             .fx_login => try self.sign_in_flow.start(alloc, self.oauth_transport),
             .chatgpt_subscription => try chatgpt_oauth.startSignIn(&self.sign_in_flow, alloc, self.oauth_transport),
@@ -4096,6 +4130,7 @@ pub const Runtime = struct {
 
         self.exitSignInStage(alloc);
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
+        self.sign_in_flow.source = .fx_login;
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
             .checker = if (box) |value| value.checker() else null,
@@ -4167,7 +4202,10 @@ pub const Runtime = struct {
     }
 
     pub fn pollSignInTransition(self: *Self, alloc: Allocator) login_flow.SignInTransition {
-        return self.sign_in_flow.pollTransition(alloc);
+        const transition = self.sign_in_flow.pollTransition(alloc);
+        // A cancelled sign-in that its provider granted after the cancel.
+        self.revokeLateSignIns(alloc, .now);
+        return transition;
     }
 
     pub fn pulseSignIn(self: *Self, alloc: Allocator) void {
@@ -4580,11 +4618,23 @@ pub const Runtime = struct {
     /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
-    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
-        var discarded = self.sign_in_flow.takeDiscarded() orelse return;
+    fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        const discarded = self.sign_in_flow.takeDiscarded() orelse return;
+        self.revokeDroppedSignIn(alloc, discarded, self.sign_in_source, when);
+    }
+
+    /// Revokes the tokens each cancelled sign-in got from its provider after
+    /// the cancel, once its worker ended, as the source it signed in to.
+    fn revokeLateSignIns(self: *Self, alloc: Allocator, when: RevokeWhen) void {
+        while (self.sign_in_flow.takeLate()) |late| self.revokeDroppedSignIn(alloc, late.tokens, late.source, when);
+    }
+
+    const RevokeWhen = enum { now, keep_only };
+
+    fn revokeDroppedSignIn(self: *Self, alloc: Allocator, dropped: login_flow.DiscardedSignIn, source: credentials.Source, when: RevokeWhen) void {
+        var discarded = dropped;
         defer discarded.deinit(alloc);
         if (comptime host_target.is_wasm) return;
-        const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
             debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
@@ -4695,8 +4745,10 @@ pub const Runtime = struct {
         adopted,
         /// The selection is on another provider, so it stays as it is.
         other_provider,
-        /// The selection is on the same provider with another authority,
-        /// such as a team the person chose since the worker read it.
+        /// The selection no longer takes it: there is none, such as after
+        /// the person signed out since the worker read it, or it is on the
+        /// same provider with another authority, such as a team the person
+        /// chose since then.
         authority_changed,
     };
 
@@ -4843,9 +4895,10 @@ pub const Runtime = struct {
     /// API key save get until then, and the rest ends with the process. A
     /// revocation left this way whose tokens are kept (`pending_revocation`) is
     /// retried at the next start; a key save left this way did not happen. A
-    /// sign-in still running is cancelled and its tokens kept for the next
-    /// start to revoke, as `deinit` does; when its worker does not end, the
-    /// exit's deadline ends fx (`closer.beginExit`).
+    /// sign-in still running is cancelled, its worker gets until the
+    /// deadline, and the tokens its provider granted are kept for the next
+    /// start to revoke, as `deinit` does; a worker still running then ends
+    /// with the process.
     pub fn waitForExit(self: *Self, alloc: Allocator, deadline_ms: i64) void {
         const io = io_mod.getIo();
         for (self.remote_revocation_tasks.items) |task| {
@@ -4872,7 +4925,13 @@ pub const Runtime = struct {
             io_mod.sleep(api_key_save_exit_poll_ms * std.time.ns_per_ms);
         }
         _ = self.sign_in_flow.cancel(alloc);
+        // A cancelled sign-in's worker gets until the deadline, so tokens its
+        // provider granted after the cancel are kept for the next start, and
+        // so does a save that passed its gate before the cancel.
+        self.sign_in_flow.awaitRetired(deadline_ms);
+        self.sign_in_flow.awaitSave(deadline_ms);
         self.revokeDiscardedSignIn(alloc, .keep_only);
+        self.revokeLateSignIns(alloc, .keep_only);
     }
 
     /// For process exit, which never waits: prompt refreshes still running,
@@ -5371,6 +5430,32 @@ fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.
     };
 }
 
+test "a hidden worker's own refreshed sign-in passes when a sign-out left no selection, and nothing is selected" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // The fork on screen signed out of its fx login, which dropped the
+    // selection, and the person then signed in to Codex.
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    var other_account = try makeTestCredential(alloc, "codex-other", .chatgpt_subscription, null, null);
+    other_account.account_id = try alloc.dupe(u8, "acct_2");
+    defer other_account.deinit(alloc);
+    var fx_login = try makeTestCredential(alloc, "fx-new", .fx_login, "team_1", "team-one");
+    defer fx_login.deinit(alloc);
+
+    const codex_job: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(codex_job, codex));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job, other_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(.{ .source = .fx_login, .account_id = null }, fx_login));
+    // A refreshed credential the main thread receives selects nothing.
+    var copy = try codex.clone(alloc);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &copy));
+    try std.testing.expect(runtime.selected_credential == null);
+}
+
 test "a hidden worker's own refreshed sign-in passes another provider's selection, and the selection stays" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -5416,6 +5501,51 @@ test "a hidden worker's own refreshed sign-in passes another provider's selectio
     defer other_account.deinit(alloc);
     try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &other_account));
     try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+}
+
+test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
+    // The deep review of #6142: another Vercel account's fx login, saved
+    // before its team was chosen, went out on a hidden fx login request with
+    // that request's old team.
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var teamless_fx_login = try makeTestCredential(alloc, "other-account-fx", .fx_login, null, null);
+    defer teamless_fx_login.deinit(alloc);
+    var codex_without_account = try makeTestCredential(alloc, "codex-no-account", .chatgpt_subscription, null, null);
+    defer codex_without_account.deinit(alloc);
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    const fx_job: auth_transition.WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    const codex_job_without_account: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = null };
+
+    // No selection, such as after `/logout vercel` on the fork on screen.
+    try std.testing.expect(runtime.selected_credential == null);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex));
+
+    // Another provider's selection: the fork on screen runs Google.
+    var google = try makeTestCredential(alloc, "google-selected", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    _ = runtime.adoptCredential(alloc, &google);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    // The request's own account still passes.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_1" }, codex));
+
+    // A teamless fx login selected on the same provider does not let a
+    // teamless refresh through either.
+    var selected_teamless = try teamless_fx_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_teamless);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    // The selection's own team does.
+    var team_login = try makeTestCredential(alloc, "fx-team", .fx_login, "team_1", "team-one");
+    defer team_login.deinit(alloc);
+    var selected_team = try team_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_team);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(fx_job, team_login));
 }
 
 fn makeTestCredential(
@@ -5698,6 +5828,116 @@ test "auth runtime refuses google_subscription refresh when active Google accoun
         refreshCredentialForAccount(transport, alloc, .google_subscription, .force, "sub-expected", "ya29.rejected"),
     );
     try std.testing.expectEqual(@as(usize, 0), trap.calls);
+}
+
+test "a Google refresh for one account never redeems another account another fx made active while the refresh waited for google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const dpop = @import("dpop.zig");
+    const google_session = @import("google_session.zig");
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_ID", "test-client-id");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x52);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, dpop_key);
+    const Accounts = struct {
+        fn input(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_expires_at_s: i64, key: []const u8, now: i64) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "person@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = now + 7 * std.time.s_per_day,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_expires_at_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{google_oauth.required_scope},
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_refresh_b: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-w1-refresh-B") != null) self.sent_refresh_b.store(true, .seq_cst);
+            return error.TestUnexpectedSend;
+        }
+    };
+    const Refresh = struct {
+        transport: oauth_transport.Provider,
+        mode: CredentialRefreshMode,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var credential = (refreshCredentialForAccount(self.transport, std.testing.allocator, .google_subscription, self.mode, "sub-A", "fxsentinel-w1-access-A") catch |err| {
+                self.err = err;
+                return;
+            }) orelse return;
+            credential.deinit(std.testing.allocator);
+        }
+    };
+
+    // Every mode a caller with an expected account refreshes in.
+    for ([_]CredentialRefreshMode{ .force, .reload, .if_needed }) |mode| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            try record.upsertAccount(alloc, Accounts.input("sub-A", "fxsentinel-w1-refresh-A", "fxsentinel-w1-access-A", now_s + 3600, dpop_key, now_s), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var refresh: Refresh = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute }, .mode = mode };
+
+        // Another fx holds google-auth.lock while it makes sub-B, whose access
+        // token is due, the active account.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var refresh_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&refresh_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Refresh.run, .{&refresh});
+        {
+            defer thread.join();
+            // Lets the refresh go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try std.testing.expect(testing_event.setInTime(&refresh_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            try record.upsertAccount(alloc, Accounts.input("sub-B", "fxsentinel-w1-refresh-B", "fxsentinel-w1-access-B", now_s - 10, dpop_key, now_s), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try std.testing.expectEqual(false, probe.sent_refresh_b.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), probe.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(?anyerror, error.GoogleAccountChanged), refresh.err);
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-B", saved.findAccount("sub-B").?.refresh_token);
+    }
 }
 
 test "auth failure snapshot names every selected source without exposing styling" {
@@ -8347,6 +8587,201 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     transport.release.store(true, .seq_cst);
     while (!task.poll()) std.Thread.yield() catch {};
     task.deinit();
+}
+
+/// Holds a task's worker until the input loop guard reports a wait after
+/// `seen`, or for 5 seconds, so a join on the input loop that the guard does
+/// not report fails its test instead of hanging.
+fn holdUntilJoinReported(seen: u32) void {
+    const until_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (input_loop_guard.reportCountForTest() == seen and io_mod.awakeMilliTimestamp() < until_ms) std.Thread.yield() catch {};
+}
+
+/// Answers discovery, then holds the token request until the input loop
+/// guard reports a wait, and refuses it.
+const JoinReportRefreshTransport = struct {
+    hold: bool,
+    seen: u32 = 0,
+    token_request_seen: std.atomic.Value(bool) = .init(false),
+
+    fn provider(self: *JoinReportRefreshTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *JoinReportRefreshTransport = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return .{
+            .disposition = .accepted,
+            .body = try alloc.dupe(u8, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}"),
+        };
+        self.token_request_seen.store(true, .seq_cst);
+        if (self.hold) holdUntilJoinReported(self.seen);
+        return error.Cancelled;
+    }
+};
+
+test "the input loop guard reports joining a prompt's running credential refresh, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("stale-token", "team-id", 1);
+
+    var held: JoinReportRefreshTransport = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null);
+    while (!held.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
+    // As `cancelPromptCredentialRefresh` does when it has no memory to keep the refresh.
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: JoinReportRefreshTransport = .{ .hold = false };
+    var runtime: Runtime = .{ .oauth_transport = quick.provider() };
+    defer runtime.deinit(alloc);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null);
+    while (!runtime.prompt_credential_refresh_task.?.poll()) std.Thread.yield() catch {};
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    var result = runtime.pollPromptCredentialRefresh();
+    input_loop_guard.leave();
+    defer result.deinit();
+    try std.testing.expect(result == .failed);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running launch credential load, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldSecretStore = struct {
+        hold: bool,
+        seen: u32 = 0,
+
+        fn secretStore(self: *@This()) host.SecretStore {
+            var store = host.unavailable_secret_store;
+            store.context = self;
+            store.load_fn = load;
+            return store;
+        }
+
+        fn load(raw: ?*anyopaque, _: Allocator) host.SecretStoreLoadError!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return null;
+        }
+    };
+    const request: StartupCredentialRequest = .{ .provider = .gateway, .preferred = .stored_key };
+
+    var held: HeldSecretStore = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    const running = try StartupCredentialTask.start(held.secretStore(), request);
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    const alloc = std.testing.allocator;
+    var quick: HeldSecretStore = .{ .hold = false };
+    var runtime: Runtime = .{ .secret_store = quick.secretStore() };
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginStartupCredentialLoad(request));
+    try waitForPreparationTest(&runtime.startup_credential_task.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    var outcome = runtime.takeStartupCredentialLoad().?;
+    input_loop_guard.leave();
+    outcome.deinit();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running provider preparation, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldCatalog = struct {
+        hold: bool,
+        seen: u32 = 0,
+        entered: std.atomic.Value(bool) = .init(false),
+
+        fn provider(self: *@This()) model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetch };
+        }
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.entered.store(true, .release);
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return .{ .failure = .{ .category = .cancellation } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
+
+    var held: HeldCatalog = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = held.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    // In the catalog request, so the cancel below cannot end it before the join.
+    try waitForPreparationTest(&held.entered);
+    const running = runtime.provider_preparation.?;
+    runtime.provider_preparation = null;
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: HeldCatalog = .{ .hold = false };
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = quick.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    try waitForPreparationTest(&runtime.provider_preparation.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const prepared = runtime.takeProviderPreparation().?;
+    input_loop_guard.leave();
+    prepared.deinit();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running source inventory refresh, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldProbe = struct {
+        hold: bool,
+        seen: u32 = 0,
+
+        fn exists(ctx: ?*anyopaque, _: Allocator, _: credentials.Source) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return false;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+
+    var held: HeldProbe = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    try std.testing.expectEqual(InventoryRefreshStart.started, runtime.beginSourceInventoryRefreshWithDeps(alloc, .{ .provider = .gateway }, .{ .ctx = &held, .probe = HeldProbe.exists }));
+    const running = runtime.inventory_refresh_task.?;
+    runtime.inventory_refresh_task = null;
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: HeldProbe = .{ .hold = false };
+    try std.testing.expectEqual(InventoryRefreshStart.started, runtime.beginSourceInventoryRefreshWithDeps(alloc, .{ .provider = .gateway }, .{ .ctx = &quick, .probe = HeldProbe.exists }));
+    try waitForPreparationTest(&runtime.inventory_refresh_task.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const result = runtime.takeSourceInventoryRefresh();
+    input_loop_guard.leave();
+    try std.testing.expect(result.? == .ready);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 const PreparationTestCredits = struct {

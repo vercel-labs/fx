@@ -560,7 +560,7 @@ fn render_owned_protocol_error(
     const status_detail: ?[]const u8 = if (full.len > max_tool_result_bytes) blk: {
         const detail = try invalidParamsCause(scratch, full) orelse
             try protocolErrorWithoutData(full);
-        const masked = try text_utils.maskSecrets(scratch, detail);
+        const masked = try text_utils.maskSecretsCutShort(scratch, detail);
         const encoded = try text_utils.encodeTerminalSafeInline(scratch, masked, 256);
         break :blk if (encoded.bytes.len == 0) null else try alloc.dupe(u8, encoded.bytes);
     } else null;
@@ -623,7 +623,7 @@ fn invalidParamsCauseIn(scratch: Allocator, arena: Allocator, text: []const u8) 
         try writeZodRejectionsIn(scratch, &line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
     // Mask before the length cut, which could leave a token too short to match.
-    const masked = text_utils.maskSecrets(arena, line.written()) catch return error.OutOfMemory;
+    const masked = text_utils.maskSecretsCutShort(arena, line.written()) catch return error.OutOfMemory;
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, max_cause_bytes);
     return encoded.bytes;
 }
@@ -1859,6 +1859,23 @@ test "only a -32602 gets a cause, so other failures keep their text" {
     try expectCause("tool said: " ++ protocol_error_words ++ "-32602: Unknown tool", null);
     try expectCause("Invalid input: labels require at least one item", null);
     try expectCause("", null);
+}
+
+test "an invalid-params cause and a long protocol error mask a key the server cut short" {
+    const key = "ghp_SplitSecret123456...";
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cause = (try invalidParamsCause(arena_state.allocator(), protocol_error_words ++ "-32602: validating /properties/" ++ key ++ ": type: 1 has type \"integer\", want \"string\"")).?;
+    try std.testing.expect(std.mem.find(u8, cause, "ghp_Sp") == null);
+
+    // A reply over the result cap takes its detail from the whole reply.
+    const message = try std.testing.allocator.dupe(u8, "Key " ++ key ++ " was rejected.");
+    var result = try render_owned_protocol_error(std.testing.allocator, "mcp_plain_login", .{ .code = -32000, .message = message }, 16);
+    defer result.deinit(std.testing.allocator);
+    std.testing.allocator.free(message);
+    const detail = result.status_detail orelse return error.TestExpectedDetail;
+    try std.testing.expect(std.mem.find(u8, detail, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
 }
 
 test "an invalid-params cause leaves out what the server wrote after the type and masks secrets" {

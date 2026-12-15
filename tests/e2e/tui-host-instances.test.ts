@@ -1628,6 +1628,87 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     );
   }
 
+  test(
+    "a notice written on an instance that closes before a frame shows it is written once when /quit ends fx",
+    async () => {
+      // On the launched instance, /theme writes its notice into that instance's transcript, which the person is
+      // looking at, and /close in the same burst closes the instance before a frame shows it. A session keeps no such
+      // notice, so the exit writes it, once, before the resume line (R3.8).
+      await withHost(answerByLetter, { remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B one turn");
+        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B"), 15_000);
+        await session.waitForComposer(15_000);
+
+        // One tmux command, so fx reads both commands before a frame can paint the notice on the instance.
+        session.sendKeysImmediate(["/theme ZZCLOSED", "Enter", "/close", "Enter"]);
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("no theme named ZZCLOSED").length - 1).toBe(1);
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const stopped of [false, true] as const) {
+    test(
+      stopped
+        ? "a hidden subagent's error is not written again when /quit ends fx after the card stops it"
+        : "a hidden subagent's error is not written again when /quit ends fx after Esc ends its wait",
+      async () => {
+        // The provider refuses alpha's request while main is on screen: the error goes to alpha's own transcript, and
+        // a card on main's screen names it. The person never opens alpha's screen, so the exit owes that notice to no
+        // one, whether Esc on the card ended alpha's wait or the card stopped alpha, and its last words must not write
+        // it (R8.4). The card holds what the person types, so it goes before `/quit`.
+        const marker = "HIDDEN_SUBAGENT_ERROR_5783";
+        const respond = (body: string): Response => {
+          const texts = userTexts(body);
+          if (!texts.some((value) => value.includes("OWED_MAIN"))) {
+            return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: marker } }), {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (!body.includes("start_alpha")) return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "ALPHA_TASK" } });
+          // Main's later turns, such as alpha's message about its refused request, start nothing more.
+          return answered(body) ? text("main_done", "OWED_MAIN_DONE") : text("main_later", "OWED_MAIN_LATER");
+        };
+        await withHost(respond, { remainOnExit: true }, async ({ session }) => {
+          await session.sendText("OWED_MAIN start alpha");
+          await session.waitForText("OWED_MAIN_DONE", 30_000);
+          const card = await session.waitForPane(
+            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            30_000,
+          );
+          if (stopped) {
+            const row = card.split("\n").find((line) => line.includes("Stop alpha"));
+            const digit = row ? /([1-9])/.exec(row)?.[1] : undefined;
+            if (digit === undefined) throw new Error(`no Stop alpha choice in:\n${card}`);
+            await session.sendKeys(digit);
+            await session.waitForPane((pane) => pane.includes("alpha was cancelled"), 15_000);
+          } else {
+            await session.sendKeys("Escape");
+          }
+          await session.waitForPane((pane) => !pane.includes("Stop alpha"), 15_000);
+          await session.waitForComposer(15_000);
+          const shown = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          const printed = await quitWith(session, "/quit");
+          expect(session.paneStatus().status).toBe(0);
+          expect(printed).toContain("Resume this session with:");
+          expect(printed.split(marker).length).toBe(shown.split(marker).length);
+        });
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const command of ["/close", "/new"] as const) {
     test(
       `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
@@ -1697,6 +1778,87 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             expect(scrollback.split(notice).length - 1).toBe(1);
             expect(queuedSent).toBe(false);
           });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} names, once, the steer a stopped subagent's request carried with no answer`,
+      async () => {
+        // The person steers beta on its own screen while its command runs. When the command ends, beta's next
+        // request carries the steer, and the gateway reads it but never answers. The command then stops beta, so the
+        // provider may or may not have the steer: the notice names it once with that doubt, and the exit does not
+        // name it again (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stranded-steer-"));
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        const tracePath = join(markers, "trace.log");
+        const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+        const steerHeld = held();
+        let steerRequests = 0;
+        const respond = async (body: string): Promise<Response> => {
+          const letter = letterOf(body);
+          if (letter === "D") {
+            steerRequests += 1;
+            await steerHeld.promise;
+            return answerByLetter(body);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+          }
+          return answerByLetter(body);
+        };
+        const notice = "1 subagent prompt may not have reached the model.";
+        try {
+          await withHost(
+            respond,
+            {
+              env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" },
+              remainOnExit: true,
+            },
+            async ({ session }) => {
+              const root = command === "/close" ? "fx 2" : "main";
+              if (command === "/close") {
+                await session.sendText("/launch");
+                await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                await session.waitForComposer(15_000);
+              }
+              await session.sendText("HOST_B start beta");
+              await session.waitForText("HOST_ANSWER_B", 30_000);
+              expect(await waitForCondition(() => existsSync(betaStarted), 30_000)).toBe(true);
+
+              await showNamedAgent(session, "beta");
+              await session.waitForComposer(15_000);
+              await session.sendText("HOST_D steer on beta");
+              await session.waitForPane(
+                (pane) => pane.split("\n").some((line) => line.includes("HOST_D steer on beta") && line.trimStart().startsWith("┋")),
+                15_000,
+              );
+              writeFileSync(betaRelease, "go");
+              // Beta's next request carries the steer, and the gateway holds it with no response byte.
+              expect(await waitForCondition(() => steerRequests === 1 && traced("prompt_steering_consumed"), 30_000)).toBe(true);
+              await showNamedAgent(session, root);
+              await session.waitForComposer(15_000);
+
+              await session.sendText(command);
+              await session.waitForPane((pane) => pane.includes(notice), 30_000);
+              const printed = await quitWith(session, "/quit");
+              expect(session.paneStatus().status).toBe(0);
+              expect(printed.split(notice).length - 1).toBe(1);
+              expect(printed).not.toContain("queued subagent prompt was not sent");
+              expect(steerRequests).toBe(1);
+            },
+          );
         } finally {
           rmSync(markers, { recursive: true, force: true });
         }
@@ -5173,7 +5335,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           }
           return text("session_env_done", "SESSION_ENV_VERIFIED");
         },
-        { env: { FX_PERMISSION_MODE: "full-access" } },
+        { env: { FX_PERMISSION_MODE: "full-access" }, settings: { experimental: { child_cooperation: true } } },
         async ({ home, session }) => {
           await session.sendText("CHECK_CALLING_SESSION_ENV");
           await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
@@ -5234,6 +5396,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
             FX_AGENT: "outer-agent",
             FX_PARENT_SESSION_ID: "outer-parent",
           },
+          settings: { experimental: { child_cooperation: true } },
         },
         async ({ home, session }) => {
           await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");

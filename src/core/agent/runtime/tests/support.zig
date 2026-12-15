@@ -6,6 +6,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -215,6 +216,8 @@ pub const FakeCompletion = struct {
     streamed_provider_results: []const ToolCall = &.{},
     /// Text the reply streams after its tool starts and provider results.
     chunks_after_tool_starts: []const []const u8 = &.{},
+    /// Typed once that text streamed, before the reply ends.
+    steer_after_tool_starts: ?*StreamSteer = null,
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
@@ -257,6 +260,66 @@ pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_co
     }
 }
 
+/// Admits `text` into `worker` the way the terminal admits a prompt typed
+/// while a turn runs; `image` attaches a screenshot, so the prompt cannot
+/// join the turn. The worker owns the prompt once it takes it.
+pub fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
+    const prompt_text = try alloc.dupe(u8, text);
+    errdefer alloc.free(prompt_text);
+    const model = try alloc.dupe(u8, "provider/model");
+    errdefer alloc.free(model);
+    const api_key = try alloc.dupe(u8, "key");
+    errdefer alloc.free(api_key);
+    const history = try alloc.alloc(types.HistoryTurn, 0);
+    errdefer alloc.free(history);
+    const grants = try alloc.alloc(types.PermissionGrant, 0);
+    errdefer alloc.free(grants);
+    const images = try alloc.alloc(types.ImageAttachment, @intFromBool(image));
+    errdefer alloc.free(images);
+    if (image) {
+        const path = try alloc.dupe(u8, "/tmp/steering.png");
+        errdefer alloc.free(path);
+        images[0] = .{ .path = path, .media_type = try alloc.dupe(u8, "image/png") };
+    }
+    errdefer for (images) |attachment| {
+        alloc.free(attachment.path);
+        alloc.free(attachment.media_type);
+    };
+    try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
+        .prompt = prompt_text,
+        .images = images,
+        .model = model,
+        .api_key = api_key,
+        .permission_mode = .auto,
+        .history = history,
+        .grants = grants,
+    });
+}
+
+/// A prompt the person types into `worker` once, while a reply streams,
+/// right after the reply's tool starts and provider results
+/// (`FakeCompletion.steer_after_tool_starts`).
+pub const StreamSteer = struct {
+    alloc: Allocator,
+    worker: *worker_runtime.WorkerRuntime,
+    text: []const u8,
+    image: bool = false,
+    admitted: bool = false,
+    /// Whether the worker read the turn as working on a step's tools as it came.
+    in_tools_phase: bool = false,
+    /// Whether its admission asked the turn to stop at once.
+    cut_short: bool = false,
+
+    fn admit(self: *StreamSteer) !void {
+        if (self.admitted) return;
+        self.admitted = true;
+        self.in_tools_phase = self.worker.tool_phase_step_id != null;
+        try admitTypedPrompt(self.alloc, self.worker, self.text, self.image);
+        self.cut_short = self.worker.isCancelRequested();
+    }
+};
+
 pub const FakeGateway = struct {
     alloc: Allocator,
     completions: []const FakeCompletion,
@@ -271,6 +334,8 @@ pub const FakeGateway = struct {
     /// Requests whose first byte the turn let go (`DeliveryCertainty.beginDelivery`).
     delivered_requests: usize = 0,
     observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
+    /// Notes each request it takes in this fake's `send_order`.
+    send_order_to: ?*FakeAgentRuntimeDeps = null,
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
@@ -282,6 +347,8 @@ pub const FakeGateway = struct {
     /// routes do, without looking at the cancel; the Gateway's own build
     /// returns `error.Cancelled` once the cancel is set.
     build_sees_cancel: bool = true,
+    /// Requests built, by a build that ignores the cancel, after the cancel was set.
+    builds_after_cancel: usize = 0,
     /// The person cancels once, while the first request after this many
     /// requests is built; the Gateway's build then sees the cancel, unless
     /// `build_sees_cancel` is false.
@@ -338,7 +405,11 @@ pub const FakeGateway = struct {
         return body;
     }
 
-    fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+    fn buildIgnoringCancel(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
+        if (request.budget) |budget| if (budget.cancel_flag) |flag| if (flag.load(.seq_cst)) {
+            self.builds_after_cancel += 1;
+        };
         var unchecked = request;
         unchecked.budget = null;
         return builtin_gateway.buildAgentRequest(alloc, unchecked);
@@ -354,6 +425,7 @@ pub const FakeGateway = struct {
         // (`net_proxy.open`).
         close_latch.holdWhileClosing("request");
         if (self.observe_request) |observe| try observe(request);
+        if (self.send_order_to) |hooks| hooks.noteSendOrder('R');
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
@@ -416,6 +488,7 @@ pub const FakeGateway = struct {
         }
         for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
         for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
+        if (completion.steer_after_tool_starts) |steer| try steer.admit();
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;
@@ -545,6 +618,8 @@ fn captureReviewAuthority(
 
 pub const FakeAgentRuntimeDeps = struct {
     alloc: Allocator,
+    /// `AgentRuntimeDeps.turn_failure_told`.
+    turn_failure_told: bool = false,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     live_tool_authority: ?runtime_deps.LiveToolAuthorityProvider = null,
     tool_activity_recorder: ?runtime_deps.ToolActivityRecorder = null,
@@ -560,6 +635,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Who billed each recorded reply, its strings owned, or null for usage
+    /// tied to no request.
+    recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
     validation_mcp_runtime_generation: ?u64 = null,
     validation_mcp_tool_name: ?[]const u8 = null,
     execute_mutex: std.Io.Mutex = .init,
@@ -713,6 +791,13 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_auto_retry_attempt: ?usize = null,
     /// Presses Enter (sets the flag) when a request waits for the user.
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `continue_on_need_user`: only a wait whose wording holds this.
+    continue_on_need_user_text: ?[]const u8 = null,
+    /// Picks `continue_model` (sets the flag) when a request waits for the
+    /// user and the wait's wording holds `pick_on_need_user_text`, as the
+    /// view's picker does (`session_commands.zig` continueWaitingRequest).
+    pick_on_need_user: ?*std.atomic.Value(bool) = null,
+    pick_on_need_user_text: ?[]const u8 = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -838,6 +923,17 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// The next pieces `append_turn_piece` takes fail, as a session log whose
+    /// write does not land.
+    session_log_piece_failures: usize = 0,
+    /// Wires `sync_session_log`, which returns `session_sync_error` when set.
+    enable_session_sync: bool = false,
+    session_sync_error: ?anyerror = null,
+    /// What reached the session, and each request, in order: `T` a turn
+    /// piece, `S` a record the module saved, `Y` a sync of the log, and `R` a
+    /// request the gateway took (`FakeGateway.send_order_to`).
+    send_order: [64]u8 = @splat(0),
+    send_order_count: usize = 0,
     /// Records the session log took with its pieces: a send's record goes in
     /// the write before that send.
     session_log_record_saves: usize = 0,
@@ -909,6 +1005,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// from it and publishes its events and tool lifecycle to it. Its queue,
     /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// Whether `steering_worker` read the turn as working on a step's tools as each model request was admitted.
+    tools_phase_at_admit: [4]?bool = @splat(null),
+    admitted_by_worker: usize = 0,
     /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
     /// `exit_queue_left`.
@@ -918,12 +1017,45 @@ pub const FakeAgentRuntimeDeps = struct {
     exit_closes_queue_before_delivery: bool = false,
     exit_count: worker_runtime.ExitQueueCount = .{},
     exit_queue_left: ?usize = null,
+    /// A steer the person types into `steering_worker` once, admitted the way
+    /// the terminal admits a prompt typed while a turn runs.
+    worker_steer: ?WorkerSteer = null,
+    /// The `.model` steering takes so far, which `WorkerSteer.after_model_take` counts.
+    model_takes: usize = 0,
+    /// The `.finalizing` steering takes so far, which `WorkerSteer.after_finalizing_take` counts.
+    finalizing_takes: usize = 0,
     /// A host whose main loop holds mail for the turn in a hand-off until it
     /// posts it: what the fake does when an empty reply asks it to wait. Null
     /// leaves the hook unset, as in a host with no hand-off.
     handoff_wait: ?HandoffWait = null,
     handoff_wait_calls: usize = 0,
     handoff_wait_bound_ms: i64 = 0,
+
+    pub const WorkerSteer = struct {
+        text: []const u8,
+        at: union(enum) {
+            /// Right after the turn's nth `.model` take of steering found none.
+            after_model_take: usize,
+            /// Right after the turn's nth `.finalizing` take of steering found none.
+            after_finalizing_take: usize,
+            /// When the request waits to be sent again.
+            retry_wait,
+        },
+        admitted: bool = false,
+        /// Whether its admission asked the turn to stop at once.
+        cut_short: bool = false,
+        /// Whether the worker read the turn as working on a step's tools as it came.
+        in_tools_phase: bool = false,
+    };
+
+    fn admitWorkerSteer(self: *FakeAgentRuntimeDeps) !void {
+        const steer = &self.worker_steer.?;
+        const worker = self.steering_worker.?;
+        steer.admitted = true;
+        steer.in_tools_phase = worker.tool_phase_step_id != null;
+        try admitTypedPrompt(self.alloc, worker, steer.text, false);
+        steer.cut_short = worker.isCancelRequested();
+    }
 
     pub const HandoffWait = struct {
         /// Mail the main loop posts to `steering_worker` while the turn waits.
@@ -938,6 +1070,11 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        for (self.recorded_sources.items) |recorded| if (recorded) |source| {
+            self.alloc.free(source.provider);
+            if (source.request_id) |id| self.alloc.free(id);
+        };
+        self.recorded_sources.deinit(self.alloc);
         freeStringList(self.alloc, &self.capture_log);
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
@@ -1064,6 +1201,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_tool_lifecycle = pushToolLifecycle,
             .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
+            .turn_failure_told = &self.turn_failure_told,
             .push_session_notice = sessionNotice,
             .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
             .push_context_notice = contextNotice,
@@ -1078,6 +1216,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
             .session_log_turns = self.enable_session_log,
+            .sync_session_log = if (self.enable_session_sync) syncSessionLog else null,
             .save_prompt_images = if (self.enable_prompt_image_save) savePromptImages else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
@@ -1300,6 +1439,10 @@ pub const FakeAgentRuntimeDeps = struct {
     fn admitWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const worker = self.steering_worker.?;
+        if (self.admitted_by_worker < self.tools_phase_at_admit.len) {
+            self.tools_phase_at_admit[self.admitted_by_worker] = worker.tool_phase_step_id != null;
+        }
+        self.admitted_by_worker += 1;
         if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
             self.exit_queue_left = worker.queuedPromptCount();
             self.exit_count = worker.closeQueueForExit();
@@ -1329,6 +1472,13 @@ pub const FakeAgentRuntimeDeps = struct {
     ) !worker_runtime.SteeringBoundaryResult {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const result = try self.steering_worker.?.takeSteeringBoundary(self.alloc, turn_id, kind);
+        if (kind == .model) self.model_takes += 1;
+        if (kind == .finalizing) self.finalizing_takes += 1;
+        if (self.worker_steer) |steer| if (!steer.admitted and result == .none) switch (steer.at) {
+            .after_model_take => |nth| if (kind == .model and self.model_takes == nth) try self.admitWorkerSteer(),
+            .after_finalizing_take => |nth| if (kind == .finalizing and self.finalizing_takes == nth) try self.admitWorkerSteer(),
+            .retry_wait => {},
+        };
         return switch (result) {
             .continue_turn => |owned| blk: {
                 defer worker_runtime.freeSteeringMessages(self.alloc, owned);
@@ -1344,7 +1494,12 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.session_log_piece_failures > 0) {
+            self.session_log_piece_failures -= 1;
+            return error.SessionCommitFailed;
+        }
         self.session_log_pieces += 1;
+        self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;
             self.noteRecordSave('P');
@@ -1359,6 +1514,23 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.record_save_count == self.record_saves.len) return;
         self.record_saves[self.record_save_count] = kind;
         self.record_save_count += 1;
+    }
+
+    fn noteSendOrder(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.send_order_count == self.send_order.len) return;
+        self.send_order[self.send_order_count] = kind;
+        self.send_order_count += 1;
+    }
+
+    /// `send_order` as it is so far.
+    pub fn sendOrder(self: *const FakeAgentRuntimeDeps) []const u8 {
+        return self.send_order[0..self.send_order_count];
+    }
+
+    fn syncSessionLog(raw: *anyopaque) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.noteSendOrder('Y');
+        if (self.session_sync_error) |err| return err;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1381,6 +1553,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.recovery_own_resend = saved.own_resend;
                 self.recovery_record_writes += 1;
                 self.noteRecordSave('S');
+                self.noteSendOrder('S');
             },
             .clear => {
                 self.recovery_record = null;
@@ -2105,9 +2278,15 @@ pub const FakeAgentRuntimeDeps = struct {
         self.inner_usages.append(self.alloc, usage) catch return;
     }
 
-    fn recordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
+    fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
-        try self.recorded_usages.append(self.alloc, usage);
+        try self.recorded_usages.append(self.alloc, reply.usage);
+        const source = reply.source orelse return self.recorded_sources.append(self.alloc, null);
+        const provider = try self.alloc.dupe(u8, source.provider);
+        errdefer self.alloc.free(provider);
+        const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
+        errdefer if (request_id) |id| self.alloc.free(id);
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
@@ -2183,6 +2362,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
+            .open_provider_picker => try self.record("event:open_provider_picker", .{}),
             .clear_route_recovery_status => {
                 self.route_recovery_clear_count += 1;
                 try self.record("event:clear_route_recovery_status", .{});
@@ -2339,7 +2519,14 @@ pub const FakeAgentRuntimeDeps = struct {
             if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
         }
         if (status.kind == .need_user) {
-            if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
+            const says = struct {
+                fn holds(wait: types.RouteRecoveryStatus, text: ?[]const u8) bool {
+                    const wanted = text orelse return true;
+                    return std.mem.find(u8, wait.text.slice(), wanted) != null;
+                }
+            }.holds;
+            if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| {
                 const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
                 const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;
@@ -2351,6 +2538,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         // Presses Esc while the request waits after the matching attempt.
         if (status.kind == .waiting) {
+            if (self.worker_steer) |steer| if (!steer.admitted and steer.at == .retry_wait) try self.admitWorkerSteer();
             if (self.cancel_on_auto_retry_status) |flag| {
                 if (self.cancel_on_auto_retry_attempt == null or
                     self.cancel_on_auto_retry_attempt.? == status.attempt)
@@ -2829,3 +3017,19 @@ pub fn logIndex(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) ?usize {
 pub fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
 }
+
+/// Sets the turn's cancel flag once, in the first pulse after the host ran
+/// `executions` tool calls, as steering that cancels the turn does once.
+pub const SteerAfterExecutionsPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    executions: usize,
+    fired: bool = false,
+
+    pub fn run(raw: *anyopaque) anyerror!void {
+        const self: *SteerAfterExecutionsPulse = @ptrCast(@alignCast(raw));
+        if (self.fired or self.hooks.executed_names.items.len < self.executions) return;
+        self.fired = true;
+        self.cancel_flag.store(true, .seq_cst);
+    }
+};

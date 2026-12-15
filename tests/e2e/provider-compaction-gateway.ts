@@ -145,7 +145,7 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
  * refuses it with a 400 that fx does not send again; `length` spends its
  * output limit reasoning, with nothing to run or show, and reports
  * `inputTokens` as the request's size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -159,6 +159,11 @@ function updateRefusal(model: string): Response {
 }
 
 /** How the provider answers a compaction request. `hold` never answers. */
+/** The 400 a provider returns for a request longer than its context window. */
+function contextOverflow(): Response {
+  return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
+}
+
 export type CompactionReply =
   | { kind: "block" }
   | { kind: "status"; status: number }
@@ -170,6 +175,8 @@ export type CompactionReply =
   /** The 400 the AI Gateway returns when a fallback that takes no effort
    * update messages answers in place of the model's own provider. */
   | { kind: "refuses_updates" }
+  /** The provider refuses the compaction request as longer than its context window. */
+  | { kind: "overflow" }
   | { kind: "hold" };
 
 export type Observed = {
@@ -267,6 +274,8 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
           return new Response(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } }), { status: answer.status, headers: { "content-type": "application/json" } });
         case "refuses_updates":
           return updateRefusal(model);
+        case "overflow":
+          return contextOverflow();
         case "no_block":
           return fakeGatewaySse([{ type: "text-delta", id: "t", delta: "I cannot summarize this." }, { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) }]);
         case "answer":
@@ -307,9 +316,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (answer.kind === "refuses_updates") return updateRefusal(model);
     if (answer.kind === "refused") return reject("The request was refused.");
-    if (answer.kind === "overflow") {
-      return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
-    }
+    if (answer.kind === "overflow") return contextOverflow();
     if (answer.kind === "length") {
       return fakeGatewaySse([
         ...signedReasoning(null, `cut${request.index}`, "Still thinking."),
@@ -318,12 +325,18 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     const label = `s${request.index}`;
     if (binds) request.signatures.push(`SIG_${label}`);
-    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "tool" ? "Run the command." : "Answer now.");
+    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "final" ? "Answer now." : "Run the command.");
     const frames = answer.kind === "tool"
       ? [
           ...reasoning,
           ...(answer.text ? [{ type: "text-delta", id: `text_${label}`, delta: answer.text }] : []),
           { type: "tool-call", toolCallId: `call_${label}`, toolName: "shell", input: JSON.stringify({ request: { action: "run", command: "echo ok", yield_time_ms: 2000 } }) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
+        ]
+      : answer.kind === "read"
+      ? [
+          ...reasoning,
+          { type: "tool-call", toolCallId: `call_${label}`, toolName: "read_file", input: JSON.stringify({ path: answer.path }) },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
         ]
       : [

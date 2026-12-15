@@ -67,6 +67,15 @@ function createFixture(prefix: string) {
   };
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and the outer chat in FX_PARENT_SESSION_ID.
+function enableChildCooperation(home: string) {
+  const path = join(home, ".fx", "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  settings.experimental = { ...settings.experimental, child_cooperation: true };
+  writeFileSync(path, JSON.stringify(settings) + "\n");
+}
+
 async function launch(
   fixture: ReturnType<typeof createFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -559,6 +568,13 @@ test.skipIf(!tmuxAvailable())(
     // goes to a temporary file named for this shell that a rename puts in
     // place whole.
     const pidTempPath = `${pidPath}.$$.tmp`;
+    // The wait for the command's start ends well inside the test's own
+    // limit, so a start that never comes fails here, with the folder's
+    // files, instead of at the test's limit (FXC-4347). The gateway's reply
+    // and the test both wait on this one wait.
+    const startWaitMs = 20_000;
+    const stubbornStarted = waitForPath(pidPath, startWaitMs);
+    stubbornStarted.catch(() => {});
     let sessionId = "";
     const gateway = startFakeGateway([
       fakeGatewayToolCall("shell_stubborn_run", "shell", {
@@ -576,7 +592,7 @@ test.skipIf(!tmuxAvailable())(
         // ignores TERM, so the stop must force it; a stop before the start is
         // "a force stop that lands before its command starts reports it
         // stopped" in src/core/execution/managed_execution.zig.
-        await waitForPath(pidPath, TIMEOUT);
+        await stubbornStarted;
         return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
           request: {
             action: "stop",
@@ -598,6 +614,7 @@ test.skipIf(!tmuxAvailable())(
     const active = await launch(fixture, gateway);
     await active.sendText("Force-stop the stubborn command, then run the follow-up command.");
     await active.sendKeys("Enter");
+    await stubbornStarted;
     await active.waitForText("SHELL_FORCE_STOP_OK", TIMEOUT);
 
     expect(sessionId.length).toBeGreaterThan(0);
@@ -611,7 +628,6 @@ test.skipIf(!tmuxAvailable())(
       gateway.requests[3]!.body,
       "shell_after_stop",
     )).toContain("AFTER_STOP");
-    await waitForPath(pidPath, TIMEOUT);
     const pid = Number(readFileSync(pidPath, "utf8"));
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     const deadline = Date.now() + 3_000;
@@ -1535,6 +1551,7 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
 
 test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
+  enableChildCooperation(fixture.home);
   const ttyGateway = startFakeGateway([
     ttyRun("shell_tty_sid", "printf 'TTY_SID=%s TTY_PARENT=%s\\n' \"$FX_SESSION_ID\" \"${FX_PARENT_SESSION_ID-unset}\""),
     fakeGatewayFinalText("TTY_SID_DONE"),

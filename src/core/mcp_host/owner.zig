@@ -27,6 +27,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const secret = @import("../auth/secret.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
@@ -240,6 +241,11 @@ const Connection = struct {
 const Owner = struct {
     io: std.Io,
     gpa: Allocator,
+    /// `gpa`, wiping each block before it goes back, for the engine entries'
+    /// arenas: each holds its server's environment and client secret
+    /// (`RULES.md` R4.8). Here, not in an entry, since the entries move as
+    /// their list grows.
+    wiping: secret.Wiping,
     stop: *std.atomic.Value(bool),
     /// The fx version every server this owner runs is told, the one a session
     /// that runs its own copy sends, so sharing changes nothing a server sees.
@@ -640,16 +646,19 @@ const OwnedConfig = struct {
         client_name: []u8,
     },
 
+    /// Frees the config. An env value and the client secret can be
+    /// credentials, so each goes back wiped (`RULES.md` R4.8).
     fn deinit(c: *OwnedConfig, gpa: Allocator) void {
         for (c.argv) |arg| gpa.free(arg);
         gpa.free(c.argv);
         for (c.env) |pair| {
             gpa.free(pair[0]);
-            gpa.free(pair[1]);
+            secret.zeroAndFree(gpa, pair[1]);
         }
         gpa.free(c.env);
         if (c.cwd) |cwd| gpa.free(cwd);
-        inline for (.{ "client_id", "client_secret", "client_metadata_url", "resource", "scopes" }) |field| {
+        if (c.auth.client_secret) |value| secret.zeroAndFree(gpa, value);
+        inline for (.{ "client_id", "client_metadata_url", "resource", "scopes" }) |field| {
             if (@field(c.auth, field)) |value| gpa.free(value);
         }
         gpa.free(c.auth.client_name);
@@ -686,6 +695,15 @@ fn ownConfig(gpa: Allocator, config: wire.ServerConfig) Allocator.Error!OwnedCon
     }
     owned.auth.client_name = try gpa.dupe(u8, config.auth.client_name);
     return owned;
+}
+
+/// The engine entry for `key`'s `config`. Its arena holds the server's
+/// environment and client secret, so it sits on `owner.wiping`.
+fn engineEntry(owner: *Owner, key: core.Key, config: *const OwnedConfig) Allocator.Error!EngineEntry {
+    var entry: EngineEntry = .{ .config = undefined, .arena = .init(owner.wiping.allocator()) };
+    errdefer entry.arena.deinit();
+    entry.config = try engineConfig(entry.arena.allocator(), key, config);
+    return entry;
 }
 
 /// The engine's copy of a key's config, built in `arena`. Every string is
@@ -935,7 +953,7 @@ fn serveInternal(
     }
     if (signal_stdout) signalReadyOnFd(io, std.posix.STDOUT_FILENO);
 
-    var owner: Owner = .{ .io = io, .gpa = gpa, .stop = stop, .client_version = client_version };
+    var owner: Owner = .{ .io = io, .gpa = gpa, .wiping = .init(gpa), .stop = stop, .client_version = client_version };
     owner.last_open_ms = owner.now();
     var loop = io.concurrent(ownerLoopTask, .{&owner}) catch |err| {
         listener.deinit(io);
@@ -1195,9 +1213,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
                 owner.configs_mutex.unlock(owner.io);
                 continue;
             };
-            var entry: EngineEntry = .{ .config = undefined, .arena = .init(owner.gpa) };
-            entry.config = engineConfig(entry.arena.allocator(), slot.key, config) catch {
-                entry.arena.deinit();
+            const entry = engineEntry(owner, slot.key, config) catch {
                 owner.configs_mutex.unlock(owner.io);
                 debug_trace.logf("mcp-owner", "owner server not registered reason=out of memory key={s}", .{slot.key[0..]});
                 continue;
@@ -1519,10 +1535,12 @@ fn readerLoop(conn: *Connection) !void {
     while (true) {
         try readExact(conn, &header);
         const length = wire.readLength(&header) catch return error.Malformed;
+        // A registration's frame, and what is decoded from it, hold the
+        // server's environment and client secret, so both go back wiped.
         const payload = owner.gpa.alloc(u8, length) catch return error.OutOfMemory;
-        defer owner.gpa.free(payload);
+        defer secret.zeroAndFree(owner.gpa, payload);
         try readExact(conn, payload);
-        var arena = std.heap.ArenaAllocator.init(owner.gpa);
+        var arena = std.heap.ArenaAllocator.init(owner.wiping.allocator());
         defer arena.deinit();
         const message = wire.decode(arena.allocator(), payload) catch return error.Malformed;
         switch (message) {
@@ -2082,7 +2100,7 @@ test "reapConnections with nothing to reap does not invoke on_connections_reaped
     defer owner_test_controls.on_connections_reaped = null;
 
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     owner.reapConnections();
     try testing.expectEqual(@as(usize, 0), Counter.calls);
@@ -2091,7 +2109,7 @@ test "reapConnections with nothing to reap does not invoke on_connections_reaped
 test "the event list's cap drops the frame and still takes the connection's leave" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const pair = try testSocketPair("cap");
     defer pair.peer.close(testing.io);
@@ -2130,7 +2148,7 @@ test "the event list's cap drops the frame and still takes the connection's leav
 test "a connection whose reader cannot start is reaped, not freed under the table" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     owner.fail_task_start = .reader;
     defer owner.deinit();
     const pair = try testSocketPair("no-reader");
@@ -2150,7 +2168,7 @@ test "a connection whose reader cannot start is reaped, not freed under the tabl
 test "a connection whose writer cannot start ends its reader and is reaped" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     owner.fail_task_start = .writer;
     defer owner.deinit();
     const pair = try testSocketPair("no-writer");
@@ -2173,7 +2191,7 @@ test "a connection whose writer cannot start ends its reader and is reaped" {
 test "a client the owner disconnects is ended, reaped, and its id used again" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const first = try testSocketPair("owner-drop-1");
     defer first.peer.close(testing.io);
@@ -2222,7 +2240,7 @@ test "a client the owner disconnects is ended, reaped, and its id used again" {
 test "a registration the route table refuses stores no config, so the map stays at the key limit" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const id: core.ClientId = @fromBackingInt(1);
     var state: core.State = .{};
@@ -2250,7 +2268,7 @@ test "a registration the route table refuses stores no config, so the map stays 
 test "an event still queued when the owner stops is freed with its strings" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     const tool = try alloc.dupe(u8, "echo");
     const arguments = try alloc.dupe(u8, "{}");
     owner.push(.{ .call = .{ .client = @fromBackingInt(1), .id = 1, .key = test_key, .tool = tool, .arguments = arguments } });
@@ -2368,7 +2386,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
 test "a key's config goes when its last client leaves, and its engine slot stays" {
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     storeConfig(&owner, test_key, try ownConfig(alloc, .{ .argv = &.{"server"} }));
     try testing.expectEqual(@as(usize, 1), owner.configs.count());
@@ -2377,6 +2395,77 @@ test "a key's config goes when its last client leaves, and its engine slot stays
     // A key the owner never held is nothing to drop.
     forgetConfig(&owner, test_key);
     try testing.expectEqual(@as(usize, 0), owner.configs.count());
+}
+
+/// A registered config whose env value and client secret are credentials,
+/// each with a quote, so a decode of them on the wire makes a copy of its own.
+const secret_config: wire.ServerConfig = .{
+    .argv = &.{"server"},
+    .env = &.{.{ .name = "API_KEY", .value = "SECRET_MARK-env\"q" }},
+    .auth = .{ .client_id = "c1", .client_secret = "SECRET_MARK-secret\"q" },
+};
+
+test "a key's config and its engine entry give back wiped every block that held its environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var scan: mcp.http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        const alloc = scan.allocator();
+        var stop = std.atomic.Value(bool).init(false);
+        var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
+        defer owner.deinit();
+        storeConfig(&owner, test_key, try ownConfig(alloc, secret_config));
+        var entry = try engineEntry(&owner, test_key, owner.configs.getPtr(&test_key).?);
+        try testing.expectEqualStrings("SECRET_MARK-env\"q", entry.config.transport.stdio.environ_map.?.get("API_KEY").?);
+        entry.deinit();
+        forgetConfig(&owner, test_key);
+    }
+    try scan.expectWiped();
+}
+
+test "an owner gives back wiped every block that held a registration's environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    var scan: mcp.http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, scan.allocator(), home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.{ .register = .{ .key = test_key, .config = secret_config, .ask_form = true, .ask_url = true } });
+    // The owner answers a peek after it took the registration before it.
+    try client.send(.{ .peek = .{ .id = 7, .keys = &.{test_key} } });
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const held = for (0..100) |_| {
+        const message = client.receive(arena.allocator(), 100) catch continue;
+        switch (message) {
+            .owner => |said| switch (said) {
+                .peeked => |p| if (p.id == 7) break p.held,
+                else => {},
+            },
+            .client => {},
+        }
+    } else return error.NoPeekAnswer;
+    try testing.expect(held);
+
+    client.close();
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+    try scan.expectWiped();
 }
 
 test "two clients registered for one key share one server process" {

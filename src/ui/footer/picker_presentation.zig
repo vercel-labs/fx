@@ -501,6 +501,7 @@ fn composeSignInPickerRow(
         const status = switch (snapshot.state) {
             .idle => "Preparing sign-in…",
             .polling => "Waiting for authorization…",
+            .saving => "Saving sign-in…",
             .succeeded => "Authorization complete",
             .failed => "Sign-in failed",
             .cancelled => "Sign-in cancelled",
@@ -672,6 +673,7 @@ fn composeSignInPickerRow(
         5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
             .polling => "   Waiting for authorization…",
+            .saving => "   Saving sign-in…",
             .succeeded => "   Authorization complete",
             .failed => "   Sign-in failed",
             .cancelled => "   Sign-in cancelled",
@@ -1755,23 +1757,23 @@ test "slash menu hides metadata for commands and skills" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "choose focused regression coverage",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     const skill_layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
     const skill_source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = false };
     var skill = try testSlashMenuRow(&skill_source, skill_layout, 2, 64);
     defer skill.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, skill.items, "choose focused regression coverage") != null);
-    try std.testing.expect(std.mem.find(u8, skill.items, "codex") == null);
+    try std.testing.expect(std.mem.find(u8, skill.items, "agents") == null);
 }
 
 test "slash menu keeps matching skill source labels" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "choose focused regression coverage for the affected fx behavior",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     const layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
     try std.testing.expectEqual(@as(usize, 0), layout.command_count);
@@ -1787,7 +1789,7 @@ test "slash menu keeps matching skill source labels" {
     try std.testing.expect(std.mem.find(u8, row.items, "fx-test-strategy") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "choose focused") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "…") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "agents") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 63);
     try std.testing.expect(std.mem.findScalar(u8, row.items, '\n') == null);
 }
@@ -1819,8 +1821,8 @@ test "mixed slash completion includes matching skills with source labels" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "coverage help",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
 
     try std.testing.expect(mixedSlashCompletionCount(picker_test_slash_registry, "/fx-test", &skills) > 0);
@@ -1830,7 +1832,7 @@ test "mixed slash completion includes matching skills with source labels" {
     var row = try composeMixedSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/fx-test", &skills, 0, true, 1, 8, 50);
     defer row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row.items, "fx-test-strategy") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "agents") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 50);
 }
 
@@ -1845,8 +1847,8 @@ test "mixed slash completion uses skill relevance order" {
         .{
             .name = "zig-best-practices",
             .description = "Zig guidance",
-            .path = "/tmp/.codex/skills/zig-best-practices",
-            .source = .global_codex,
+            .path = "/tmp/.agents/skills/zig-best-practices",
+            .source = .global_agents,
         },
     };
 
@@ -1869,8 +1871,8 @@ test "mixed slash completion ranks substring commands before skill metadata" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
-        .path = "/tmp/.codex/skills/workflow-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/workflow-helper",
+        .source = .global_agents,
     }};
 
     try std.testing.expectEqual(@as(usize, 2), mixedSlashCompletionCount(registry, "/name", &skills));
@@ -1890,8 +1892,8 @@ test "prepared slash menu preserves command-first relevance order" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
-        .path = "/tmp/.codex/skills/workflow-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/workflow-helper",
+        .source = .global_agents,
     }};
 
     var prepared = try prepareSlashMenu(std.testing.allocator, registry, "/name", &skills);
@@ -1913,8 +1915,8 @@ test "prepared slash menu keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "permissions-helper",
         .description = "permissions help",
-        .path = "/tmp/.codex/skills/permissions-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/permissions-helper",
+        .source = .global_agents,
     }};
 
     var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/permissions ", &skills);
@@ -1933,8 +1935,8 @@ test "registry-aware mixed slash completion maps skills after injected commands"
     const skills = [_]skill_runtime.Skill{.{
         .name = "alpha-skill",
         .description = "injected registry coverage",
-        .path = "/tmp/.codex/skills/alpha-skill",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/alpha-skill",
+        .source = .global_agents,
     }};
 
     try std.testing.expectEqual(
@@ -1964,8 +1966,8 @@ test "mixed slash completion keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "permissions-helper",
         .description = "permissions help",
-        .path = "/tmp/.codex/skills/permissions-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/permissions-helper",
+        .source = .global_agents,
     }};
 
     const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/permissions ");
@@ -3328,8 +3330,8 @@ test "picker rows that run out of memory while they grow are freed" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = text_utils.repeat("coverage help ", 12),
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composePickerRowsAndFree, .{ item, @as([]const skill_runtime.Skill, &skills) });
 }

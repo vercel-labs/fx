@@ -182,6 +182,10 @@ fn selectBaseUrl(override_url: ?[]const u8) ![]const u8 {
     return std.mem.trimEnd(u8, base, "/");
 }
 
+pub fn configuredBaseUrl() ![]const u8 {
+    return selectBaseUrl(io_mod.getenv(base_url_env));
+}
+
 /// Caller owns the returned endpoint URL.
 fn selectEndpointForRoute(alloc: Allocator, route: Route, override_url: ?[]const u8) ![]u8 {
     const path = switch (route) {
@@ -222,7 +226,7 @@ fn selectInteractionsEndpoint(alloc: Allocator, override_url: ?[]const u8) ![]u8
 }
 
 /// Caller owns the returned endpoint URL.
-fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
+pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
@@ -670,6 +674,12 @@ fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
+pub fn unavailableModel(route: Route, model: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, model, "google/")) return "Use the Google model ID without the google/ prefix, or select AI Gateway.";
+    if (route == .plan and !google_gemini_models.planSupports(model)) return "This model is not available on the Google AI Ultra plan. Run fx models to see the available models.";
+    return null;
+}
+
 pub fn streamPrepared(
     alloc: Allocator,
     request: stream_provider.ModelRequest,
@@ -677,6 +687,10 @@ pub fn streamPrepared(
 ) !stream_provider.Result {
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
     const route = validatedRoute(request.credential) catch |err| return stream_provider.failResult(err);
+    if (unavailableModel(route, request.model)) |message| {
+        try request.admission.admit();
+        return .{ .failed = .{ .kind = .invalid_request, .detail = @constCast(message) } };
+    }
     const request_endpoint = endpointForRoute(alloc, route) catch |err| return stream_provider.failResult(err);
     defer alloc.free(request_endpoint);
     const uri = try std.Uri.parse(request_endpoint);

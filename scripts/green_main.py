@@ -25,6 +25,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.zig_imports import display, show_error
 
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
@@ -89,9 +90,10 @@ def pick(
 
 
 def run_child(args: Sequence[str]) -> str:
-    command = " ".join(args[:2])
+    command = command_name(args)
     try:
-        completed = child_process.run(list(args), timeout_s=CHILD_SECONDS, text=True, check=True)
+        # gh reads no GIT_* variable, and git reads only this checkout.
+        completed = child_process.run(list(args), timeout_s=CHILD_SECONDS, text=True, check=True, env=clean_git_environment())
     except subprocess.TimeoutExpired:
         raise GreenMainError(f"{command} did not finish in {CHILD_SECONDS} s") from None
     except OSError as error:
@@ -120,7 +122,7 @@ def green_shas(repo: str, branch: str, run: Runner) -> list[str]:
 
 
 def first_parent_history(ref: str, run: Runner) -> list[str]:
-    listed = run(["git", "rev-list", "--first-parent", f"--max-count={FIRST_PARENT_LIMIT}", ref])
+    listed = run(git_command(os.curdir, "rev-list", "--first-parent", f"--max-count={FIRST_PARENT_LIMIT}", ref))
     history = listed.split()
     if not history:
         raise GreenMainError(f"git rev-list listed no commits for {ref}")
@@ -135,8 +137,8 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool:
     """False also when either commit is not in this checkout."""
     try:
         child_process.run(
-            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-            timeout_s=CHILD_SECONDS, text=True, check=True,
+            git_command(os.curdir, "merge-base", "--is-ancestor", ancestor, descendant),
+            timeout_s=CHILD_SECONDS, text=True, check=True, env=clean_git_environment(),
         )
     except subprocess.CalledProcessError:
         return False

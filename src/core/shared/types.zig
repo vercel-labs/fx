@@ -7,6 +7,7 @@ const agent_steps = @import("../config/agent_steps.zig");
 const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
@@ -72,15 +73,17 @@ pub const SemanticNotice = struct {
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
-/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
+/// so notices use other marks. A neutral notice leads with "»", a quiet mark
+/// that no other part of the screen uses, and a warning with "!". The renderer
+/// draws every glyph bold.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "⚠",
+        .warning => "!",
         .@"error" => "✗",
         .cancelled => "⊘",
-        .neutral => "*",
+        .neutral => "»",
     };
 }
 
@@ -150,6 +153,37 @@ pub const CredentialSource = enum {
     host_managed,
     configured,
 };
+
+/// The billing mode a request's credential implies, or null when fx cannot
+/// tell, as for a custom connection or a host's own credential.
+pub fn billingOf(source: ?CredentialSource) ?session_usage.Billing {
+    const known = source orelse return null;
+    return switch (known) {
+        .chatgpt_subscription, .grok_subscription, .google_subscription => .subscription,
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key, .gemini_api_key => .metered,
+        .host_managed, .configured => null,
+    };
+}
+
+test "a credential names its billing mode only when fx can tell" {
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.chatgpt_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.google_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.gemini_api_key));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.fx_login));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.configured));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.host_managed));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(null));
+}
+
+test "the session usage record's limits follow the providers and the call record" {
+    const model_provider = @import("../config/model_provider.zig");
+    const configured_provider = @import("../config/configured_provider.zig");
+    const built_in = @typeInfo(model_provider.ProviderId).@"union".field_names.len - 1;
+    const billing_modes = @typeInfo(session_usage.Billing).@"enum".field_names.len;
+    try std.testing.expectEqual(built_in * (billing_modes + 1) + configured_provider.max_providers, session_usage.max_rows);
+    try std.testing.expectEqual(configured_provider.max_id_bytes, session_usage.max_provider_bytes);
+    try std.testing.expectEqual(model_call_text_max_bytes, session_usage.max_request_id_bytes);
+}
 
 pub const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
@@ -427,7 +461,9 @@ pub const ToolLifecycleEvent = union(enum) {
 
 pub const TurnPhase = enum {
     /// The turn runs, and its model has not reasoned, written, or called a
-    /// tool in the current request yet.
+    /// tool in the current request yet, or no tool call it made runs here,
+    /// as after a failed attempt or a provider-run tool. It ends the step's
+    /// tools phase, so a steer cuts the turn short again.
     working,
     thinking,
     generating,
@@ -517,6 +553,11 @@ pub const ModelRecoveryAction = enum {
     delivering_response,
 };
 
+/// The most of a provider's own failure text fx keeps, cut by
+/// `text_utils.cutOutsideLinks`. It holds a whole provider message, such as
+/// OpenAI's `cyber_policy` refusal with its link, so the person reads all of it.
+pub const provider_failure_detail_max_bytes: usize = 600;
+
 pub const ModelFailureDiagnostic = struct {
     pub const max_bytes: usize = 256;
 
@@ -539,17 +580,9 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        if (text.len <= max_bytes) {
-            @memcpy(diagnostic.bytes[0..text.len], text);
-            diagnostic.len = @intCast(text.len);
-            return diagnostic;
-        }
-
-        const marker = "...";
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes - marker.len);
-        @memcpy(diagnostic.bytes[0..prefix.len], prefix);
-        @memcpy(diagnostic.bytes[prefix.len .. prefix.len + marker.len], marker);
-        diagnostic.len = @intCast(prefix.len + marker.len);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, text);
+        if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
+        diagnostic.len = @intCast(kept.len);
         return diagnostic;
     }
 
@@ -2030,6 +2063,7 @@ pub const ModelCallRecord = struct {
     /// The model that answered in place of the requested one, when a custom
     /// connection's reply named a different model. Null otherwise.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -2148,6 +2182,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.served_by) |text| alloc.free(text);
     copy.served_model = try dupeOptionalText(alloc, record.served_model);
     errdefer if (copy.served_model) |text| alloc.free(text);
+    copy.routed_model = try dupeOptionalText(alloc, record.routed_model);
+    errdefer if (copy.routed_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -2167,7 +2203,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -2674,6 +2710,9 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// A person's opening prompt, not a report or a resume note. Only for
+    /// request presentation, never permission authority or saved data.
+    human_prompt: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -2701,6 +2740,11 @@ pub const ChatMessage = struct {
     /// In-memory only: links steering to `input_accepted` until persisted into
     /// `PersistedSteering.input_id`. Never sent to providers or written to JSON.
     input_id: ?u64 = null,
+    /// In-memory only: this message's index in the request before the
+    /// request's own projection merged, dropped, or rewrote any message, so a
+    /// provider compaction finds where the sent request's compacted turns
+    /// end. Never sent to providers or written to JSON.
+    request_source: ?u32 = null,
     /// What a request to any model but the replay's own sends in place of
     /// this message, as a user message: fx's exact text of the turns a
     /// provider's compaction block stands for, which only the model that
@@ -2949,25 +2993,8 @@ test "provider replay projection preserves matching origin and excludes other ro
     }.check, .{});
 }
 
-pub const Usage = struct {
-    input_tokens: ?u64 = null,
-    /// Every token the reply produced, reasoning included, so
-    /// `reasoning_tokens` is a part of it.
-    output_tokens: ?u64 = null,
-    cache_read_tokens: ?u64 = null,
-    cache_write_tokens: ?u64 = null,
-    reasoning_tokens: ?u64 = null,
-
-    /// Adds each count `other` reports, saturating at the maximum. A count
-    /// neither side reports stays null.
-    pub fn add(self: *Usage, other: Usage) void {
-        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
-            if (@field(other, name)) |amount| {
-                @field(self, name) = std.math.add(u64, @field(self, name) orelse 0, amount) catch std.math.maxInt(u64);
-            }
-        }
-    }
-};
+/// A reply's provider token counts, owned by the session's usage record.
+pub const Usage = session_usage.Usage;
 
 /// Absolute per-turn token totals. Input covers only user-submitted prompt text
 /// and stays estimated; output may become exact from provider usage.
@@ -3185,6 +3212,7 @@ pub const ModelCompletion = struct {
     /// connection's reply (`config/served_model.zig` `fromReply`). Null when
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -3193,6 +3221,8 @@ pub const ModelCompletion = struct {
     delivery_ambiguous: bool = false,
     provider_result_identity_failure: ?ProviderResultIdentityFailure = null,
     provider_failure_cause: ?ProviderFailureCause = null,
+    /// The provider's own words for the failure, at most
+    /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
@@ -3853,11 +3883,6 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
-    /// The checkpoint keeps a turn in progress whose text so far only the
-    /// compactor's part records hold, which an fx that knows only the first
-    /// session format would save without (R3.5). Set by the compaction that
-    /// wrote it; never saved.
-    open_turn_in_parts: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -4275,7 +4300,6 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
-                .open_turn_in_parts = entry.open_turn_in_parts,
             } };
         },
         .assistant => |entry| blk: {

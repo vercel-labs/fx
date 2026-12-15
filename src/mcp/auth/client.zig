@@ -407,8 +407,7 @@ pub const Auth = struct {
         defer body.deinit();
         try oauth.writeTokenRequest(&body.writer, .{ .refresh = token }, cred.resource, cred.client);
         a.refresh_key = a.newKey();
-        a.post(a.refresh_key, cred.token_endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), cred.client)) catch
-            return a.refreshEnded(.failed);
+        if (!try a.postAsClient(a.refresh_key, cred.token_endpoint, body.written(), "application/x-www-form-urlencoded", cred.client)) return a.refreshEnded(.failed);
     }
 
     fn refreshEnded(a: *Auth, how: core.Refreshed) Error!void {
@@ -430,7 +429,9 @@ pub const Auth = struct {
         if (!discovery.secureOrLoopback(redirect_uri)) return error.InvalidRedirect;
         if (a.flow.phase == .idle) {
             if (a.stage == .probe) return;
-            _ = a.flow_arena.reset(.retain_capacity);
+            // The last sign-in's data, a refusal that quotes its code among
+            // it, goes back wiped now, none of it kept to be written over.
+            _ = a.flow_arena.reset(.free_all);
             a.token_error = null;
             a.redirect_uri = try a.flow_arena.allocator().dupe(u8, redirect_uri);
             // With no challenge seen, one request without a token asks the
@@ -489,9 +490,7 @@ pub const Auth = struct {
             const key = a.newKey();
             a.revoke_key = key;
             a.revoke_answer = null;
-            a.post(key, endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), cred.client)) catch {
-                a.revoke_key = 0;
-            };
+            if (!try a.postAsClient(key, endpoint, body.written(), "application/x-www-form-urlencoded", cred.client)) a.revoke_key = 0;
         };
         a.forgetLogin();
         try a.actions.append(a.gpa, .save);
@@ -559,12 +558,14 @@ pub const Auth = struct {
         if (text[5]) |revocation| if (!discovery.fetchable(revocation, a.server_url)) return false;
         const resource = text[6] orelse return false;
         const client_id = text[7] orelse return false;
-        _ = a.cred_arena.reset(.retain_capacity);
+        a.clearCredential();
         const ca = a.cred_arena.allocator();
+        // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
         a.cred = .{
             .token_endpoint = try ca.dupe(u8, token_endpoint),
             .revocation_endpoint = if (text[5]) |v| try ca.dupe(u8, v) else null,
             .resource = try ca.dupe(u8, resource),
+            // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
             .client = .{ .id = try ca.dupe(u8, client_id), .secret = if (text[8]) |v| try ca.dupe(u8, v) else null, .method = method },
         };
         a.dropTokens();
@@ -719,10 +720,10 @@ pub const Auth = struct {
         try oauth.writeTokenRequest(&body.writer, .{ .code = .{ .code = a.pending_code.?, .verifier = &a.pkce.verifier, .redirect_uri = a.redirect_uri } }, a.tokenResource(), client);
         a.stage = .token;
         a.flow_key = a.newKey();
-        a.post(a.flow_key, meta.token_endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), client)) catch {
+        if (!try a.postAsClient(a.flow_key, meta.token_endpoint, body.written(), "application/x-www-form-urlencoded", client)) {
             a.token_error = "its token endpoint couldn't be reached";
             return a.stepFlow(.{ .redeemed = false });
-        };
+        }
     }
 
     /// The revocation still on its way, if a sign-out sent one.
@@ -760,8 +761,16 @@ pub const Auth = struct {
         if (key != a.flow_key) return key >= fetch_base;
         a.flow_key = 0;
         const fa = a.flow_arena.allocator();
+        // A token answer is read from a scratch copy that goes back wiped as
+        // this returns: `keepCredential` keeps its own copies of the tokens.
+        var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
+        defer scratch.deinit();
         // A registration outlives the sign-in; the rest lasts as long as it.
-        const body = try (if (a.stage == .registration) a.keep.allocator() else fa).dupe(u8, answer);
+        const body = try (switch (a.stage) {
+            .registration => a.keep.allocator(),
+            .token => scratch.allocator(),
+            else => fa,
+        }).dupe(u8, answer);
         // Metadata that came as something else isn't read; the sign-in
         // names what came if no other candidate has JSON.
         if ((a.stage == .resource_metadata or a.stage == .server_metadata) and status == 200 and !http.isJson(media)) {
@@ -828,7 +837,7 @@ pub const Auth = struct {
             },
             .token => {
                 a.stage = .idle;
-                if (status == 200) if (oauth.parseToken(fa, body)) |token| {
+                if (status == 200) if (oauth.parseToken(scratch.allocator(), body)) |token| {
                     try a.keepCredential(token);
                     try a.stepFlow(.{ .redeemed = true });
                     return true;
@@ -842,7 +851,12 @@ pub const Auth = struct {
 
     fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
         a.refresh_key = 0;
-        if (status == 200) if (oauth.parseToken(a.flow_arena.allocator(), body)) |token| {
+        // The answer's tokens are read into a scratch arena that goes back
+        // wiped as this returns: `storeTokens` keeps its own copies, so none
+        // piles up in the sign-in's arena with each refresh.
+        var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
+        defer scratch.deinit();
+        if (status == 200) if (oauth.parseToken(scratch.allocator(), body)) |token| {
             const rotated = token.refresh != null;
             // The server took the refresh token, so a refresh of it that got no answer used nothing up.
             a.refresh_unanswered = false;
@@ -863,14 +877,16 @@ pub const Auth = struct {
 
     /// What a refresh needs comes from the sign-in that brought the tokens.
     fn keepCredential(a: *Auth, token: oauth.Token) Error!void {
-        _ = a.cred_arena.reset(.retain_capacity);
+        a.clearCredential();
         const ca = a.cred_arena.allocator();
         const reg = a.registrations[a.flow.flow_issuer - 1].?;
         const meta = a.meta.?;
+        // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
         a.cred = .{
             .token_endpoint = try ca.dupe(u8, meta.token_endpoint),
             .revocation_endpoint = if (meta.revocation_endpoint) |r| try ca.dupe(u8, r) else null,
             .resource = try ca.dupe(u8, a.tokenResource()),
+            // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
             .client = .{
                 .id = try ca.dupe(u8, reg.client_id),
                 .secret = if (reg.client_secret) |s| try ca.dupe(u8, s) else null,
@@ -913,9 +929,18 @@ pub const Auth = struct {
     /// all end the login this way.
     fn forgetLogin(a: *Auth) void {
         a.dropTokens();
+        a.clearCredential();
         a.rejection_status = 0;
         a.refusal = null;
         a.announced = .none;
+    }
+
+    /// Forgets what a refresh and a revocation need, the client secret among
+    /// it: the credential's arena goes back wiped, none of it kept to be
+    /// written over (`RULES.md` R4.8).
+    fn clearCredential(a: *Auth) void {
+        a.cred = null;
+        _ = a.cred_arena.reset(.free_all);
     }
 
     fn dropTokens(a: *Auth) void {
@@ -944,6 +969,18 @@ pub const Auth = struct {
             n = 2;
         }
         try a.client.fetch(key, .post, url, body, content_type, headers[0..n]);
+    }
+
+    /// `post` as `client`, with client_secret_basic's header when that is its
+    /// method. The header holds the client secret, so it is built in a
+    /// scratch arena that goes back wiped once the request holds its own
+    /// copy. False when the request could not be sent.
+    fn postAsClient(a: *Auth, key: u64, url: []const u8, body: []const u8, content_type: []const u8, client: oauth.Client) Allocator.Error!bool {
+        var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
+        defer scratch.deinit();
+        const basic = try oauth.basicAuthorization(scratch.allocator(), client);
+        a.post(key, url, body, content_type, basic) catch return false;
+        return true;
     }
 
     fn newKey(a: *Auth) u64 {
@@ -1056,6 +1093,133 @@ test "a refresh gives back wiped every block that held the saved refresh token" 
 
 test "a refresh gives back wiped every block that held the saved refresh token, saved as escapes" {
     try expectRefreshWiped(saved_refresh, "s", "\\u0053ECRET_MARK-refresh-token");
+}
+
+/// An `Auth` and its client, both on `scan`, whose requests wait for a slot
+/// that never frees, so none reaches the network. It must not move once
+/// started.
+const HeldAuth = struct {
+    client: http.Client = undefined,
+    auth: Auth = undefined,
+
+    fn start(h: *HeldAuth, scan: *http.HeldScan) !void {
+        try h.client.init(std.testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp", .max_in_flight = 0 });
+        h.auth = .init(std.testing.io, scan.allocator(), &h.client, "http://127.0.0.1:9/mcp", .{}, null);
+    }
+
+    fn stop(h: *HeldAuth) void {
+        h.auth.deinit();
+        h.client.deinit();
+    }
+};
+
+/// A login `restore` takes, with `secret` as its client secret and `method`
+/// as its way to send it.
+fn heldLogin(buffer: []u8, secret: []const u8, method: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "{{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000," ++
+        "\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\"," ++
+        "\"client_id\":\"c1\",\"client_secret\":\"{s}\",\"method\":\"{s}\"}}", .{ secret, method });
+}
+
+test "a refresh answer's tokens are held once, not again in the sign-in's arena" {
+    const testing = std.testing;
+    var scan: http.HeldScan = .{ .needle = "SECRET_MARK-rotated" };
+    var h: HeldAuth = .{};
+    try h.start(&scan);
+    defer h.stop();
+    var buffer: [512]u8 = undefined;
+    try testing.expect(try h.auth.restore(try heldLogin(&buffer, "s", "none")));
+    try h.auth.sendRefresh();
+    // Written as escapes, so reading it decodes a copy of its own.
+    try testing.expect(try h.auth.fetched(h.auth.refresh_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-rotated\"}"));
+    try testing.expectEqualStrings("SECRET_MARK-rotated", h.auth.refresh_token.?);
+    try testing.expectEqual(@as(usize, 1), scan.holding());
+}
+
+test "a refresh's client_secret_basic header is held by its request alone" {
+    const testing = std.testing;
+    var encoded: [64]u8 = undefined;
+    var scan: http.HeldScan = .{ .needle = std.base64.standard.Encoder.encode(&encoded, "c1:SECRET_MARK-basic") };
+    var h: HeldAuth = .{};
+    try h.start(&scan);
+    defer h.stop();
+    var buffer: [512]u8 = undefined;
+    try testing.expect(try h.auth.restore(try heldLogin(&buffer, "SECRET_MARK-basic", "client_secret_basic")));
+    try h.auth.sendRefresh();
+    try testing.expect(h.auth.refresh_key != 0);
+    // The request that waits for its slot keeps its own copy.
+    try testing.expectEqual(@as(usize, 1), scan.holding());
+}
+
+test "a sign-in's token answer leaves its tokens held once, not again in the sign-in's arena" {
+    const testing = std.testing;
+    var scan: http.HeldScan = .{ .needle = "SECRET_MARK-redeemed" };
+    var h: HeldAuth = .{};
+    try h.start(&scan);
+    defer h.stop();
+    const a = &h.auth;
+    const issuer = try a.internIssuer("https://as.example");
+    a.flow.flow_issuer = issuer;
+    a.registrations[issuer - 1] = .{ .client_id = "c1" };
+    a.prm = .{ .resource = "http://127.0.0.1:9/mcp", .issuer = "https://as.example", .scopes = null };
+    a.meta = .{
+        .issuer = "https://as.example",
+        .authorization_endpoint = "https://as.example/authorize",
+        .token_endpoint = "https://as.example/token",
+        .registration_endpoint = null,
+        .revocation_endpoint = null,
+        .iss_supported = false,
+        .cimd_supported = false,
+        .auth_methods = null,
+        .scopes = null,
+    };
+    // The sign-in's redemption is on its way.
+    a.flow.phase = .redeeming;
+    a.stage = .token;
+    a.flow_key = a.newKey();
+    // Written as escapes, so reading it decodes a copy of its own.
+    try testing.expect(try a.fetched(a.flow_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-redeemed\"}"));
+    try testing.expectEqualStrings("SECRET_MARK-redeemed", a.refresh_token.?);
+    try testing.expectEqual(@as(usize, 1), scan.holding());
+}
+
+test "a sign-out, and a login restored over another, give back the client secret they held" {
+    const testing = std.testing;
+    var scan: http.HeldScan = .{ .needle = "SECRET_MARK-cred" };
+    var h: HeldAuth = .{};
+    try h.start(&scan);
+    defer h.stop();
+    var buffer: [512]u8 = undefined;
+    try testing.expect(try h.auth.restore(try heldLogin(&buffer, "SECRET_MARK-cred", "client_secret_post")));
+    try testing.expectEqual(@as(usize, 1), scan.holding());
+    // A login with no secret and shorter fields, which would not write over
+    // the old secret in a block kept for it.
+    try testing.expect(try h.auth.restore("{\"access\":\"at\",\"refresh\":\"rt\",\"token_endpoint\":\"http://127.0.0.1:9/t\",\"revocation_endpoint\":null," ++
+        "\"resource\":\"http://127.0.0.1:9/m\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\"}"));
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+    try testing.expect(try h.auth.restore(try heldLogin(&buffer, "SECRET_MARK-cred", "client_secret_post")));
+    try h.auth.signOut();
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
+test "the next sign-in gives back the last one's refusal, which quotes its code" {
+    const testing = std.testing;
+    var scan: http.HeldScan = .{ .needle = refused_token };
+    var h: HeldAuth = .{};
+    try h.start(&scan);
+    defer h.stop();
+    const a = &h.auth;
+    // The sign-in's earlier data, such as discovery's URLs, comes first in
+    // its arena, so the next sign-in's first copies would not write over the
+    // refusal in a block kept for them.
+    _ = try a.flow_arena.allocator().alloc(u8, 256);
+    a.flow.phase = .redeeming;
+    a.stage = .token;
+    a.flow_key = a.newKey();
+    try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, "{\"error\":\"invalid_grant\",\"error_description\":\"" ++ refused_token ++ " was refused\"}"));
+    try testing.expect(scan.holding() > 0);
+    try a.signIn("http://127.0.0.1:9/callback");
+    try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 
 const stored_access = "SECRET_MARK-access-token";

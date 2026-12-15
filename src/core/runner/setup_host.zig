@@ -942,12 +942,19 @@ const Step = struct {
     };
 };
 
+/// A trace sink for the tests here. Calls in the same repository share it
+/// from more than one thread (`vercel.Trace`); a test reads `captured` once
+/// they have ended.
 const Capture = struct {
     bytes: [16 * 1024]u8 = undefined,
     len: usize = 0,
+    mutex: std.Io.Mutex = .init,
 
     fn line(context: ?*anyopaque, text: []const u8) void {
         const self: *Capture = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const take = @min(self.bytes.len - self.len, text.len);
         @memcpy(self.bytes[self.len..][0..take], text[0..take]);
         self.len += take;

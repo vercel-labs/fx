@@ -31,6 +31,8 @@ const Result = union(enum) {
 
 /// One `/trust` step off the UI thread. It owns copies of what it reads, and, for `apply`, the review it records.
 const Job = struct {
+    /// Owns the job and its copies. Thread-safe: the step's task allocates its result with it.
+    alloc: std.mem.Allocator,
     step: Step,
     home: []u8,
     workspace_root: []u8,
@@ -42,30 +44,28 @@ const Job = struct {
     /// The task that runs the step. `finish` awaits it.
     future: ?std.Io.Future(void) = null,
 
-    fn create(home: []const u8, workspace_root: []const u8, step: Step) !*Job {
-        const a = std.heap.c_allocator;
+    fn create(a: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step) !*Job {
         const home_copy = try a.dupe(u8, home);
         errdefer a.free(home_copy);
         const root_copy = try a.dupe(u8, workspace_root);
         errdefer a.free(root_copy);
         const job = try a.create(Job);
-        job.* = .{ .step = step, .home = home_copy, .workspace_root = root_copy };
+        job.* = .{ .alloc = a, .step = step, .home = home_copy, .workspace_root = root_copy };
         return job;
     }
 
     /// The job's task: the step's result, then `done` tells the UI thread it may read it.
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
-        const gpa = std.heap.c_allocator;
         self.result = switch (self.step) {
-            .review => .{ .review = folder_trust.review(gpa, .{ .home = self.home, .workspace_root = self.workspace_root }) },
-            .apply => .{ .apply = folder_trust.apply(gpa, self.home, &self.listed.?) },
+            .review => .{ .review = folder_trust.review(self.alloc, .{ .home = self.home, .workspace_root = self.workspace_root }) },
+            .apply => .{ .apply = folder_trust.apply(self.alloc, self.home, &self.listed.?) },
         };
     }
 
     /// Frees the job and what it still owns: its review, unless the tick took it.
     fn destroy(self: *Job) void {
-        const a = std.heap.c_allocator;
+        const a = self.alloc;
         if (self.listed) |*listed| listed.deinit();
         switch (self.result) {
             .review => |found| if (found) |review_value| {
@@ -120,10 +120,11 @@ pub const State = struct {
         return listed;
     }
 
-    /// Starts `step` as an `std.Io` task. For `apply`, the job takes `listed`; on a failure the caller still owns it.
-    fn start(self: *State, home: []const u8, workspace_root: []const u8, step: Step, listed: ?folder_trust.Review) !void {
+    /// Starts `step` as an `std.Io` task that allocates with `alloc`, which must be thread-safe. For `apply`, the job
+    /// takes `listed`; on a failure the caller still owns it.
+    fn start(self: *State, alloc: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step, listed: ?folder_trust.Review) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
-        const job = try Job.create(home, workspace_root, step);
+        const job = try Job.create(alloc, home, workspace_root, step);
         // Set before the task starts, since the task reads it.
         job.listed = listed;
         job.future = io_mod.getIo().concurrent(Job.run, .{job}) catch |err| {
@@ -158,35 +159,36 @@ pub const agent_line = "/trust needs a person, so it does not run inside fx's ow
 pub const busy_line = "/trust is still reading or saving. Wait for it to finish.";
 
 /// Runs `/trust` (no words) or `/trust yes`. `hooks_enabled` is whether this app runs hooks at all: when it does not,
-/// `/trust` is the one-step MCP trust it was before. The hook part starts a job and returns; `collect` shows its end.
-pub fn run(app: anytype, state: *State, rest: []const u8, hooks_enabled: bool) !void {
+/// `/trust` is the one-step MCP trust it was before. The hook part starts a job that allocates with `job_alloc`, which
+/// must be thread-safe, and returns; `collect` shows its end.
+pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []const u8, hooks_enabled: bool) !void {
     const words = std.mem.trim(u8, rest, " \t");
     if (words.len > 0 and !std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
     // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
     if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
     if (state.running()) return notice(app, .warning, busy_line);
-    if (words.len == 0) return list(app, state, hooks_enabled);
-    return confirm(app, state);
+    if (words.len == 0) return list(app, state, job_alloc, hooks_enabled);
+    return confirm(app, state, job_alloc);
 }
 
 /// `/trust`: starts the job that lists the hooks that wait for trust. With hooks off, it trusts the .mcp.json
 /// servers at once.
-fn list(app: anytype, state: *State, hooks_enabled: bool) !void {
+fn list(app: anytype, state: *State, job_alloc: std.mem.Allocator, hooks_enabled: bool) !void {
     state.drop();
     const home = io_mod.homeDir();
     if (!hooks_enabled or home == null) return app_mcp_runtime.trustFolder(app);
-    try state.start(home.?, app.workspace_root, .review, null);
+    try state.start(job_alloc, home.?, app.workspace_root, .review, null);
 }
 
 /// `/trust yes`: starts the job that records what the last `/trust` listed.
-fn confirm(app: anytype, state: *State) !void {
+fn confirm(app: anytype, state: *State, job_alloc: std.mem.Allocator) !void {
     var listed = state.take() orelse return notice(app, .neutral, no_list_line);
     const home = io_mod.homeDir() orelse {
         listed.deinit();
         return notice(app, .warning, "fx can't find your home folder, so /trust changes nothing.");
     };
-    state.start(home, app.workspace_root, .apply, listed) catch |err| {
+    state.start(job_alloc, home, app.workspace_root, .apply, listed) catch |err| {
         listed.deinit();
         return err;
     };
@@ -276,12 +278,26 @@ fn notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
+
+test "a /trust step allocates from the allocator it is given and frees it all when it cannot start" {
+    // The home, the workspace, and the job.
+    const allocations_before_task = 3;
+    for (0..allocations_before_task) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var state: State = .{};
+        defer state.deinit();
+        try testing.expectError(error.OutOfMemory, state.start(failing.allocator(), "/Users/example", "/Users/example/project", .review, null));
+        try testing.expect(!state.running());
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
 
 /// Runs `/trust` with `rest` as the person types it, and, when it starts a step, waits for the step and collects it
 /// as the tick does.
 fn trustStep(app: anytype, state: *State, rest: []const u8, hooks_enabled: bool) !void {
-    try run(app, state, rest, hooks_enabled);
+    try run(app, state, testing.allocator, rest, hooks_enabled);
     const job = state.job orelse return;
     if (!testing_listener.waitFor(&job.done, 5000)) return error.StepDidNotFinish;
     try testing.expect(try collect(app, state));
@@ -448,16 +464,16 @@ test "/trust inside fx's own agent is refused before it reads a hook file, and o
     defer state.deinit();
 
     // Hooks wait, but the agent gets no list: the refusal comes first, and no step starts.
-    try run(&app, &state, "", true);
+    try run(&app, &state, testing.allocator, "", true);
     try testing.expect(!state.running());
     try testing.expectEqual(@as(usize, 1), app.notices.items.len);
     try testing.expectEqualStrings(agent_line, app.last());
-    try run(&app, &state, "yes", true);
+    try run(&app, &state, testing.allocator, "yes", true);
     try testing.expect(!state.running());
     try testing.expectEqualStrings(agent_line, app.last());
     try testing.expect(!folder.trustFileExists());
     try testing.expect(!folder.settingsFileExists());
-    try run(&app, &state, "maybe", true);
+    try run(&app, &state, testing.allocator, "maybe", true);
     try testing.expectEqualStrings(usage_line, app.last());
 }
 
@@ -474,7 +490,7 @@ test "/trust with hooks off inside fx's own agent is refused, and trusts no .mcp
     var state: State = .{};
     defer state.deinit();
 
-    try run(&app, &state, "", false);
+    try run(&app, &state, testing.allocator, "", false);
     try testing.expectEqual(@as(usize, 1), app.notices.items.len);
     try testing.expectEqualStrings(agent_line, app.last());
     try testing.expectEqual(types.NoticeTone.warning, app.tones.items[0]);
@@ -501,7 +517,7 @@ test "/trust with hooks on and nothing waiting inside fx's own agent is refused,
 
     try folder.env.put("AI_AGENT", "fx");
     app.clear();
-    try run(&app, &state, "", true);
+    try run(&app, &state, testing.allocator, "", true);
     try testing.expect(!state.running());
     try testing.expectEqualStrings(agent_line, app.last());
 
@@ -511,7 +527,7 @@ test "/trust with hooks on and nothing waiting inside fx's own agent is refused,
     try trustStep(&app, &state, "", true);
     try testing.expectEqualStrings(listed_last_line, app.last());
     try folder.env.put("AI_AGENT", "fx");
-    try run(&app, &state, "yes", true);
+    try run(&app, &state, testing.allocator, "yes", true);
     try testing.expect(!state.running());
     try testing.expectEqualStrings(agent_line, app.last());
 }
@@ -544,12 +560,12 @@ test "/trust starts its step off the UI thread and shows a working line at once,
     var state: State = .{};
     defer state.deinit();
 
-    try run(&app, &state, "", true);
+    try run(&app, &state, testing.allocator, "", true);
     // The step runs as its own task: the command returns with nothing shown yet and the working line set.
     try testing.expect(state.running());
     try testing.expectEqualStrings("Reading this folder's hooks for /trust…", state.statusText());
     try testing.expectEqual(@as(usize, 0), app.notices.items.len);
-    try run(&app, &state, "yes", true);
+    try run(&app, &state, testing.allocator, "yes", true);
     try testing.expectEqualStrings(busy_line, app.last());
 
     const job = state.job.?;
@@ -570,7 +586,7 @@ test "exit awaits a running /trust step and frees it" {
     defer app.deinit();
     var state: State = .{};
 
-    try run(&app, &state, "", true);
+    try run(&app, &state, testing.allocator, "", true);
     try testing.expect(state.running());
     // deinit joins the task, then frees the job and the review it found.
     state.deinit();

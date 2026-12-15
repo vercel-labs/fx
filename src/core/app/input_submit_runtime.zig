@@ -372,6 +372,13 @@ pub fn SubmitRuntime(comptime App: type) type {
             collectWaitingPrompt(app, agent, .on_screen);
         }
 
+        /// Whether fx refuses the pane's size and so commits no frame (`resize_runtime.handleInvalidResize`).
+        fn sizeRefused(app: *const App) bool {
+            if (comptime !@hasField(App, "shell")) return false;
+            if (comptime !@hasField(@TypeOf(app.shell), "terminal_dimensions_invalid")) return false;
+            return app.shell.terminal_dimensions_invalid;
+        }
+
         /// Moves the waiting prompt of an agent that another one hides on as far as it can go without its screen:
         /// from its adoption on, once it passed its credential check, through Token Pass, the skill refresh, the
         /// hook check, and the worker's queue with the prompts held behind it. The rest waits until it shows again.
@@ -394,6 +401,19 @@ pub fn SubmitRuntime(comptime App: type) type {
             // A compaction checks the credential before it starts, which runs only on screen.
             if (view == .on_screen) collect_context_compaction(app, agent);
             var pending = if (agent.submission.pending) |*value| value else return;
+            if (view == .on_screen and pending.phase == .awaiting_frame and sizeRefused(app)) {
+                // fx refuses a pane too small or too large to draw and commits no frame, so no frame can show
+                // the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
+                // pane grows shows it with the reply, as for a band too short for the preview (FXC-4355).
+                _ = pending.markFrameCommitted();
+                debug_trace.eventf(
+                    "input",
+                    "pending_prompt_frame_skipped",
+                    .{ .turn_id = pending.draft.turn_id },
+                    "reason=size_refused",
+                    .{},
+                );
+            }
             if (pending.phase == .awaiting_adoption) {
                 // The card goes where the person reads it.
                 if (view == .off_screen) return;
@@ -1009,7 +1029,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.input_runtime.composer_history.claimImageSnapshots(images);
         }
 
-        pub fn submitInput(app: *App, max_prompt_history: usize) !void {
+        fn submitInput(app: *App, max_prompt_history: usize) !void {
             try submit(app, max_prompt_history);
         }
 
@@ -1426,7 +1446,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
-        pub const ExternalPromptResult = enum {
+        const ExternalPromptResult = enum {
             applied,
             busy,
             rejected,
@@ -1670,7 +1690,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn resolvedSlashSubmission(app: *App, agent: *AppAgent, text: []const u8) []const u8 {
             if (completion_rt.visibleSlashCompletionCount(app, agent) == 0) return text;
-            return resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
+            return command_specs.resolveSlashSubmission(app.slashRegistry(), text, completion_rt.slashCompletionIndex(app, agent));
         }
 
         fn enqueuePromptForSubmit(
@@ -2482,13 +2502,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return std.math.add(usize, output_cursor, source_offset - source_cursor) catch null;
         }
 
-        fn resolveSlashSubmission(registry: command_specs.SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
-            const count = command_specs.slashCompletionCount(registry, text);
-            if (count == 0) return text;
-            const idx = selected_index % count;
-            return command_specs.nthSlashCompletion(registry, text, idx) orelse text;
-        }
-
         const Span = struct {
             start: usize,
             end: usize,
@@ -2728,11 +2741,11 @@ const CompactionAdmissionFake = struct {
             pub fn settleCompactionActivity(self: *@This(), id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
                 self.activity.settle(id, feedback, 0);
             }
-            pub fn rejectCompactionActivity(self: *@This(), outcome: compaction_activity.Outcome) void {
+            fn rejectCompactionActivity(self: *@This(), outcome: compaction_activity.Outcome) void {
                 const id = self.activity.begin(.manual, null, 0);
                 self.activity.settle(id, .{ .outcome = outcome }, 0);
             }
-            pub fn isProcessing(self: *@This()) bool {
+            fn isProcessing(self: *@This()) bool {
                 return self.busy;
             }
             pub fn queuedPromptCount(self: *@This()) usize {
@@ -2744,7 +2757,7 @@ const CompactionAdmissionFake = struct {
             pub fn releaseTurnStartHold(self: *@This()) void {
                 self.released_holds += 1;
             }
-            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+            fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
                 self.queued = 0;
             }
         } = .{},
@@ -2770,7 +2783,7 @@ const CompactionAdmissionFake = struct {
         SubmitRuntime(CompactionAdmissionFake).clear_context_compaction(self, self.agent(), "test_cleanup");
         self.notices.deinit(self.alloc);
     }
-    pub fn hasContextToCompact(self: *CompactionAdmissionFake, _: anytype) bool {
+    fn hasContextToCompact(self: *CompactionAdmissionFake, _: anytype) bool {
         return self.has_context;
     }
     pub fn collectPendingPromptCredential(self: *CompactionAdmissionFake, _: anytype) !@TypeOf(self.readiness) {
@@ -2791,7 +2804,7 @@ const CompactionAdmissionFake = struct {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
-    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+    fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
 };
@@ -2910,7 +2923,7 @@ const PendingLifecycleFake = struct {
     prompt_history: struct {
         accepted: std.ArrayList([]u8) = .empty,
 
-        pub fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) enum { appended, warning } {
+        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) enum { appended, warning } {
             const copy = alloc.dupe(u8, text) catch return .warning;
             self.accepted.append(alloc, copy) catch {
                 alloc.free(copy);
@@ -2919,11 +2932,11 @@ const PendingLifecycleFake = struct {
             return .appended;
         }
 
-        pub fn lastAppendError(_: *const @This()) ?anyerror {
+        fn lastAppendError(_: *const @This()) ?anyerror {
             return null;
         }
 
-        pub fn noteAppendWarningShown(_: *@This()) void {}
+        fn noteAppendWarningShown(_: *@This()) void {}
 
         fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             for (self.accepted.items) |text| alloc.free(text);
@@ -2979,7 +2992,7 @@ const PendingLifecycleFake = struct {
                 self.cancel_count += 1;
             }
 
-            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+            fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
                 self.queued_turn_id = null;
             }
 
@@ -3001,6 +3014,7 @@ const PendingLifecycleFake = struct {
     } = .{},
     shell: struct {
         render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{},
+        terminal_dimensions_invalid: bool = false,
     } = .{},
     adoption_failures_remaining: usize = 0,
     adoption_count: usize = 0,
@@ -3023,7 +3037,7 @@ const PendingLifecycleFake = struct {
     hook_gate: struct {
         pending: bool = false,
 
-        pub fn isPending(self: *const @This()) bool {
+        fn isPending(self: *const @This()) bool {
             return self.pending;
         }
     } = .{},
@@ -3075,7 +3089,7 @@ const PendingLifecycleFake = struct {
         self.held_admission_count += 1;
     }
 
-    pub fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
+    fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
         self.enqueued_prompt_count += 1;
         return true;
     }
@@ -3151,7 +3165,7 @@ const PendingLifecycleFake = struct {
         return self.mcp_reload;
     }
 
-    pub fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
+    fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
         if (self.mcp_reload_changing) return false;
         self.mcp_reload_held_past_turn += 1;
         return true;
@@ -3302,6 +3316,36 @@ test "post-commit adoption failure keeps one retryable owner and hold" {
     try Runtime.acceptPresentedPrompt(&app, (&app).agent(), 501);
     try std.testing.expect(app.agent().submission.pending == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "a prompt sent while fx refuses the pane's size starts its turn without a frame" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 521);
+    defer app.deinit();
+
+    // A size fx takes waits for the frame that shows the prompt.
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), app.adoption_count);
+
+    // Below the rows the footer needs, no frame commits, so none is waited for.
+    app.shell.terminal_dimensions_invalid = true;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.adoption_count);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "a hidden agent's prompt still waits for its own frame while the size is refused" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 522);
+    defer app.deinit();
+    app.shell.terminal_dimensions_invalid = true;
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), app.adoption_count);
 }
 
 test "pending submission waits for its skill catalog generation before queueing" {

@@ -970,10 +970,10 @@ pub const Frame = struct {
     payload: []u8,
 };
 
-pub const Byte = struct {
-    stream: Stream,
-    value: u8,
-};
+/// How many times `Reader.peekRun` looked for the next run in tests, so a
+/// test can pin that a caller takes the replay in runs, not a byte at a time,
+/// without reading a clock (`RULES.md` R7.3).
+threadlocal var test_run_peeks: usize = 0;
 
 /// Bytes of one frame, in the reader's page, until the reader moves on.
 pub const Run = struct {
@@ -1170,20 +1170,19 @@ pub const Reader = struct {
         return .{ .stream = decoded.stream, .payload = payload };
     }
 
-    /// Returns one validated callback byte without allocating frame payloads.
-    /// The fixed internal page keeps full-transcript replay memory independent
-    /// of callback count and frame size.
-    pub fn nextByte(self: *Reader) !?Byte {
-        const run = try self.peekRun() orelse return null;
-        self.takeRun(1);
-        return .{ .stream = run.stream, .value = run.bytes[0] };
+    /// Reads the rest of the replay a page at a time and checks each frame,
+    /// as a read of it would, without handing on its bytes.
+    pub fn validateToEnd(self: *Reader) !void {
+        while (try self.peekRun()) |run| self.takeRun(run.bytes.len);
     }
 
     /// The validated callback bytes that come next, as many of one frame as
     /// the internal page holds, without taking them, so a caller can read a
-    /// run at once and leave the rest. Null at the end. Like `nextByte`, it
-    /// allocates nothing.
+    /// run at once and leave the rest. Null at the end. It allocates nothing:
+    /// the fixed internal page keeps replay memory independent of callback
+    /// count and frame size.
     pub fn peekRun(self: *Reader) !?Run {
+        if (builtin.is_test) test_run_peeks += 1;
         while (true) {
             if (self.byte_buffer_index < self.byte_buffer_len) {
                 return .{
@@ -1194,7 +1193,10 @@ pub const Reader = struct {
             self.byte_buffer_index = 0;
             self.byte_buffer_len = 0;
 
-            if (self.frame_remaining == 0) {
+            var stream = self.byte_stream;
+            var read_offset = self.offset;
+            var remaining = self.frame_remaining;
+            if (remaining == 0) {
                 if (self.offset == self.size) return null;
                 if (self.size - self.offset < frame_header_bytes) {
                     return error.TruncatedReplayFrame;
@@ -1202,25 +1204,27 @@ pub const Reader = struct {
                 var header: [frame_header_bytes]u8 = undefined;
                 try readExactInto(&self.file, self.offset, &header);
                 const decoded = try decodeFrameHeader(&header);
-                self.byte_stream = decoded.stream;
-                self.offset = try std.math.add(usize, self.offset, frame_header_bytes);
+                const payload_start = try std.math.add(usize, self.offset, frame_header_bytes);
                 const payload_end = try std.math.add(
                     usize,
-                    self.offset,
+                    payload_start,
                     decoded.payload_len,
                 );
                 if (payload_end > self.size) return error.TruncatedReplayFrame;
-                self.frame_remaining = decoded.payload_len;
+                stream = decoded.stream;
+                read_offset = payload_start;
+                remaining = decoded.payload_len;
             }
 
-            const read_len = @min(self.byte_buffer.len, self.frame_remaining);
+            const read_len = @min(self.byte_buffer.len, remaining);
             try readExactInto(
                 &self.file,
-                self.offset,
+                read_offset,
                 self.byte_buffer[0..read_len],
             );
-            self.offset = try std.math.add(usize, self.offset, read_len);
-            self.frame_remaining -= read_len;
+            self.byte_stream = stream;
+            self.offset = try std.math.add(usize, read_offset, read_len);
+            self.frame_remaining = remaining - read_len;
             self.byte_buffer_len = read_len;
         }
     }
@@ -1257,7 +1261,6 @@ const AgentProjectionReader = struct {
     reader: *Reader,
     line: std.ArrayList(u8) = .empty,
     stream: ?Stream = null,
-    pending_byte: ?Byte = null,
 
     fn deinit(self: *AgentProjectionReader, alloc: Allocator) void {
         self.line.deinit(alloc);
@@ -1265,32 +1268,28 @@ const AgentProjectionReader = struct {
     }
 
     /// Projects logical lines while keeping memory bounded. Oversized lines
-    /// stream in independent chunks without changing their content.
+    /// stream in independent chunks without changing their content. Each step
+    /// takes a run up to the line's end or its limit and leaves the rest of
+    /// the run for the next line.
     fn next(self: *AgentProjectionReader, alloc: Allocator) !?[]u8 {
         while (true) {
-            const next_byte = if (self.pending_byte) |byte| blk: {
-                self.pending_byte = null;
-                break :blk byte;
-            } else (try self.reader.nextByte()) orelse {
+            const run = (try self.reader.peekRun()) orelse {
                 if (self.stream == null) return null;
                 return try self.finishLine(alloc);
             };
 
             if (self.stream) |stream| {
-                if (stream != next_byte.stream) {
-                    self.pending_byte = next_byte;
-                    return try self.finishLine(alloc);
-                }
+                if (stream != run.stream) return try self.finishLine(alloc);
             } else {
-                self.stream = next_byte.stream;
+                self.stream = run.stream;
             }
 
-            if (self.line.items.len == max_agent_line_bytes) {
-                self.pending_byte = next_byte;
-                return try self.finishChunk(alloc);
-            }
-            try self.line.append(alloc, next_byte.value);
-            if (next_byte.value == '\n') return try self.finishLine(alloc);
+            if (self.line.items.len == max_agent_line_bytes) return try self.finishChunk(alloc);
+            const room = @min(run.bytes.len, max_agent_line_bytes - self.line.items.len);
+            const taken = if (std.mem.findScalar(u8, run.bytes[0..room], '\n')) |newline| newline + 1 else room;
+            try self.line.appendSlice(alloc, run.bytes[0..taken]);
+            self.reader.takeRun(taken);
+            if (run.bytes[taken - 1] == '\n') return try self.finishLine(alloc);
         }
     }
 
@@ -1544,21 +1543,20 @@ test "command replay capture spills without losing callback order" {
     try std.testing.expectEqualStrings("C\n", third.payload);
     try std.testing.expect((try reader.next(alloc)) == null);
 
-    var byte_reader = try Reader.open(alloc, &capability, descriptor);
-    defer byte_reader.deinit();
-    const expected = [_]Byte{
-        .{ .stream = .stdout, .value = 'A' },
-        .{ .stream = .stderr, .value = 'B' },
-        .{ .stream = .stderr, .value = '\n' },
-        .{ .stream = .stdout, .value = 'C' },
-        .{ .stream = .stdout, .value = '\n' },
+    var run_reader = try Reader.open(alloc, &capability, descriptor);
+    defer run_reader.deinit();
+    const expected = [_]Run{
+        .{ .stream = .stdout, .bytes = "A" },
+        .{ .stream = .stderr, .bytes = "B\n" },
+        .{ .stream = .stdout, .bytes = "C\n" },
     };
-    for (expected) |expected_byte| {
-        const actual = (try byte_reader.nextByte()).?;
-        try std.testing.expectEqual(expected_byte.stream, actual.stream);
-        try std.testing.expectEqual(expected_byte.value, actual.value);
+    for (expected) |expected_run| {
+        const actual = (try run_reader.peekRun()).?;
+        try std.testing.expectEqual(expected_run.stream, actual.stream);
+        try std.testing.expectEqualStrings(expected_run.bytes, actual.bytes);
+        run_reader.takeRun(actual.bytes.len);
     }
-    try std.testing.expect((try byte_reader.nextByte()) == null);
+    try std.testing.expect((try run_reader.peekRun()) == null);
 }
 
 test "a v2 session keeps a replay as one blob named by its hash, spooled or inline (D44)" {
@@ -1984,6 +1982,227 @@ test "agent command replay streams non-secret oversized lines without omission" 
     try std.testing.expect(std.mem.find(u8, query, "output line omitted") == null);
 }
 
+fn expectRun(reader: *Reader, stream: Stream, bytes: []const u8) !void {
+    const run = (try reader.peekRun()) orelse return error.TestExpectedRun;
+    try std.testing.expectEqual(stream, run.stream);
+    try std.testing.expectEqualStrings(bytes, run.bytes);
+}
+
+// From #6100's review (FXC-4361): the run reads had no test of their own.
+test "a replay reader's runs take part of a frame, go on across pages and frames, and refuse a frame read in the middle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // One frame holds more than the reader's page.
+    const long = try arena.alloc(u8, 10_000);
+    @memset(long, 'x');
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    try capture.appendAcceptedRequired(arena, .stdout, "abc");
+    try capture.appendAcceptedRequired(arena, .stderr, "de\n");
+    try capture.appendAcceptedRequired(arena, .stdout, long);
+    try capture.appendAcceptedRequired(arena, .stderr, "end");
+    const descriptor = (try capture.retainRequired(arena)) orelse
+        return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+    defer reader.deinit();
+    const page = reader.byte_buffer.len;
+    // A peek takes nothing, so the next one sees the same run.
+    try expectRun(&reader, .stdout, "abc");
+    try expectRun(&reader, .stdout, "abc");
+    // A frame read would skip the bytes that the run still holds.
+    try std.testing.expectError(error.ReplayReaderModeConflict, reader.next(alloc));
+    reader.takeRun(1);
+    try expectRun(&reader, .stdout, "bc");
+    try std.testing.expectError(error.ReplayReaderModeConflict, reader.next(alloc));
+    reader.takeRun(2);
+    try expectRun(&reader, .stderr, "de\n");
+    reader.takeRun(3);
+    // The long frame comes a page at a time. Its first page, taken whole,
+    // still leaves the rest of the frame unread.
+    try expectRun(&reader, .stdout, long[0..page]);
+    reader.takeRun(page);
+    try std.testing.expectError(error.ReplayReaderModeConflict, reader.next(alloc));
+    try expectRun(&reader, .stdout, long[page..]);
+    reader.takeRun(long.len - page);
+    // That run ended with its frame, so a frame read goes on from here.
+    const frame = (try reader.next(alloc)) orelse return error.TestExpectedFrame;
+    defer alloc.free(frame.payload);
+    try std.testing.expectEqual(Stream.stderr, frame.stream);
+    try std.testing.expectEqualStrings("end", frame.payload);
+    try std.testing.expect((try reader.peekRun()) == null);
+    try std.testing.expect((try reader.next(alloc)) == null);
+}
+
+// From #6100's review (FXC-4361): the resume check read a replay one byte at
+// a time, a step for each byte, to find a broken frame.
+test "a replay's check reads it a page at a time" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var lengths: [40]usize = undefined;
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    for (&lengths, 0..) |*len, index| {
+        // Frames of both streams, some longer than the reader's page.
+        len.* = if (index % 8 == 0) 20_000 else 700;
+        const bytes = try arena.alloc(u8, len.*);
+        @memset(bytes, 'a' + @as(u8, @intCast(index % 26)));
+        try capture.appendAcceptedRequired(arena, if (index % 2 == 0) .stdout else .stderr, bytes);
+    }
+    const descriptor = (try capture.retainRequired(arena)) orelse
+        return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+    defer reader.deinit();
+    var pages: usize = 0;
+    for (lengths) |len| pages += @divCeil(len, reader.byte_buffer.len);
+    const before = test_run_peeks;
+    try reader.validateToEnd();
+    // One look for each page of each frame, and one that finds the end.
+    try std.testing.expectEqual(pages + 1, test_run_peeks - before);
+}
+
+/// Appends the agent's blocks of the replay to `blocks`, read one byte at a
+/// time, as the projection read it before it took runs. The caller owns the
+/// blocks.
+fn agentBlocksOneByteAtATime(alloc: Allocator, reader: *Reader, blocks: *std.ArrayList([]u8)) !void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    var stream: ?Stream = null;
+    while (try reader.peekRun()) |run| {
+        if (stream) |current| {
+            if (current != run.stream) {
+                try blocks.append(alloc, try projectedOutput(alloc, current, line.items));
+                line.clearRetainingCapacity();
+                stream = null;
+                continue;
+            }
+        }
+        stream = run.stream;
+        if (line.items.len == max_agent_line_bytes) {
+            try blocks.append(alloc, try projectedOutput(alloc, run.stream, line.items));
+            line.clearRetainingCapacity();
+            continue;
+        }
+        try line.append(alloc, run.bytes[0]);
+        reader.takeRun(1);
+        if (run.bytes[0] == '\n') {
+            try blocks.append(alloc, try projectedOutput(alloc, run.stream, line.items));
+            line.clearRetainingCapacity();
+            stream = null;
+        }
+    }
+    if (stream) |current| try blocks.append(alloc, try projectedOutput(alloc, current, line.items));
+}
+
+// From #6100's review (FXC-4361): the agent's reads of a replay, for
+// read_tool_result's pages and searches, took it one byte at a time.
+test "the agent's projection takes a replay in runs and makes the blocks it made one byte at a time" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    var prng = std.Random.DefaultPrng.init(0x4361);
+    const random = prng.random();
+    const alphabet = "ab \n\t\x1b\xe2\x98\x83";
+    for (0..300) |_| {
+        const bytes = try arena.alloc(u8, random.intRangeAtMost(usize, 1, 300));
+        for (bytes) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        try capture.appendAcceptedRequired(arena, if (random.boolean()) .stdout else .stderr, bytes);
+    }
+    // Lines at and past the line limit, each after a line of the other
+    // stream: one that fills the limit before its break, one that fills it
+    // before the other stream, one whose page runs cross the limit, and one
+    // past twice the limit with no break at the end. A frame holds at most
+    // half the limit.
+    const half = try arena.alloc(u8, max_agent_line_bytes / 2);
+    @memset(half, 'y');
+    try capture.appendAcceptedRequired(arena, .stderr, "first\n");
+    for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, "\nafter\n");
+    try capture.appendAcceptedRequired(arena, .stderr, "second\n");
+    for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    // One byte before the halves moves each page run off the limit, so the
+    // run that reaches the limit holds more bytes than the line has room for,
+    // and its break is the run's last byte, past that room.
+    const half_line = try arena.dupe(u8, half);
+    half_line[half_line.len - 1] = '\n';
+    try capture.appendAcceptedRequired(arena, .stderr, "third\n");
+    try capture.appendAcceptedRequired(arena, .stdout, "p");
+    try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, half_line);
+    try capture.appendAcceptedRequired(arena, .stderr, "z\n");
+    for (0..4) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, "tail");
+    const descriptor = (try capture.retainRequired(arena)) orelse
+        return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    var expected: std.ArrayList([]u8) = .empty;
+    defer {
+        for (expected.items) |block| alloc.free(block);
+        expected.deinit(alloc);
+    }
+    {
+        var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+        defer reader.deinit();
+        try agentBlocksOneByteAtATime(alloc, &reader, &expected);
+    }
+    // How many runs the replay comes in: each look finds one, and one more
+    // finds the end.
+    const runs = blk: {
+        var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+        defer reader.deinit();
+        const before = test_run_peeks;
+        try reader.validateToEnd();
+        break :blk test_run_peeks - before - 1;
+    };
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+    defer reader.deinit();
+    var projector: AgentProjectionReader = .{ .reader = &reader };
+    defer projector.deinit(alloc);
+    const before = test_run_peeks;
+    var count: usize = 0;
+    while (try projector.next(alloc)) |block| {
+        defer alloc.free(block);
+        if (count == expected.items.len) return error.TestUnexpectedBlock;
+        try std.testing.expectEqualStrings(expected.items[count], block);
+        count += 1;
+    }
+    try std.testing.expectEqual(expected.items.len, count);
+    // Each block looks at the runs it takes, and once more for its end.
+    const peeks = test_run_peeks - before;
+    errdefer std.debug.print("{d} looks for {d} runs and {d} blocks\n", .{ peeks, runs, count });
+    try std.testing.expect(peeks <= runs + 2 * count + 1);
+}
+
 test "saved command replay pages and searches beyond eight mebibytes with bounded memory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2111,9 +2330,73 @@ test "command replay reader rejects descriptor and frame corruption" {
     defer frame_reader.deinit();
     try std.testing.expectError(error.EmptyReplayFrame, frame_reader.next(alloc));
 
-    var byte_reader = try Reader.open(alloc, &capability, empty_descriptor);
-    defer byte_reader.deinit();
-    try std.testing.expectError(error.EmptyReplayFrame, byte_reader.nextByte());
+    var run_reader = try Reader.open(alloc, &capability, empty_descriptor);
+    defer run_reader.deinit();
+    try std.testing.expectError(error.EmptyReplayFrame, run_reader.validateToEnd());
+
+    // Each corruption comes after a whole frame, so a check finds it only if
+    // it reads past the first frame, as a read of the replay does.
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const corruptions = [_]struct { handle: []const u8, tail: []const u8, err: anyerror }{
+        .{
+            .handle = "fx-command-replay-short-header.bin",
+            .tail = "\x00\x01\x00\x00",
+            .err = error.TruncatedReplayFrame,
+        },
+        .{
+            .handle = "fx-command-replay-short-payload.bin",
+            .tail = "\x00\x0a\x00\x00\x00\x00\x00\x00\x00abc",
+            .err = error.TruncatedReplayFrame,
+        },
+        .{
+            .handle = "fx-command-replay-bad-stream.bin",
+            .tail = "\x02\x01\x00\x00\x00\x00\x00\x00\x00x",
+            .err = error.InvalidReplayStream,
+        },
+        .{
+            .handle = "fx-command-replay-oversized-frame.bin",
+            .tail = "\x00\x01\x00\x10\x00\x00\x00\x00\x00",
+            .err = error.ReplayFrameTooLarge,
+        },
+    };
+    inline for (corruptions) |corruption| {
+        const bytes = replay_magic ++ whole_frame ++ corruption.tail;
+        var file = try capability.createExclusiveFile(alloc, .command_artifacts, corruption.handle);
+        defer file.deinit();
+        try file.writeAll(bytes);
+        try file.sync();
+        const descriptor: types.CommandOutputReplayDescriptor = .{
+            .handle = corruption.handle,
+            .framed_bytes = bytes.len,
+        };
+
+        var frames = try Reader.open(alloc, &capability, descriptor);
+        defer frames.deinit();
+        const first = (try frames.next(alloc)) orelse return error.TestExpectedFrame;
+        alloc.free(first.payload);
+        try std.testing.expectError(corruption.err, frames.next(alloc));
+
+        var runs = try Reader.open(alloc, &capability, descriptor);
+        defer runs.deinit();
+        try std.testing.expectError(corruption.err, runs.validateToEnd());
+
+        // A failed look leaves the reader where the first frame ended, as a
+        // failed `next` does.
+        var looks = try Reader.open(alloc, &capability, descriptor);
+        defer looks.deinit();
+        const run = (try looks.peekRun()) orelse return error.TestExpectedFrame;
+        looks.takeRun(run.bytes.len);
+        const offset = looks.offset;
+        try std.testing.expectError(corruption.err, looks.peekRun());
+        try std.testing.expectEqual(offset, looks.offset);
+        try std.testing.expectEqual(Stream.stderr, looks.byte_stream);
+        try std.testing.expectEqual(@as(usize, 0), looks.frame_remaining);
+
+        try std.testing.expectError(
+            corruption.err,
+            Capture.canonicalizeFramedBytes(alloc, bytes, max_frame_payload_bytes),
+        );
+    }
 
     try std.testing.expectError(
         error.EmptyReplayFrame,
@@ -2151,6 +2434,42 @@ test "failed ephemeral replay reader construction leaves its backing reusable" {
         error.InvalidReplayHeader,
         Reader.openEphemeralHandle(alloc, &store, spool.handle),
     );
+}
+
+test "a replay cut short after the reader opened it leaves the reader where the last whole frame ended" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+
+    var spool = try store.createSpoolWithStem(alloc, "fx-command-replay-cut-after-open");
+    defer {
+        spool.file.deinit();
+        store.delete(spool.handle);
+        alloc.free(spool.handle);
+    }
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const second_frame = "\x00\x0a\x00\x00\x00\x00\x00\x00\x000123456789";
+    try spool.file.writeAll(replay_magic ++ whole_frame ++ second_frame);
+    try spool.file.sync();
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, spool.handle);
+    defer reader.deinit();
+    const run = (try reader.peekRun()) orelse return error.TestExpectedFrame;
+    reader.takeRun(run.bytes.len);
+    const offset = reader.offset;
+
+    // The header still reads, so the frame passes the size check and the
+    // payload read is what fails.
+    try spool.file.ephemeral.setLength(io_mod.getIo(), offset + frame_header_bytes + 3);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.peekRun());
+    try std.testing.expectEqual(offset, reader.offset);
+    try std.testing.expectEqual(Stream.stderr, reader.byte_stream);
+    try std.testing.expectEqual(@as(usize, 0), reader.frame_remaining);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.next(alloc));
 }
 
 test "command replay reader storage does not grow" {

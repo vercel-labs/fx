@@ -30,7 +30,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 90_000;
 
@@ -2048,6 +2048,29 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a shell call the shell refuses for its action or its session fields names no command it would have run",
+  async () => {
+    // The shell refuses an action that is not "run", "interact", or "stop",
+    // and a call with no action whose command sits beside a session field
+    // (src/tools/shell/shell.zig inferAction), so none of these ran ls. Three
+    // refused shell calls in a row stop the turn, so fx's notice ends it.
+    const finalText = "Repeated shell validation failures stopped the tool loop.";
+    const { pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: 7, command: "ls" } }] },
+        { at: 1, calls: [{ name: "shell", input: { session_id: "shell-1", command: "ls" } }] },
+        { at: 2, calls: [{ name: "shell", input: { session_id: 7, command: "ls" } }] },
+      ],
+      { prompt: "send refused shell calls", finalText, width: 100 },
+    );
+    const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.some((line) => /\bls\b/.test(line))).toBe(false);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a refused run with a null placeholder command and a monitor stop with a stray session_id name only what their tools read",
   async () => {
     // The shell drops a "null" command before it runs, and the monitor tool
@@ -2114,8 +2137,8 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     // A strict-schema model sends "null" for a run's unused session_id, and
     // the shell drops it, so the run still starts session shell-1 and joins
-    // its stop's row. A read that carries shell-1 reads its file, and its
-    // row names the file, never the session's launch command.
+    // its stop's row. read_file refuses the shell-1 it cannot act on, and
+    // its row names the file, never the session's launch command.
     const secret = "FAKEVALUE" + "1234567890".repeat(5);
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane } = await runStory(
@@ -2129,7 +2152,7 @@ test.skipIf(!tmuxAvailable())(
     );
     const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
     const live = rows(paneLines(pane));
-    expect(live).toEqual(["● Ran a command, read a file", "├ Stopped sleep · 2 calls", "└ Read main.ts"]);
+    expect(live).toEqual(["● Ran a command", "├ Stopped sleep · 2 calls", "└ Couldn't read main.ts"]);
     expect(pane).not.toContain("FAKEVALUE");
 
     await session.kill();
@@ -2277,7 +2300,13 @@ test.skipIf(!tmuxAvailable())(
     // writes, so fx's writes are searched joined, and the whole file too
     // (FXC-4196).
     const noOutputEscapes = async (recorded: string) => {
-      const written = (await writtenBytes(recorded, TIMEOUT)).toString("latin1");
+      const written = await recordedText(recorded, "each failed row's reason", (text) => {
+        const after = (name: string, reason: string) => {
+          const at = text.lastIndexOf(name);
+          return at >= 0 && text.indexOf(reason, at) > at;
+        };
+        return after("styled-build.sh", "Build failed") && after(" linked-check.sh", "Problems found") && after("bel-linked-check.sh", "Problems found");
+      });
       const file = readFileSync(recorded).toString("latin1");
       for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) {
         expect(written).not.toContain(escape);

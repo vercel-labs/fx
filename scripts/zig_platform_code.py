@@ -32,12 +32,14 @@ in it counts.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import show_error
 
 # A git read of one file or one diff takes milliseconds; a minute means it hung.
@@ -346,7 +348,7 @@ def changed_lines(base: str, head: str, path: str) -> tuple[list[int], list[int]
 
 def git(args: list[str]) -> subprocess.CompletedProcess:
     try:
-        return child_process.run(["git", *args], timeout_s=GIT_SECONDS)
+        return child_process.run(git_command(os.curdir, *args), timeout_s=GIT_SECONDS, env=clean_git_environment())
     except subprocess.TimeoutExpired:
         raise CannotDecide(f"git {args[0]} did not finish in {GIT_SECONDS} s") from None
     except OSError as error:

@@ -1,0 +1,58 @@
+name: arch-v2
+
+# The temporary fx-architect v2 checks (ci/arch-v2/run.py). Every pull request
+# runs the check files in ci/arch-v2/. A pull request with the `architecture`
+# label also gets its text, its diff, and its size checked; the size comes from
+# the Binary Size run of the same commit, so this workflow builds no fx binary.
+# A pull request without the label gets the lane check instead
+# (scripts/check_architecture_lane.py): it may not create the new folders or
+# move the files that the v2 work moves. Editing the text or a label runs it
+# again. Task 11 of the plan removes it.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+concurrency:
+  group: arch-v2-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    name: arch-v2
+    if: github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    # An architecture pull request waits for the Binary Size run, which takes
+    # up to 45 minutes; the runner stops waiting after 60.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Check files that read Zig source, such as the architecture ratchet,
+      # use Zig's own parser (scripts/zig_facts.py). It never builds fx. The
+      # cache is the boundary checks' cache, which main saves.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      - name: Run the arch-v2 checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base is main as the merge commit has it, its first parent: the
+        # base the pull request recorded lags behind once main moves.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          python3 ci/arch-v2/run.py ci \
+            --base "$base" \
+            --head "$HEAD_SHA" \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY"

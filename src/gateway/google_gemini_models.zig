@@ -174,23 +174,51 @@ fn findModel(model_id: []const u8) ?Model {
     return null;
 }
 
+pub fn planSupports(model_id: []const u8) bool {
+    return findModel(model_id) != null;
+}
+
 fn fetchCatalogForProvider(
     _: ?*anyopaque,
     alloc: Allocator,
     input: model_catalog.FetchInput,
 ) Allocator.Error!model_catalog.ProviderResult {
-    const auth = listAuth(input.access) orelse return .{ .catalog = try catalogEntries(alloc) };
+    const loaded = try loadCatalog(alloc, input);
+    return loaded.result;
+}
+
+const CatalogLoad = struct {
+    result: model_catalog.ProviderResult,
+    built_in: bool = false,
+    fallback_failure: ?model_catalog.Failure = null,
+};
+
+fn loadCatalog(alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!CatalogLoad {
+    const auth = listAuth(input.access) orelse return .{
+        .result = .{ .catalog = try catalogEntries(alloc) },
+        .built_in = true,
+    };
     var fallback_cancel = std.atomic.Value(bool).init(false);
     const cancel_flag = input.cancel_flag orelse &fallback_cancel;
-    const live = fetchLiveCatalog(alloc, auth, cancel_flag) catch |err| switch (err) {
+    const result: model_catalog.ProviderResult = fetchLiveCatalog(alloc, auth, cancel_flag) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Cancelled => return .{ .failure = .{ .category = .cancellation } },
-        else => {
+        error.Cancelled => return .{ .result = .{ .failure = .{ .category = .cancellation } } },
+        else => failed: {
             debug_trace.logf("catalog", "google_model_list_fallback reason={t}", .{err});
-            return .{ .catalog = try catalogEntries(alloc) };
+            break :failed .{ .failure = .{ .category = switch (err) {
+                error.GoogleModelListEmpty, error.GoogleModelListMalformed, error.GoogleModelListTooLarge, error.GoogleModelListTooManyPages => .malformed_response,
+                else => .transport,
+            } } };
         },
     };
-    return .{ .catalog = live };
+    return switch (result) {
+        .catalog => .{ .result = result },
+        .failure => |failure| .{
+            .result = .{ .catalog = try catalogEntries(alloc) },
+            .built_in = true,
+            .fallback_failure = failure,
+        },
+    };
 }
 
 fn fetchCliModelCatalog(
@@ -199,12 +227,12 @@ fn fetchCliModelCatalog(
     input: gateway_provider.CliModelCatalogInput,
 ) gateway_provider.CliModelCatalogResult {
     const access = model_catalog.AccessMetadata.init(input.access);
-    const result = fetchCatalogForProvider(null, alloc, .{
+    const loaded = loadCatalog(alloc, .{
         .access = input.access,
         .endpoint = input.endpoint,
         .cancel_flag = input.cancel_flag,
     }) catch return resourceExhausted(access);
-    var entries = switch (result) {
+    var entries = switch (loaded.result) {
         .catalog => |entries| entries,
         .failure => |failure| return .{ .failure = .{
             .access = access,
@@ -219,7 +247,8 @@ fn fetchCliModelCatalog(
     return .{ .loaded = .{
         .ids = ids,
         .entries = entries,
-        .provenance = .{ .access = access },
+        .provenance = .{ .access = access, .fallback_failure = loaded.fallback_failure },
+        .built_in = loaded.built_in,
     } };
 }
 
@@ -256,7 +285,7 @@ fn fetchLiveCatalog(
     alloc: Allocator,
     auth: ListAuth,
     cancel_flag: *std.atomic.Value(bool),
-) !std.ArrayList(model_catalog.ModelCatalogEntry) {
+) !model_catalog.ProviderResult {
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
         .raw = .fromMilliseconds(list_deadline_ms),
@@ -281,13 +310,13 @@ fn fetchLiveCatalog(
                 @backingInt(response.status),
                 refusalStatus(alloc, response.body, &status_buf),
             });
-            return error.GoogleModelListRefused;
+            return .{ .failure = model_catalog.failureForHttpStatus(response.status) };
         }
         const page = try parsePage(arena, response.body);
         if (listed.items.len + page.models.len > max_listed_models) return error.GoogleModelListTooLarge;
         try listed.appendSlice(arena, page.models);
-        page_token = page.nextPageToken orelse return catalogFromListed(alloc, listed.items);
-        if (page_token.?.len == 0) return catalogFromListed(alloc, listed.items);
+        page_token = page.nextPageToken;
+        if (page_token == null or page_token.?.len == 0) return .{ .catalog = try catalogFromListed(alloc, listed.items) };
     }
     return error.GoogleModelListTooManyPages;
 }
@@ -411,6 +440,7 @@ fn knownEntry(alloc: Allocator, known: Model, id: []const u8, listed: ListedMode
     const name = if (std.mem.eql(u8, known.id, id)) known.name else displayName(listed) orelse known.name;
     return catalogEntry(alloc, .{
         .id = id,
+        .alternate_id = if (std.mem.eql(u8, known.id, id)) known.alias else known.id,
         .name = name,
         .levels = known.levels,
         .has_reasoning = true,
@@ -459,6 +489,7 @@ fn catalogEntries(alloc: Allocator) Allocator.Error!std.ArrayList(model_catalog.
     for (models) |model| {
         const entry = try catalogEntry(alloc, .{
             .id = model.id,
+            .alternate_id = model.alias,
             .name = model.name,
             .levels = model.levels,
             .has_reasoning = true,
@@ -474,6 +505,7 @@ fn catalogEntries(alloc: Allocator) Allocator.Error!std.ArrayList(model_catalog.
 
 const EntrySpec = struct {
     id: []const u8,
+    alternate_id: ?[]const u8 = null,
     name: []const u8,
     levels: []const ThinkingLevel,
     has_reasoning: bool,
@@ -493,6 +525,7 @@ fn catalogEntry(alloc: Allocator, spec: EntrySpec) Allocator.Error!model_catalog
     errdefer efforts.deinit(alloc);
     return .{
         .id = id,
+        .alternate_id = spec.alternate_id,
         .name = name,
         .model_type = model_type,
         .has_tool_use = true,
@@ -640,6 +673,24 @@ test "gemini-flash-lite-latest maps like gemini-3.5-flash-lite" {
     const auto: types.ReasoningEffort = .auto;
     try std.testing.expectEqual(@as(?ThinkingLevel, .minimal), thinkingLevel(flash_lite_alias, minimal));
     try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(flash_lite_alias, auto));
+}
+
+test "Google catalog providers resolve the flash-lite alias without duplicating catalog entries" {
+    const alloc = std.testing.allocator;
+    for ([_]model_catalog.Provider{ model_catalog_provider, fixed_model_catalog_provider }) |provider| {
+        const result = try provider.fetch(alloc, .{ .endpoint = "" });
+        var catalog = switch (result) {
+            .catalog => |entries| entries,
+            .failure => return error.CatalogFailed,
+        };
+        defer model_catalog.freeModelCatalog(alloc, &catalog);
+        try expectIds(catalog.items, &fixed_table_ids);
+        try std.testing.expectEqualStrings(
+            flash_lite_id,
+            model_catalog.findEntry(catalog.items, flash_lite_alias).?.id,
+        );
+        try std.testing.expect(model_catalog.findEntry(catalog.items, "gemini-not-a-model") == null);
+    }
 }
 
 test "thinkingLevel gives no level for an id outside the list" {

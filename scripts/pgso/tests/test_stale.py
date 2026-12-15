@@ -15,7 +15,8 @@ from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
-from scripts.tests.imported_helpers import imported_helpers
+from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
+from scripts.tests.workflow_text import has_line, permissions_entries, trigger_blocks, workflow_jobs
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -715,14 +716,14 @@ class AlreadyCheckedTests(unittest.TestCase):
     def test_the_workflow_decides_with_it_and_runs_when_it_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         self.assertIn('python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-linux) || checked=false', text)
-        self.assertEqual(stale.TARGETS["aarch64-linux"].candidate_job, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1))
-        self.assertEqual(stale.STALE_REPORT_JOB, re.search(r"report:\n    name: (.+)\n", text).group(1))
+        self.assertEqual(stale.TARGETS["aarch64-linux"].candidate_job, job_name(text, "stale-candidate"))
+        self.assertEqual(stale.STALE_REPORT_JOB, job_name(text, "report"))
 
     def test_each_target_has_its_workflow_with_the_names_it_reads(self) -> None:
         for target, check in stale.TARGETS.items():
             text = (self.WORKFLOW.parent / check.workflow).read_text(encoding="utf-8")
-            self.assertEqual(check.candidate_job, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1), target)
-            self.assertEqual(stale.STALE_REPORT_JOB, re.search(r"report:\n    name: (.+)\n", text).group(1), target)
+            self.assertEqual(check.candidate_job, job_name(text, "stale-candidate"), target)
+            self.assertEqual(stale.STALE_REPORT_JOB, job_name(text, "report"), target)
             calls = {}
             for call in text.split("python3 -m scripts.pgso.stale ")[1:]:
                 command, rest = re.split(r"\s", call, maxsplit=1)
@@ -737,37 +738,26 @@ WORKFLOWS = PGSO.parents[1] / ".github" / "workflows"
 
 
 def triggers(text: str) -> dict[str, list[str]]:
-    """The events under `on:`, each with its `paths:` entries."""
-    block = re.search(r"^on:\n((?:  .*\n|\n)+)", text, re.MULTILINE).group(1)
-    events: dict[str, list[str]] = {}
-    for line in block.splitlines():
-        if event := re.fullmatch(r"  ([a-z_]+):.*", line):
-            events[event.group(1)] = []
-            current = event.group(1)
-        elif path := re.fullmatch(r"      - (.+)", line):
-            events[current].append(path.group(1).strip('"'))
-    return events
+    """The events under `on:`, read from whole trigger header lines, each with
+    its `paths:` entries."""
+    return {
+        event: [path.strip('"') for path in re.findall(r"(?m)^      - (.+)$", block)]
+        for event, block in trigger_blocks(text).items()
+    }
 
 
 def permissions(text: str) -> dict[str, dict[str, str]]:
-    """Each `permissions:` block, under the workflow (`""`) or its job id."""
+    """Each `permissions:` block, under the workflow (`""`) or its job id. Jobs
+    are read with workflow_jobs, so a job header or `jobs:` with a comment
+    after it is read as one."""
     found: dict[str, dict[str, str]] = {}
-    job, in_jobs = "", False
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line == "jobs:":
-            in_jobs = True
-        elif in_jobs and (name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)):
-            job = name.group(1)
-        if block := re.fullmatch(r"( *)permissions:(.*)", line):
-            indent, inline = len(block.group(1)), block.group(2).strip()
-            entries = {"": inline} if inline else {}
-            for entry in lines[index + 1:]:
-                if not entry.startswith(" " * (indent + 2)):
-                    break
-                key, _, value = entry.strip().partition(":")
-                entries[key] = value.strip()
-            found["" if indent == 0 else job] = entries
+    workflow_level = permissions_entries(text, "")
+    if workflow_level is not None:
+        found[""] = workflow_level
+    for job, body in workflow_jobs(text).items():
+        entries = permissions_entries(body, "    ")
+        if entries is not None:
+            found[job] = entries
     return found
 
 
@@ -784,8 +774,11 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 "schedule": [],
                 "pull_request": [
                     "scripts/pgso/**",
+                    "scripts/__init__.py",
                     "scripts/child_process.py",
+                    "scripts/clean_git.py",
                     "scripts/release_dry_run.py",
+                    "scripts/smoke-binary.sh",
                     "scripts/zig_imports.py",
                     "scripts/zig_verbose.py",
                     "build.zig",
@@ -804,6 +797,14 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         self.assertIn("scripts/zig_verbose.py", helpers)
         self.assertEqual([], sorted(helpers - set(triggers(text)["pull_request"])))
 
+    def test_linux_runs_on_pull_requests_for_every_script_the_check_runs(self) -> None:
+        # The candidate job runs scripts/smoke-binary.sh, so a change to it
+        # alone starts the check (FXC-4348).
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        runs = scripts_run_by("pgso-stale-linux-arm64.yml")
+        self.assertEqual({"scripts/__init__.py", "scripts/pgso/__init__.py", "scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
+        self.assertEqual([], sorted(script for script in runs if not covered(script, triggers(text)["pull_request"])))
+
     def test_only_the_report_job_may_write_and_only_issues(self) -> None:
         for check in stale.TARGETS.values():
             text = (WORKFLOWS / check.workflow).read_text(encoding="utf-8")
@@ -812,6 +813,40 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 permissions(text),
                 check.workflow,
             )
+
+    def test_the_permissions_reader_reads_only_whole_lines(self) -> None:
+        # The deep review of #6193: `permissions:#note` read as the key, and a
+        # comment after `jobs:` or a job header hid the job, so its block was
+        # read under the job above it, or as the workflow's.
+        with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
+            permissions("permissions:#note\n")
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        self.assertIn("\njobs:\n", text)
+        self.assertIn("\n  report:\n", text)
+        commented = text.replace("\njobs:\n", "\njobs: # every job\n", 1).replace("\n  report:\n", "\n  report: # opens the issue\n", 1)
+        self.assertEqual(permissions(text), permissions(commented))
+        self.assertEqual({"contents": "read", "issues": "write"}, permissions(commented)["report"])
+        self.assertEqual({"": {"": "write-all"}}, permissions("permissions: write-all\t# wide\njobs:\n  a:\n    runs-on: x\n"))
+        for bad in ("permissions:\n  contents:read\n", "permissions:\n  contents: read#x more\n", "permissions:\n   contents: read\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                permissions(bad + "jobs:\n  a:\n    runs-on: x\n")
+        # The deep review of #6247: YAML reads `contents: #note` as an empty
+        # value, not `#note`, and refuses a key twice in one block, which
+        # read as its last value.
+        for bad, message in (
+            ("permissions:\n  contents: #note\n", "not one key: value"),
+            ("permissions:\n  contents: #\n", "not one key: value"),
+            ("permissions:\n  contents: write\n  contents: read\n", "appears twice"),
+            ("jobs:\n  a:\n    permissions:\n      issues: write\n      issues: read\n", "appears twice"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, message):
+                permissions(bad if bad.startswith("jobs:") else bad + "jobs:\n  a:\n    runs-on: x\n")
+
+    def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
+        # A `#` glued to a trigger header is no trigger, as YAML reads it.
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            triggers("on:\n  pull_request:#note\n  schedule:\njobs:\n")
+        self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers("on: # rare\n  schedule: # nightly\n    - cron: '0 1 * * *'\n  workflow_dispatch:\njobs:\n"))
 
     def test_the_rule_readers_see_a_planted_fault(self) -> None:
         text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
@@ -823,26 +858,80 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         self.assertEqual({"": "write-all"}, permissions(planted)["stale-candidate"])
 
 
+def caller_job(nightly: str, workflow: str) -> str | None:
+    """The id of the job in `nightly`'s jobs: block whose own `uses:` line calls
+    `workflow`, or None. A deeper copy of the line, such as one in a run
+    script, is no call."""
+    for job, body in workflow_jobs(nightly).items():
+        if has_line(body, f"uses: ./.github/workflows/{workflow}", "    "):
+            return job
+    return None
+
+
+def job_name(workflow: str, job: str) -> str:
+    """The `name:` of job `job` in `workflow`'s jobs: block, read from the
+    job's own lines. A comment after whitespace is not part of the name, and
+    `name: # shown`, which YAML reads as no name, raises."""
+    jobs = workflow_jobs(workflow)
+    if job not in jobs:
+        raise AssertionError(f"the workflow has no {job} job")
+    name = re.search(r"(?m)^    name:[ \t]+([^ \t#].*?)(?:[ \t]+#.*)?[ \t]*$", jobs[job])
+    if name is None:
+        raise AssertionError(f"the {job} job has no name")
+    return name.group(1)
+
+
 class NightlyNameTests(unittest.TestCase):
     # The job that calls each target's PGSO workflow in the release dry run.
     PGSO_WORKFLOWS = {"aarch64-linux": "pgso-linux-arm64.yml", "aarch64-macos": "pgso-macos-arm64.yml"}
 
-    def caller_job(self, workflow: str) -> str:
-        job = ""
-        for line in (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8").splitlines():
-            if name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line):
-                job = name.group(1)
-            elif line.strip() == f"uses: ./.github/workflows/{workflow}":
-                return job
-        self.fail(f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
-
     def test_each_target_reads_the_aggregate_job_and_artifact_its_nightly_writes(self) -> None:
         self.assertEqual(set(self.PGSO_WORKFLOWS), set(stale.TARGETS))
+        nightly = (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8")
         for target, workflow in self.PGSO_WORKFLOWS.items():
             text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-            aggregate = re.search(r"^  aggregate:\n    name: (.+)\n", text, re.MULTILINE).group(1)
-            self.assertEqual(f"{self.caller_job(workflow)} / {aggregate}", stale.TARGETS[target].aggregate_job, target)
+            caller = caller_job(nightly, workflow)
+            self.assertIsNotNone(caller, f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
+            self.assertEqual(f"{caller} / {job_name(text, 'aggregate')}", stale.TARGETS[target].aggregate_job, target)
             self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
+
+    def test_the_job_readers_read_only_whole_job_lines(self) -> None:
+        # The deep review of #6247: these read job headers anywhere in the
+        # file. A comment after a job header hid the job, so its call was read
+        # under the job above it, and a copy of the call line in another job's
+        # run script read as that job's call.
+        call = "    uses: ./.github/workflows/pgso-macos-arm64.yml\n"
+        doc = "  docs:\n    runs-on: x\n    steps:\n      - run: |\n          uses: ./.github/workflows/pgso-macos-arm64.yml\n"
+        self.assertEqual("build-macos-arm64", caller_job(f"jobs:\n{doc}  build-macos-arm64: # macOS\n{call}", "pgso-macos-arm64.yml"))
+        self.assertIsNone(caller_job(f"jobs:\n{doc}  build-macos-arm64:\n    needs: docs\n", "pgso-macos-arm64.yml"))
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            caller_job(f"jobs:\n  select:\n    runs-on: x\n  build-macos-arm64:#macOS\n{call}", "pgso-macos-arm64.yml")
+        self.assertEqual("Aggregate", job_name("jobs:\n  aggregate: # last\n    needs: [a]\n    name: Aggregate # shown\n", "aggregate"))
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            job_name("jobs:\n  a:\n    runs-on: x\n  aggregate:#last\n    name: Aggregate\n", "aggregate")
+        with self.assertRaisesRegex(AssertionError, "no aggregate job"):
+            job_name("env:\n  aggregate:\n    name: Aggregate\njobs:\n  a:\n    runs-on: x\n", "aggregate")
+        # The deep review of #6384: YAML reads `name: # shown` as an empty
+        # name, but `# shown` read as the name.
+        for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n"):
+            with self.subTest(empty=empty), self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
+                job_name(f"jobs:\n  aggregate:\n{empty}    needs: [a]\n", "aggregate")
+        self.assertEqual("Aggregate", job_name("jobs:\n  aggregate:\n    name:   Aggregate\n", "aggregate"))
+
+    def test_the_job_name_reader_reads_only_the_jobs_own_lines(self) -> None:
+        # The deep review of #6384: the stale-candidate and report names were
+        # read with `<job>:\n    name: (.+)\n` anywhere in the file, so a
+        # comment after the job header or a key before `name:` failed a good
+        # workflow, and a copy outside jobs: or a longer job id read as the job.
+        self.assertEqual("Report", job_name("jobs:\n  report: # issue\n    needs: [a]\n    name: Report # shown\n", "report"))
+        decoys = "env:\n  report:\n    name: Wrong\njobs:\n  stale-report:\n    name: Wrong too\n"
+        self.assertEqual("Report", job_name(f"{decoys}  report:\n    name: Report\n", "report"))
+        with self.assertRaisesRegex(AssertionError, "the workflow has no report job"):
+            job_name(decoys, "report")
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            job_name("jobs:\n  a:\n    runs-on: x\n  report:#issue\n    name: Report\n", "report")
+        with self.assertRaisesRegex(AssertionError, "the report job has no name"):
+            job_name("jobs:\n  report:\n    name: # shown\n", "report")
 
     def test_the_issue_titles_are_the_ones_people_watch(self) -> None:
         self.assertEqual("Stale-profile PGSO check failed", stale.TARGETS["aarch64-linux"].issue_title)

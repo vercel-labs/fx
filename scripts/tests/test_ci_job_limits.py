@@ -22,7 +22,9 @@ BUILD_ZIG = WORKFLOWS.parents[1] / "build.zig"
 
 
 def job_key(job: str, key: str) -> str | None:
-    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)[ \t]*(?:#.*)?$", job)
+    """The value of the job's own `key:` line, without a comment after
+    whitespace. A `#` glued to the value is part of it, as YAML reads it."""
+    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)(?:[ \t]+(?:#.*)?)?$", job)
     return None if found is None else found.group(1)
 
 
@@ -104,7 +106,7 @@ class CiJobLimitTests(unittest.TestCase):
         for case, workflow in with_decoy_drivers(CI.read_text(encoding="utf-8")).items():
             with self.subTest(case):
                 start, end = workflow_job_span(workflow, "drivers")
-                limit = re.compile(r"(?m)^    timeout-minutes: \d+\n")
+                limit = re.compile(r"(?m)^    timeout-minutes: [0-9]+\n")
                 found = limit.search(workflow, start, end)
                 self.assertIsNotNone(found)
                 broken = workflow[: found.start()] + workflow[found.end() :]
@@ -142,10 +144,30 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
 
     def test_a_limit_that_is_not_a_positive_whole_number_is_found(self) -> None:
-        for limit in ("0", "-5", "1.5", "ten", "²", "١٠"):
+        # The deep review of #6161: `30#note`, which YAML reads as the string
+        # "30#note", read as 30.
+        for limit in ("0", "-5", "1.5", "ten", "²", "١٠", "30#note"):
             with self.subTest(limit=limit):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
                 self.assertEqual(["a"], unlimited_jobs(workflow))
+
+    def test_a_job_header_with_a_glued_hash_does_not_join_the_job_above(self) -> None:
+        # The gate of #6193: `  lint-scripts:#note` joined the job above, so
+        # that job's limit stood in for the one removed from lint-scripts.
+        ci = CI.read_text(encoding="utf-8")
+        start, end = workflow_job_span(ci, "lint-scripts")
+        job = ci[start:end]
+        self.assertTrue(has_line(job, "timeout-minutes: 10", "    "))
+        broken = ci[:start].replace("\n  lint-scripts:\n", "\n  lint-scripts:#note\n") + job.replace("    timeout-minutes: 10\n", "", 1) + ci[end:]
+        self.assertIn("\n  lint-scripts:#note\n", broken)
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            unlimited_jobs(broken)
+
+    def test_a_limit_with_a_comment_after_whitespace_is_read(self) -> None:
+        for line in ("timeout-minutes: 30 # note", "timeout-minutes: 30\t#note", "timeout-minutes: 30  "):
+            with self.subTest(line=line):
+                workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    {line}\n    steps: []\n"
+                self.assertEqual([], unlimited_jobs(workflow))
 
     def test_a_top_level_key_after_jobs_ends_the_last_job(self) -> None:
         workflow = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps: []\nother:\n    timeout-minutes: 5\n"

@@ -55,9 +55,11 @@ agent.session(sessionId).prompt("Start with the schema.");
 
 - **One turn at a time.** A prompt sent while a turn runs waits behind it, even when it reaches a different server.
 - **Turns finish on their own.** A turn runs to the end whether or not anyone reads its events, and a turn nobody reads holds no connection open: its view starts reading only once you use its events, `readable` or `result`. Stop it with `session.cancel()`, or with the `signal` you passed to `prompt()`.
-- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error.
+- **A cancel stops only the running turn.** `session.cancel()` ends the turn that runs when the cancel is stored. A prompt that waits behind that turn is a turn of its own, so it still runs next, once. To stop one prompt whether it runs or waits, abort the `signal` you passed to its `prompt()`.
+- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error. A steer is guidance for the model, whatever it says: a steer such as "stop it" doesn't cancel the turn, and the turn ends however the model ends it. Use `session.cancel()` or a prompt's `signal` to cancel.
 - **Retries are safe.** Give a prompt or a steer a `messageId`, and a repeated request with the same id runs nothing new. A repeated prompt follows the original turn, and its result has `repeated: true`. One id names one input, so a steer that reuses a prompt's id is rejected with `FX_MESSAGE_ID_IN_USE`. A steer's `user_message` event carries its id as `id` where it joined a turn.
 - **Inputs have a size limit.** A prompt or steer whose input, with the session's `context` and settings, comes to more than 8 MiB of JSON is rejected with `FX_INPUT_TOO_LARGE` before anything is stored. The model can't take a larger one.
+- **A closed agent takes no more calls.** Once `agent.close()` is called, its sessions throw or reject with "agent is closed", so an old session object can't start a turn, steer or cancel one, or read the session, even when another agent now runs it.
 - **A refused prompt is never stored.** `prompt()` checks a prompt as the engine's `prompt()` does and throws a `TypeError` or `RangeError` for one libfx would refuse, such as an empty prompt, base64 that isn't canonical, an image whose bytes aren't its type, or more than 8 images. A prompt whose `signal` aborts before the prompt is stored isn't stored either, and its turn ends `cancelled`.
 
 Each conversation can bring its own settings, which apply to the turns that session object starts:
@@ -106,7 +108,7 @@ Each line is one JSON object with a `type`: the model's events, such as `text_de
 
 ## Durability
 
-libfx stores a prompt before `turn.accepted` resolves, and stores each step of a turn while the turn runs. If the process running a turn dies, the next process that gets work for the session continues the turn from its last stored step. The model is told the turn was interrupted, so it can check what happened before going on.
+libfx stores a prompt before `turn.accepted` resolves, and stores each step of a turn while the turn runs. The one exception is a prompt whose `signal` aborts before libfx sends it, also while it waits for an earlier prompt's images: libfx never stores it, its `accepted` still resolves with its ids, and its `result` resolves with `stopReason: "cancelled"`. A later prompt with the same `messageId` runs as a new turn. If the process running a turn dies, the next process that gets work for the session continues the turn from its last stored step. The model is told the turn was interrupted, so it can check what happened before going on.
 
 A process that is about to stop can hand its turns off instead: `await agent.handOff()` stops each turn the process runs at its next safe point, the moment before a model request after the turn's first, sends new work to other processes, and resolves once the process has let go of its sessions. The next process continues each turn without telling the model, because nothing was interrupted. With `{ within }`, a turn that reaches no safe point in that many milliseconds is cut off as at a function's time limit; when several calls give a bound, the earliest cut-off holds. On `local()`, whose queue lives in its process, a handed-off turn continues at the session's next prompt or `resume()`. On Node.js, `createFxAgent()` hands off on `SIGTERM` by itself, as [On Vercel](#on-vercel) describes.
 
@@ -380,7 +382,7 @@ const credentials = await completeDeviceSignIn(device);
 
 ### Google Gemini
 
-`provider: "google"` runs on Google's Gemini API with a Gemini API key:
+`provider: "google"` runs on Google's Gemini API with a Gemini API key by default:
 
 ```js
 const agent = createFxAgent({
@@ -390,7 +392,26 @@ const agent = createFxAgent({
 });
 ```
 
-Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply.
+
+For a local app with an approved Google desktop OAuth client, pass `googlePlan: true` to run on a user's Google AI Ultra plan instead:
+
+```js
+const agent = createFxAgent({
+  provider: "google",
+  googlePlan: true,
+  model: "gemini-4-neon",
+  credentials: async ({ provider, sessionId }) => ({ accessToken: await tokens.load(provider, sessionId) }),
+});
+```
+
+Requests go to `/v1beta/interactions:createPerUserQuota` with `Authorization: Bearer` (never `x-goog-api-key` or `DPoP`). `credentials()` must return only `{ accessToken }`, never a refresh token or API key.
+
+The Google plan route is scoped to local apps only:
+
+- Your app owns user consent, account selection, token renewal, and sign-out. libfx does not run Google OAuth sign-in, does not read fx's saved login, and never switches automatically between plan and API key billing.
+- A rejected token ends the turn with Google's plan error so your app can renew the token or sign the user in again. `onCredentials` and `refreshLock` don't apply.
+- Do not ship Google's desktop OAuth client secret to a browser.
 
 ### Several servers, one account
 
@@ -506,7 +527,7 @@ An engine differs from a session:
 
 - On AI Gateway, it needs an `apiKey`.
 - One prompt runs at a time, and breaking out of a turn's events cancels the turn.
-- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only. `steer()` resolves `{ id }` once the turn takes the steer, and with `persistence` once its acceptance is stored too. When the turn ends first, as a cancel or an abort ends it, the model never saw the steer, and `steer()` rejects with "the turn ended before it took the steer". A steer with the `id` of one still open in the turn rejects at once with "Invalid or repeated input id", and once that one settles, the id is free again. A steer sent while a tool runs is taken after that tool, so await it outside the tool; code that awaited `steer()` inside a tool before the tool could finish now waits forever.
+- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only. `steer()` resolves `{ id }` once the turn takes the steer, and with `persistence` once its acceptance is stored too. When the turn ends first, as a cancel or an abort ends it, the model never saw the steer, and `steer()` rejects with "the turn ended before it took the steer". An `id` names one steer of the turn: a steer with the `id` of an earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id", as a saved session's journal takes each id once per turn. One the turn refused before accepting it, such as when its queue is full, holds no `id`, and `withdraw()` finds nothing to take back. The next turn takes the `id` again. A steer sent while a tool runs is taken after that tool, so await it outside the tool; code that awaited `steer()` inside a tool before the tool could finish now waits forever.
 
 To have the engine record the conversation as it runs, pass a `persistence` store instead of a checkpoint. A new engine on the same store can then `resume()` a turn the last process left open. A store needs two methods and can add a third, and the bytes are opaque, so it never has to understand them:
 

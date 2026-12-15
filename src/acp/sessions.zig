@@ -518,6 +518,7 @@ fn startV2Session(
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
             return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
+    try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -527,7 +528,14 @@ fn startV2Session(
         credential.deinit(alloc);
         staged_credential = null;
     };
-    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    // The wait asks for the server provider's catalog, so it carries the
+    // credential this session takes for that provider, not the one that
+    // another provider's saved chat or a switch left the server.
+    const session_credential: ?*const credentials.Credential = if (staged_credential) |*credential|
+        if (plan.provider.same_authority(state.provider)) credential else null
+    else
+        null;
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam(), session_credential);
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
@@ -663,6 +671,19 @@ fn writeNewSessionResponse(
     try sendAvailableCommandsForState(state, alloc, session_id);
     prompt_handler.sendStartupNotes(state, session_id);
     if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+}
+
+/// Before a `session/load` or `session/resume` changes anything, for a
+/// client that reads the models only from the setup reply: that reply waits
+/// for the catalog, which loads with the launch credential, so the open waits
+/// for the credential first. Then a read that fails, EOF, or a cancel of the
+/// request ends it before the active session changes and before any history
+/// goes out, and a cancel leaves the read for the next use. A client that
+/// applies `config_option_update` opens at once, and the models follow.
+fn settleBeforeSetupReply(state: *server.ServerState, provider: model_provider.ProviderId) !void {
+    if (state.client_config_option_updates) return;
+    if (!server.startupCredentialCovers(state, provider)) return;
+    try server.settleStartupCredential(state);
 }
 
 /// Before a setup reply. A client that applies `config_option_update` gets
@@ -943,7 +964,9 @@ fn handleRestoreSession(
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
             var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            const checked_provider = checked.provider;
             checked.deinit(alloc);
+            try settleBeforeSetupReply(state, checked_provider);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);
@@ -953,6 +976,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
+            try settleBeforeSetupReply(state, active.provider);
             return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
         }
     }
@@ -997,6 +1021,7 @@ fn handleRestoreSession(
     defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
+    try settleBeforeSetupReply(state, effective_provider);
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
     var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
@@ -2239,15 +2264,15 @@ pub fn planToolCallFrame(
         .status = replayStatus(result),
         .raw_input = if (parsed) |p| p.value else null,
         // Result content follows the same unmasked tool-update content
-        // contract as the live path; only arguments are masked for display
-        // (redactToolArgumentsJson).
+        // contract as the live path, escapes stripped as there
+        // (`prompt.AcpContext.sendToolCallFinal`); only arguments are masked
+        // for display (redactToolArgumentsJson).
         .content_text = if (result) |r| blk: {
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
-            break :blk if (content.len > 0)
-                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
-            else
-                null;
+            if (content.len == 0) break :blk null;
+            const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                try tool_call_presentation.toolUpdateContentText(arena, r.status == .failure, content);
+            break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,
     };
@@ -2400,8 +2425,12 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     return sendAgentHistoryChunkTo(.{ .state = state }, alloc, session_id, text);
 }
 
+/// An agent message on replay loses its escapes, as the live one does
+/// (`AcpContext.sendAgentTextPart`).
 fn sendAgentHistoryChunkTo(out: HistoryOut, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
-    const chunk = acp_types.ChunkText.of(text) orelse return;
+    const plain = try prompt_handler.stripAnsiAlloc(alloc, text);
+    defer if (plain.ptr != text.ptr) alloc.free(plain);
+    const chunk = acp_types.ChunkText.of(plain) orelse return;
     var message_id: acp_types.MessageIdBuffer = undefined;
     var buffer: std.Io.Writer.Allocating = .init(alloc);
     defer buffer.deinit();
@@ -2422,9 +2451,14 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
     errdefer out.deinit();
     try session_adapter.writeUndeliveredPromptPrefix(&out.writer, texts.len);
     try out.writer.writeAll(":");
+    // Each prompt loses its escapes before fx's line breaks follow it, so a
+    // link or an escape that one leaves open never takes them or the next
+    // prompt when the notice is sent (`sendAgentHistoryChunkTo`).
     for (texts) |text| {
+        const plain = try prompt_handler.stripAnsiAlloc(alloc, text);
+        defer if (plain.ptr != text.ptr) alloc.free(plain);
         try out.writer.writeAll("\n\n");
-        try out.writer.writeAll(text);
+        try out.writer.writeAll(plain);
     }
     return out.toOwnedSlice();
 }
@@ -2615,7 +2649,8 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
         state.capability_resolver.catalogEntriesFor(choice.provider)
     else
         state.capability_resolver.catalogEntries();
-    try writeModelConfigOption(w, choice.model, catalog);
+    const listed = if (catalog != null) state.capability_resolver.listedModelId(choice.model) else null;
+    try writeModelConfigOption(w, choice.model, catalog, listed);
     try w.writeAll(",");
     try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
     if (effortConfigState(state)) |config| {
@@ -2637,6 +2672,7 @@ pub fn writeModelConfigOption(
     w: *std.Io.Writer,
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
+    listed: ?[]const u8,
 ) !void {
     try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current, w);
@@ -2644,7 +2680,7 @@ pub fn writeModelConfigOption(
     const entries = catalog orelse &.{};
     var wrote_current = false;
     for (entries, 0..) |entry, i| {
-        const id = entry.id;
+        const id = if (std.mem.eql(u8, entry.id, listed orelse current)) current else entry.id;
         if (i > 0) try w.writeAll(",");
         try w.writeAll("{\"value\":");
         try writeJsonStr(id, w);
@@ -2967,7 +3003,7 @@ test "only the model option uses the model config category" {
     try out.writer.writeAll("[");
     try writeProviderConfigOption(&out.writer, .gateway, &.{});
     try out.writer.writeAll(",");
-    try writeModelConfigOption(&out.writer, "example/model", null);
+    try writeModelConfigOption(&out.writer, "example/model", null, null);
     try out.writer.writeAll(",");
     try writeFastConfigOption(&out.writer, true);
     try out.writer.writeAll(",");
@@ -2992,7 +3028,7 @@ test "writeModelConfigOption produces valid json with single model fallback" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "gpt-4", null);
+    try writeModelConfigOption(&out.writer, "gpt-4", null, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"id\":\"model\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"gpt-4\"") != null);
@@ -3009,7 +3045,7 @@ test "writeModelConfigOption includes all cached model ids" {
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries);
+    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"openai/gpt-4o\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
@@ -3025,7 +3061,7 @@ test "writeModelConfigOption appends current model when not in cached list" {
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModelConfigOption(&out.writer, "custom/my-model", &entries);
+    try writeModelConfigOption(&out.writer, "custom/my-model", &entries, null);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"custom/my-model\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
@@ -4982,6 +5018,55 @@ test "eb03: formatPendingInputsNotice formats singular and plural notices with p
         "2 prompts you sent before fx stopped were not delivered:\n\nfirst steer\n\nsecond steer",
         multiple,
     );
+}
+
+// From #6151's review (FXC-4417): the replay sends the notice as an agent
+// message, which loses its escapes as the live one does; the prompts lose
+// theirs first, so a link one of them opens never takes fx's line breaks or
+// the prompt after it.
+test "the not-delivered notice keeps each prompt's escapes to that prompt" {
+    const alloc = std.testing.allocator;
+    const notice = try formatPendingInputsNotice(alloc, &.{ "\x1b]8;;https://a.example\x1b\\first", "second \x1b[31m" });
+    defer alloc.free(notice);
+    const shown = try prompt_handler.stripAnsiAlloc(alloc, notice);
+    defer if (shown.ptr != notice.ptr) alloc.free(shown);
+    try std.testing.expectEqualStrings(
+        "2 prompts you sent before fx stopped were not delivered:\n\n[first](https://a.example)\n\nsecond ",
+        shown,
+    );
+}
+
+// #6151's review (FXC-4417): replayed results that lose their escapes had no
+// test of `planToolCallFrame` itself.
+test "a replayed tool result loses its escapes, a failure's and a shell's too" {
+    const alloc = std.testing.allocator;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(alloc);
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    const replay_sources: ReplaySources = .{ .alloc = alloc, .workspace_root = "/tmp/workspace", .sources = &sources };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { name: []const u8, status: types.PersistedToolStatus, output: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .name = "glob_files", .status = .success, .output = "\x1b[31mred\x1b[0m \x1b]8;;https://a.example\x07docs\x1b]8;;\x07", .shown = "red [docs](https://a.example)" },
+        .{ .name = "glob_files", .status = .failure, .output = "\x1b[1mfailed\x1b[0m", .shown = "failed" },
+        .{ .name = "shell", .status = .success, .output = "{\"state\":\"completed\",\"output_delta\":\"\\u001b[32mok\\u001b[0m\\n\"}", .shown = "ok\n" },
+    }) |case| {
+        errdefer std.debug.print("{s} {t}\n", .{ case.name, case.status });
+        const call: types.ToolCall = .{ .id = "call_1", .name = case.name, .arguments_json = "{}" };
+        const result: types.PersistedToolResult = .{
+            .tool_call_id = try arena.dupe(u8, "call_1"),
+            .tool_name = try arena.dupe(u8, case.name),
+            .status = case.status,
+            .output = try arena.dupe(u8, case.output),
+            .output_bytes = case.output.len,
+            .stored_output_bytes = case.output.len,
+        };
+        const frame = try planToolCallFrame(arena, builtin_tools.registry, null, &identities, replay_sources, call, result);
+        try std.testing.expectEqualStrings(case.shown, frame.content_text.?);
+    }
 }
 
 test "eb03: ACP session/load and session/resume report pending accepted inputs once without altering history" {

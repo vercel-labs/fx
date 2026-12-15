@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
@@ -29,6 +29,7 @@ import {
 } from "./eval-helpers";
 
 const MAX_MACOS_OWNER_SOCKET_PATH = 103;
+const DESIGN_CANVAS_FIXTURE = join(import.meta.dirname, "fixtures/design-canvas-mcp.mjs");
 
 function evalHomes(): Set<string> {
   return new Set(
@@ -260,14 +261,29 @@ describe("eval helpers", () => {
         );
       });
 
+      let setupHome: string | undefined;
+      let requestsAtSetup: number | undefined;
+      let settingsAtSetup = false;
+      const homeSetup = async (home: string) => {
+        setupHome = home;
+        requestsAtSetup = modelRequests;
+        settingsAtSetup = existsSync(join(home, ".fx", "settings.json"));
+      };
+
       try {
         await expect(
           Promise.race([
-            runEval("hello", { model: "fake/model", timeoutSec: 1 }),
+            runEval("hello", { model: "fake/model", timeoutSec: 1, homeSetup }),
             deadline,
           ]),
         ).rejects.toThrow("fx ask did not finish within 1s");
         expect(modelRequests).toBeGreaterThan(0);
+        // homeSetup gets the eval's own home, after its settings exist and
+        // before fx sends anything.
+        expect(basename(setupHome ?? "")).toStartWith("fx-eval-home-");
+        expect(settingsAtSetup).toBe(true);
+        expect(requestsAtSetup).toBe(0);
+        expect(existsSync(setupHome!)).toBe(false);
         expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
       } finally {
         clearTimeout(deadlineTimer);
@@ -284,6 +300,71 @@ describe("eval helpers", () => {
     },
     15_000,
   );
+
+  test("a homeSetup that throws fails the eval before setup or fx runs, and removes its home", async () => {
+    const homesBefore = evalHomes();
+    const cwd = mkdtempSync(join(tmpdir(), "fx-eval-helpers-home-setup-"));
+    let setupRan = false;
+    try {
+      await expect(
+        runEval("hello", {
+          cwd,
+          model: "fake/model",
+          homeSetup: async () => {
+            throw new Error("home setup failed");
+          },
+          setup: async () => {
+            setupRan = true;
+          },
+        }),
+      ).rejects.toThrow("home setup failed");
+      expect(setupRan).toBe(false);
+      expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("the design canvas fixture answers get_selection and create_frame each with its own reply, and logs both calls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-eval-helpers-design-canvas-"));
+    const callLog = join(dir, "calls.jsonl");
+    const server = Bun.spawn([process.execPath, DESIGN_CANVAS_FIXTURE], {
+      env: { PATH: process.env.PATH ?? "", DESIGN_CANVAS_CALL_LOG: callLog },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const requests = [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_selection", arguments: {} } },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_frame", arguments: { name: "Hero" } } },
+      ];
+      server.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+      await server.stdin.end();
+
+      const stdout = await new Response(server.stdout).text();
+      expect(await server.exited).toBe(0);
+      const replies = new Map<number, any>();
+      for (const line of stdout.split("\n").filter(Boolean)) {
+        const reply = JSON.parse(line);
+        replies.set(reply.id, reply.result);
+      }
+      expect(replies.get(1)?.serverInfo?.name).toBe("design-canvas");
+      expect(replies.get(2)).toEqual({ content: [{ type: "text", text: "No nodes are selected on the canvas." }] });
+      expect(replies.get(3)).toEqual({ content: [{ type: "text", text: 'Created frame "Hero" with id node_1 on the canvas.' }] });
+
+      const logged = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      expect(logged).toEqual([
+        { tool: "get_selection", arguments: {} },
+        { tool: "create_frame", arguments: { name: "Hero" } },
+      ]);
+    } finally {
+      server.kill();
+      await server.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);

@@ -302,8 +302,11 @@ pub const CooperativePulse = struct {
 /// as `abort()` only in its pulse, and a host call such as a workspace
 /// `shell.run` waits with no pulse. So every check that decides whether work
 /// goes on after such a wait, a request about to open or the next tool call,
-/// runs the pulse first.
+/// runs the pulse first. A turn already cancelled stays cancelled whatever a
+/// pulse does, so it gets no pulse: an error from a host's pulse after its
+/// cancel would fail a turn that is already cancelled.
 pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cancel_flag.load(.seq_cst)) return true;
     if (cooperative_pulse) |callback| try callback.pulse();
     return cancel_flag.load(.seq_cst);
 }
@@ -326,6 +329,22 @@ test "a cancel the pulse learns of counts, and a host with no pulse reads the fl
     try std.testing.expectEqual(@as(usize, 1), pulse.runs);
     // The Node addon's cancel comes from another thread, with no pulse.
     try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
+
+test "FXC-4370: a turn already cancelled counts as cancelled with no pulse" {
+    const FailingPulse = struct {
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            return error.TestPulseAfterCancel;
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var pulse: FailingPulse = .{};
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = FailingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 0), pulse.runs);
 }
 
 pub const VisionMode = enum {
@@ -459,7 +478,7 @@ pub fn carryContextNotes(arena: Allocator, messages: []const types.ChatMessage) 
                 }
                 const bytes = if (message.content) |content| content.len else 0;
                 debug_trace.logf("agent", "context_note_sent_alone reason=no_tool_result_or_user_message_before_it bytes={d}", .{bytes});
-                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content });
+                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content, .request_source = message.request_source });
                 continue;
             };
             const result = &carried.items[index];
@@ -803,7 +822,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "routed_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -827,6 +846,7 @@ pub const Result = union(enum) {
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
                 if (completed.completion.served_model) |model| alloc.free(@constCast(model));
+                if (completed.completion.routed_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
                 if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));

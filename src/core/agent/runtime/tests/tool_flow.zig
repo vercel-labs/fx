@@ -825,6 +825,125 @@ test "a turn held for a cancelled restart sends its request in the same turn" {
     try std.testing.expect(hooks.recovery_record_writes > hooks.recovery_record_writes_at_hold);
 }
 
+/// Every request in `order` (`FakeAgentRuntimeDeps.send_order`) left right
+/// after a sync of the session log, with no write between them, so nothing
+/// the turn wrote before a send was only in memory when it left
+/// (`RULES.md` R3.4).
+fn expectEachSendSynced(order: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, order, 'R') != null);
+    for (order, 0..) |kind, at| {
+        if (kind != 'R') continue;
+        try std.testing.expect(at > 0);
+        try std.testing.expectEqual(@as(u8, 'Y'), order[at - 1]);
+    }
+}
+
+test "a turn held for a cancelled restart syncs the record it saves again before its request leaves" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.enable_session_sync = true;
+    gateway.send_order_to = &hooks;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .go_on;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try expectEachSendSynced(hooks.sendOrder());
+}
+
+test "a non-gateway turn whose prompt missed the log at its start writes and syncs it before its request leaves" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    // The write at the turn's start fails, as one into a log that cannot
+    // open yet does.
+    hooks.session_log_piece_failures = 1;
+    gateway.send_order_to = &hooks;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    const order = hooks.sendOrder();
+    const sent = std.mem.findScalar(u8, order, 'R') orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.findScalar(u8, order[0..sent], 'T') != null);
+    try expectEachSendSynced(order);
+}
+
+test "a non-gateway turn whose prompt the log refuses twice fails before its request leaves" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    hooks.session_log_piece_failures = 2;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try std.testing.expectError(error.SessionCommitFailed, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+}
+
+test "a failed sync before a send is traced with its error, and the request never leaves" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_sync = true;
+    hooks.session_sync_error = error.ReadOnlyFileSystem;
+
+    try std.testing.expectError(error.ReadOnlyFileSystem, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    debug_trace.resetForTest();
+    const trace = try readTraceFile(alloc, trace_path, 1 << 20);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "sync_before_send_failed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=ReadOnlyFileSystem") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "synced_before_send") == null);
+}
+
 test "a held turn whose restart goes ahead returns TurnYielded" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
@@ -4354,7 +4473,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = skill_path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const calls = [_]ToolCall{toolCall("skill_glob", "glob_files", "{\"pattern\":\"*\"}")};
     var fixture = PromptFixture{ .workspace_root = workspace };
@@ -8801,8 +8920,10 @@ test "a question's result is the user's answer, also when toolbox ran it" {
         // A note is never the user's answer, though the tool returns it as a success.
         .{ .call = direct, .output = cancelled, .user_answer = false },
         .{ .call = carried, .output = cancelled, .user_answer = false },
-        .{ .call = direct, .output = ask_user_question.not_available_sentinel, .user_answer = false },
-        .{ .call = carried, .output = ask_user_question.not_available_sentinel, .user_answer = false },
+        .{ .call = direct, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        .{ .call = carried, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        // fx before FXC-4154 saved its note for no one to answer as a success.
+        .{ .call = direct, .output = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)", .user_answer = false },
         .{ .call = direct, .output = invalid, .user_answer = false },
         .{ .call = carried, .output = invalid, .user_answer = false },
     };

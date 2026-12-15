@@ -6,11 +6,31 @@ from __future__ import annotations
 
 import pathlib
 import re
-import subprocess
 import unittest
 
 from scripts import zig_text
-from scripts.tests.workflow_text import top_level_block
+from scripts.tests.git_env import run_git
+from scripts.tests.workflow_text import has_line, header_line, top_level_block
+
+
+def push_block(on: str) -> str:
+    """The `push:` block of a workflow's `on:` block: the lines after its
+    whole header line at two spaces, up to the next line with content at two
+    spaces or less that is not a comment. A deeper copy or a comment of the
+    header is not the block."""
+    header = header_line("  ", "push").search(on)
+    if header is None:
+        raise AssertionError("the workflow's on: block has no push:")
+    end = re.search(r"(?m)^ {0,2}[^ #\n]", on[header.end() :])
+    return on[header.end() : len(on) if end is None else header.end() + end.start()]
+
+
+def release_push_filters(on: str) -> bool:
+    """Whether a push starts a release only on main and only when it changes
+    src/version.zig: both filters are whole lines of the push block at its
+    key indent, so a comment of a filter is no filter."""
+    push = push_block(on)
+    return has_line(push, "branches: [main]", "    ") and has_line(push, "paths: [src/version.zig]", "    ")
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -65,12 +85,7 @@ class VersionFileTests(unittest.TestCase):
 
     @staticmethod
     def main_zig_version_lines() -> list[tuple[str, int, str]]:
-        listed = subprocess.run(
-            ["git", "ls-files", "-z", "--", *READER_PATHS],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-        ).stdout.decode().split("\0")
+        listed = run_git(REPO_ROOT, "ls-files", "-z", "--", *READER_PATHS).split("\0")
         this_file = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
         found = []
         for rel in filter(None, listed):
@@ -86,10 +101,16 @@ class VersionFileTests(unittest.TestCase):
 
     def test_release_starts_only_on_pushes_that_change_the_version(self) -> None:
         on = top_level_block(RELEASE_WORKFLOW.read_text(encoding="utf-8"), "on")
-        push = on.split("  push:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
-        self.assertIn("    branches: [main]", push)
-        self.assertIn("    paths: [src/version.zig]", push)
-        self.assertIn("\n  workflow_dispatch:", on)
+        self.assertTrue(release_push_filters(on))
+        self.assertTrue(has_line(on, "workflow_dispatch:", "  "))
+
+    def test_a_commented_out_paths_filter_is_no_filter(self) -> None:
+        # The deep review of #6122: a substring check found the filter in a
+        # comment line, and a release would start on every push to main.
+        on = top_level_block(RELEASE_WORKFLOW.read_text(encoding="utf-8"), "on")
+        broken = on.replace("    paths: [src/version.zig]\n", "#    paths: [src/version.zig]\n", 1)
+        self.assertNotEqual(on, broken)
+        self.assertFalse(release_push_filters(broken))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
-// Tests for the `/trace` helpers in `trace-report.ts`: `traceEndNoticeCount`, `runTrace`, and `runFailingTrace`.
-// A fake session stands in for tmux and fx, so each case runs in milliseconds. The test itself shows each notice
-// at the moment it chooses, so a helper that returns too early is seen before the notice it should wait for.
+// Tests for the `/trace` helpers in `trace-report.ts`: `traceEndNoticeCount`, `statusArea`, `runTrace`, and
+// `runFailingTrace`. A fake session stands in for tmux and fx, so each case runs in milliseconds. The test itself
+// shows each notice at the moment it chooses, so a helper that returns too early is seen before the notice it should
+// wait for.
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFailingTrace, runTrace, type TraceSession, traceEndNoticeCount } from "./trace-report";
+import { runFailingTrace, runTrace, statusArea, type TraceSession, traceEndNoticeCount } from "./trace-report";
 
 // What `src/core/app/app_commands.zig` shows in the status line when a `/trace` job ends, one shape for each way it
 // ends. The note goes after a few seconds (`src/core/output/status_note.zig`).
@@ -197,6 +198,78 @@ describe("runTrace", () => {
     expect(report.path).toBe(written);
     expect(session.sent).toEqual(["/trace"]);
     expect(traceEndNoticeCount(session.scrollback)).toBe(1);
+  });
+});
+
+// A screen as fx draws it: the transcript, the composer line, and under it the status line, which holds the notes.
+function screen(transcript: string[], status = ""): string {
+  return [...transcript, "", "┃", "", `full access · gpt-5   ${status}`].join("\n");
+}
+
+describe("statusArea", () => {
+  test("is the whole screen when no line starts with the composer rail", () => {
+    expect(statusArea("")).toBe("");
+    expect(statusArea(`> /trace\n${UNAVAILABLE}`)).toBe(`> /trace\n${UNAVAILABLE}`);
+    expect(statusArea(`  An answer that draws ┃ inside its text\n${UNAVAILABLE}`)).toBe(
+      `  An answer that draws ┃ inside its text\n${UNAVAILABLE}`,
+    );
+  });
+
+  test("is empty when the composer line is the last line", () => {
+    expect(statusArea(`${UNAVAILABLE}\n┃ a draft`)).toBe("");
+  });
+
+  test("starts under the last composer line, past earlier prompt cards and every row of a long or scrolled draft", () => {
+    const status = `full access · gpt-5   ${BUILD_FAILED}`;
+    const lines = ["┃ say it", "", `  ${UNAVAILABLE}`, "", "┃↑ the draft's first row", "┃ its second row", "┃ its last row", "", status];
+    expect(statusArea(lines.join("\n"))).toBe(`\n${status}`);
+  });
+
+  test("keeps a status line that holds the rail after its start", () => {
+    const status = `full access · gpt-5   a note with ┃ in it`;
+    expect(statusArea(`┃ a draft\n\n${status}`)).toBe(`\n${status}`);
+  });
+});
+
+describe("an answer that quotes a /trace note", () => {
+  const answer = "  The tool said: Could not create trace. Trace saved. Review and redact it before sharing.";
+
+  test("does not hold runTrace back, which returns on the wrapped line that names the new trace, not an earlier one", async () => {
+    const dir = join(traceFolder(), "trace dir with spaces");
+    mkdirSync(dir);
+    const earlier = writeTrace(dir, "fx-trace-2026-01-01-000001-bbbbbbbbbbbb.jsonl");
+    // A narrow pane wraps the transcript lines and clips the status note, which then ends no job.
+    const clipped = "Trace saved. Revie…";
+    const transcript = ["┃ say it", "", answer, "", wrapped(PATH_LINE(earlier), 24)];
+    let written = "";
+    const session = new FakeTraceSession(screen(transcript), (text) => {
+      if (text !== "/trace") return;
+      written = writeTrace(dir, "fx-trace-2026-01-01-000002-cccccccccccc.jsonl");
+      session.scrollback = screen(transcript, clipped);
+    });
+
+    const run = runTrace(session, dir, 5_000);
+    // It sent at once, the new file is whole, and neither the clipped note nor the earlier trace's line ends the wait.
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(session.sent).toEqual(["/trace"]);
+    expect(written).not.toBe("");
+    expect(traceEndNoticeCount(statusArea(session.scrollback))).toBe(0);
+
+    const pathLine = wrapped(PATH_LINE(written), 24);
+    expect(pathLine.split("\n").length).toBeGreaterThan(2);
+    session.scrollback = screen([...transcript, "", pathLine], clipped);
+    const report = await run;
+    expect(report.path).toBe(written);
+  });
+
+  test("does not hold runFailingTrace back, which returns on the note in the status line", async () => {
+    const session = new FakeTraceSession(screen(["┃ say it", "", answer]));
+    const run = runFailingTrace(session, 5_000);
+    // It sent at once, and waits for this /trace's own note.
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(session.sent).toEqual(["/trace"]);
+    session.scrollback = screen(["┃ say it", "", answer], UNAVAILABLE);
+    await run;
   });
 });
 

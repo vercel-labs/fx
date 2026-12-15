@@ -17,14 +17,21 @@
 # Needs GITHUB_REPOSITORY, and GH_TOKEN with actions: read.
 set -euo pipefail
 
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
+
 readonly max_commits=30
 out="${1:?usage: sdk-package-size-base.sh <out-file>}"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
 
 base="$("$(dirname -- "$0")/ci-diff-base.sh")"
 # The checkout holds only a commit or two; fetch the history the walk reads.
-git fetch --quiet --no-tags --depth="$max_commits" origin "$base"
-commits="$(git log --first-parent --max-count="$max_commits" --format=%H "$base")"
+fetch_git . fetch --quiet --no-tags --depth="$max_commits" origin "$base"
+commits="$(clean_git . log --first-parent --max-count="$max_commits" --format=%H "$base")"
 
 for commit in $commits; do
   name="sdk-package-sizes-$commit"

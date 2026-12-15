@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -421,7 +422,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(beforeModelCommit).not.toHaveProperty("model");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to anthropic/claude-opus-4.7", TIMEOUT);
+        await session.waitForText("» Switched to anthropic/claude-opus-4.7", TIMEOUT);
         await session.sendText("/fast");
         await session.waitForText("fast: on", TIMEOUT);
         await session.sendText("/fast off");
@@ -602,13 +603,13 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/allowlist view workspace");
         await session.waitForText(
-          "* allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
           TIMEOUT,
         );
         await session.sendText("/allowlist view global");
         await session.waitForText("user *", TIMEOUT);
         await session.sendText('/allowlist global remove command "padded *"');
-        await session.waitForText("* allowlist: removed command", TIMEOUT);
+        await session.waitForText("» allowlist: removed command", TIMEOUT);
         await session.sendText("/clear");
         await session.waitForPane(
           clearedPaneWithoutAllowlistRules,
@@ -616,7 +617,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         await session.sendText("/allowlist view effective");
         const inherited = await session.waitForText("user *", TIMEOUT);
-        expect(inherited).toContain("* allowlist: effective persistent allow rules:");
+        expect(inherited).toContain("» allowlist: effective persistent allow rules:");
 
         await session.sendText('/allowlist add command "local-b *"');
         await session.waitForText("(scope=workspace)", TIMEOUT);
@@ -636,7 +637,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(localEffective).not.toContain("user *");
 
         await session.sendText('/allowlist global remove command "user *"');
-        await session.waitForText("* allowlist: removed command", TIMEOUT);
+        await session.waitForText("» allowlist: removed command", TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -1452,7 +1453,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const pickerPane = await session.waitForText("xai/grok-build-0.1", TIMEOUT);
         expect(pickerPane).toContain("xai/grok-build-0.1");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to xai/grok-build-0.1", TIMEOUT);
+        await session.waitForText("» Switched to xai/grok-build-0.1", TIMEOUT);
         await session.waitForPane(
           (pane) =>
             hasEmptyComposer(pane) &&
@@ -1469,7 +1470,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         const scrollback = await session.captureFullScrollbackEscapes();
         expect(scrollback).toContain("grok-build-0.1");
-        expect(scrollback).toContain("* Switched to xai/grok-build-0.1");
+        // The notice's bold glyph carries its own styles, so match its text without them.
+        expect(scrollback.replace(/\x1b\[[0-9;]*m/g, "")).toContain("» Switched to xai/grok-build-0.1");
         expect(gateway.requests).toHaveLength(0);
 
         await session.sendText("/quit");
@@ -1540,7 +1542,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(autoEffortPicker).toContain("future-tier");
         expect(autoEffortPicker).toContain("high");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to provider/new-reasoning-model", TIMEOUT);
+        await session.waitForText("» Switched to provider/new-reasoning-model", TIMEOUT);
 
         let stored = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
         expect(stored.models.gateway).toBe("provider/new-reasoning-model");
@@ -1623,6 +1625,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     "settings persistence remains available when session storage is unavailable",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-config-first-write-"));
+      let gateway: ReturnType<typeof startFakeGateway> | null = null;
       try {
         const home = join(root, "home");
         const workspace = join(root, "workspace");
@@ -1634,31 +1637,41 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         mkdirSync(workspace);
         const workspaceRoot = realpathSync(workspace);
 
+        // A local gateway, so the public catalog and its saved copy come from it and not from the network.
+        gateway = startFakeGateway([]);
         session = await TmuxSession.create({
           cwd: workspaceRoot,
           env: {
             ...NO_AUTH,
             HOME: home,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
           },
           stderrPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
         await session.waitForText("statusline: context:", TIMEOUT);
+        const copies = join(home, ".fx", "model-catalog");
+        const copySaved = await waitForCondition(() => existsSync(copies) && readdirSync(copies).some((name) => name.endsWith(".json")), TIMEOUT);
+        expect(copySaved).toBe(true);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
 
-        expect(tree(home)).toEqual([
+        expect(tree(home).map((path) => path.replace(/^\.fx\/model-catalog\/[0-9a-f]{64}\.json$/, ".fx/model-catalog/<sha256>.json"))).toEqual([
           ".fx",
           ".fx/diagnostics",
           ".fx/diagnostics/last-shutdown.json",
           ".fx/history.jsonl",
           ".fx/history.lock",
+          ".fx/model-catalog",
+          ".fx/model-catalog/<sha256>.json",
           ".fx/sessions",
           ".fx/settings.json",
           ".fx/settings.lock",
         ]);
+        expect(statSync(copies).mode & 0o777).toBe(0o700);
+        for (const name of readdirSync(copies)) expect(statSync(join(copies, name)).mode & 0o777).toBe(0o600);
         expect(statSync(join(home, ".fx")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics", "last-shutdown.json")).mode & 0o777).toBe(0o600);
@@ -1668,6 +1681,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(statSync(join(home, ".fx", "settings.lock")).mode & 0o777).toBe(0o600);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
+        gateway?.stop();
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -1716,6 +1730,183 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       }
     },
     30_000,
+  );
+
+  test(
+    "live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-live-steering-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const talker = {
+          gateway: { effort: "minimal" },
+          codex: { model: "gpt-5.4-mini", effort: "low" },
+          grok: { model: "grok-mini" },
+        };
+        // The project and the profile's workspace entry try to turn v2 on and
+        // pick another Talker; neither may.
+        const intruder = {
+          experimental: { live_steering: true },
+          fast_talker: { gateway: { model: "intruder/model", effort: "high" } },
+        };
+        writeFileSync(join(cwd, ".fx.json"), JSON.stringify(intruder) + "\n");
+        writeFileSync(
+          settingsPath,
+          JSON.stringify({ effort: "high", fast_talker: talker, workspaces: { [cwd]: intruder } }) + "\n",
+          { mode: 0o600 },
+        );
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+        const writeSettings = (value: unknown) => writeFileSync(settingsPath, JSON.stringify(value) + "\n", { mode: 0o600 });
+        const talkerCheck = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          return JSON.parse(doctor.stdout).checks.find((check: { name: string }) => check.name === "fast_talker");
+        };
+
+        // Off by default, even with Talker settings in every layer.
+        expect(await talkerCheck()).toBeUndefined();
+
+        const on = await runFx(["config", "set", "experimental.live_steering", "true"], { cwd, env });
+        expect([on.code, on.stdout, on.stderr]).toEqual([0, "experimental.live_steering set to true in ~/.fx/settings.json.\n", ""]);
+        expect(settings()).toMatchObject({ effort: "high", fast_talker: talker, experimental: { live_steering: true } });
+
+        // AI Gateway: the main model at the Talker's own effort, while the
+        // main effort stays high.
+        const gateway = await talkerCheck();
+        expect(gateway.status).toBe("ok");
+        expect(gateway.detail).toMatch(
+          /^live steering on gateway answers with the main model, \S+, at effort minimal when the model lists it, from fast_talker\.gateway\.effort$/,
+        );
+        expect(gateway.detail).not.toContain("intruder");
+        const effort = await runFx(["config", "get", "effort"], { cwd, env });
+        expect([effort.code, effort.stdout]).toEqual([0, "high\n"]);
+
+        // After a provider switch, the next launch reads that provider's entry:
+        // both fields on Codex, the model alone on Grok.
+        writeSettings({ ...settings(), provider: "codex", models: { codex: "gpt-5.5", grok: "grok-4" } });
+        expect((await talkerCheck()).detail).toBe(
+          "live steering on codex answers with gpt-5.4-mini, from fast_talker.codex.model, at effort low when the model lists it, from fast_talker.codex.effort",
+        );
+        writeSettings({ ...settings(), provider: "grok" });
+        expect((await talkerCheck()).detail).toBe(
+          "live steering on grok answers with grok-mini, from fast_talker.grok.model, at the lowest effort it lists",
+        );
+
+        // Saving another setting keeps the switch and every entry.
+        const save = await runFx(["config", "set", "fast_mode", "true"], { cwd, env });
+        expect(save.code).toBe(0);
+        expect(settings()).toMatchObject({
+          effort: "high",
+          fast_mode: true,
+          fast_talker: talker,
+          experimental: { live_steering: true },
+        });
+
+        // A model that is no model id warns, and each steer goes to the main agent.
+        writeSettings({ ...settings(), fast_talker: { ...talker, grok: { model: "" } } });
+        const bad = await talkerCheck();
+        expect(bad.status).toBe("warn");
+        expect(bad.detail).toBe(
+          "live steering on grok sends each steer to the main agent: fast_talker.grok names no model id; fast_talker.grok.model is not a model id",
+        );
+        expect(bad.fix).toBe("fix fast_talker in ~/.fx/settings.json, then restart fx");
+
+        // fx config changes the switch, not the entries.
+        const refused = await runFx(["config", "set", "fast_talker.codex.effort", "low"], { cwd, env });
+        expect(refused.code).toBe(2);
+        expect(refused.stderr).toContain("can't change fast_talker.codex.effort with fx config");
+
+        const off = await runFx(["config", "set", "experimental.live_steering", "false"], { cwd, env });
+        expect(off.code).toBe(0);
+        expect(await talkerCheck()).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-live-steering-requests-"));
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("first answer"), fakeGatewayFinalText("second answer")],
+        {
+          models: [{
+            id: "provider/talker-model",
+            type: "language",
+            released: 99,
+            tags: ["reasoning", "tool-use"],
+            reasoning_options: [{ type: "effort", values: ["high", "low", "minimal"] }],
+          }],
+        },
+      );
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const settingsPath = join(home, ".fx", "settings.json");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(
+          settingsPath,
+          JSON.stringify({
+            models: { gateway: "provider/talker-model" },
+            effort: "high",
+            fast_talker: { gateway: { effort: "minimal" } },
+          }) + "\n",
+          { mode: 0o600 },
+        );
+        const ask = async (prompt: string, reply: string) => {
+          session = await TmuxSession.create({
+            cwd: realpathSync(workspace),
+            env: {
+              ...NO_AUTH,
+              AI_GATEWAY_API_KEY: "fake-live-steering-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            },
+            stderrPath,
+          });
+          await session.waitForText("Run /help", TIMEOUT);
+          await session.sendText(prompt);
+          await session.waitForReplyAndTurnEnd(reply, TIMEOUT);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          session = null;
+        };
+
+        await ask("First question.", "first answer");
+        expect(gateway.requests).toHaveLength(1);
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({ reasoning: "high" });
+
+        // The switch takes effect at the next launch; this ticket starts no
+        // Talker, so the main request is still the only one, at high.
+        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
+        writeFileSync(settingsPath, JSON.stringify({ ...stored, experimental: { live_steering: true } }) + "\n", { mode: 0o600 });
+        await ask("Second question.", "second answer");
+        expect(gateway.requests).toHaveLength(2);
+        expect(JSON.parse(gateway.requests[1]!.body)).toMatchObject({ reasoning: "high" });
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toMatchObject({
+          effort: "high",
+          fast_talker: { gateway: { effort: "minimal" } },
+          experimental: { live_steering: true },
+        });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(
@@ -1773,6 +1964,52 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
         expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
         expect(badProjGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-intercom-config-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const before = '{"theme":"light","experimental":{"monitor":true}}\n';
+        writeFileSync(settingsPath, before, { mode: 0o600 });
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+
+        for (const [word, saved] of [["on", true], ["off", false], ["true", true], ["false", false]] as const) {
+          const set = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, `experimental.intercom set to ${saved} in ~/.fx/settings.json.\n`, ""]);
+          expect(settings()).toEqual({ theme: "light", experimental: { monitor: true, intercom: saved } });
+          const get = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+          expect([get.code, get.stdout, get.stderr]).toEqual([0, `${saved}\n`, ""]);
+        }
+
+        const saved = readFileSync(settingsPath, "utf8");
+        for (const word of ["yes", "1", "TRUE", "enabled"]) {
+          const bad = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
+          expect([bad.code, bad.stdout, bad.stderr]).toEqual([
+            2,
+            "",
+            `fx config: invalid value for experimental.intercom: ${word} (use true or false)\n`,
+          ]);
+          expect(readFileSync(settingsPath, "utf8")).toBe(saved);
+        }
+
+        const unset = await runFx(["config", "unset", "experimental.intercom"], { cwd, env });
+        expect([unset.code, unset.stdout]).toEqual([0, "experimental.intercom removed from ~/.fx/settings.json.\n"]);
+        expect(settings()).toEqual({ theme: "light", experimental: { monitor: true } });
+        const unsetGet = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+        expect([unsetGet.code, unsetGet.stdout, unsetGet.stderr]).toEqual([0, "false\n", ""]);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

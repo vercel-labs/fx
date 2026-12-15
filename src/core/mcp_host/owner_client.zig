@@ -23,6 +23,7 @@ const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
+const secret = @import("../auth/secret.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
 const share_key = @import("share_key.zig");
@@ -442,11 +443,15 @@ pub const Client = struct {
     /// lands in the write, its hello, stays a cancel, so the task ends at
     /// once; a write that failed otherwise closes the connection.
     fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
-        const frame = wire.encode(c.gpa, message) catch |err| switch (err) {
+        // A registration's frame holds the server's environment and client
+        // secret: each block its encoding grows through, and the frame once
+        // written, goes back wiped (`RULES.md` R4.8).
+        var wiping: secret.Wiping = .init(c.gpa);
+        const frame = wire.encode(wiping.allocator(), message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => return error.SharingUnavailable,
         };
-        defer c.gpa.free(frame);
+        defer secret.zeroAndFree(c.gpa, frame);
         writeFrame(c.io, stream, frame) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Closed => {
@@ -1484,6 +1489,44 @@ test "a cancel that lands in a write to the owner stays a cancel, so the connect
     };
     // A cancel is the task's end, not the connection's.
     try testing.expect(!client.isClosed());
+}
+
+test "a registration's frame gives back wiped every block that held the server's environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const ReleaseScan = @import("../shared/testing_allocator.zig").ReleaseScan;
+    const alloc = testing.allocator;
+    const home = try homeWithRunDir(alloc, "wipe");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, deafPeer, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+    var scan: ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, scan.allocator(), home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        const address = try std.Io.net.UnixAddress.init(path);
+        const stream = try address.connect(testing.io);
+        defer stream.close(testing.io);
+        try client.sendOn(stream, .{ .register = .{
+            .key = "00112233445566778899aabbccddeeff".*,
+            .config = .{
+                .argv = &.{"server"},
+                .env = &.{.{ .name = "API_KEY", .value = "SECRET_MARK-env" }},
+                .auth = .{ .client_id = "c1", .client_secret = "SECRET_MARK-secret" },
+            },
+            .ask_form = true,
+            .ask_url = true,
+        } });
+    }
+    try scan.expectWiped();
 }
 
 /// Welcomes the first client and holds its connection until the client

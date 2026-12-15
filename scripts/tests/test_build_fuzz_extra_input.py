@@ -9,11 +9,15 @@ about a second once Zig has compiled the build script.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
+
+from scripts import zig_verbose
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # build.zig's max_fuzz_input_bytes, the size limit of one saved input.
@@ -32,6 +36,12 @@ class FuzzExtraInputTests(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = pathlib.Path(tempfile.mkdtemp(prefix="fx-fuzz-extra-input-"))
         self.addCleanup(shutil.rmtree, self.folder, True)
+        # Under CLICOLOR_FORCE, Zig 0.17 colors its errors even on a pipe, and
+        # the escapes split "error: " from its message. So each case runs with
+        # it set, and configure() must turn color off.
+        color = mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"})
+        color.start()
+        self.addCleanup(color.stop)
 
     def input_of(self, size: int) -> pathlib.Path:
         path = self.folder / f"input-{size}"
@@ -42,6 +52,7 @@ class FuzzExtraInputTests(unittest.TestCase):
         return subprocess.run(
             ["zig", "build", "-l", *options],
             cwd=REPO_ROOT,
+            env=zig_verbose.without_color(os.environ),
             capture_output=True,
             text=True,
             timeout=CONFIGURE_TIMEOUT_SECONDS,

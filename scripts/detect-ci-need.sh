@@ -26,7 +26,8 @@
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
-# tests/e2e/mcp-rules-paths.ts, and tests/e2e/conditional-guidance-oracle.ts.
+# tests/e2e/mcp-rules-paths.ts and the tests/e2e/fx-spawn.ts it imports, and
+# tests/e2e/conditional-guidance-oracle.ts.
 #
 # The MCP jobs also run for three files outside those folders: two that the
 # host models check and the host drivers run, src/core/app/app_mcp_runtime.zig
@@ -54,23 +55,24 @@
 #
 # subagent: the TLA+ subagent deep models, subagent, turn cancel, and
 # session models, and subagent and session-write drivers jobs
-# model-check the design configs of tests/tla/subagent/ and
-# tests/tla/turn_cancel/ and the session-write, live sessions, and
-# accepted-input models in tests/tla/session/, and drive a
+# model-check the design configs of tests/tla/subagent/,
+# tests/tla/turn_cancel/, and tests/tla/submit_gate/ and the session-write,
+# live sessions, and accepted-input models in tests/tla/session/, and drive a
 # built fx along them; they run in parallel and take 10 to 14 minutes. A pull
 # request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
-# src/core/app/app_session_runtime.zig, those models, their drivers in
+# src/core/app/app_session_runtime.zig, src/core/app/input_submit_runtime.zig,
+# those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
 # tests/tla/drivers/session/accepted-input.test.ts, the full-disk cancel
 # driver in tests/tla/drivers/turn_cancel/, the session log's reserve in
 # src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
-# tests/e2e/tmux-helpers.ts, tests/e2e/fixtures/held-replies.ts,
-# tests/e2e/saved-sessions.ts, tests/evals/eval-helpers.ts, and
-# tests/e2e/fixtures/mcp-modern-http.ts.
+# tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts, and
+# tests/e2e/fixtures/shared-helpers.ts.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -94,9 +96,11 @@
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
-# the base it diffs against, or scripts/download-tla2tools.sh, which every one
-# of them runs to fetch TLC. A change to shared code the checks also run, such
+# .github/workflows/ci.yml, this script, the scripts/clean-git.sh it sources,
+# scripts/ci-diff-base.sh, which picks the base it diffs against, or
+# scripts/download-tla2tools.sh and the scripts/download-verified.sh it runs,
+# which every one of them uses to fetch TLC. A change to shared code the checks
+# also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -105,6 +109,13 @@
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
+
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
 
 if [ "$#" -ne 2 ]; then
   printf 'usage: %s <base-revision> <head-revision>\n' "$0" >&2
@@ -167,7 +178,7 @@ require_all() {
 }
 
 for revision in "$base" "$head"; do
-  if ! git rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
+  if ! clean_git . rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
     printf 'error: cannot read revision %s; CI cannot decide which checks to run\n' "$revision" >&2
     exit 1
   fi
@@ -176,7 +187,7 @@ done
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-if ! git -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
+if ! clean_git . -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
   printf 'error: git diff %s %s failed; CI cannot decide which checks to run\n' "$base" "$head" >&2
   exit 1
 fi
@@ -188,11 +199,11 @@ fi
 while IFS= read -r -d '' path; do
   [ -n "$path" ] || continue
   case "$path" in
-    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh)
+    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh | scripts/clean-git.sh)
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;
-    scripts/download-tla2tools.sh)
+    scripts/download-tla2tools.sh | scripts/download-verified.sh)
       require_all "$path: the model checks' TLC download changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
@@ -259,10 +270,10 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
+    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
-      require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-* | tests/tla/submit_gate/*)
+      require_subagent "$path: subagent, session-write, live sessions, accepted-input, or submit gate model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)
@@ -271,7 +282,7 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: shared model-check code changed"
       require_managed_execution "$path: shared model-check code changed"
       require_acp "$path: shared TLC script changed" ;;
-    tests/e2e/mcp-rules-paths.ts | tests/e2e/conditional-guidance-oracle.ts)
+    tests/e2e/mcp-rules-paths.ts | tests/e2e/fx-spawn.ts | tests/e2e/conditional-guidance-oracle.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
     # Before the mcp-* arm below, which would match this file and stop there.
     tests/e2e/fixtures/mcp-modern-http.ts)
@@ -285,6 +296,8 @@ while IFS= read -r -d '' path; do
     tests/e2e/saved-sessions.ts)
       require_subagent "$path: a file the accepted-input driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
+    tests/e2e/fixtures/shared-helpers.ts)
+      require_subagent "$path: a file the subagent view waits driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac

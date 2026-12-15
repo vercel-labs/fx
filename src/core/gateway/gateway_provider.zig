@@ -40,6 +40,8 @@ pub const CliModelCatalogResult = union(enum) {
         /// metadata; empty otherwise. The caller frees them with `model_catalog.freeModelCatalog`.
         entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
         provenance: model_catalog.Provenance,
+        /// A built-in list cannot confirm the credential or live model access.
+        built_in: bool = false,
         /// Owned text for one line on stderr, such as why part of the list is
         /// missing, or null. The caller frees it.
         notice: ?[]u8 = null,
@@ -380,6 +382,12 @@ pub const CapabilityResolver = struct {
         return !load.finished.load(.acquire);
     }
 
+    /// Whether a load ended that nothing has taken yet (`adoptEndedLoad`).
+    pub fn loadEnded(self: *const CapabilityResolver) bool {
+        const load = self.pending_load orelse return false;
+        return load.finished.load(.acquire);
+    }
+
     /// Takes the result of a load for `provider` and `access` that has
     /// ended, without waiting and without starting one. Returns whether it
     /// took one. A cancelled load counts as failed.
@@ -550,18 +558,16 @@ pub const CapabilityResolver = struct {
             );
             return fallback;
         }
-        for (self.catalog.items) |entry| {
-            if (std.mem.eql(u8, entry.id, model)) {
-                debug_trace.logf(
-                    "gateway",
-                    "model catalog lookup outcome=ready_hit model={s}",
-                    .{model},
-                );
-                return model_capabilities.mergeCapabilities(
-                    fallback,
-                    model_catalog_metadata.fromCatalogEntry(entry),
-                );
-            }
+        if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+            debug_trace.logf(
+                "gateway",
+                "model catalog lookup outcome=ready_hit model={s}",
+                .{model},
+            );
+            return model_capabilities.mergeCapabilities(
+                fallback,
+                model_catalog_metadata.fromCatalogEntry(entry.*),
+            );
         }
         debug_trace.logf(
             "gateway",
@@ -577,13 +583,11 @@ pub const CapabilityResolver = struct {
         fallback: model_capabilities.Capabilities,
     ) model_capabilities.Capabilities {
         if (self.state == .ready) {
-            for (self.catalog.items) |entry| {
-                if (std.mem.eql(u8, entry.id, model)) {
-                    return model_capabilities.mergeCapabilities(
-                        fallback,
-                        model_catalog_metadata.fromCatalogEntry(entry),
-                    );
-                }
+            if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+                return model_capabilities.mergeCapabilities(
+                    fallback,
+                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                );
             }
         }
         return fallback;
@@ -592,6 +596,13 @@ pub const CapabilityResolver = struct {
     pub fn catalogEntries(self: *const CapabilityResolver) ?[]const model_catalog.ModelCatalogEntry {
         if (self.state != .ready) return null;
         return self.catalog.items;
+    }
+
+    /// Borrows the listed id that represents this selection, including aliases.
+    pub fn listedModelId(self: *const CapabilityResolver, model: []const u8) ?[]const u8 {
+        const entries = self.catalogEntries() orelse return null;
+        const entry = model_catalog.findEntry(entries, model) orelse return null;
+        return entry.id;
     }
 
     /// Whether the catalog answered, so it can name the models it lists and
@@ -1797,4 +1808,55 @@ test "a catalog refresh after one given up on starts its own load and frees the 
     try std.testing.expect(resolver.abandoned_loads.?.next == null);
     try std.testing.expectEqual(@as(usize, 3), gated.calls.load(.seq_cst));
     try std.testing.expectEqualStrings("provider/model", resolver.catalogEntries().?[0].id);
+}
+
+test "CapabilityResolver matches provider-owned model aliases across resolve, available, listedModelId, and snapshot" {
+    const types = @import("../shared/types.zig");
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        fn fetch(_: ?*anyopaque, a: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            const id = try a.dupe(u8, "canonical-lite");
+            errdefer a.free(id);
+            const model_type = try a.dupe(u8, "language");
+            errdefer a.free(model_type);
+            var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+            errdefer efforts.deinit(a);
+            try efforts.append(a, types.ReasoningEffort.literal("minimal"));
+            try entries.append(a, .{
+                .id = id,
+                .alternate_id = "lite-latest",
+                .model_type = model_type,
+                .has_reasoning = true,
+                .reasoning_efforts = efforts,
+                .context_window = 1_048_576,
+            });
+            return .{ .catalog = entries };
+        }
+    };
+
+    const provider = model_catalog.Provider{
+        .fetch_fn = Fake.fetch,
+        .provider_id = .google,
+    };
+
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    const resolved = try resolver.resolve(alloc, provider, .{ .endpoint = "" }, "lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), resolved.context_window);
+    try std.testing.expectEqual(@as(usize, 1), resolved.reasoning_efforts.len);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("canonical-lite").?);
+    try std.testing.expectEqualStrings("canonical-lite", resolver.listedModelId("lite-latest").?);
+    try std.testing.expect(resolver.listedModelId("unlisted-model") == null);
+
+    const available_caps = resolver.available("lite-latest", .{});
+    try std.testing.expectEqual(@as(?u32, 1_048_576), available_caps.context_window);
+
+    var snap = try resolver.snapshot(alloc);
+    defer snap.deinit(alloc);
+    try std.testing.expectEqualStrings("canonical-lite", snap.listedModelId("lite-latest").?);
+    try std.testing.expect(snap.listedModelId("unlisted-model") == null);
+    try std.testing.expectEqual(@as(?u32, 1_048_576), snap.available("lite-latest", .{}).context_window);
 }

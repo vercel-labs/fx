@@ -30,8 +30,10 @@ import path holds a NUL byte.
 from __future__ import annotations
 
 import bisect
+import enum
 import os
 import json
+import posixpath
 import re
 import stat
 import subprocess
@@ -42,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import child_process, zig_facts, zig_text
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
@@ -363,6 +366,7 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "attachHistoricalToolCallWithoutResult",
     "attachHistoricalToolDetailResolved",
     "attachSubagentReportDetail",
+    "commitCompactToolRows",
     "commitToolDetailTerminal",
     "commitToolPresentationGroup",
     "keepCancelledSummary",
@@ -457,7 +461,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
-    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
     ("src/core/auth/auth_runtime.zig", "leavePreparationForExit"),
@@ -465,7 +468,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/auth/browser_callback.zig", "expectResetPreconnectSurvives"),
     ("src/core/auth/google_oauth.zig", "concurrentRefreshCase"),
     ("src/core/auth/login_flow.zig", "start"),
-    ("src/core/auth/login_flow.zig", "startPreparedWithMode"),
     ("src/core/cli/doctor_probes.zig", "arm"),
     ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
     ("src/core/execution/managed_execution.zig", "admitCaptured"),
@@ -513,8 +515,8 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/terminal/client.zig", "admit"),
     ("src/core/terminal/client.zig", "workerMain"),
     ("src/core/terminal/native_session.zig", "afterStop"),
-    ("src/core/terminal/native_session.zig", "launchNative"),
     ("src/core/terminal/native_session.zig", "runLauncher"),
+    ("src/core/terminal/native_session.zig", "startBackend"),
     ("src/core/terminal/native_session.zig", "startTimeoutWatcher"),
     ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
     ("src/core/tool_bridge/bridge.zig", "startCalls"),
@@ -618,6 +620,19 @@ ACTS = (
     r"std\.debug\.print",
     r"Allocator",
 )
+
+# What the session usage module may not hold in its production code: ACTS but
+# an allocator, which its caller hands in to read and write the saved record,
+# and std.Io.Writer, which writes only to the memory or stream its owner gives
+# it, such as an amount formatted into a buffer.
+SESSION_USAGE_ACTS = (
+    r"std\.(?:fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
+    r"std\.Io(?![A-Za-z0-9_]|\.Writer(?![A-Za-z0-9_]))",
+    r"std\.debug\.print",
+)
+
+# What Zig allows between `pub` and `fn`.
+FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
 
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | TargetPickScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
@@ -741,6 +756,33 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/workspace/grep_search.zig", "runGitForTest"),
                 ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
             ),
+        ),
+    ),
+    "live-steering": (
+        FrontDoor("src/core/live_steering", "live_steering.zig", "Only src/core/live_steering/live_steering.zig may be imported from outside the live steering module:"),
+        OwnImports("src/core/live_steering", "The live steering module may import only std and its own files:"),
+        Scan("src/core/live_steering", ACTS, "The live steering module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
+        Scan(
+            ("src/core/live_steering/live_steering.zig",),
+            (
+                # A second operation: any public function but State.step.
+                rf"\bpub\s+{FN_QUALIFIERS}fn\s+(?!step\s*\()",
+                # A re-export: a public constant whose value is an import, a
+                # name in another namespace, or a function under another name,
+                # such as `pub const decide = State.step;`.
+                r"\bpub\s+const\s+\w+\s*(?::[^=]*)?=\s*&?\s*(?:@import\b|[a-z_]\w*\s*\.|(?:[A-Z]\w*\s*\.\s*)+[a-z_]\w*\s*;)",
+            ),
+            "State.step is the only operation of the live steering module, so every host decides each event the same way "
+            "(RULES.md R1.4, R1.7). Keep other functions private, and declare public types and constants in "
+            "live_steering.zig itself rather than re-exporting them:",
+        ),
+        Scan(
+            "src/core/live_steering",
+            # A method of a type: zig fmt indents every declaration inside one.
+            (rf"^\s+pub\s+{FN_QUALIFIERS}fn\b",),
+            "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
+            "method there would be a second operation. Give the front door a top-level function instead:",
+            allowed=("src/core/live_steering/live_steering.zig",),
         ),
     ),
     "mods-store": (
@@ -1014,6 +1056,33 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             picks_allowed_in=(("src/acp/server.zig", "dispatch"),),
         ),
     ),
+    "session-usage": (
+        FrontDoor("src/core/session_usage", "session_usage.zig", "Only src/core/session_usage/session_usage.zig may be imported from outside the session usage module:"),
+        OwnImports(
+            "src/core/session_usage",
+            "The session usage module may import only std and its own files, so tests/tla/drivers/session_usage/walk.ts builds it alone:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+        ),
+        Scan(
+            "src/core/session_usage",
+            SESSION_USAGE_ACTS,
+            "The session usage module is pure: no I/O, clocks, threads, heaps of its own, or mutable globals outside its tests:",
+            globals=True,
+            # The fuzz test's body, which std.testing.fuzz takes as a
+            # function, so it cannot sit inside the test block.
+            allowed_in=(("src/core/session_usage/session_usage.zig", "fuzzSavedValue"),),
+        ),
+    ),
+    "task-snapshot": (
+        FrontDoor("src/core/task_snapshot", "task_snapshot.zig", "Only src/core/task_snapshot/task_snapshot.zig may be imported from outside the task snapshot module:"),
+        OwnImports("src/core/task_snapshot", "The task snapshot module may import only std and its own files:"),
+        Scan(
+            "src/core/task_snapshot",
+            ACTS,
+            "The task snapshot board only keeps facts, so a report never waits: no I/O, clocks, threads, allocation, or mutable globals outside its tests:",
+            globals=True,
+        ),
+    ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
@@ -1125,6 +1194,38 @@ class Import:
         return (self.path,) if self.real in (None, self.path) else (self.path, self.real)
 
 
+def plain_rule_path(path: str) -> bool:
+    """Whether a rule may name `path`: each part between its slashes is a
+    name other than `.` and `..`. So it is relative to the repository and is
+    its own normal form, the spelling git, `import_path`, and `real_path`
+    give each file, which `inside` and the rules' lists compare as written.
+    `src/core/recovery/`, `./src`, `..`, `/src`, and `//src` each name a
+    folder that can be there, but no file of the tree by that spelling. A
+    NUL byte names no file at all."""
+    return "\0" not in path and all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def pathspec(path: str, *, exclude: bool = False) -> str:
+    """The git pathspec that names `path` as written, to list it or, with
+    `exclude`, to leave it out. git reads a pathspec that starts with `:` as
+    magic, and one with `*`, `?`, or `[` as a pattern, an excluded one too,
+    and then lists or leaves out other files than the rule names, so each
+    is `literal`. Every pathspec the check gives git is built here."""
+    magic = "exclude,literal" if exclude else "literal"
+    return f":({magic}){path}"
+
+
+def need_plain(path: str) -> None:
+    """Fails the check unless a rule may name `path` (`plain_rule_path`). It
+    names the plain spelling only when there is one a rule may name."""
+    if plain_rule_path(path):
+        return
+    plain = posixpath.normpath(path)
+    hint = f": write {plain}" if plain_rule_path(plain) else ""
+    shown = path or '""'
+    raise CheckError(f"{shown} is named in a boundary rule but no path matches it as written{hint}")
+
+
 def inside(path: str, place: str) -> bool:
     """Whether `path` is the file `place` or lies in the folder `place`."""
     return path == place or path.startswith(place + "/")
@@ -1143,18 +1244,24 @@ class Tree:
         self.facts: dict[str, zig_facts.Facts] = {}
         self.parsed: dict[str, list[Import]] = {}
         self.reals: dict[str, str | None] = {}
+        self.listings: dict[tuple[str, ...], list[str]] = {}
         self.listed: dict[tuple[str, ...], list[str]] = {}
 
-    def files(self, *pathspecs: str) -> list[str]:
-        """Every Zig file git lists for `pathspecs`, tracked or untracked but
-        not ignored, by its exact name."""
-        if pathspecs in self.listed:
-            return self.listed[pathspecs]
+    def listing(self, *pathspecs: str) -> list[str]:
+        """Every name git lists for `pathspecs`, tracked or untracked but not
+        ignored by a committed .gitignore, as git writes it, and nothing read
+        from the disk. The check runs git only here, on this tree alone
+        (`clean_git`): a variable such as GIT_LITERAL_PATHSPECS or GIT_DIR, or
+        a personal ignore file, such as the clone's own .git/info/exclude,
+        would make git list other files or none, and the check pass on
+        them."""
+        if pathspecs in self.listings:
+            return self.listings[pathspecs]
         try:
             result = child_process.run(
-                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore", "--", *pathspecs),
                 timeout_s=GIT_SECONDS,
-                cwd=self.root,
+                env=clean_git_environment(),
             )
         except subprocess.TimeoutExpired:
             raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
@@ -1165,8 +1272,14 @@ class Tree:
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}" + (f": {reason}" if reason else ""))
-        names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
-        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
+        self.listings[pathspecs] = [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+        return self.listings[pathspecs]
+
+    def files(self, *pathspecs: str) -> list[str]:
+        """Every Zig file git lists for `pathspecs` (`listing`), by its exact
+        name, that is a file."""
+        if pathspecs not in self.listed:
+            self.listed[pathspecs] = sorted({name for name in self.listing(*pathspecs) if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
 
     def mode(self, path: str) -> int | None:
@@ -1186,12 +1299,36 @@ class Tree:
         mode = self.mode(path)
         return mode is not None and stat.S_ISREG(mode)
 
+    def plain(self, path: str) -> None:
+        """Fails the check unless `path` is one a rule may name (`need_plain`),
+        after git listed the tree once, with nothing in the tree read: a file
+        that cannot be read elsewhere in the tree fails only a rule that reads
+        it. Outside a repository git's error is
+        the one shown, whatever the order a rule checks its paths in: a rule
+        path is not in the tree there only because git cannot say what is
+        (#6286's review). git is asked for the whole tree, never for `path`,
+        which can hold a NUL byte. Every check of a rule path starts here."""
+        self.listing(".")
+        need_plain(path)
+
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
-        a rule about a module that moved would check nothing."""
+        a rule about a module that moved would check nothing. Every path a
+        rule names comes here: it must be one a rule may name (`Tree.plain`,
+        which `Tree.sources`, `front_door`, and `name_front_door` also call
+        before git reads the path), and it must not lead through a link.
+        Otherwise the rule would guard nothing."""
+        self.plain(path)
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
+        # git lists no file through a link to a folder, and an import is
+        # read as the file it really is, so a rule path that leads through
+        # a link matches nothing either.
+        real = self.real(path)
+        if real != path:
+            hint = f": write {real}" if real is not None and plain_rule_path(real) else ""
+            raise CheckError(f"{path} is named in a boundary rule but leads through a link, so no path matches it as written{hint}")
 
     def real(self, path: str) -> str | None:
         """The real path of `path` (`real_path`), found once for each path."""
@@ -1202,14 +1339,18 @@ class Tree:
     def sources(self, sources: str | tuple[str, ...]) -> list[str]:
         """The files of a folder, or the files a rule lists by name, each of
         which must be there."""
+        # A path no file matches fails before git reads it, which could
+        # refuse it as outside the repository or list nothing for it.
+        for name in (sources,) if isinstance(sources, str) else sources:
+            self.plain(name)
         if isinstance(sources, str):
             # git is asked first, so outside a repository its error is the one shown.
-            files = self.files(sources)
+            files = self.files(pathspec(sources))
             self.need(sources, folder=True)
             return files
         # git is asked for every folder before any name is needed, so a file
         # listed before a folder does not hide git's error.
-        listed = {name: self.files(name) for name in sources if not name.endswith(".zig")}
+        listed = {name: self.files(pathspec(name)) for name in sources if not name.endswith(".zig")}
         found = []
         for name in sources:
             if name.endswith(".zig"):
@@ -1293,7 +1434,10 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
+    # Before git reads the folder (Tree.sources).
+    tree.plain(rule.folder)
+    tree.plain(rule.door)
+    sources = tree.files(".", pathspec(rule.folder, exclude=True), pathspec(UNIT_TEST_LIST, exclude=True), pathspec(FUZZ_ROOT, exclude=True))
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)
@@ -1310,6 +1454,9 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
 def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     found = []
     sources = tree.sources(rule.sources)
+    # A path the rule allows must be one a rule may name, there, and not
+    # through a link, as every rule path is: otherwise it allows nothing.
+    need_paths(tree, rule)
     tree.load(sources)
     for source in sources:
         home = source.rsplit("/", 1)[0] if isinstance(rule.sources, tuple) else rule.sources
@@ -1329,20 +1476,49 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     return found
 
 
-def need_each(tree: Tree, paths: Iterable[str], folders: bool = False) -> None:
-    """Fails the check unless each path of `paths` is in the tree, asking for
-    each path once, in their order, so a missing one is named the same way on
-    every run; with `folders`, a path that does not end in `.zig` must be a
-    folder."""
-    for path in dict.fromkeys(paths):
-        tree.need(path, folder=folders and not path.endswith(".zig"))
+class PathKind(enum.Enum):
+    """What a list of paths in a rule may hold."""
+
+    # A file only.
+    FILE = enum.auto()
+    # A folder, or a file when the path ends in `.zig`.
+    PLACE = enum.auto()
+
+
+# Each list of paths of each kind of rule, in the order its scan needs
+# them, and what the list may hold. An entry of a list is a path, or a
+# tuple whose first item is the path.
+RULE_PATHS: dict[type, tuple[tuple[str, PathKind], ...]] = {
+    OwnImports: (("paths", PathKind.FILE),),
+    NoReach: (("banned", PathKind.PLACE), ("step_banned", PathKind.PLACE)),
+    Scan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE)),
+    DoorScan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE), ("allowed_decls", PathKind.FILE)),
+    FieldSwitchScan: (("allowed", PathKind.PLACE),),
+    TargetPickScan: (("picks_allowed_in", PathKind.FILE),),
+    StartDoor: (("allowed", PathKind.FILE), ("exceptions", PathKind.FILE)),
+}
+
+
+def need_paths(tree: Tree, rule: object) -> None:
+    """Fails the check unless each path of the rule's lists is in the tree as
+    its list may hold it (`RULE_PATHS`), asking for each path and kind once,
+    in the rule's order, so a missing one is named the same way on every
+    run. A folder in a list of files fails, even when another list of the
+    rule names it as a place."""
+    wanted: dict[tuple[str, bool], None] = {}
+    for field, kind in RULE_PATHS[type(rule)]:
+        for entry in getattr(rule, field):
+            path = entry if isinstance(entry, str) else entry[0]
+            wanted[(path, kind is PathKind.PLACE and not path.endswith(".zig"))] = None
+    for path, folder in wanted:
+        tree.need(path, folder=folder)
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.folder)
     # A banned file or folder that moved would leave the rule nothing to guard.
-    need_each(tree, (*rule.banned, *rule.step_banned), folders=True)
+    need_paths(tree, rule)
     own = set(sources)
     tree.load(sources)
     direct, steps = [], []
@@ -1381,7 +1557,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     sources = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _name in rule.allowed_in)), folders=True)
+    need_paths(tree, rule)
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     code = rule.view in ("code", "code_and_strings")
     strings = rule.view in ("strings", "code_and_strings")
@@ -1474,7 +1650,7 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _ in (*rule.allowed_in, *rule.allowed_decls))), folders=True)
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=code, calls=True)
     for source in sources:
@@ -1510,7 +1686,7 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, rule.allowed, folders=True)
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources)
     for source in sources:
@@ -1536,7 +1712,7 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.sources)
     allowed = set(rule.picks_allowed_in)
-    need_each(tree, (place for place, _function in rule.picks_allowed_in))
+    need_paths(tree, rule)
     tree.load(sources, names=True)
     for source in sources:
         facts = tree.facts_of(source, names=True)
@@ -1595,7 +1771,9 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
-    sources = tree.files(".", f":(exclude){rule.module}")
+    # Before git reads it (Tree.sources).
+    tree.plain(rule.module)
+    sources = tree.files(".", pathspec(rule.module, exclude=True))
     tree.need(rule.module)
     tree.load([*sources, rule.module])
     # A constant that the module renamed, made a function, or gave another
@@ -1622,7 +1800,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
 def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    need_each(tree, (*rule.allowed, *(path for path, _function, _reason in rule.exceptions)))
+    need_paths(tree, rule)
     excepted: dict[str, set[str]] = {}
     for path, function, _reason in rule.exceptions:
         excepted.setdefault(path, set()).add(function)

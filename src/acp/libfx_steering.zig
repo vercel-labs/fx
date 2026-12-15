@@ -23,7 +23,7 @@ pub const EnqueueError = Allocator.Error || error{
     SteeringNotActive,
 };
 
-/// A libfx input id that is malformed or already queued.
+/// A libfx input id that is malformed or that the turn already queued.
 const InputError = EnqueueError || error{InvalidInputId};
 
 const Entry = struct {
@@ -87,6 +87,11 @@ pub const Phase = enum { reply, tools };
 pub const Runtime = struct {
     mutex: std.Io.Mutex = .init,
     messages: std.ArrayList(Entry) = .empty,
+    /// Every input id the turn queued, taken or withdrawn too: a journal
+    /// records each as accepted and takes an id once per turn
+    /// (`src/core/agent/runtime/journal.zig` input_accepted). Owned by the
+    /// allocator the runtime's callers pass.
+    turn_input_ids: std.ArrayList([]u8) = .empty,
     absorbed: std.ArrayList(RequestId) = .empty,
     queued_bytes: usize = 0,
     accepting: bool = false,
@@ -108,6 +113,7 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.clearLocked(alloc, "new_turn");
+        self.clearTurnInputIdsLocked(alloc);
         self.accepting = true;
         self.step = null;
         self.phase = .reply;
@@ -130,6 +136,19 @@ pub const Runtime = struct {
         } else if (phase == .tools) {
             self.phase = .tools;
         }
+        return self.claimInterruptLocked(cancel_flag);
+    }
+
+    /// Records that step `step` of the running turn no longer works on the
+    /// tool calls its model streamed: a request of it starts, or none of
+    /// those calls runs here, as after a failed attempt or a provider-run
+    /// tool. Sets `cancel_flag` and returns true when a queued steer should
+    /// now cut the step short.
+    pub fn noteToolsPhaseEnded(self: *Runtime, step: u64, cancel_flag: *std.atomic.Value(bool)) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.step = step;
+        self.phase = .reply;
         return self.claimInterruptLocked(cancel_flag);
     }
 
@@ -320,7 +339,8 @@ pub const Runtime = struct {
         return self.enqueueRequest(alloc, text, null);
     }
 
-    /// Queues a libfx input under `input_id`, which no queued entry may share.
+    /// Queues a libfx input under `input_id`, which no earlier input of the
+    /// turn may share.
     pub fn enqueueInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
         if (!validInputId(input_id)) return error.InvalidInputId;
         return self.enqueueEntry(alloc, text, null, input_id, null);
@@ -449,9 +469,8 @@ pub const Runtime = struct {
             return error.SteeringQueueFull;
         }
         if (input_id) |id| {
-            for (self.messages.items) |entry| {
-                if (entry.input_id) |queued| if (std.mem.eql(u8, queued, id)) return error.InvalidInputId;
-            }
+            for (self.turn_input_ids.items) |used| if (std.mem.eql(u8, used, id)) return error.InvalidInputId;
+            try self.turn_input_ids.ensureUnusedCapacity(alloc, 1);
         }
         try self.messages.ensureUnusedCapacity(alloc, 1);
         try self.absorbed.ensureTotalCapacity(alloc, self.absorbed.items.len + self.messages.items.len + 1);
@@ -459,6 +478,8 @@ pub const Runtime = struct {
         errdefer alloc.free(owned);
         const owned_input = if (input_id) |id| try alloc.dupe(u8, id) else null;
         errdefer if (owned_input) |id| alloc.free(id);
+        const turn_input = if (input_id) |id| try alloc.dupe(u8, id) else null;
+        errdefer if (turn_input) |id| alloc.free(id);
         const owned_id = if (request_id) |id| try dupeRequestId(alloc, id) else null;
         self.messages.appendAssumeCapacity(.{
             .text = owned,
@@ -466,6 +487,7 @@ pub const Runtime = struct {
             .input_id = owned_input,
             .v2_input_id = v2_input_id,
         });
+        if (turn_input) |id| self.turn_input_ids.appendAssumeCapacity(id);
         self.queued_bytes += owned.len;
     }
 
@@ -590,9 +612,16 @@ pub const Runtime = struct {
         self.queued_bytes = 0;
     }
 
+    fn clearTurnInputIdsLocked(self: *Runtime, alloc: Allocator) void {
+        for (self.turn_input_ids.items) |id| alloc.free(id);
+        self.turn_input_ids.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         self.close(alloc, "runtime_deinit");
         self.clearToolCallsLocked(alloc);
+        self.clearTurnInputIdsLocked(alloc);
+        self.turn_input_ids.deinit(alloc);
         self.messages.deinit(alloc);
         self.absorbed.deinit(alloc);
         self.tool_calls.deinit(alloc);
@@ -670,6 +699,15 @@ test "libfx steering runtime preserves order and releases drained storage" {
     try std.testing.expect(drained.request_ids[0] == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+}
+
+test "live steering v2 keeps the limits of ACP's steering queue" {
+    // An ACP steer that fits this queue must fit the live steering state too,
+    // so the two hosts refuse the same messages.
+    const live_steering = @import("../core/live_steering/live_steering.zig");
+    try std.testing.expectEqual(max_message_bytes, live_steering.max_message_bytes);
+    try std.testing.expectEqual(max_messages, live_steering.max_inputs);
+    try std.testing.expectEqual(max_queued_bytes, live_steering.max_queued_bytes);
 }
 
 test "libfx steering runtime bounds each message and total queue" {
@@ -944,6 +982,28 @@ test "libfx steering withdraws a queued input until the turn takes it" {
     try std.testing.expectEqualStrings("in_3", drained.input_ids[1].?);
     // Taken for a model request: too late to withdraw.
     try std.testing.expect(!runtime.withdraw(alloc, "in_1"));
+}
+
+test "libfx steering refuses an input id the turn used, taken or withdrawn, until the next turn" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+
+    try runtime.enqueueInput(alloc, "use tabs", "in_taken");
+    try runtime.enqueueInput(alloc, "skip tests", "in_withdrawn");
+    try std.testing.expect(runtime.withdraw(alloc, "in_withdrawn"));
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    freeDrained(alloc, drained);
+    // A journal already holds each as accepted in this turn.
+    try std.testing.expectError(error.InvalidInputId, runtime.enqueueInput(alloc, "again", "in_taken"));
+    try std.testing.expectError(error.InvalidInputId, runtime.enqueueInput(alloc, "again", "in_withdrawn"));
+    try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
+
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "next turn", "in_taken");
+    try runtime.enqueueInput(alloc, "next turn", "in_withdrawn");
+    try std.testing.expectEqual(@as(usize, 2), runtime.messages.items.len);
 }
 
 test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws request ids" {

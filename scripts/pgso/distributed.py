@@ -13,6 +13,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import (
     Corpus,
     CorpusResult,
@@ -58,7 +59,9 @@ from scripts.pgso.pipeline import (
     link_candidate,
     merge_profile_batch,
     run_with_cold_pre_minsize_fallback,
+    run_with_outliner_suffix_fallback,
     verify_candidate,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
@@ -674,9 +677,9 @@ def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
 
 def _checkout_sha(log_dir: pathlib.Path) -> str:
     result = run_checked(
-        ("git", "rev-parse", "HEAD"),
+        git_command(REPO_ROOT, "rev-parse", "HEAD"),
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=log_dir / "source-sha.json",
         require_empty_stderr=True,
@@ -694,9 +697,9 @@ def _validate_checkout(
     if corpus.manifest_sha256 != identity.corpus_sha256:
         raise PgsoError("distributed job corpus hash does not match seed identity")
     status = run_checked(
-        ("git", "status", "--porcelain", "--untracked-files=no"),
+        git_command(REPO_ROOT, "status", "--porcelain", "--untracked-files=no"),
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=log_dir / "source-status.json",
         require_empty_stderr=True,
@@ -1287,12 +1290,19 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             cold_rodata_exclude_functions=cold_rodata_exclude,
             **extra_kwargs,
         )
-        link_candidate(toolchain, paths)
-        verified = verify_candidate(toolchain, paths, control_identity)
-        if not verified.artifact.preferred_headroom_met:
-            raise PgsoError(
-                "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
-            )
+        def link_and_verify(enable_outliner_suffix: bool):
+            if enable_outliner_suffix:
+                link_candidate(toolchain, paths)
+            else:
+                link_candidate(toolchain, paths, enable_outliner_suffix=False)
+            verified = verify_candidate(toolchain, paths, control_identity)
+            if not verified.artifact.preferred_headroom_met:
+                raise PgsoError(
+                    "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
+                )
+            return verified
+
+        verified = run_with_outliner_suffix_fallback(paths, link_and_verify)
         ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
         for linked in linked_benchmarks.values():
             verify_supplement_functions(
@@ -1321,6 +1331,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         },
         "warnings": 0,
         "linker": _read_json(paths.logs / "candidate-layout.json", "candidate layout"),
+        "zeroext_i16": zeroext_i16_evidence(paths),
         "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
             paths.logs, heavy_root=paths.root / "heavy"
         ),

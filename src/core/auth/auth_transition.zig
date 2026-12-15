@@ -251,7 +251,10 @@ pub const WorkerRefresh = enum {
     /// Neither the worker nor the app takes it.
     refuse,
     /// The worker sends it, and the app's selection stays as it is: the
-    /// selection belongs to another provider, such as the fork on screen's.
+    /// selection belongs to another provider, such as the fork on screen's,
+    /// or there is none, such as after a sign-out there. Only a credential
+    /// with the request's own account and no team: the request keeps its
+    /// own team, which such a credential cannot change.
     worker_only,
     /// The worker sends it, and the app's selection, on the same provider,
     /// takes it too.
@@ -266,13 +269,25 @@ pub const WorkerSignIn = struct {
 };
 
 /// Decides a credential a worker refreshed for its own request. It must be
-/// the request's own source and account, so no worker sends another
-/// provider's or account's credential (R4.8). When the app's selection is on
-/// the same provider, it must also keep that selection's authority, so a team
-/// or account the person chose since then holds. When the selection is on
-/// another provider, the worker alone takes it, and only a credential that
-/// names no team and the request's exact account. With no selection, nothing
-/// is taken.
+/// the request's own source, which names its provider, and its own account
+/// when the request named one, so no worker sends another provider's or
+/// account's credential (R4.8).
+///
+/// When the app's selection is on the same provider, the credential must
+/// keep that selection's whole authority (source, account, and team), so a
+/// team or account the person chose since then holds, and the request then
+/// sends the credential with that team. An fx login must name its team
+/// there: one with no team, such as another Vercel account's before its team
+/// is chosen, would go out with the request's old team.
+///
+/// When the selection is on another provider, or there is none, such as
+/// after a sign-out on the fork on screen, the worker alone takes it, and
+/// only when the request named an account, the credential has that exact
+/// account, and it names no team: the request's own provider, source, and
+/// account, and its own team, which the credential leaves as it was. A
+/// request that named no account, such as an fx login's, which names a team
+/// instead, has nothing that ties a credential to it there, so it is
+/// refused. A worker never writes the selection.
 pub fn decideWorkerRefresh(
     job: WorkerSignIn,
     selected: ?CredentialAuthorityFacts,
@@ -280,12 +295,12 @@ pub fn decideWorkerRefresh(
 ) WorkerRefresh {
     if (refreshed.source != job.source) return .refuse;
     if (job.account_id) |account| if (!optionalBytesEqual(account, refreshed.account_id)) return .refuse;
-    const current = selected orelse return .refuse;
-    if (current.provider.same_authority(refreshed.provider)) {
+    if (selected) |current| if (current.provider.same_authority(refreshed.provider)) {
+        if (refreshed.source == .fx_login and refreshed.team == null) return .refuse;
         return if (decideCredentialChange(current, refreshed, false) == .authority) .refuse else .share;
-    }
+    };
+    if (job.account_id == null) return .refuse;
     if (refreshed.team != null) return .refuse;
-    if (!optionalBytesEqual(job.account_id, refreshed.account_id)) return .refuse;
     return .worker_only;
 }
 
@@ -326,8 +341,60 @@ test "a worker takes a refresh of its own sign-in, and the app's selection only 
     // On the same provider, another source is refused, as before.
     try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, gateway_key, fx_login));
 
-    // With no selection, nothing is taken.
-    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, codex));
+    // With no selection, such as after a sign-out on the fork on screen, the
+    // worker alone takes its own sign-in, by the same rule as past another
+    // provider's selection.
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(google_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .gemini_api_key, .account_id = null }, null, google));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job, null, other_account));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(.{ .source = .chatgpt_subscription, .account_id = null }, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, null, fx_login));
+}
+
+test "a worker refuses a refresh that nothing ties to its request: an fx login with no team, or a request with no account" {
+    // The deep review of #6142: another Vercel account's fx login, or one
+    // saved before its team is chosen, names no team and no account. Taken
+    // with no selection or past another provider's, it went out with the
+    // request's old team.
+    const teamless_fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = null };
+    const fx_job: WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    const gateway_key: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .ai_gateway_api_key, .account_id = null, .team = null };
+    const codex: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = "acct_1", .team = null };
+    const google: CredentialAuthorityFacts = .{ .provider = .google, .source = .google_subscription, .account_id = "sub-1", .team = null };
+    for ([_]?CredentialAuthorityFacts{ null, codex, google }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, selected, teamless_fx_login));
+    }
+
+    // A request that named no account: with no selection or past another
+    // provider's, no credential is its own, also one with no account.
+    const codex_without_account: CredentialAuthorityFacts = .{ .provider = .codex, .source = .chatgpt_subscription, .account_id = null, .team = null };
+    const codex_job_without_account: WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = null };
+    const endpoint_key_job: WorkerSignIn = .{ .source = .ai_gateway_api_key, .account_id = null };
+    for ([_]?CredentialAuthorityFacts{ null, gateway_key, google }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job_without_account, selected, codex_without_account));
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(codex_job_without_account, selected, codex));
+    }
+    for ([_]?CredentialAuthorityFacts{ null, codex }) |selected| {
+        try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(endpoint_key_job, selected, gateway_key));
+    }
+
+    // On the same provider, an fx login with no team is refused even when
+    // the selection names no team either: the request would keep its old
+    // team with that login's token.
+    try std.testing.expectEqual(WorkerRefresh.refuse, decideWorkerRefresh(fx_job, teamless_fx_login, teamless_fx_login));
+
+    // Every case that is the request's own stays: its own account past
+    // another provider's selection or with none, and on the same provider
+    // the selection's exact authority, team included.
+    const codex_job: WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = "acct_1" };
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, null, codex));
+    try std.testing.expectEqual(WorkerRefresh.worker_only, decideWorkerRefresh(codex_job, gateway_key, codex));
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(codex_job, codex, codex));
+    const fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = "team_1" };
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(fx_job, fx_login, fx_login));
+    try std.testing.expectEqual(WorkerRefresh.share, decideWorkerRefresh(endpoint_key_job, gateway_key, gateway_key));
 }
 
 fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {

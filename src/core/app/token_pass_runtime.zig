@@ -1016,6 +1016,9 @@ test "token pass check: a credential change on the input loop retires the runnin
         .gateway_credits = old_team.provider(),
     };
     defer app.token_pass_check.deinit();
+    // Before the deinit, which awaits the old check, when a step fails before
+    // the releaser starts.
+    defer old_team.release();
     defer app.selected_model.deinit(alloc);
     try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
     var shown: @import("../agents/agents.zig").Agent = .{};
@@ -1067,6 +1070,62 @@ test "token pass check: a credential change on the input loop retires the runnin
     try std.testing.expect(app.token_pass_check.lookup.retired == null);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expect(app.token_pass_check.answer == .has_pass);
+}
+
+test "token pass check: a credits answer from team preparation retires the running check on the input loop without waiting" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const HeldCredits = @import("../gateway/credits_lookup_testing.zig").HeldCredits;
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    var home: TempHome = undefined;
+    try home.install(alloc);
+    defer home.deinit(alloc);
+    // The old team's check answers only once released, however it is cancelled.
+    var old_team: HeldCredits = .{ .ignores_cancel = true, .has_pass = false };
+    var app: ClosedFirstStartFakeApp = .{
+        .selected_provider = .codex,
+        .model_cache = .{ .status = .unknown },
+        .token_pass_check = .{},
+        .auth = .{ .credential = .{ .source = .ai_gateway_api_key, .api_key = "vck_old", .gateway_team = "team_old" } },
+        .gateway_credits = old_team.provider(),
+    };
+    defer app.token_pass_check.deinit();
+    // Before the deinit, which awaits the old check, when a check fails first.
+    defer old_team.release();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    try showGatewayInstance(&app, &shown);
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+    Runtime(ClosedFirstStartFakeApp).start(&app);
+    const old_task = app.token_pass_check.lookup.task orelse return error.TestCheckNeverStarted;
+    // A failed yield only spins once more.
+    while (old_team.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+
+    // Picking a Vercel team prepared the new team's credits answer.
+    app.auth.credential = .{ .source = .ai_gateway_api_key, .api_key = "vck_new", .gateway_team = "team_new" };
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const adopted = Runtime(ClosedFirstStartFakeApp).adoptPrepared(&app, .has_pass, false);
+    input_loop_guard.leave();
+    try adopted;
+    try std.testing.expect(!old_team.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(app.token_pass_check.lookup.task == null);
+    try std.testing.expect(app.token_pass_check.lookup.retired == old_task);
+    try std.testing.expect(app.token_pass_check.answer == .has_pass);
+
+    // The old check ends; the loop frees it and takes nothing from it.
+    old_team.release();
+    old_task.done.waitUncancelable(io_mod.getIo());
+    input_loop_guard.enter();
+    const collected = Runtime(ClosedFirstStartFakeApp).collect(&app);
+    input_loop_guard.leave();
+    try std.testing.expect(!try collected);
+    try std.testing.expect(app.token_pass_check.lookup.retired == null);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(app.token_pass_check.answer == .has_pass);
 }
 

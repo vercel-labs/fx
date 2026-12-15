@@ -603,3 +603,57 @@ try {
 } finally {
   await withTimeout(idle.close().catch(() => {}), "close the idle agent");
 }
+
+// The host queue takes an input id once per turn, as a journal does
+// (`src/core/agent/runtime/journal.zig` input_accepted), for any client that
+// steers through the runtime, not only the engine: a queued or withdrawn id is
+// refused, and the next turn takes it again.
+let idsRuntime;
+const hostRefusals = [];
+let hostWithdrew = null;
+const steerAgain = (id) => {
+  try {
+    idsRuntime.steer(`AGAIN_${id}`, id);
+    return null;
+  } catch (error) {
+    return error.message;
+  }
+};
+const ids = await createFxEngine({
+  apiKey: "steering-close-key",
+  model: "steering/model",
+  fetch,
+  runtimeFactory: async (options) => (idsRuntime = await wasmRuntimeFactory(wasm)(options)),
+  tools: [{
+    name: "work",
+    description: "Steer through the host",
+    inputSchema: { type: "object", properties: {} },
+    async execute() {
+      if (hostWithdrew === null) {
+        idsRuntime.steer("HOST_QUEUED", "host-queued");
+        idsRuntime.steer("HOST_WITHDRAWN", "host-withdrawn");
+        hostWithdrew = idsRuntime.withdrawSteering("host-withdrawn");
+      }
+      hostRefusals.push([steerAgain("host-queued"), steerAgain("host-withdrawn")]);
+      return "WORK_DONE";
+    },
+  }],
+});
+try {
+  const requestsOfTurn = [];
+  for (const prompt of ["steer through the host", "steer through the host again"]) {
+    modelRequests.length = 0;
+    const turn = ids.prompt(prompt);
+    await withTimeout((async () => { for await (const _event of turn) {} })(), `the turn (${prompt})`);
+    assert.equal((await turn.result).stopReason, "end_turn", `the turn ends (${prompt})`);
+    requestsOfTurn.push(modelRequests.slice());
+  }
+  assert.equal(hostWithdrew, true, "the host withdraws a queued steer");
+  assert.deepEqual(hostRefusals[0], ["Invalid or repeated input id", "Invalid or repeated input id"], "the turn refuses its queued and withdrawn ids");
+  assert.deepEqual(hostRefusals[1], [null, null], "the next turn takes both ids again");
+  assert.ok(requestsOfTurn[0][1].includes("HOST_QUEUED") && !requestsOfTurn[0][1].includes("AGAIN_"), "the first turn takes only the first steer");
+  assert.ok(requestsOfTurn[1][1].includes("AGAIN_host-queued") && requestsOfTurn[1][1].includes("AGAIN_host-withdrawn"), "the next turn takes both steers with the reused ids");
+  console.log("core steering input ids passed: the host refused a queued or withdrawn input id in its turn, and the next turn took both again");
+} finally {
+  await withTimeout(ids.close().catch(() => {}), "close the steering ids agent");
+}

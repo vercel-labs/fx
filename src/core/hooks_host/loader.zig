@@ -16,8 +16,7 @@ const max_file_bytes = 1024 * 1024;
 /// The repo's own hook files, relative to the workspace root. Their hooks need the folder's trust, and
 /// `fx hook untrust` forgets their approvals.
 const project_hook_file = ".fx/hooks.json";
-const claude_project_files = [_][]const u8{ ".claude/settings.json", ".claude/settings.local.json" };
-pub const repo_hook_files = [_][]const u8{project_hook_file} ++ claude_project_files;
+pub const repo_hook_files = [_][]const u8{project_hook_file};
 
 /// Where to look. Borrowed for one call.
 pub const Paths = struct {
@@ -80,7 +79,6 @@ pub const Snapshot = struct {
     /// The workspace and home the files were read from. The check before each run reads the files again from them.
     workspace_root: []u8 = &.{},
     home: ?[]u8 = null,
-    claude_settings: bool = false,
     /// Whether the person trusted this workspace's folder, so its repo files' hooks may run.
     folder_trusted: bool = false,
     /// Set when the trust file was refused. No hook runs then, whatever the trust rule or the disabled list.
@@ -153,7 +151,6 @@ fn parseOptions(file_layer: hooks.config.Layer, workspace_root: []const u8) hook
     return switch (file_layer) {
         .profile, .workspace => .{ .layer = .profile, .workspace_root = workspace_root },
         .project => .{ .layer = .project },
-        .claude_user, .claude_project => .{ .layer = file_layer, .report_unknown_keys = false },
     };
 }
 
@@ -189,35 +186,14 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
     const project_path = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, project_hook_file });
     defer alloc.free(project_path);
 
-    var profile_parsed = false;
-    if (profile_path) |text| profile_parsed = try builder.readCandidate(text, .profile);
+    if (profile_path) |text| try builder.readCandidate(text, .profile);
     const same_as_profile = if (profile_path) |text| try samePath(alloc, text, project_path) else false;
     if (!same_as_profile) {
-        _ = try builder.readCandidate(project_path, .project);
+        try builder.readCandidate(project_path, .project);
     } else {
         // Loaded once, as the profile file. Its own path is still watched, so a symlink that is replaced by a
         // separate project file reloads the hooks.
         _ = try builder.watch(project_path, statStamp(project_path) orelse .missing);
-    }
-
-    if (profile_parsed and builder.claude_settings) {
-        if (paths.home) |home| {
-            const user_settings = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
-            defer alloc.free(user_settings);
-            _ = try builder.readCandidate(user_settings, .claude_user);
-
-            for (claude_project_files) |relative| {
-                const project_settings = try std.Io.Dir.path.join(alloc, &.{ paths.workspace_root, relative });
-                defer alloc.free(project_settings);
-                // A workspace that is the home folder has the same settings file in both layers: load it once.
-                if (try samePath(alloc, user_settings, project_settings)) {
-                    // Watched on its own path for the same reason as the project hooks.json above.
-                    _ = try builder.watch(project_settings, statStamp(project_settings) orelse .missing);
-                } else {
-                    _ = try builder.readCandidate(project_settings, .claude_project);
-                }
-            }
-        }
     }
 
     var store: trust.Store = .{};
@@ -400,7 +376,6 @@ const Builder = struct {
     sources: collections.List([]const u8) = .empty,
     problems: collections.List(Problem) = .empty,
     watched: collections.List(Watched) = .empty,
-    claude_settings: bool = false,
     folder_trusted: bool = false,
     trust_refused: bool = false,
 
@@ -427,7 +402,6 @@ const Builder = struct {
 
     fn finish(self: *Builder) std.mem.Allocator.Error!Snapshot {
         var snapshot = Snapshot{
-            .claude_settings = self.claude_settings,
             .folder_trusted = self.folder_trusted,
             .trust_refused = self.trust_refused,
         };
@@ -448,19 +422,19 @@ const Builder = struct {
         return snapshot;
     }
 
-    /// Records one candidate read as `file_layer`, and returns whether it parsed into a kept file.
-    fn readCandidate(self: *Builder, file_path: []const u8, file_layer: hooks.config.Layer) std.mem.Allocator.Error!bool {
+    /// Records one candidate read as `file_layer`, and keeps the file when it parses.
+    fn readCandidate(self: *Builder, file_path: []const u8, file_layer: hooks.config.Layer) std.mem.Allocator.Error!void {
         const watched_path = try self.watch(file_path, statStamp(file_path) orelse .missing);
         const bytes = switch (try readHookFile(self.alloc, file_path, file_layer == .profile)) {
             .bytes => |bytes| bytes,
-            .missing => return false,
+            .missing => return,
             .refused => |message| {
                 try self.problem(file_path, "", message);
-                return false;
+                return;
             },
             .failed => |err| {
                 try self.problemFormat(file_path, "", "could not read this file: {f}", .{error_words.of(err)});
-                return false;
+                return;
             },
         };
         defer self.alloc.free(bytes);
@@ -483,12 +457,10 @@ const Builder = struct {
         }
         if (parsed.diagnostics.len > 0) self.alloc.free(parsed.diagnostics);
         parsed.diagnostics = &.{};
-        if (parsed.claude_settings) self.claude_settings = true;
         try self.files.append(self.alloc, parsed);
         kept = true;
         try self.file_paths.append(self.alloc, watched_path);
         try self.file_layers.append(self.alloc, file_layer);
-        return true;
     }
 
     /// Makes one hook source for each layer a file's hooks have, in the order the layers first appear, with the hash
@@ -857,63 +829,30 @@ test "FXC-2664: a FIFO profile hook file is refused as not a regular file and no
     try std.testing.expect(findProblem(&snapshot, "is not a regular file"));
 }
 
-test "Claude settings load only when the profile asks" {
+test "Claude Code settings files never load or get watched, even when the profile still asks for them" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
     try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.claude");
     try fixture.tmp.dir.createDirPath(io_mod.getIo(), "workspace/.claude");
-
-    const user_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.home, ".claude/settings.json" });
-    defer alloc.free(user_settings);
-    try writeFixture(alloc, user_settings, "{\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"fmt\"}]}]}}");
-    const project_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".claude/settings.json" });
-    defer alloc.free(project_settings);
-    try writeFixture(alloc, project_settings, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"bye\"}]}]}}");
+    const claude_hooks = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"bye\"}]}]}}";
+    for ([_][]const u8{ fixture.home, fixture.workspace }) |root| {
+        for ([_][]const u8{ ".claude/settings.json", ".claude/settings.local.json" }) |relative| {
+            const settings = try std.Io.Dir.path.join(alloc, &.{ root, relative });
+            defer alloc.free(settings);
+            try writeFixture(alloc, settings, claude_hooks);
+        }
+    }
 
     try writeProfile(alloc, &fixture, "{\"claude_settings\":true}");
     var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
-    try std.testing.expect(snapshot.claude_settings);
-    try std.testing.expectEqual(@as(usize, 2), snapshot.hooks.len);
-    try std.testing.expectEqual(hooks.config.Layer.claude_user, snapshot.hooks[0].layer);
-    try std.testing.expectEqual(hooks.config.Layer.claude_project, snapshot.hooks[1].layer);
-
-    try writeProfile(alloc, &fixture, "{}");
-    var quiet = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer quiet.deinit(alloc);
-    try std.testing.expect(!quiet.claude_settings);
-    try std.testing.expectEqual(@as(usize, 0), quiet.hooks.len);
-    for (quiet.watched) |entry| {
-        try std.testing.expect(std.mem.find(u8, entry.path, ".claude/settings.json") == null);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+    for (snapshot.watched) |entry| {
+        try std.testing.expect(std.mem.find(u8, entry.path, "/.claude/") == null);
     }
-}
-
-const claude_guard_settings = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"claude-guard\",\"command\":\"./guard.sh\"}]}]}}";
-
-test "a home workspace loads the Claude user settings once" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.claude");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    const profile_file = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
-    defer alloc.free(profile_file);
-    try writeFixture(alloc, profile_file, "{\"claude_settings\":true}");
-    const claude_file = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
-    defer alloc.free(claude_file);
-    try writeFixture(alloc, claude_file, claude_guard_settings);
-
-    // The workspace is the home folder, so the user and the project Claude settings are one file.
-    var snapshot = try load(alloc, .{ .home = home, .workspace_root = home });
-    defer snapshot.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
-    try std.testing.expectEqualStrings("claude-guard", snapshot.hooks[0].id);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    // The person who set it learns why their Claude Code hooks stopped.
+    try std.testing.expect(findProblem(&snapshot, "fx no longer reads Claude Code settings files"));
 }
 
 test "a home reached through a symlink loads each hook file once" {
@@ -921,7 +860,6 @@ test "a home reached through a symlink loads each hook file once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "base/home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "base/home/.claude");
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base/home");
     defer alloc.free(home);
     const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "base");
@@ -932,25 +870,16 @@ test "a home reached through a symlink loads each hook file once" {
 
     const profile_file = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(profile_file);
-    try writeFixture(alloc, profile_file, "{\"claude_settings\":true,\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"home-stop\",\"command\":\"./stop.sh\"}]}]}}");
-    const claude_file = try std.Io.Dir.path.join(alloc, &.{ home, ".claude/settings.json" });
-    defer alloc.free(claude_file);
-    try writeFixture(alloc, claude_file, claude_guard_settings);
+    try writeFixture(alloc, profile_file, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"home-stop\",\"command\":\"./stop.sh\"}]}]}}");
 
-    // The profile reaches the home folder through the symlink, and the workspace is its real path.
+    // The profile reaches the home folder through the symlink, and the workspace is its real path, so the
+    // project hooks.json is the profile's own file.
     var snapshot = try load(alloc, .{ .home = link, .workspace_root = home });
     defer snapshot.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 2), snapshot.hooks.len);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
+    try std.testing.expectEqualStrings("home-stop", snapshot.hooks[0].id);
     try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
-    var stops: usize = 0;
-    var guards: usize = 0;
-    for (snapshot.hooks) |hook| {
-        if (std.mem.eql(u8, hook.id, "home-stop")) stops += 1;
-        if (std.mem.eql(u8, hook.id, "claude-guard")) guards += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), stops);
-    try std.testing.expectEqual(@as(usize, 1), guards);
 }
 
 test "an id another file used is skipped" {
@@ -1011,18 +940,12 @@ test "a project hook file that links to the profile's is watched, so replacing t
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
 
-    // The project hooks.json and the project Claude settings are links to the profile's files, so each loads once.
-    try writeProfile(alloc, &fixture, "{\"claude_settings\":true}");
+    // The project hooks.json is a link to the profile's file, so it loads once.
+    try writeProfile(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"./guard.sh\"}]}]}}");
     const profile_file = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
     defer alloc.free(profile_file);
-    try fixture.tmp.dir.createDirPath(io, "home/.claude");
-    const user_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.home, ".claude/settings.json" });
-    defer alloc.free(user_settings);
-    try writeFixture(alloc, user_settings, claude_guard_settings);
     try fixture.tmp.dir.createDirPath(io, "workspace/.fx");
-    try fixture.tmp.dir.createDirPath(io, "workspace/.claude");
     try fixture.tmp.dir.symLink(io, profile_file, "workspace/.fx/hooks.json", .{});
-    try fixture.tmp.dir.symLink(io, user_settings, "workspace/.claude/settings.json", .{});
 
     var linked = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer linked.deinit(alloc);
@@ -1036,16 +959,6 @@ test "a project hook file that links to the profile's is watched, so replacing t
     defer alloc.free(project_file);
     try writeFixture(alloc, project_file, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"project-stop\",\"command\":\"./stop.sh\"}]}]}}");
     try std.testing.expect(changed(&linked));
-
-    // The same for the project Claude settings link.
-    var replaced = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
-    defer replaced.deinit(alloc);
-    try std.testing.expect(!changed(&replaced));
-    try fixture.tmp.dir.deleteFile(io, "workspace/.claude/settings.json");
-    const project_settings = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".claude/settings.json" });
-    defer alloc.free(project_settings);
-    try writeFixture(alloc, project_settings, "{}");
-    try std.testing.expect(changed(&replaced));
 }
 
 test "a trust file others can write trusts nothing" {

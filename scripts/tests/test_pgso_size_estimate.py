@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -16,7 +17,53 @@ from scripts import pgso_size_estimate as estimator
 from scripts.pgso import linux, macos
 from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
 from scripts.pgso_size_estimate import EstimateError, Evidence, TARGETS_BY_NAME, estimate, parse_manifest
-from scripts.tests.workflow_text import has_line, step_index, workflow_step
+from scripts.tests.workflow_text import (
+    comment_out,
+    has_line,
+    permissions_entries,
+    step_index,
+    step_start,
+    workflow_job,
+    workflow_jobs,
+    workflow_step,
+)
+
+ESTIMATE_STEP = "      - name: Estimate the PGSO size\n"
+
+
+def estimate_step(workflow: str) -> str:
+    """The text of the PGSO size estimate step, up to the next step, named or
+    not, or the end of its job."""
+    return workflow_step(workflow, ESTIMATE_STEP)
+
+
+def permissions_grant_actions_read(text: str, indent: str) -> bool | None:
+    """Whether the `permissions:` key at `indent` in `text` lets a job read
+    Actions artifacts, or None when `text` has no such key. The key is read
+    with permissions_entries, which raises on a block YAML refuses. Its block
+    must set `actions: read` or `actions: write`, which GitHub counts as read
+    too, and a one-line value grants it only as `read-all` or `write-all`."""
+    entries = permissions_entries(text, indent)
+    if entries is None:
+        return None
+    if "" in entries:
+        return entries[""] in ("read-all", "write-all")
+    return entries.get("actions") in ("read", "write")
+
+
+def estimate_job_reads_actions(workflow: str) -> bool:
+    """Whether the job that runs the PGSO size estimate may read Actions
+    artifacts. As GitHub reads it, the job's own `permissions:` block, when it
+    has one, replaces the workflow's, so the workflow's block counts only for
+    a job with none. A comment, the same line under another key, or the
+    permission of another job does not count."""
+    jobs = [body for body in workflow_jobs(workflow).values() if step_start(body, ESTIMATE_STEP) != -1]
+    if len(jobs) != 1:
+        raise AssertionError(f"expected one job with the estimate step, found {len(jobs)}")
+    own = permissions_grant_actions_read(jobs[0], "    ")
+    if own is not None:
+        return own
+    return permissions_grant_actions_read(workflow, "") is True
 
 REPO = "vercel-labs/fx"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -336,7 +383,7 @@ class DeadlineTests(unittest.TestCase):
 
     def test_the_budget_ends_before_the_step_timeout(self) -> None:
         step = workflow_step((WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8"), "      - name: Estimate the PGSO size\n")
-        minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", step).group(1))
+        minutes = int(re.search(r"(?m)^        timeout-minutes: ([0-9]+)$", step).group(1))
         # The rest of the step (Python start, the summary) needs well under a minute.
         self.assertLessEqual(estimator.TOTAL_SECONDS, minutes * 60 - 60)
 
@@ -418,17 +465,90 @@ class CommandTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = (WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8")
-        step = re.search(r"(?ms)^      - name: Estimate the PGSO size\n(.*?)(?=^      - name: |\Z)", self.workflow)
-        self.assertIsNotNone(step)
-        self.step = step.group(1)
+        self.step = estimate_step(self.workflow)
 
     def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
-        self.assertTrue(has_line(self.step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
+        self.assertTrue(
+            has_line(
+                self.step,
+                "if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}",
+            )
+        )
         self.assertTrue(has_line(self.step, "continue-on-error: true"))
         self.assertTrue(has_line(self.step, "GH_TOKEN: ${{ github.token }}"))
         self.assertIn('--release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"', self.step)
         self.assertIn('--measured-target "$TARGET"', self.step)
-        self.assertIn("actions: read", self.workflow.split("  macos:\n")[0])
+        self.assertTrue(estimate_job_reads_actions(self.workflow))
+
+    def test_a_commented_out_permission_does_not_let_the_estimate_read_actions(self) -> None:
+        # The deep review of #6122: any `actions: read` before the macos job
+        # counted, a comment too.
+        broken = comment_out(self.workflow, "actions: read")
+        self.assertIn("actions: read", workflow_job(broken, "compare"))
+        self.assertFalse(estimate_job_reads_actions(broken))
+
+    def test_actions_read_under_another_key_is_no_permission(self) -> None:
+        # The deep review of #6161: `actions: read` under the job's `env:`
+        # counted. A commented-out block is checked beside it.
+        job = workflow_job(self.workflow, "compare")
+        for moved in ("    env:\n      actions: read\n", "    # permissions:\n      # actions: read\n"):
+            with self.subTest(moved=moved):
+                start = self.workflow.index(job)
+                body = comment_out(job, "actions: read").replace("    steps:\n", f"{moved}    steps:\n", 1)
+                broken = self.workflow[:start] + body + self.workflow[start + len(job) :]
+                self.assertIn(moved, workflow_job(broken, "compare"))
+                self.assertFalse(estimate_job_reads_actions(broken))
+
+    def test_the_jobs_own_permissions_replace_the_workflows(self) -> None:
+        # GitHub gives a job with its own `permissions:` only those, and a job
+        # with none the workflow's.
+        step = f"    steps:\n{ESTIMATE_STEP}        run: x\n"
+        cases = {
+            "permissions:\n  actions: read\njobs:\n  compare:\n    permissions:\n      contents: read\n": False,
+            "permissions:\n  actions: read\njobs:\n  compare:\n": True,
+            "permissions:\n  contents: read\njobs:\n  compare:\n": False,
+            "permissions: # all\n  # actions: read\n  actions: read\njobs:\n  compare:\n": True,
+            "jobs:\n  compare:\n    permissions: read-all # wide\n": True,
+            # The gate of #6193: GitHub counts write as read, a tab may come
+            # before a comment, and a line YAML does not read as the job's
+            # key must not hand the job the workflow's permissions.
+            "jobs:\n  compare:\n    permissions:\n      actions: write\n": True,
+            "jobs:\n  compare:\n    permissions: read-all\t# wide\n": True,
+            "jobs:\n  compare:\n    permissions: read-all#wide\n": False,
+            "jobs:\n  compare:\n    permissions:\n      actions: write#x\n": False,
+            "jobs:\n  compare:\n    permissions:\t\n      actions: read\n": True,
+            "jobs:\n  compare:\n    permissions: {}\n": False,
+            "jobs:\n  compare:\n": False,
+        }
+        for head, expected in cases.items():
+            with self.subTest(head=head):
+                self.assertEqual(expected, estimate_job_reads_actions(head + step))
+
+    def test_a_permissions_block_yaml_refuses_raises(self) -> None:
+        # The deep review of #6384: this reader was a copy of the shared one,
+        # so a key twice, which YAML refuses, read as its first value. A line
+        # YAML does not read as the job's key, which granted nothing, raises
+        # with the shared reader too.
+        step = f"    steps:\n{ESTIMATE_STEP}        run: x\n"
+        for head, message in (
+            ("jobs:\n  compare:\n    permissions:\n      actions: read\n      actions: none\n", "appears twice"),
+            ("permissions:\n  actions: read\n  actions: none\njobs:\n  compare:\n", "appears twice"),
+            ("permissions:\n  actions: read\npermissions: {}\njobs:\n  compare:\n", "a second permissions: key"),
+            ("permissions:\n  actions: read\njobs:\n  compare:\n    permissions:#x\n      actions: read\n", "not a whole permissions: header"),
+            ("jobs:\n  compare:\n    permissions: read-all\n      actions: none\n", "under a one-line value"),
+        ):
+            with self.subTest(head=head), self.assertRaisesRegex(AssertionError, message):
+                estimate_job_reads_actions(head + step)
+
+    def test_the_estimate_step_ends_at_the_next_step(self) -> None:
+        # The deep review of #6161: the step was read up to the next named
+        # step, so an unnamed step's key below it counted as the estimate's.
+        unnamed = "      - run: echo next\n        continue-on-error: true\n"
+        broken = comment_out(self.workflow, "continue-on-error: true").replace(
+            "\n      - name: Upload macOS binaries", f"\n{unnamed}      - name: Upload macOS binaries", 1
+        )
+        self.assertIn(unnamed, broken)
+        self.assertFalse(has_line(estimate_step(broken), "continue-on-error: true"))
 
     def test_the_estimate_comes_after_the_measurement_and_leaves_it_unchanged(self) -> None:
         self.assertLess(
@@ -436,8 +556,42 @@ class WorkflowTests(unittest.TestCase):
             step_index(self.workflow, "      - name: Estimate the PGSO size\n"),
         )
         action = (REPO_ROOT / ".github" / "actions" / "binary-size-report" / "action.yml").read_text(encoding="utf-8")
-        self.assertIn("--warning-bytes 52429", action)
+        self.assertIn("--warning-bytes 16384", action)
         self.assertEqual(estimator.__name__ in action, False)
+
+    def test_output_json_writes_ratio_and_estimate(self) -> None:
+        gh, _ = fake_gh(nightly_answers())
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-est-json-") as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "fx"
+            binary.write_bytes(b"\0" * 16_000_000)
+            out_json = root / "estimate.json"
+            lines, _ = estimator.estimate_report(REPO, "aarch64-linux", binary, gh, output_json=out_json)
+            self.assertTrue(any("Linux arm64" in line for line in lines))
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual("aarch64-linux", payload["measured_target"])
+            self.assertEqual(NIGHT_SHA, payload["nightly_sha"])
+            self.assertIn("aarch64-linux", payload["targets"])
+            self.assertGreater(payload["targets"]["aarch64-linux"]["ratio"], 0.4)
+
+    def test_an_unwritable_output_json_keeps_the_estimate(self) -> None:
+        # The deep review of #6341: a failed write of the optional file
+        # replaced the whole estimate with a skip.
+        gh, _ = fake_gh(nightly_answers())
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-est-json-") as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "fx"
+            with binary.open("wb") as stream:
+                stream.truncate(16_900_000)
+            out_json = root / "estimate.json"
+            out_json.mkdir()
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                lines, annotations = estimator.estimate_report(REPO, "aarch64-linux", binary, gh, output_json=out_json)
+            self.assertFalse(any(line.startswith("Skipped:") for line in lines), lines)
+            self.assertIn("- macOS arm64: about 8.514 MiB", "\n".join(lines))
+            self.assertEqual(1, len(annotations))
+            self.assertIn("::notice title=PGSO size estimate::could not write", printed.getvalue())
 
     def test_binary_size_runs_this_test(self) -> None:
         self.assertIn("scripts.tests.test_pgso_size_estimate", self.workflow)

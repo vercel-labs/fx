@@ -667,6 +667,10 @@ pub fn Runtime(comptime App: type) type {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
             if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
+            // A process reads experimental.intercom once, here, so a change takes
+            // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
+            // RunningKeepsLaunchValue); the model's driver reads this line.
+            debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;
@@ -973,11 +977,11 @@ const TestCapture = struct {
 var active_capture: ?*TestCapture = null;
 
 const test_workspace_skill_roots = [_]skill_contract.RootSpec{
-    .{ .source = .workspace_shared, .path = "skills" },
+    .{ .source = .workspace_fx, .path = "skills" },
 };
 
 const test_global_skill_roots = [_]skill_contract.RootSpec{
-    .{ .source = .global_codex, .path = ".codex/skills" },
+    .{ .source = .global_agents, .path = ".agents/skills" },
 };
 
 const TestApp = struct {
@@ -1627,7 +1631,7 @@ test "app_bootstrap_runtime renders startup notices without a resume cache" {
         },
         capture.eventSlice(),
     );
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "* skills: skill discovery warning:") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "» skills: skill discovery warning:") != null);
 }
 
 test "app_bootstrap_runtime deinitializes app after bootstrap dependency failure" {
@@ -1664,13 +1668,13 @@ test "app_bootstrap_runtime keeps skill discovery warnings in the full transcrip
     try std.testing.expect(capture.early_notice_palette_initialized);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "discovery issue") == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "ctrl+o to view") == null);
-    const start = std.mem.find(u8, app.transcript.items, "* skills: skill discovery warning:") orelse return error.TestExpectedEqual;
+    const start = std.mem.find(u8, app.transcript.items, "» skills: skill discovery warning:") orelse return error.TestExpectedEqual;
     const end = std.mem.findScalarPos(u8, app.transcript.items, start, '\n') orelse return error.TestExpectedEqual;
     const notice = app.transcript.items[start..end];
     try std.testing.expect(std.mem.find(u8, notice, "hostile&#x0a;path/body-sentinel") != null);
     try std.testing.expect(std.mem.find(u8, notice, "metadata is invalid (missing_name)") != null);
     try std.testing.expect(std.mem.endsWith(u8, notice, " [full-only]"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "* skills:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "» skills:"));
 }
 
 test "app_bootstrap_runtime collapses config diagnostics into one neutral summary" {
@@ -1682,7 +1686,7 @@ test "app_bootstrap_runtime collapses config diagnostics into one neutral summar
 
     try runBootstrapForTest(&app, &capture);
 
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "* config: 2 configuration issues (ctrl+o to view)\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "» config: 2 configuration issues (ctrl+o to view)\n") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "~/.fx/settings.json is ignored: fx can't read it as settings\n.fx.json is ignored: it is too large to read [full-only]\n") != null);
 }
 

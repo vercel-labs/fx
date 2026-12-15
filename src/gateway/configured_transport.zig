@@ -554,7 +554,10 @@ fn fetchModelsWithAuth(
 /// servers send it, or a bare array of the same entries. An entry with no
 /// usable id is skipped; a body of another shape is malformed.
 pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+    // The list can quote the key the request sent, and the parse copies its
+    // strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = .malformed },
     };
@@ -627,6 +630,19 @@ fn testParseAllocations(alloc: Allocator) !void {
         },
         .failure => return error.TestUnexpectedResult,
     }
+}
+
+test "FXC-4281: a model list that quotes a secret gives back wiped every block of its parse" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes.
+    const body =
+        \\{"note":"refused SECRET\u005fMARK","data":[{"id":"one"},{"id":"two"}]}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try parseModelIds(scan.allocator(), body);
+    try std.testing.expectEqual(@as(usize, 2), result.ids.items.len);
+    freeIds(scan.allocator(), &result.ids);
+    try scan.expectWiped();
 }
 
 test "model list parsing releases its ids on any allocation failure" {
@@ -961,8 +977,8 @@ test "a configured connection's detail shows none of the bytes of a key or a hea
     const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", header }});
     defer env.deinit();
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     const before_cut = 9;
     for ([_][]const u8{ token, header }) |quoted| for ([_]bool{ false, true }) |escaped| {
         errdefer std.debug.print("failed case: {s}, escaped {}\n", .{ quoted, escaped });
@@ -987,7 +1003,7 @@ test "a configured connection's detail shows none of the bytes of a key or a hea
         defer result.deinit(alloc);
         try server.finish();
         const detail = result.completed.completion.provider_failure_detail.?;
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
     };

@@ -243,6 +243,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         request.credential.secret(),
+        request.model,
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -448,9 +449,11 @@ test "a host-managed completed reply keeps the detail its error event sent, whic
     try std.testing.expectEqualStrings("invalid_api_key: refused SECRET_MARK", result.completed.completion.provider_failure_detail.?);
 }
 
-/// The Gateway client's cut of a failure detail (`client.zig`
-/// `provider_failure_detail_max_bytes`); the tests below check that it stays.
-const test_gateway_detail_cut = 600;
+/// Where the Gateway client cuts a failure detail: its limit
+/// (`types.provider_failure_detail_max_bytes`) less the "..." that marks the
+/// cut. The tests below check that it stays.
+const test_gateway_detail_limit = @import("../core/shared/types.zig").provider_failure_detail_max_bytes;
+const test_gateway_detail_cut = test_gateway_detail_limit - "...".len;
 const test_cut_key = "SECRET_MARK_0123456789";
 
 /// The detail of a completed reply whose error event's message is `message`,
@@ -478,10 +481,11 @@ test "a completed reply's detail cut inside the key it quotes shows none of the 
         defer alloc.free(message);
         const detail = try testCompletedDetail(alloc, message);
         defer alloc.free(detail);
-        try std.testing.expectEqual(@as(usize, test_gateway_detail_cut), detail.len);
+        try std.testing.expectEqual(@as(usize, test_gateway_detail_limit), detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         // The cut keeps the key's first bytes as asterisks, as a whole key's mask shows them.
-        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
-        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[test_gateway_detail_cut - before_cut .. test_gateway_detail_cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[test_gateway_detail_cut - before_cut - 1]);
     };
 }
 
@@ -497,7 +501,7 @@ test "a completed reply's detail with no key near its cut keeps every byte it sh
     const stars: [test_cut_key.len]u8 = @splat('*');
     const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
     const tail: [test_gateway_detail_cut - head.len]u8 = @splat('y');
-    try std.testing.expectEqualStrings(head ++ &tail, detail);
+    try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
 }
 
 test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {

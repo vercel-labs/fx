@@ -14,6 +14,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_store = @import("store.zig");
+const replaceable_line = @import("replaceable_line.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -71,14 +72,12 @@ fn writeTranscriptBytesInternal(
     if (text.len == 0) return;
 
     _ = metrics;
-    self.forgetShimmer();
 
     // `record` gates transcript-buffer and replaceable-state
     // bookkeeping only. Cursor geometry still advances so frame
     // preparation sees the same pending layout as recorded writes.
     if (record) {
         try self.assertCanMutateTranscript();
-        self.notebook.transcript_cache_origin_untrimmed = false;
         _ = try transcript_store.appendCappedWithinCapacity(
             &self.notebook.transcript,
             alloc,
@@ -87,12 +86,13 @@ fn writeTranscriptBytesInternal(
             &self.notebook.replaceable_last_line,
             &self.notebook.replaceable_start,
         );
+        self.notebook.transcript_cache_origin_untrimmed = false;
         if (self.notebook.replaceable_last_line) {
             debug_trace.logf("transcript.replaceable_flip", "writeTranscriptBytes appended non-replaceable, text_bytes={d}", .{text.len});
         }
-        self.notebook.replaceable_last_line = false;
-        self.notebook.replaceable_start = 0;
+        replaceable_line.end(&self.notebook);
     }
+    self.forgetShimmer();
 
     // Cursor tracking stays so the pre-paint heuristics in main.zig
     // (e.g. the `cursor_col != 1` leading-newline test) still see

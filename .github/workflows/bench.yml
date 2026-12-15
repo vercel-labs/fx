@@ -11,6 +11,10 @@ on:
         description: Run the libfx runtime benchmark
         type: boolean
         default: false
+      agent_capacity:
+        description: Run the agent capacity benchmark
+        type: boolean
+        default: false
       signed_run:
         description: Successful main Release validation run to compare (no signing credentials used)
         type: string
@@ -159,6 +163,37 @@ jobs:
             ${{ runner.temp }}/long-turn-memory/stdout.json
           if-no-files-found: warn
 
+  agent-capacity:
+    if: github.event_name == 'workflow_dispatch' && inputs.agent_capacity && inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
+    name: Agent capacity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: bench-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run agent capacity benchmark
+        # bash runs with pipefail, so a failed run fails the step through tee.
+        shell: bash
+        run: python3 benchmarks/agent_capacity.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/agent-capacity --children 64 --rounds 10 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload agent capacity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-capacity-${{ github.sha }}
+          path: ${{ runner.temp }}/agent-capacity/measurements.json
+          if-no-files-found: warn
+
   shell-command-overhead:
     if: inputs.signed_run == '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
     name: Shell command overhead
@@ -171,8 +206,8 @@ jobs:
 
       # A pull request, and its merge queue run, runs this benchmark only when
       # it changes the shell tool, the command runner, the tooling runtime,
-      # the fx mcp call bridge the MCP run counts, the benchmark, or the
-      # build. Every push to main runs it.
+      # the fx mcp call bridge the MCP run counts, the benchmark, the build,
+      # or the scripts this step runs. Every push to main runs it.
       # benchmarks/shell_command_overhead_test.py runs this step.
       - name: Decide whether this change needs the benchmark
         id: need
@@ -190,7 +225,7 @@ jobs:
           names="$RUNNER_TEMP/changed-files"
           git diff --name-only --no-renames -z "$base" HEAD > "$names"
           changed="$(tr '\0' '\n' < "$names")"
-          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|src/core/tool_bridge/|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|src/core/tool_bridge/|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|scripts/clean-git\.sh$|build\.zig$|build\.zig\.zon$)'
           if grep -Eq "$pattern" <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

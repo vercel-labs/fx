@@ -7,6 +7,8 @@ const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
 const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
+const experiments = @import("../config/experiments.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -61,6 +63,11 @@ pub const Config = struct {
     /// Variables added to the command's environment after `child_env`'s,
     /// such as the `fx mcp call` bridge's address. Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
+    /// What the command gets of fx's variables whose names look secret. A
+    /// sandbox runner's own launch keeps them: it is fx itself, signing in with
+    /// the person's credentials, and the sandbox config's `env` list decides
+    /// what reaches the remote command.
+    secrets: SecretsUse = .agent_rule,
     /// Optional lifecycle hooks for the spawned command process (`pid` is valid
     /// between `on_process_started` and `on_process_exited`).
     process_observer_ctx: ?*anyopaque = null,
@@ -73,8 +80,21 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
+pub const SecretsUse = enum {
+    /// The agent's rule (`env_secrets.removeFrom`).
+    agent_rule,
+    /// Every variable of fx's.
+    keep_all,
+};
+
+/// The secrets go first, so fx's own variables and the bridge's are always
+/// the ones it sets.
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try child_env.apply(environment, cfg.identity);
+    switch (cfg.secrets) {
+        .agent_rule => _ = env_secrets.removeFrom(environment),
+        .keep_all => {},
+    }
+    try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
@@ -101,6 +121,26 @@ test "a command the bridge did not register loses the inherited fx mcp call name
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+}
+
+test "a command loses fx's secret names but keeps its registered bridge token, and a runner launch keeps every name" {
+    experiments.forceForTest(.remove_env_secrets, true);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
+    try environment.put("PATH", "/usr/bin");
+    const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
+    };
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
+    try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .secrets = .keep_all });
+    try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
 pub const CallbackProjection = enum {
@@ -1019,6 +1059,7 @@ pub fn executeRunnerLaunch(
 
     var effective_cfg = cfg;
     effective_cfg.timeout_stop = .graceful;
+    effective_cfg.secrets = .keep_all;
     if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
     try ExecutionControl.init(effective_cfg).check();
     const invocation = shell_resolver.runnerLaunch(launch_text);
@@ -4593,6 +4634,36 @@ test "command environment clears inherited FX_SESSION_ID unless session_id is no
     try std.testing.expectEqualStrings("outer-session", environment.get("FX_SESSION_ID").?);
 }
 
+test "while child_cooperation is off, a command learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_SESSION_ID", "outer-session");
+    try environment.put("FX_AGENT", "outer-agent");
+    try environment.put("FX_PARENT_SESSION_ID", "outer-parent");
+    try environment.put("FX_BIN", "/outer/fx");
+
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const result = try executeProcessWithScript(
+        scratch_state.allocator(),
+        .{ .max_command_output_bytes = 4096, .identity = .{
+            .session_id = "chat-1",
+            .agent = "reviewer",
+            .parent_session_id = "outer-session",
+            .executable = "/opt/fx/bin/fx",
+        } },
+        &.{ "/bin/sh", "-c", "printf '%s/%s/%s/%s %s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\" \"${FX_BIN-unset}\" \"${AI_AGENT-unset}\"" },
+        "/tmp",
+        "",
+        &environment,
+    );
+    try std.testing.expectEqualStrings("unset/unset/unset/unset fx", result.stdout);
+}
+
 test "authorized command executes exactly once" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7253,7 +7324,12 @@ test "natural completion keeps its exit when the deadline passes during the outp
             const pids = if (absoluteFileExists(self.pid_path)) try readPidsForTest(run_alloc, self.pid_path) else try run_alloc.alloc(std.posix.pid_t, 0);
             defer run_alloc.free(pids);
             defer stopProcessesForTest(pids);
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const result = try outcome;
             try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
@@ -7578,7 +7654,12 @@ test "natural completion marks output incomplete when the deadline cuts leftover
                 .on_output_chunk = SlowOutputConsumer.onChunk,
             }, run_alloc, command, self.workspace);
             defer if (outcome) |value| run_alloc.free(value.output) else |_| {};
-            if (!absoluteFileExists(self.on_time_path)) return false;
+            // A late start times out, or exits early with no on-time file.
+            // Any other error is real.
+            if (!absoluteFileExists(self.on_time_path)) {
+                if (outcome) |_| {} else |err| if (err != error.TimeoutExpired) return err;
+                return false;
+            }
 
             const command_result = (try outcome).command_result.?;
             try std.testing.expectEqual(@as(?i64, 0), command_result.exit_code);
@@ -7875,27 +7956,28 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
                 .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },
             );
             defer thread.join();
-            var result: ?CommandExecutionResult = null;
-            var cancelled = false;
-            if (executeCommand(.{
+            const outcome = executeCommand(.{
                 .max_command_output_bytes = 4096,
                 .cancel_flag = &cancel,
                 .timeout_ms = timeout_ms,
                 .timeout_started_ms = started_ms,
-            }, std.testing.allocator, self.command, self.workspace)) |value| {
-                result = value;
-                cancelled = value.cancelled;
-            } else |err| switch (err) {
-                error.Cancelled => cancelled = true,
-                else => {
-                    try std.testing.expectEqual(error.Cancelled, err);
-                    cancelled = true;
-                },
+            }, std.testing.allocator, self.command, self.workspace);
+            defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
+            // A slow start ends before the trap: the cancel comes before the
+            // shell runs, or late, after the deadline. Any other error is real.
+            if (!absoluteFileExists(self.ready_path)) {
+                if (outcome) |_| {} else |err| switch (err) {
+                    error.Cancelled, error.CancelledBeforeExecution, error.TimeoutExpired => {},
+                    else => return err,
+                }
+                return false;
             }
-            defer if (result) |value| std.testing.allocator.free(value.output);
-            if (!absoluteFileExists(self.ready_path)) return false;
 
-            try std.testing.expect(cancelled);
+            if (outcome) |value| {
+                try std.testing.expect(value.cancelled);
+            } else |err| {
+                try std.testing.expectEqual(error.Cancelled, err);
+            }
             try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
             try std.testing.expect(absoluteFileExists(self.term_path));
             const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);

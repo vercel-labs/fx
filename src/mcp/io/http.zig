@@ -233,6 +233,7 @@ pub const Client = struct {
         errdefer freeSlot(slot);
         const a = slot.arena.allocator();
         const all = try a.alloc(std.http.Header, headers.len + c.options.headers.len);
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         for (headers, 0..) |h, i| all[i] = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         @memcpy(all[headers.len..], c.options.headers);
         slot.headers = all;
@@ -250,6 +251,7 @@ pub const Client = struct {
         const a = slot.arena.allocator();
         const uri = try parseUrl(try a.dupe(u8, url));
         const all = try a.alloc(std.http.Header, headers.len);
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         for (headers, all) |h, *o| o.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         slot.headers = all;
         slot.body = if (body) |b| try a.dupe(u8, b) else null;
@@ -1291,7 +1293,7 @@ test "a fetch that sends a credential gives back wiped every block that held it,
 /// `testing.allocator` that keeps a list of the blocks it handed out and has
 /// not got back, so a test can ask whether a block still held holds `needle`.
 /// Safe to use from the client's tasks. For the engine's tests only.
-const HeldScan = struct {
+pub const HeldScan = struct {
     needle: []const u8,
     lock: std.atomic.Value(bool) = .init(false),
     blocks: [max_blocks][]u8 = undefined,
@@ -1299,7 +1301,7 @@ const HeldScan = struct {
 
     const max_blocks = 256;
 
-    fn allocator(s: *HeldScan) std.mem.Allocator {
+    pub fn allocator(s: *HeldScan) std.mem.Allocator {
         return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
     }
 
@@ -1339,7 +1341,7 @@ const HeldScan = struct {
     }
 
     /// How many blocks still held hold `needle`.
-    fn holding(s: *HeldScan) usize {
+    pub fn holding(s: *HeldScan) usize {
         s.take();
         defer s.give();
         var count: usize = 0;
@@ -1396,6 +1398,49 @@ test "a request's copies of its credential go once it ends, not kept for its slo
         .timeout => return error.TestTimeout,
         else => {},
     };
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
+/// Sends two requests, one slot apart, to a server that never answers, and
+/// cancels the one `which` names, the only one whose header holds the
+/// credential: no block still held may hold it once `cancel` returns.
+fn expectCancelGivesBack(which: enum { running, waiting }) !void {
+    const token = "SECRET_MARK-mcp-token";
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = silent.url, .max_in_flight = 1 });
+    defer c.deinit();
+    const with_token: []const std.http.Header = &.{.{ .name = "authorization", .value = "Bearer " ++ token }};
+    const without: []const std.http.Header = &.{};
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    try c.send(1, .post, body, if (which == .running) with_token else without);
+    try silent.reading.wait(testing.io);
+    try c.send(2, .post, body, if (which == .waiting) with_token else without);
+    try testing.expect(scan.holding() > 0);
+    c.cancel(if (which == .running) 1 else 2);
+    try testing.expectEqual(@as(usize, 0), scan.holding());
+}
+
+test "a request cancelled while it runs gives back its copies of its credential at once" {
+    try expectCancelGivesBack(.running);
+}
+
+test "a request cancelled while it waits for a slot gives back its copies of its credential at once" {
+    try expectCancelGivesBack(.waiting);
+}
+
+test "a fetch whose URL cannot be sent gives back its copy of that URL at once" {
+    const token = "SECRET_MARK-mcp-token";
+    var scan: HeldScan = .{ .needle = token };
+    var c: Client = undefined;
+    try c.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp" });
+    defer c.deinit();
+    try testing.expectError(error.InvalidUrl, c.fetch(1, .post, "http://127.0.0.1:9/token?code=" ++ token ++ " x", "{}", "application/json", &.{
+        .{ .name = "authorization", .value = "Bearer " ++ token },
+    }));
     try testing.expectEqual(@as(usize, 0), scan.holding());
 }
 

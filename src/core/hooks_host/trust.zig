@@ -11,8 +11,11 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
+const pathing = @import("../workspace/pathing.zig");
+const FileIdentity = @import("../tooling/file_mutation_contract.zig").FileIdentity;
 
-const trust_file_name = "hooks-trust.json";
+pub const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
 /// The most entries each list in the trust file may hold.
 pub const max_entries = 4096;
@@ -44,8 +47,8 @@ pub const Owner = enum { person, repo };
 
 pub fn ownerOf(layer: hooks.config.Layer) Owner {
     return switch (layer) {
-        .project, .claude_project => .repo,
-        .profile, .workspace, .claude_user => .person,
+        .project => .repo,
+        .profile, .workspace => .person,
     };
 }
 
@@ -217,8 +220,7 @@ pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: S
 /// The hash of a hook file's hooks of `layer`: the id and the `hook.hash` of each, in file order. `hook.hash` leaves
 /// the id out, since a hook with no id takes its id from it, so the id goes in here: `fx hook disable` names a hook by
 /// its id, and a renamed hook must not slip past that. Each id is written after its length, so two hooks' ids cannot
-/// run together. An edit elsewhere in the file, such as another setting in `.claude/settings.json`, leaves the hash as
-/// it was, and any added, removed, renamed, or edited hook changes it.
+/// run together. An edit elsewhere in the file, such as a key fx does not know, leaves the hash as it was, and any added, removed, renamed, or edited hook changes it.
 pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.Layer) Hash {
     var hasher = Sha256.init(.{});
     for (file_hooks) |*hook| {
@@ -308,11 +310,11 @@ const OpenRegularError = error{ FileNotFound, NotRegular, Changed, Unreadable };
 /// socket: a plain open of a FIFO that no writer has opened waits forever (review 6a, 6c).
 /// fx stats the path and refuses anything that is not a regular file. The shared open
 /// (`io_mod.openExistingReadOnlyRegularFile`) opens with O_NONBLOCK and checks the descriptor's
-/// kind, so a path swapped for a FIFO after the stat opens at once. This adds the inode check:
-/// a file swapped in between is refused, not read. The caller closes the file.
+/// kind, so a path swapped for a FIFO after the stat opens at once. This adds the identity
+/// check: a file swapped in between is refused, not read. The caller closes the file.
 fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
     const io = io_mod.getIo();
-    const before = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
+    const before = pathing.pathIdentity(file_path) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         else => return error.Unreadable,
     };
@@ -325,9 +327,17 @@ fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
         else => return error.Unreadable,
     };
     errdefer file.close(io);
+    const device = pathing.descriptorDevice(file.handle) catch return error.Unreadable;
     const stat = file.stat(io) catch return error.Unreadable;
-    if (stat.kind != .file or stat.inode != before.inode) return error.Changed;
+    if (!sameRegularFile(before, pathing.fileIdentity(device, stat))) return error.Changed;
     return .{ .file = file, .stat = stat };
+}
+
+/// Whether the file fx opened is the regular file it checked: the same inode on the same
+/// device, since each filesystem numbers its own inodes.
+fn sameRegularFile(before: FileIdentity, after: FileIdentity) bool {
+    return before.kind == .file and after.kind == .file and
+        before.inode == after.inode and before.device == after.device;
 }
 
 /// The refusal for a file that `openRegular` did not open, or null for a missing file, which is an
@@ -841,6 +851,38 @@ test "an open that finds the file changed reads as unreadable, not as group-writ
     try std.testing.expectEqual(@as(?LoadError, null), openRefusal("/hooks-trust.json", error.FileNotFound));
 }
 
+test "a file with the same inode on another device is another file" {
+    const opened: FileIdentity = .{ .device = 2049, .inode = 42, .kind = .file };
+    try std.testing.expect(sameRegularFile(opened, opened));
+    try std.testing.expect(!sameRegularFile(opened, .{ .device = 64769, .inode = 42, .kind = .file }));
+    try std.testing.expect(!sameRegularFile(opened, .{ .device = 2049, .inode = 43, .kind = .file }));
+    try std.testing.expect(!sameRegularFile(opened, .{ .device = 2049, .inode = 42, .kind = .named_pipe }));
+}
+
+test "a trust file reached by a symlink to another filesystem loads" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var shm = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-trust");
+    defer shm.deinit(alloc, io);
+    const target = try std.Io.Dir.path.join(alloc, &.{ shm.path, trust_file_name });
+    defer alloc.free(target);
+
+    var store = Store{};
+    defer store.deinit(alloc);
+    try std.testing.expect(try store.trustFolder(alloc, "/work/app"));
+    try save(alloc, target, &store);
+    try std.Io.Dir.cwd().symLink(io, target, fixture.file_path, .{ .is_directory = false });
+    // The link and its file sit on two filesystems, so only a stat that follows the link agrees with the open.
+    const link_folder = try pathing.directoryIdentity(fixture.tmp.dir);
+    if (link_folder.device == (try pathing.pathIdentity(target)).device) return error.SkipZigTest;
+
+    var loaded = try load(alloc, fixture.file_path);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.isFolderTrusted("/work/app"));
+}
+
 test "setDisabled false clears the entry, and recording twice keeps one" {
     const alloc = std.testing.allocator;
     var store = Store{};
@@ -885,10 +927,8 @@ test "a repo file's hooks run only in a trusted folder, and every file's hooks o
 
 test "the repo layers need the folder's trust and the person's layers do not" {
     try std.testing.expectEqual(Owner.repo, ownerOf(.project));
-    try std.testing.expectEqual(Owner.repo, ownerOf(.claude_project));
     try std.testing.expectEqual(Owner.person, ownerOf(.profile));
     try std.testing.expectEqual(Owner.person, ownerOf(.workspace));
-    try std.testing.expectEqual(Owner.person, ownerOf(.claude_user));
 }
 
 test "a hook file's hash follows its hooks of one layer, and not its other settings" {
@@ -897,7 +937,7 @@ test "a hook file's hash follows its hooks of one layer, and not its other setti
     const with_model = "{\"model\":\"a\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
     const edited = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./other.sh\"}]}]}}";
     const added = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"},{\"type\":\"command\",\"command\":\"true\"}]}]}}";
-    const options: hooks.config.ParseOptions = .{ .layer = .claude_project, .report_unknown_keys = false };
+    const options: hooks.config.ParseOptions = .{ .layer = .project };
 
     var base = try hooks.config.parse(alloc, guard, options);
     defer base.deinit(alloc);
@@ -908,12 +948,12 @@ test "a hook file's hash follows its hooks of one layer, and not its other setti
     var more = try hooks.config.parse(alloc, added, options);
     defer more.deinit(alloc);
 
-    const hash = hooksSha256(base.hooks, .claude_project);
-    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(other_setting.hooks, .claude_project));
-    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(changed.hooks, .claude_project)));
-    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .claude_project)));
+    const hash = hooksSha256(base.hooks, .project);
+    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(other_setting.hooks, .project));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(changed.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .project)));
     // Hooks of another layer in the same file do not count.
-    try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .claude_project), &hooksSha256(base.hooks, .project));
+    try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .profile), &hooksSha256(base.hooks, .profile));
 }
 
 test "a hook file's hash changes when a hook's id is renamed or removed, since fx hook disable names hooks by id" {
@@ -924,7 +964,7 @@ test "a hook file's hash changes when a hook's id is renamed or removed, since f
     // The id moves from one hook to the other: the same set of ids, in a different order.
     const pair = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"a\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"b\",\"command\":\"y\"}]}]}}";
     const swapped = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"b\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"a\",\"command\":\"y\"}]}]}}";
-    const options: hooks.config.ParseOptions = .{ .layer = .project, .report_unknown_keys = false };
+    const options: hooks.config.ParseOptions = .{ .layer = .project };
 
     var base = try hooks.config.parse(alloc, named, options);
     defer base.deinit(alloc);
@@ -956,7 +996,7 @@ test "untrusting a folder forgets it and its own files' approvals, and keeps the
     _ = try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1));
     _ = try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json" }, testHash(2));
 
-    const repo_files = [_][]const u8{ "/work/app/.fx/hooks.json", "/work/app/.claude/settings.json" };
+    const repo_files = [_][]const u8{"/work/app/.fx/hooks.json"};
     try std.testing.expect(store.untrustFolder(alloc, "/work/app", &repo_files));
     try std.testing.expect(!store.isFolderTrusted("/work/app"));
     try std.testing.expect(store.isFolderTrusted("/work/other"));

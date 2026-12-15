@@ -468,7 +468,8 @@ fn buildFooterSurfaceProjection(
     const show_key_field = input_visible and top_surface == null and signInPickerOf(ctx).place() == .composer;
     const show_key_column = show_key_field or (input_visible and top_surface == null and ctx.provider_picker_stage == .api_key);
     const show_provider_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
-        (show_key_column or !ctx.stream.active) and ctx.provider_query_active and !show_model_query;
+        (show_key_column or !ctx.stream.active or ctx.provider_picker_during_turn) and
+        ctx.provider_query_active and !show_model_query;
     const show_file_query = !viewer_active and !show_inline_catalog and !show_skills_query and !modal_active and ctx.file_query_active and !show_model_query and !show_provider_query;
     const prepared_slash_prefix = if (!show_auth_picker and
         !show_inline_catalog and

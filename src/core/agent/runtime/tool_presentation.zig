@@ -1984,8 +1984,7 @@ fn runningCommandDecisionIn(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const action = tool_args.optionalStringArg(args, "action") orelse "run";
-    if (!std.mem.eql(u8, action, "run")) return null;
+    if (!tool_args.shellActionIsRun(args)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2005,6 +2004,9 @@ test "a shell run that returns its command running reads Still running" {
 
     const no_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"command\":\"sleep 30\"}" };
     try std.testing.expect((try runningCommandDecision(no_action, running)) != null);
+    // The shell refuses an action that is not a string, so no command runs.
+    const null_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":null,\"command\":\"sleep 30\"}" };
+    try std.testing.expect((try runningCommandDecision(null_action, running)) == null);
 
     const finished = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"running\"}";
     try std.testing.expect((try runningCommandDecision(run, finished)) == null);
@@ -2318,7 +2320,7 @@ fn failureStatusDetail(
             if (actionable.len > 0 and
                 std.mem.findScalar(u8, actionable, '\r') == null)
             {
-                const masked = try text_utils.maskSecrets(arena, actionable);
+                const masked = try text_utils.maskSecretsCutShort(arena, actionable);
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
                 return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
@@ -2367,7 +2369,7 @@ pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
         try mcp_tool_result.protocolErrorWithoutData(server_text);
-    const masked_detail = try text_utils.maskSecrets(arena, detail);
+    const masked_detail = try text_utils.maskSecretsCutShort(arena, detail);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked_detail, 256);
     return if (encoded.bytes.len == 0) null else encoded.bytes;
 }
@@ -4222,6 +4224,17 @@ test "MCP failure text with an escaped tab before a password shows the cause mas
     try std.testing.expect(std.mem.find(u8, cause, "hunter2") == null);
 }
 
+test "MCP failure text masks a key the server cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"Key ghp_SplitSecret123456... was rejected."}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, cause, "[redacted]") != null);
+}
+
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4883,6 +4896,28 @@ test "failure status detail masks the actionable edit failure reason" {
     const failure_output = "edit_file failed: MY_NOTE_" ++ "TOKEN=abcdefgh";
     const detail = (try failureStatusDetail(arena, call, result, failure_output, &.{})).?;
     try std.testing.expectEqualStrings("MY_NOTE_" ++ "TOKEN=[redacted]", detail);
+}
+
+test "failure status detail masks a key the tool output cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call: ToolCall = .{ .id = "call_edit_fail", .name = "edit_file", .arguments_json = "{}" };
+    const result: ToolExecutionResult = .{ .model_output = "", .status = .failure, .status_detail = "preflight failed" };
+    const failure_output = "edit_file failed: key ghp_SplitSecret123456... was rejected";
+    const detail = (try failureStatusDetail(arena_state.allocator(), call, result, failure_output, &.{})).?;
+    try std.testing.expect(std.mem.find(u8, detail, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
+}
+
+test "failure status detail masks a key a non-edit tool's output cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call: ToolCall = .{ .id = "call_fetch_fail", .name = "web_fetch", .arguments_json = "{}" };
+    const result: ToolExecutionResult = .{ .model_output = "", .status = .failure, .status_detail = "preflight failed" };
+    const failure_output = "web_fetch failed: key ghp_SplitSecret123456... was rejected";
+    const detail = (try failureStatusDetail(arena_state.allocator(), call, result, failure_output, &.{})).?;
+    try std.testing.expect(std.mem.find(u8, detail, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
 }
 
 test "failure status detail shows the first line of a multi-line edit failure" {

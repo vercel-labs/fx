@@ -3,7 +3,7 @@
   "env": {
     "FX_AGENT": {
       "job": "integration",
-      "stability": "stable"
+      "stability": "experimental"
     },
     "FX_AUTH_MODE": {
       "job": "internal",
@@ -59,6 +59,10 @@
       "stability": "internal"
     },
     "FX_GATEWAY_CHAT_URL": {
+      "job": "internal",
+      "stability": "internal"
+    },
+    "FX_GOOGLE_PLAN": {
       "job": "internal",
       "stability": "internal"
     },
@@ -131,7 +135,7 @@
     },
     "FX_SESSION_ID": {
       "job": "integration",
-      "stability": "stable"
+      "stability": "experimental"
     },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
@@ -404,6 +408,10 @@
       "stability": "internal"
     },
     "FX_TEST_MONITOR_RUN_TIMEOUT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_QUESTION_LIMIT_MS": {
       "job": "test",
       "stability": "internal"
     },

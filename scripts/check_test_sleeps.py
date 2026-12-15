@@ -32,13 +32,12 @@ Usage:
 from __future__ import annotations
 
 import bisect
-import json
 import pathlib
 import re
 import sys
 from collections import defaultdict
 
-from scripts import zig_facts, zig_text
+from scripts import count_baseline, zig_facts, zig_text
 from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -99,29 +98,15 @@ def sleeps(root: pathlib.Path) -> dict[str, list[int]]:
     return dict(sorted(found.items()))
 
 
-class BaselineError(Exception):
-    """The baseline cannot be read, or holds something other than a count of
-    0 or more for each file."""
+BaselineError = count_baseline.BaselineError
 
 
 def read_baseline(root: pathlib.Path) -> dict[str, int] | None:
-    path = root / BASELINE
-    if not path.is_file():
-        return None
-    try:
-        counts = json.loads(path.read_text(encoding="utf-8"))
-    # ValueError covers JSONDecodeError and a count with more digits than
-    # Python turns into an int; RecursionError, nesting deeper than the
-    # parser goes.
-    except (OSError, ValueError, RecursionError) as error:
-        raise BaselineError(f"cannot read {BASELINE}: {error}") from None
-    if not isinstance(counts, dict) or not all(isinstance(count, int) and not isinstance(count, bool) and count >= 0 for count in counts.values()):
-        raise BaselineError(f"{BASELINE} must hold an object with a count of 0 or more for each file")
-    return counts
+    return count_baseline.read(root, BASELINE)
 
 
 def write_baseline(root: pathlib.Path, counts: dict[str, int]) -> None:
-    (root / BASELINE).write_text(json.dumps(counts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    count_baseline.write(root, BASELINE, counts)
 
 
 def check(root: pathlib.Path, write: bool = False) -> list[str]:

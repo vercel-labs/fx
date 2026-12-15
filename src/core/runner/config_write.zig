@@ -157,6 +157,9 @@ fn writeUnderLock(
     };
     var check: config.Diagnostic = .{};
     _ = config.parse(arena, bytes, paths.home, &check) catch return failed(.write_failed);
+    // The file is written back indented, so even a file fx read can grow past
+    // what it reads; such a write would leave a config fx refuses.
+    if (bytes.len > config.max_bytes) return invalid(alloc, "{s}: written back, it would be over " ++ std.fmt.comptimePrint("{d}", .{config.max_bytes / 1024}) ++ " KiB, the most fx reads; make it smaller by hand first", .{config_path});
 
     io_mod.durableReplaceVerified(arena, sandbox, config_name, bytes) catch return failed(.write_failed);
     removeStaleTemps(sandbox, temp_prefix, now_s);
@@ -233,7 +236,7 @@ fn readConfigText(arena: std.mem.Allocator, sandbox: *io_mod.VerifiedDir) !?[]co
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(arena, &file, config.max_bytes);
+    return try io_mod.readFileToEnd(arena, &file, config.max_bytes + 1);
 }
 
 /// Deletes the leftover temp files named `prefix` that are older than the stale age
@@ -815,4 +818,37 @@ test "a symlinked sandbox folder is refused, and nothing is written outside fx_h
     try testing.expectEqual(setup.Reason.write_failed, result.failed);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "outside/config.json", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "outside/config.lock", .{}));
+}
+
+test "a config of exactly max_bytes is written, and a write that would make it larger is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+
+    const head = "{\"grace_ms\":3000}";
+    const full = try alloc.alloc(u8, config.max_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    try putConfig(tmp.dir, full);
+    const first = writeOnce(alloc, fx_home, try fingerprintOf(alloc, full), testDestination());
+    try testing.expect(first == .written);
+
+    // Written back indented, a compact file under the limit grows past it.
+    var compact: std.ArrayList(u8) = .empty;
+    defer compact.deinit(alloc);
+    try compact.appendSlice(alloc, "{\"rules\":[{\"command\":\"ls\",\"runner\":\"local\"}");
+    while (compact.items.len < config.max_bytes * 3 / 4) try compact.appendSlice(alloc, ",{\"command\":\"ls\",\"runner\":\"local\"}");
+    try compact.appendSlice(alloc, "]}");
+    try putConfig(tmp.dir, compact.items);
+    const result = writeOnce(alloc, fx_home, try fingerprintOf(alloc, compact.items), testDestination());
+    try testing.expect(result == .invalid);
+    defer alloc.free(result.invalid);
+    try testing.expect(std.mem.endsWith(u8, result.invalid, "/sandbox/config.json: written back, it would be over 256 KiB, the most fx reads; make it smaller by hand first"));
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const after = try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena_state.allocator(), .limited(config.max_bytes + 2));
+    try testing.expectEqualSlices(u8, compact.items, after);
 }

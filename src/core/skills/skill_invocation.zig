@@ -21,7 +21,7 @@ const discovery_model_notice = "<skill_discovery_warning details=\"context_notic
 /// How a skill's text starts when a call opens the skill.
 pub const content_name_prefix = "<skill_content name=\"";
 const test_workspace_roots = [_]skill_contract.RootSpec{
-    .{ .source = .workspace_shared, .path = "skills" },
+    .{ .source = .workspace_fx, .path = "skills" },
 };
 const test_root_policy: skill_contract.RootPolicy = .{
     .workspace_roots = &test_workspace_roots,
@@ -1524,7 +1524,7 @@ fn openTestSkillCandidate(
         .name = name,
         .description = "",
         .path = root,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     })) {
         .current => |candidate| candidate,
         .missing, .name_mismatch, .skipped => error.InvalidTestSkillCandidate,
@@ -1658,7 +1658,7 @@ fn checkSkillErrorFormattingAllocationFailures(alloc: Allocator) !void {
     alloc.free(mismatch);
 
     const duplicates = [_]skill_runtime.Skill{
-        .{ .name = "workflow", .description = "A", .path = "/tmp/a/workflow", .source = .workspace_shared },
+        .{ .name = "workflow", .description = "A", .path = "/tmp/a/workflow", .source = .workspace_fx },
         .{ .name = "workflow", .description = "B", .path = "/tmp/b/workflow", .source = .global_fx },
     };
     const ambiguous = try formatAmbiguousSkill(alloc, &duplicates, "workflow", tool_result_limits.default_max_tool_result_bytes);
@@ -2071,7 +2071,7 @@ test "explicit invocation reports user byte ceilings without partial success" {
 test "explicit binding plan preserves supplied order and adds prompt matches once" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "review", .description = "Review changes", .path = "/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "Review changes", .path = "/skills/review", .source = .workspace_fx },
         .{ .name = "release", .description = "Prepare a release", .path = "/skills/release", .source = .global_fx },
     };
     const bindings = [_]ExplicitBinding{
@@ -2608,7 +2608,7 @@ test "ambiguous skill failure uses configured bound and exact omitted count" {
     @memcpy(long_location[long_location.len - tail.len ..], tail);
 
     const duplicates = [_]skill_runtime.Skill{
-        .{ .name = "workflow", .description = "A", .path = long_location, .source = .workspace_shared },
+        .{ .name = "workflow", .description = "A", .path = long_location, .source = .workspace_fx },
         .{ .name = "workflow", .description = "B", .path = long_location, .source = .global_fx },
     };
     const output = try formatAmbiguousSkill(alloc, &duplicates, "workflow", 1024);

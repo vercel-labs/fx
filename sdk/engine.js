@@ -4,7 +4,7 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
-import { googleApiKeySpec } from "./google.js";
+import { googleApiKeySpec, googlePlanSpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
 import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
@@ -210,6 +210,10 @@ export function normalizeAgentOptions(value) {
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
   const hostKeyProvider = apiKeyProviders.has(options.provider);
+  if (options.googlePlan !== undefined) {
+    if (typeof options.googlePlan !== "boolean") throw new TypeError("googlePlan must be a boolean");
+    if (options.provider !== "google") throw new TypeError('googlePlan needs provider "google"');
+  }
   // Gateway needs its key; every other provider runs on the host's credentials.
   options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
   if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
@@ -568,6 +572,7 @@ function agentEnvironment(options) {
   return {
     ...(options.apiKey === undefined ? {} : { AI_GATEWAY_API_KEY: options.apiKey }),
     ...(options.providerName === undefined ? {} : { FX_PROVIDER: options.providerName }),
+    ...(options.googlePlan === undefined ? {} : { FX_GOOGLE_PLAN: options.googlePlan ? "true" : "false" }),
     ...(options.customProvider === undefined ? {} : { FX_CONFIGURED_PROVIDERS: options.customProvider.json }),
     ...(options.model === undefined ? {} : { FX_MODEL: options.model }),
     ...(options.effort === undefined ? {} : { FX_EFFORT: options.effort }),
@@ -1315,13 +1320,16 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
-  // Follow-ups waiting for the turn ahead of them, oldest first.
+  // Follow-ups waiting for the turn ahead of them, oldest first. Once
+  // `close()` begins, none is queued or starts: the turn it cancels still
+  // ends before `closing` is set.
   const followUps = [];
+  let closeBegun = false;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
   // of any the journal held: those have no caller, so each waits for
   // `resume()` to start it, oldest first.
   const runNextFollowUp = (resuming = false) => {
-    if (activeTurn || closing || journalFailure) return;
+    if (activeTurn || closing || closeBegun || journalFailure) return;
     const index = followUps.findIndex((entry) => (entry.held === true) === resuming);
     if (index < 0) return;
     const [next] = followUps.splice(index, 1);
@@ -1434,6 +1442,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       emit("journal.error", { error: error instanceof Error ? error.name : "Error" });
       journalHook("journal.error", { error: error instanceof Error ? error.name : "Error", fenced: error?.code === "FX_FENCED" || error?.cause?.code === "FX_FENCED" });
       rejectInputWaiters([...inputWaiters.keys()], journalFailure);
+      // No turn starts after a failed append, so a queued follow-up fails now.
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(reportJournalFailure());
       // Nothing the turn does from here can be saved, and after a fence the
       // session has another owner: stop the turn and its effects now.
       activeTurn?.cancel();
@@ -1508,7 +1518,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
     : options.provider === "google"
-      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      ? createSubscriptionAuthorizer(
+        [options.googlePlan === true ? googlePlanSpec(() => sessionId) : googleApiKeySpec(() => sessionId)],
+        { credentials: options.credentials, fetch: hostFetch },
+      )
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
@@ -2054,7 +2067,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * journal holds it.
      */
     followUp(input) {
-      if (closing) return Promise.reject(new Error("fx agent is closed"));
+      if (closing || closeBegun) return Promise.reject(new Error("fx agent is closed"));
       if (journalFailure) return Promise.reject(reportJournalFailure());
       if (handedOff) return Promise.reject(handedOffError());
       let text;
@@ -2113,14 +2126,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         if (journal) await closeJournal();
         return;
       }
+      // No follow-up starts once close begins, not even when the turn it
+      // waits for ends below. A journal keeps an accepted one; the next
+      // `resume()` runs it.
+      closeBegun = true;
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       const turn = activeTurn;
       turn?.cancel();
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
       closing = true;
-      // A journal keeps these; the next `resume()` runs them.
-      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       runtime.closeStdin();
       await runtime.exited;
       // Every append the session started has landed, or close reports why.
@@ -2315,47 +2331,50 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      // One open steer per id, as the native core queues them (`src/acp/libfx_steering.zig`).
-      const previous = steers.get(id);
-      if (previous?.open) return Promise.reject(new Error("Invalid or repeated input id"));
-      if (previous) forgetSteer(id);
-      const local = { sent: false, withdrawn: false, taken: false, calls: 0, open: true };
+      // A steer id names one input of the turn, as the journal folds a turn's
+      // inputs (`src/core/agent/runtime/journal.zig` input_accepted): open,
+      // taken, or withdrawn, it is free again only in the next turn.
+      if (steers.has(id)) return Promise.reject(new Error("Invalid or repeated input id"));
+      const bytes = resolvePromptStart ? encoder.encode(text).length : 0;
+      if (resolvePromptStart && (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes)) {
+        return Promise.reject(new Error("steering queue is full"));
+      }
+      const local = { sent: false, withdrawn: false, taken: false, calls: 0 };
       steers.set(id, local);
+      // A steer refused before the core accepted it holds no id in the turn.
+      const refused = (error) => {
+        if (steers.get(id) === local) steers.delete(id);
+        throw error;
+      };
       const apply = () => {
-        if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
         if (finished || cancelled || activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
+        local.sent = true;
+        let sent;
         try {
-          local.sent = true;
-          const sent = typeof runtime.steer === "function"
+          sent = typeof runtime.steer === "function"
             ? Promise.resolve(runtime.steer(text, id))
             : request("libfx/steer", { sessionId, text, id });
-          return readsInputs(id, local, sent.then(() => takenSteer(id, local)).then(
-            () => ({ id }),
-            (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
-          ));
         } catch (error) {
-          return Promise.reject(error);
+          sent = Promise.reject(error);
         }
+        return readsInputs(id, local, sent.then(() => takenSteer(id, local), refused).then(
+          () => ({ id }),
+          (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
+        ));
       };
-      const enqueue = () => {
-        if (!resolvePromptStart) return apply();
-        const bytes = encoder.encode(text).length;
-        if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-          return Promise.reject(new Error("steering queue is full"));
-        }
-        pendingSteeringCount++;
-        pendingSteeringBytes += bytes;
-        return promptStarted.then((started) => {
-          // Withdrawn during image preparation: it never reached the core.
-          if (local.withdrawn) return { id, withdrawn: true };
-          if (coreExitError && !cancelled) throw coreExitError;
-          return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
-        }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
-      };
-      return enqueue().finally(() => { local.open = false; });
+      if (!resolvePromptStart) return apply();
+      pendingSteeringCount++;
+      pendingSteeringBytes += bytes;
+      return promptStarted.then((started) => {
+        // Withdrawn during image preparation: it never reached the core.
+        if (local.withdrawn) return { id, withdrawn: true };
+        if (coreExitError && !cancelled) throw coreExitError;
+        return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
+      }).catch((error) => (local.sent ? Promise.reject(error) : refused(error)))
+        .finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
     };
     const toolControllers = new Set();
     let finished = false;

@@ -76,12 +76,6 @@ pub const KnownWait = enum {
     /// N906: a close stops the commands, awaits their stops, and joins their
     /// threads (`stopAllAndJoin`). Bounded since #5433.
     command_threads_stop,
-    /// N908: a cancelled sign-in joins its poll thread.
-    sign_in_cancel_join,
-    /// N908: closing an agent awaits its Ctrl+O archive read that still runs
-    /// (`Persistence.deinit`), because the read reads through the agent's
-    /// store, which the close frees next. N1058 moves it off the loop.
-    archive_read_agent_close,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
     /// N964, macOS only: a Keychain read, write, or delete runs a `security`

@@ -35,3 +35,34 @@ export function withoutCallDetails(toolCalls: unknown): ToolCall[] {
     return rest;
   });
 }
+
+// fx's key rule (`text_utils.hasSecretKeyPart`): a word that holds one of
+// these, with `_`, `-`, or no separator, names a secret.
+const SECRET_WORD = /passwd|database[_-]?url|password|api[_-]?key|apikey|secret|token|private[_-]?key|access[_-]?key/i;
+
+export const SECRET_CUT_MARKER = "…[cut before a secret-named field";
+
+/** Whether `text` holds a word that fx's key rule names, so fx cuts it as free text. */
+export function namesSecret(text: string): boolean {
+  return SECRET_WORD.test(text);
+}
+
+/**
+ * Checks free text as `fx ask --json` shows it: the lines of `expected`
+ * before its first line with a secret-named word, then the cut marker with a
+ * count of the bytes it hid. fx counts after its display mask, so the count
+ * is not compared. Lines end at `\n`, `\r`, or their escapes.
+ */
+export function expectShownFreeText(actual: unknown, expected: string, label?: string): void {
+  let kept = "";
+  for (const line of expected.split(/(?<=\n|\r|\\n|\\r)/)) {
+    if (SECRET_WORD.test(line)) {
+      expect(typeof actual, label).toBe("string");
+      expect((actual as string).startsWith(`${kept}${SECRET_CUT_MARKER}; `), label).toBe(true);
+      expect(actual as string, label).toMatch(/; \d+ more bytes\]$/);
+      return;
+    }
+    kept += line;
+  }
+  expect(actual, label).toBe(expected);
+}

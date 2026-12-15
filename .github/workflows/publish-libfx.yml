@@ -480,6 +480,7 @@ jobs:
           # The rule comes from this workflow's own commit, since the build's
           # checkout can be older than the script.
           git show "${GITHUB_SHA}:scripts/dev-channel-forward.sh" > "$RUNNER_TEMP/dev-channel-forward.sh"
+          git show "${GITHUB_SHA}:scripts/clean-git.sh" > "$RUNNER_TEMP/clean-git.sh"
           bash "$RUNNER_TEMP/dev-channel-forward.sh" "$CURRENT_SHA" "$RELEASE_SHA" "$MAIN_SHA"
 
       - name: Publish the verified archive with npm trusted publishing

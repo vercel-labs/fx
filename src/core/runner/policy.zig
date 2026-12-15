@@ -352,6 +352,7 @@ fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
     const owned = self.arena.allocator();
     const home_copy = try owned.dupe(u8, home);
     const base = vercel.resolveBaseUrl(io_mod.getenv(vercel.override_env));
+    // check_alloc_literals: `owned` is `self.arena.allocator()`, the policy's `std.heap.ArenaAllocator`.
     return .{
         .alloc = self.gpa,
         .slot = self.remote,
@@ -429,7 +430,7 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
         return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
+    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes + 1) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
@@ -563,7 +564,7 @@ pub fn readLastRemote(alloc: Allocator, fx_home: []const u8, home: []const u8) A
 
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch return null;
     defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| switch (err) {
+    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -1462,4 +1463,22 @@ test "a sandbox state folder fx can't create says why in words" {
     const expected = try alloc.print("could not create {s}/sandbox/state: it is a link, or not the kind of file or folder fx expects", .{fx_home});
     defer alloc.free(expected);
     try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "a sandbox config of exactly the 256 KiB a config may hold loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    const head = "{\"grace_ms\":2000}";
+    const text = try alloc.alloc(u8, max_config_bytes);
+    defer alloc.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..], ' ');
+    try writeConfigFile(tmp.dir, text);
+
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try testing.expectEqualStrings("", policy.message());
 }

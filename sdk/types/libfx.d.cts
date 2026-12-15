@@ -659,8 +659,9 @@ export interface FxEngineTurn {
   /** Stops the turn. `{ reason: "handoff" }` stores nothing more, so the next agent continues it; it needs persistence. */
   cancel(options?: { reason?: "handoff" }): void;
   /**
-   * Appends guidance at the next safe model boundary. While a steer with the same `id` is still open, another rejects
-   * at once with "Invalid or repeated input id", and once the first settles, its id is free again.
+   * Appends guidance at the next safe model boundary. An `id` names one steer of the turn: a steer with the `id` of an
+   * earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id". One the
+   * turn refused before accepting it, such as when its queue is full, holds no `id`. The next turn takes the `id` again.
    */
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
@@ -681,7 +682,11 @@ export interface FxEngine {
   prompt(input: FxPromptInput, options?: FxEnginePromptOptions): FxEngineTurn;
   /** Continues the turn the last process left open, or the next held follow-up; null when there is none. */
   resume(options?: FxResumeOptions): FxEngineTurn | null;
-  /** Queues text to run as its own turn once the current turn ends, or at once when none is running. */
+  /**
+   * Queues text to run as its own turn once the current turn ends, or at once when none is running. When no turn can
+   * start for it, because `close()` began, the core exited, or a journal write failed, it rejects with that error, and
+   * so does `accepted` unless a journal stored it already.
+   */
   followUp(input: FxSteeringInput): FxFollowUp;
   /** The conversation as opaque, bounded, versioned bytes, when no prompt is running. */
   checkpoint(): Promise<Uint8Array>;
@@ -717,6 +722,7 @@ export interface FxProviderCredentials {
 /** Runs on AI Gateway, the default. */
 export interface FxGatewayProvider {
   provider?: "gateway" | undefined;
+  googlePlan?: undefined;
   credentials?: undefined;
   onCredentials?: undefined;
   refreshLock?: undefined;
@@ -725,6 +731,7 @@ export interface FxGatewayProvider {
 /** Runs on a user's plan instead of AI Gateway. */
 interface FxSubscriptionProvider<Provider extends "codex" | "grok"> {
   provider: Provider;
+  googlePlan?: undefined;
   /** Credentials for the provider's requests, asked for in whichever process runs the turn. `sessionId` is set for model requests and absent for the model list. */
   credentials: (request: { provider: Provider; sessionId?: string }) => FxProviderCredentials | Promise<FxProviderCredentials>;
   /** Receives credentials libfx refreshed, so the host can save them. */
@@ -743,11 +750,36 @@ export type FxCodexProvider = FxSubscriptionProvider<"codex">;
 /** Runs on a Grok plan instead of AI Gateway. */
 export type FxGrokProvider = FxSubscriptionProvider<"grok">;
 
+/** A short-lived Google AI Ultra plan access token supplied by a local host. */
+export interface FxGooglePlanCredentials {
+  accessToken: string;
+  apiKey?: never;
+  refreshToken?: never;
+}
+
 /** Runs on Google's Gemini API with a Gemini API key instead of AI Gateway. */
 export interface FxGoogleProvider {
   provider: "google";
+  googlePlan?: false | undefined;
   /** The Gemini API key for the provider's requests, asked for in whichever process runs the turn. */
   credentials: (request: { provider: "google"; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>;
+  onCredentials?: undefined;
+  refreshLock?: undefined;
+}
+
+/**
+ * Runs on a user's Google AI Ultra plan with a short-lived access token
+ * supplied by a local host. The host owns user consent, account selection,
+ * renewal, and sign-out; libfx never runs Google OAuth, never reads fx's saved
+ * login, and never switches to an API key. Do not ship Google's desktop OAuth
+ * client secret to a browser.
+ */
+export interface FxGooglePlanProvider {
+  provider: "google";
+  /** Explicitly selects Google's per-user quota plan endpoint instead of the Gemini API key route. */
+  googlePlan: true;
+  /** The short-lived Google OAuth access token for plan requests, asked for in whichever process runs the turn. */
+  credentials: (request: { provider: "google"; sessionId?: string }) => FxGooglePlanCredentials | Promise<FxGooglePlanCredentials>;
   onCredentials?: undefined;
   refreshLock?: undefined;
 }
@@ -791,6 +823,7 @@ export interface FxApiKeyCredentials {
 /** Runs on a custom provider instead of AI Gateway. */
 export interface FxCustomProvider {
   provider: FxCustomProviderDefinition;
+  googlePlan?: undefined;
   /** The API key for the provider's requests, asked for in whichever process runs the turn. Omit it for a server that needs no key. */
   credentials?: ((request: { provider: string; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>) | undefined;
   onCredentials?: undefined;
@@ -803,7 +836,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+  | ((FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
     /** The provider's own model. Required: fx's built-in model is an AI Gateway id. Spaces around an ID are trimmed, and an ID of only spaces names no model. */
@@ -839,7 +872,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */
@@ -920,7 +953,10 @@ export type FxSessionTurnEvent = FxTurnEvent & { epoch?: number };
 
 /** A view of one durable turn. It reads the session stream only once its events, `readable` or `result` are used. Dropping it cancels nothing; call `session.cancel()` to stop the turn. */
 export interface FxTurnView<Result> {
-  /** Resolves once the prompt is stored, or at once for a prompt whose signal had already aborted. */
+  /**
+   * Resolves once the prompt is stored. A prompt whose signal aborts before its send begins is never stored: `accepted`
+   * resolves with its ids all the same, and `result` resolves with `stopReason: "cancelled"`.
+   */
   readonly accepted: Promise<FxAccepted>;
   /** Resolves when the turn ends. */
   readonly result: Promise<Result>;
@@ -965,7 +1001,7 @@ export type FxStreamLine = (
 
 /** One durable conversation. Opening a session reads nothing; its first prompt does. */
 export interface FxSession {
-  /** The session's id; for a new session, null until its first prompt is accepted. */
+  /** The session's id; for a new session, null until the session is first used, as by its first prompt. */
   readonly id: string | null;
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
@@ -980,10 +1016,14 @@ export interface FxSession {
   /**
    * Steers the running turn the way the fx CLI does: it cuts a streaming reply short, waits for a running tool, and
    * joins a turn waiting to start. When no turn runs or waits, it starts one. A steer with images or resources cannot
-   * join a turn: the running one ends at its next safe point and the steer runs next.
+   * join a turn: the running one ends at its next safe point and the steer runs next. A steer is guidance for the
+   * model, whatever it says: one such as "stop it" does not cancel the turn.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
+  /**
+   * Cancels the turn that runs when the cancel is stored, and only that turn: a prompt waiting behind it still runs
+   * next, once. A prompt's `signal` cancels that prompt whether it runs or waits.
+   */
   cancel(): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;
@@ -993,7 +1033,7 @@ export interface FxSession {
 export interface FxAgent {
   /** The agent's name, `"default"` unless `createFxAgent()` gave one. */
   readonly name: string;
-  /** Opens the session `id`, or starts a new one without it. Any other value, `null` included, throws. */
+  /** Opens the session `id`, or starts a new one without it. Opening does no I/O; the session's first use does. Any other value, `null` included, throws. */
   session(id?: string, options?: FxSessionOptions): FxSession;
   /** An id for a new session, before its first prompt. */
   newSessionId(): Promise<string>;
@@ -1007,7 +1047,10 @@ export interface FxAgent {
   wakeHandler(): (request: Request) => Promise<Response>;
   /** Stops every turn this process runs at its next safe point, so another process continues it, and sends new work to other processes. A turn that reaches no safe point within `within` milliseconds, from 0 to 2147483647, is cut off as at its deadline; when several calls give a bound, the earliest cut-off holds. Resolves once this process let go of its sessions. */
   handOff(options?: { within?: number }): Promise<void>;
-  /** Waits for the turns this process is running, then lets their sessions go. */
+  /**
+   * Waits for the turns this process is running, then lets their sessions go. From the call on, the agent and every
+   * session it opened refuse new calls with "agent is closed".
+   */
   close(): Promise<void>;
 }
 

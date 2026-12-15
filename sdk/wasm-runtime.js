@@ -35,6 +35,13 @@ function validWorkspacePath(path) {
   return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
 }
 
+// A custom reader may lack a cancel.
+async function cancelReader(reader) {
+  try {
+    await reader?.cancel();
+  } catch {}
+}
+
 function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
@@ -157,6 +164,8 @@ function createRuntime(options) {
   const streams = new Map();
   const httpRequests = new Set();
   const steering = [];
+  // A journal takes an input id once per turn (journal.zig input_accepted).
+  const steeringIds = new Set();
   let steeringBytes = 0;
   let steeringOpen = false;
   // A steer that cannot join the running turn waits to run next.
@@ -357,6 +366,7 @@ function createRuntime(options) {
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      if (controller.signal.aborted) return void cancelResponseBody(response);
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -372,6 +382,7 @@ function createRuntime(options) {
     const state = streams.get(handle);
     if (!state) return -1;
     const settled = () => {
+      if (state.controller.signal.aborted) return -2;
       if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
       if (!state.response) return 0;
       new DataView(memory().buffer).setUint16(statusOut, state.status, true);
@@ -404,7 +415,15 @@ function createRuntime(options) {
       state.leftover = chunk.subarray(written.length);
       return written.length;
     };
+    // A cancel drops what the core did not read and any failure the host
+    // recorded, as the native host does (`src/napi_fetch_state.zig` `decide`),
+    // so the turn ends cancelled (`sdk/tests/test-wasm-stream-cancel.mjs`).
     const consume = () => {
+      if (state.controller.signal.aborted) {
+        state.leftover = new Uint8Array();
+        state.readResult = null;
+        return -2;
+      }
       if (state.leftover.length) return copy(state.leftover);
       if (state.readError) return state.readError?.name === "AbortError" ? -2 : -1;
       if (!state.readResult) return null;
@@ -432,6 +451,14 @@ function createRuntime(options) {
       const result = consume();
       return result === null ? -3 : yieldAfterReadyResult(result);
     });
+  }
+
+  // A fetch that ignores the abort keeps its body open.
+  function streamClose(handle) {
+    const state = streams.get(handle);
+    streams.delete(handle);
+    state?.controller.abort(abortReason);
+    void cancelReader(state?.reader);
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
@@ -475,6 +502,7 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
+    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
     if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
@@ -498,6 +526,10 @@ function createRuntime(options) {
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
       throw new Error("steering queue is full");
+    }
+    if (id) {
+      if (steeringIds.has(id)) throw new Error("Invalid or repeated input id");
+      steeringIds.add(id);
     }
     steering.push({ id, value });
     steeringBytes += value.length;
@@ -990,7 +1022,7 @@ function createRuntime(options) {
     fx_http_stream_open: streamOpen,
     fx_http_stream_status: new WebAssembly.Suspending(streamStatus),
     fx_http_stream_next: new WebAssembly.Suspending(streamNext),
-    fx_http_stream_close(handle) { const state = streams.get(handle); state?.controller.abort(abortReason); streams.delete(handle); },
+    fx_http_stream_close: streamClose,
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),

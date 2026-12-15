@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
+const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -164,6 +166,38 @@ const max_workspace_capture_bytes = max_inline_piece_bytes;
 var capture_turns: std.atomic.Value(u64) = .init(1);
 /// Lines per page when replaying history.
 const replay_page_lines: usize = 256;
+
+/// The most log an open reads of one compaction cycle. A real session's
+/// cycles stay far below it (the largest seen held 17 MB), so only a cycle
+/// whose compaction failed passes it; an open of such a session reads its
+/// newest turns within the bound, so its memory and time stay bounded
+/// (Release QA S4.9 and S4.11).
+const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
+
+/// What the model reads in place of the turns an open left out of a cycle
+/// that failed to compact (`Source.openCycleCut`). It is plain text, so
+/// it stands beside a compaction summary before it, never for the turns
+/// before it, and the log keeps the turns it stands for.
+pub const open_cut_model_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+
+/// What the screen shows where the turns of a cut cycle start.
+pub const open_cut_notice = std.fmt.comptimePrint("This session is too large to load whole: fx shows the newest {d} MB of turns. Older turns stay saved.", .{max_open_cycle_bytes_default / (1024 * 1024)});
+
+/// Tells a `visitHistorySinceCompaction` visitor, when it asks, that the
+/// turns it gets next start at a cycle's cut.
+fn tellCycleCut(visitor: anytype) !void {
+    const Visitor = @typeInfo(@TypeOf(visitor)).pointer.child;
+    if (comptime @hasDecl(Visitor, "cycleCut")) try visitor.cycleCut();
+}
+
+/// Tests set a small bound to cut a small log. Set it before an open starts,
+/// and reset it once the open ended, since the open may run on another thread.
+pub var test_max_open_cycle_bytes: ?u64 = null;
+
+fn maxOpenCycleBytes() u64 {
+    if (builtin.is_test) if (test_max_open_cycle_bytes) |bytes| return bytes;
+    return max_open_cycle_bytes_default;
+}
 
 pub const Host = sm.Host;
 pub const ChildOutcome = sm.Outcome;
@@ -478,11 +512,14 @@ pub const Store = struct {
     /// so each session's children come from its folded state, as `peek`
     /// reads it, down to the depth `Manager.delete` follows; a session
     /// deleted meanwhile is skipped, and any other failure returns null.
+    /// Each catalog page and each peeked state is read in the store's
+    /// allocator and freed at once, so `arena` keeps only the ids.
     pub fn sessionIds(store: *Store, arena: Allocator) ?[]const []const u8 {
+        const gpa = store.manager.gpa;
         var ids: std.ArrayList([]const u8) = .empty;
         var cursor: ?sm.ListCursor = null;
         while (true) {
-            var page = store.manager.list(arena, .all, cursor, 512) catch return null;
+            var page = store.manager.list(gpa, .all, cursor, 512) catch return null;
             defer page.deinit();
             for (page.items) |item| {
                 const id = arena.dupe(u8, item.id) catch return null;
@@ -496,11 +533,11 @@ pub const Store = struct {
         while (level_start < ids.items.len and depth <= 8) : (depth += 1) {
             const level_end = ids.items.len;
             for (level_start..level_end) |index| {
-                var peeked = store.manager.peek(arena, ids.items[index]) catch |err| switch (err) {
+                var peeked = store.manager.peek(gpa, ids.items[index]) catch |err| switch (err) {
                     error.NotFound => continue,
                     else => return null,
                 };
-                defer peeked.deinit(arena);
+                defer peeked.deinit(gpa);
                 for (peeked.state.children.items) |child| {
                     const id = arena.dupe(u8, child.id) catch return null;
                     ids.append(arena, id) catch return null;
@@ -562,8 +599,8 @@ pub const Store = struct {
     /// once it opened the child (`Session.interruptedRequest`), of the same
     /// lines, so the two never disagree. False for a child with no log. Read
     /// without the child's lock.
-    pub fn childTurnStoppedByFx(store: *Store, alloc: Allocator, child_id: []const u8) !bool {
-        const found = (readStoppedTurn(.{ .store = store, .id = child_id }, alloc) catch |err| switch (err) {
+    pub fn childTurnStoppedByFx(store: *Store, child_id: []const u8) !bool {
+        const found = (readStoppedTurn(.{ .store = store, .id = child_id }) catch |err| switch (err) {
             error.NotFound => return false,
             else => return err,
         }) orelse return false;
@@ -571,10 +608,11 @@ pub const Store = struct {
     }
 
     /// A child's newest preferences, read without its lock. Caller owns.
+    /// Each page is read in the store's allocator and freed before the next.
     pub fn childPreferences(store: *Store, alloc: Allocator, child_id: []const u8) !session_codec.DurableSessionPreferences {
         var from: sm.From = .end;
         while (true) {
-            var page = try store.manager.read(alloc, child_id, from, .backward, replay_page_lines);
+            var page = try store.manager.read(store.manager.gpa, child_id, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
@@ -962,13 +1000,14 @@ pub fn listLive(store: *Store, alloc: Allocator, workspace: ?[]const u8) !sessio
 /// writer lock as `pid` names it.
 fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Summary, pid: ?i64) !session_store.LiveSession {
     const summary = try summaryOf(arena, scratch, item);
-    const peeked = store.manager.peek(scratch, item.id) catch |err| switch (err) {
+    var peeked = store.manager.peek(store.manager.gpa, item.id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("session", "event=live_peek_failed session={s} err={s}", .{ item.id, @errorName(err) });
             return .{ .summary = summary, .saved_model = null, .state = .unknown, .agents = &.{}, .pid = pid };
         },
     };
+    defer peeked.deinit(store.manager.gpa);
     return .{
         .summary = summary,
         .saved_model = try savedModel(arena, peeked.state.prefs),
@@ -1070,7 +1109,11 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
         const address = try std.mem.concat(arena, u8, &.{ parent, "/", name });
         var nested: []const session_store.LiveAgent = &.{};
         if (depth < max_agent_depth) {
-            if (store.manager.peek(scratch, child.id)) |peeked| {
+            // Freed before the next subagent's, so a listing holds one
+            // state for each level it reads down.
+            if (store.manager.peek(store.manager.gpa, child.id)) |peeked_value| {
+                var peeked = peeked_value;
+                defer peeked.deinit(store.manager.gpa);
                 nested = try liveAgents(store, arena, scratch, address, peeked.state.children.items, depth + 1);
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1166,24 +1209,33 @@ const AgentLookup = union(enum) {
 pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !AgentLookup {
     // Only `parseSessionTarget` makes one, and it names at least one subagent.
     std.debug.assert(address.depth >= 1);
-    var peeked = store.manager.peek(arena, address.root) catch |err| return switch (err) {
-        error.NotFound, error.InvalidArgument => error.SessionNotFound,
-        else => err,
-    };
+    // Each parent's state is freed once its child is read, so `arena`
+    // keeps only what the lookup returns.
+    const gpa = store.manager.gpa;
+    var peeked = try peekAgentParent(store, address.root);
+    defer peeked.deinit(gpa);
     if (peeked.role != .root) return error.SessionNotFound;
     var parent: []const u8 = address.root;
     for (address.names(), 0..) |name, index| {
         const children = peeked.state.children.items;
         const child = (try newestNamed(arena, children, name)) orelse
             return .{ .missing = .{ .parent = parent, .name = name, .names = try agentNames(arena, children) } };
-        if (index + 1 == address.depth) return .{ .found = child.id };
+        if (index + 1 == address.depth) return .{ .found = try arena.dupe(u8, child.id) };
         parent = try std.mem.concat(arena, u8, &.{ parent, "/", name });
-        peeked = store.manager.peek(arena, child.id) catch |err| return switch (err) {
-            error.NotFound, error.InvalidArgument => error.SessionNotFound,
-            else => err,
-        };
+        const next = try peekAgentParent(store, child.id);
+        peeked.deinit(gpa);
+        peeked = next;
     }
     unreachable;
+}
+
+/// Session `id`'s state, in the store's allocator. A missing session is
+/// `error.SessionNotFound`.
+fn peekAgentParent(store: *Store, id: []const u8) !sm.Peeked {
+    return store.manager.peek(store.manager.gpa, id) catch |err| switch (err) {
+        error.NotFound, error.InvalidArgument => error.SessionNotFound,
+        else => err,
+    };
 }
 
 /// The names of the subagents in `children` that are not closed for good,
@@ -1322,12 +1374,26 @@ pub const Recovered = struct {
 /// A v1 session is salvaged as v1's recover salvaged it (D64). Caller owns
 /// the result.
 pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
+    const copy = (try openRecoveryCopy(store, id)) orelse return salvageV1(store, alloc, id);
+    defer copy.release();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const sa = scratch.allocator();
-    // Line 1 names the session's kind and workspace, however damaged the rest is.
-    var first = store.manager.read(sa, id, .start, .forward, 1) catch |err| return switch (err) {
-        error.NotFound, error.InvalidArgument => salvageV1(store, alloc, id),
+    var restored = try restoreFrom(.{ .store = store, .id = copy.id(), .handle = copy }, alloc, sa, try copy.state(sa), null);
+    defer restored.deinit(alloc);
+    const copy_id = try alloc.dupe(u8, copy.id());
+    errdefer alloc.free(copy_id);
+    copy.close() catch |err| debug_trace.logf("session", "event=sessions_v2_recovered_close_failed session={s} err={s}", .{ copy_id, @errorName(err) });
+    return .{ .id = copy_id, .history_len = restored.history.len, .files_complete = store.copyFiles(id, copy_id) };
+}
+
+/// The copy `fx session recover` makes of root session `id`, open, or null
+/// when v2 does not hold `id`.
+fn openRecoveryCopy(store: *Store, id: []const u8) !?sm.Session {
+    // Line 1 names the session's kind and workspace, however damaged the
+    // rest is. It is freed before the copy's turns are restored.
+    var first = store.manager.read(store.manager.gpa, id, .start, .forward, 1) catch |err| return switch (err) {
+        error.NotFound, error.InvalidArgument => null,
         else => err,
     };
     defer first.deinit();
@@ -1337,17 +1403,10 @@ pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
         else => return error.InvalidSessionFormat,
     };
     if (created.role != .root) return error.SessionNotFound;
-    const copy = store.manager.openFork(.{ .source = id, .at = .last_good, .workspace = created.workspace, .host = .ask }) catch |err| return switch (err) {
+    return store.manager.openFork(.{ .source = id, .at = .last_good, .workspace = created.workspace, .host = .ask }) catch |err| switch (err) {
         error.NotFound, error.ChildSession => error.SessionNotFound,
         else => err,
     };
-    defer copy.release();
-    var restored = try restoreFrom(.{ .store = store, .id = copy.id(), .handle = copy }, alloc, sa, try copy.state(sa), null);
-    defer restored.deinit(alloc);
-    const copy_id = try alloc.dupe(u8, copy.id());
-    errdefer alloc.free(copy_id);
-    copy.close() catch |err| debug_trace.logf("session", "event=sessions_v2_recovered_close_failed session={s} err={s}", .{ copy_id, @errorName(err) });
-    return .{ .id = copy_id, .history_len = restored.history.len, .files_complete = store.copyFiles(id, copy_id) };
 }
 
 /// `fx session recover` on a session only v1 holds (D64). Caller owns the
@@ -1734,14 +1793,15 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
                     continue;
                 };
                 if (!present) continue;
-                const child_state_value = store.manager.peek(a, child.id) catch |err| switch (err) {
+                var child_peeked = store.manager.peek(store.manager.gpa, child.id) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
                         debug_trace.logf("session", "event=doctor_v1_child_unread session={s} err={s}", .{ child.id, @errorName(err) });
                         continue;
                     },
                 };
-                if (try parseV1Source(a, child_state_value.state.v1_source)) |source| {
+                defer child_peeked.deinit(store.manager.gpa);
+                if (try parseV1Source(a, child_peeked.state.v1_source)) |source| {
                     if (source.keeps()) report.keeps_left_out += 1;
                 }
             }
@@ -2195,21 +2255,36 @@ fn movedFolder(kind: session_child_store.ManagedChildKind) ?[]const u8 {
 /// A moved name's key: a folder of a few bytes and a handle of at most 160.
 const movedKeyMax = 256;
 
-/// Whether the session `fx -c` opens in `workspace` left a request that a
-/// crash, a closed window, or an upgrade's restart stopped, the one its
-/// resume finds (`readStoppedTurn`, as `Session.interruptedRequest` reads
-/// it). A session another fx has open is working, not interrupted. Reads the
-/// index, the session's lock, and its log tail, and writes nothing. A log it
-/// cannot read points at nothing.
+/// Whether the session `fx -c` opens in `workspace`, when fx worked in it
+/// lately, left a request that a crash, a closed window, or an upgrade's
+/// restart stopped, the one its resume finds (`readStoppedTurn`, as
+/// `Session.interruptedRequest` reads it). A session another fx has open is
+/// working, not interrupted. Plain fx runs it at every start, so it reads
+/// only the index's newest entries (`Manager.lastOpenedRecently`), the
+/// session's lock, and its log tail, and writes nothing. A log it cannot
+/// read points at nothing.
 pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8) bool {
-    const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
+    const id = (store.manager.lastOpenedRecently(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
-    const found = readStoppedTurn(.{ .store = store, .id = id }, alloc) catch |err| {
+    const found = readStoppedTurn(.{ .store = store, .id = id }) catch |err| {
         debug_trace.logf("session", "event=interrupted_turn_unread session={s} err={s}", .{ id, @errorName(err) });
         return false;
     };
     return found != null;
+}
+
+/// The id of the session `target` names in `workspace`, as
+/// `Session.resumeSession` picks it for `host`, read without any lock: for a
+/// launch whose open found the session busy, so the picker can show its row.
+/// Null when the target names none. Caller owns the id.
+pub fn targetSessionId(store: *Store, alloc: Allocator, target: Target, workspace: []const u8, host: Host) !?[]u8 {
+    return switch (target) {
+        .id => |id| try alloc.dupe(u8, id),
+        .last => newestListed(store, alloc, workspace),
+        .last_opened => (try store.manager.lastOpened(alloc, workspace, host)) orelse
+            v1_conversion.rememberedId(alloc, store.home, workspace),
+    };
 }
 
 /// The sessions with an open v2 turn in this process, for the closer. Each
@@ -2460,6 +2535,11 @@ pub const Session = struct {
     /// The session's token totals as its newest `set usage` holds them
     /// (D92), read from the log on the first reply this process records.
     usage: ?types.Usage = null,
+    /// What each provider billed the session, as that value's providers
+    /// record holds it (D121): a ledger, or a newer fx's record kept as it
+    /// is. Read with `usage` while `experimental.provider_usage` is on;
+    /// owned, with a foreign record's text.
+    providers: ?*session_usage.Saved = null,
     /// Next accepted-input id candidate on this session handle.
     next_input_id: u64 = 1,
     /// Highest log seq known on this session, guarded by `host.write_lock`.
@@ -2818,6 +2898,23 @@ pub const Session = struct {
         return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, self.id() });
     }
 
+    /// Where the input box's unsent text for this session is kept: the
+    /// session's own folder once it is on disk, and before that a folder for
+    /// the next session of `workspace`, `~/.fx/drafts/<hash>`, which only
+    /// this profile's owner can enter. Caller owns it.
+    pub fn draftFolder(self: *const Session, alloc: Allocator, workspace: []const u8) ![]u8 {
+        if (self.saved()) return self.folderPath(alloc);
+        var name_buf: [16]u8 = undefined;
+        const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
+        return profile_paths.rootPath(alloc, self.store.home, &.{ "drafts", name });
+    }
+
+    /// Which folder `draftFolder` names: it changes with the session, and
+    /// once the session reaches the disk.
+    pub fn draftKey(self: *const Session) u64 {
+        return std.hash.Wyhash.hash(@intFromBool(self.saved()), self.id());
+    }
+
     /// Closes the session and frees the adapter. Every child thread of this
     /// session must have joined (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
     /// A copy of its capability that a background reader still holds keeps
@@ -2917,6 +3014,10 @@ pub const Session = struct {
         if (self.language) |value| alloc.free(value);
         if (self.instructions) |value| alloc.free(value);
         if (self.first_title) |value| alloc.free(value);
+        if (self.providers) |record| {
+            if (record.* == .foreign) alloc.free(record.foreign);
+            alloc.destroy(record);
+        }
         alloc.free(self.files_path);
         alloc.destroy(self);
     }
@@ -4019,6 +4120,13 @@ pub const Session = struct {
         return .{ .keep_from_turn = kept, .keep_tool_steps = trim.tool_steps, .keep_steering = trim.steering };
     }
 
+    /// Returns once every line written so far is on disk, before the turn's
+    /// next request leaves fx (`AgentRuntimeDeps.sync_session_log`).
+    pub fn syncWritten(self: *Session) !void {
+        if (comptime !durable_sessions_enabled) return;
+        try self.handle.syncWritten();
+    }
+
     /// Saves `status` in the open turn as a `model_recovery` item. With no
     /// turn open, nothing is written and the caller logs the status as
     /// dropped.
@@ -4263,7 +4371,9 @@ pub const Session = struct {
             if (cancel_requested) |flag| {
                 if (flag.load(.acquire)) return error.PendingInputRestoreCancelled;
             }
-            var page = try src.readTo(alloc, from, .forward, replay_page_lines);
+            // In the store's allocator, so each page is freed before the
+            // next whatever `alloc` is; the accepted items copy what they keep.
+            var page = try src.readTo(src.store.manager.gpa, from, .forward, replay_page_lines);
             defer page.deinit();
             var reached_limit = false;
             for (page.entries) |entry| {
@@ -4384,7 +4494,8 @@ pub const Session = struct {
         var accepted: std.ArrayList(AcceptedItem) = .empty;
         defer freeAcceptedItems(alloc, &accepted);
         for (inputs) |input| {
-            var page = try src.readTo(alloc, .{ .at = input.line }, .forward, 1);
+            // In the store's allocator, as `scanPendingAcceptedInputs` reads.
+            var page = try src.readTo(src.store.manager.gpa, .{ .at = input.line }, .forward, 1);
             defer page.deinit();
             if (page.damaged or page.entries.len != 1) return null;
             const entry = page.entries[0];
@@ -4452,7 +4563,7 @@ pub const Session = struct {
         var state = try self.handle.state(self.alloc);
         defer state.deinit(self.alloc);
         if (state.last_interrupted == null or state.open_turn != null) return null;
-        return readStoppedTurn(self.source(), self.alloc);
+        return readStoppedTurn(self.source());
     }
 
     /// What `interruptedRequest` reads of a newest turn that ended `cancel`
@@ -5090,11 +5201,6 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
-        // The checkpoint keeps a turn in progress whose text only its part
-        // records hold. An fx that knows only the first format would save
-        // that turn from the line alone, so from this line on the session
-        // opens read-only there (R3.5).
-        if (summary.open_turn_in_parts) self.handle.raiseVersion(sm.open_turn_version);
         _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
@@ -5147,21 +5253,18 @@ pub const Session = struct {
         return childrenOf(alloc, &state);
     }
 
-    /// The children this session had at the end of the turn before
-    /// `before_turn`, a `ForkPoint.turn`, each as its newest work stood
+    /// The children this session had at `at`, each as its newest work stood
     /// then: what `fork` can copy (D97). Free with `freeChildren`.
-    pub fn forkChildren(self: *Session, alloc: Allocator, before_turn: u64) ![]Child {
-        if (before_turn == 0) return error.InvalidForkPoint;
-        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+    pub fn forkChildren(self: *Session, alloc: Allocator, at: ForkAt) ![]Child {
+        var state = try self.store.manager.stateAt(self.id(), try at.point());
         defer state.deinit(self.store.manager.gpa);
         return childrenOf(alloc, &state);
     }
 
-    /// The preferences this session had at the end of the turn before
-    /// `before_turn`, a `ForkPoint.turn`: the ones `fork` copies. Caller owns.
-    pub fn forkPreferences(self: *Session, alloc: Allocator, before_turn: u64) !session_codec.DurableSessionPreferences {
-        if (before_turn == 0) return error.InvalidForkPoint;
-        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+    /// The preferences this session had at `at`: the ones `fork` copies.
+    /// Caller owns.
+    pub fn forkPreferences(self: *Session, alloc: Allocator, at: ForkAt) !session_codec.DurableSessionPreferences {
+        var state = try self.store.manager.stateAt(self.id(), try at.point());
         defer state.deinit(self.store.manager.gpa);
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
@@ -5266,9 +5369,37 @@ pub const Session = struct {
 
     /// Adds one model reply's provider usage to the session's totals and
     /// writes them as `set usage`, so a run that is killed or times out
-    /// keeps the usage of every reply it received (D92). A reply with no
-    /// counts writes nothing.
-    pub fn recordUsage(self: *Session, reply: types.Usage) !void {
+    /// keeps the usage of every reply it received (D92). With
+    /// `experimental.provider_usage` on, the same value also keeps the
+    /// request under its provider and billing mode (D121): a request the
+    /// session already counts, by its id, replaces its evidence and adds
+    /// nothing to the totals. A reply with no counts and no request writes
+    /// nothing.
+    pub fn recordUsage(self: *Session, reply: session_usage.Reply) !void {
+        if (!experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
+        if (reply.source == null and std.meta.eql(reply.usage, types.Usage{})) return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var total = self.usage orelse try self.savedUsage(sa);
+        const kept = self.providers orelse try self.savedProviders(sa);
+        // Changed on a copy, so a failed write leaves the record as saved.
+        const next = try sa.create(session_usage.Saved);
+        next.* = kept.*;
+        if (session_usage.recordReply(&total, next, reply) == .unattributed) if (reply.source) |from| {
+            debug_trace.logf("session", "event=provider_usage_unattributed session={s} provider_bytes={d} record={s}", .{ self.id(), from.provider.len, @tagName(next.*) });
+        };
+        const value = try session_usage.encode(sa, total, next);
+        _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
+        self.usage = total;
+        kept.* = next.*;
+    }
+
+    /// `recordUsage` while `experimental.provider_usage` is off: the D92
+    /// totals alone, as fx wrote them before D121.
+    fn recordTotals(self: *Session, reply: types.Usage) !void {
         if (std.meta.eql(reply, types.Usage{})) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -5280,6 +5411,27 @@ pub const Session = struct {
         const value = try std.json.Stringify.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
+    }
+
+    /// The providers record the log's newest `set usage` holds, now owned
+    /// by the session. A value with none starts an empty ledger, so the
+    /// totals it already holds stay unattributed (D121).
+    fn savedProviders(self: *Session, sa: Allocator) !*session_usage.Saved {
+        const raw = (try self.handle.state(sa)).usage;
+        var read: session_usage.Saved = if (raw) |value| try session_usage.decode(sa, value) else .absent;
+        const owned = try self.alloc.create(session_usage.Saved);
+        errdefer self.alloc.destroy(owned);
+        switch (read) {
+            .absent => read = .{ .ledger = .{} },
+            .ledger => {},
+            .foreign => |text| {
+                debug_trace.logf("session", "event=provider_usage_foreign session={s} bytes={d}", .{ self.id(), text.len });
+                read = .{ .foreign = try self.alloc.dupe(u8, text) };
+            },
+        }
+        owned.* = read;
+        self.providers = owned;
+        return owned;
     }
 
     /// The totals the log's newest `set usage` holds. A value written
@@ -5566,41 +5718,72 @@ pub const Session = struct {
     /// the blocks that finished after that compaction. Ctrl+O reads the older
     /// cycles from the log. Without a compaction it visits every turn. When no
     /// turn finished after the newest compaction, it visits the cycle before
-    /// it instead and returns true: the window holds that cycle until the next
-    /// turn ends, as it does live.
-    pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !bool {
+    /// it instead and says so: the window holds that cycle until the next
+    /// turn ends, as it does live. A cycle that failed to compact is visited
+    /// from its cut only (`Source.openCycleCut`).
+    pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !CycleVisit {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const state = try self.handle.state(scratch.allocator());
+        const src = self.source();
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         const offset = state.compaction_offset orelse {
-            try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
-            return false;
+            const cut = try src.openCycleCut(0);
+            if (cut != null) try tellCycleCut(visitor);
+            try replay(src, alloc, if (cut) |at| .{ .at = at.cursor } else .start, null, ReplaySink.init(&sink));
+            return .{ .cut = cut != null };
         };
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
         // A damaged line can hide where a turn the compaction splits starts:
         // the window shows the turns after that turn.
-        const newest = try self.source().cycleStart(compaction);
-        if (newest.at) |at| try replay(self.source(), alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
-        if (sink.turns > 0) return false;
+        const newest = try src.cycleStart(compaction);
+        if (newest.at) |at| {
+            if (try src.openCycleCut(at.offset)) |cut| {
+                try tellCycleCut(visitor);
+                try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
+                return .{ .cut = true };
+            }
+            try replay(src, alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
+        }
+        if (sink.turns > 0) return .{};
         // The newest cycle has no turn yet: the cycle before it, read across
         // the newest compaction line, whose summary this sink ignores. A
         // damaged line hides where it starts, so the window holds none, and
         // Ctrl+O says the older cycles are damaged.
         const found = try self.previousCompactionCursor(compaction);
-        if (found.damaged) return false;
+        if (found.damaged) return .{};
         const previous = found.cursor;
         const from: sm.From = if (previous) |cursor| blk: {
-            const start = self.source().cycleStart(cursor) catch |err| switch (err) {
-                error.InvalidSessionFormat => return false,
+            const start = src.cycleStart(cursor) catch |err| switch (err) {
+                error.InvalidSessionFormat => return .{},
                 else => |other| return other,
             };
-            if (start.hidden) return false;
+            if (start.hidden) return .{};
             break :blk .{ .at = start.at.? };
         } else .start;
-        try replay(self.source(), alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
-        return sink.turns > 0;
+        const previous_start: u64 = switch (from) {
+            .at => |cursor| cursor.offset,
+            else => 0,
+        };
+        if (try src.openCycleCut(previous_start)) |cut| {
+            try tellCycleCut(visitor);
+            try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
+            return .{ .holds_previous_cycle = sink.turns > 0, .cut = true };
+        }
+        try replay(src, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
+        return .{ .holds_previous_cycle = sink.turns > 0 };
     }
+
+    /// What `visitHistorySinceCompaction` handed on.
+    pub const CycleVisit = struct {
+        /// The turns are the cycle before the newest compaction, which has
+        /// no turn yet.
+        holds_previous_cycle: bool = false,
+        /// The cycle failed to compact, so the visit handed on only its
+        /// newest turns (`Source.openCycleCut`): the screen starts
+        /// there, and Ctrl+O reads nothing older.
+        cut: bool = false,
+    };
 
     /// What `previousCompactionCursor` found before a compaction line.
     pub const PreviousCompaction = struct {
@@ -5714,15 +5897,15 @@ pub const Session = struct {
         // A kept place lies past the fork point: the open that kept it read
         // only lines past it (D115).
         var fork_seq: u64 = 0;
-        // Each page is read into its own arena, so a long log costs one page
-        // at a time and only the report lines stay in `arena`.
-        var page_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer page_arena.deinit();
+        // Each page owns its arena (`sm.Page`) in the store's allocator and
+        // is freed before the next, so a long log costs one page at a time
+        // and only the report lines stay in `arena`. A report item's data
+        // lives only while its line is read.
+        var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer piece_arena.deinit();
         var first_page = true;
         while (true) {
-            _ = page_arena.reset(.retain_capacity);
-            const pa = page_arena.allocator();
-            var page = src.read(pa, from, replay_page_lines) catch |err| {
+            var page = src.read(src.store.manager.gpa, from, replay_page_lines) catch |err| {
                 if (first_page and kept != null and err != error.OutOfMemory) return null;
                 return err;
             };
@@ -5754,6 +5937,8 @@ pub const Session = struct {
                     } }),
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
+                        _ = piece_arena.reset(.retain_capacity);
+                        const pa = piece_arena.allocator();
                         const data = try src.pieceData(pa, piece);
                         const taken = (try decodeChildReport(pa, data)) orelse {
                             debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
@@ -5827,9 +6012,35 @@ pub const Session = struct {
         alloc.free(points);
     }
 
-    pub const Fork = struct {
-        /// The fork holds every turn before this one (a `ForkPoint.turn`).
+    /// Where a fork of this session ends.
+    pub const ForkAt = union(enum) {
+        /// Before the prompt that opened this turn (a `ForkPoint.turn`): the
+        /// fork holds every turn before it (D58).
         before_turn: u64,
+        /// The session as it stands: every turn, and every line after the
+        /// last one, up to a turn that still runs (D119).
+        now,
+        /// The session as it stood when `pinNow` read `.now`: the line it
+        /// named stays the end while the session grows, so the subagents,
+        /// the preferences, and the lines a fork takes come from one point.
+        pinned: u64,
+
+        fn point(at: ForkAt) error{InvalidForkPoint}!sm.ForkPoint {
+            return switch (at) {
+                .before_turn => |turn| if (turn == 0) error.InvalidForkPoint else .{ .turn = turn - 1 },
+                .now => .now,
+                .pinned => |line| .{ .line = line },
+            };
+        }
+    };
+
+    /// `.now` fixed to the line it names at this moment (D119).
+    pub fn pinNow(self: *Session) !ForkAt {
+        return .{ .pinned = try self.store.manager.forkPointLine(self.id(), .now) };
+    }
+
+    pub const Fork = struct {
+        at: ForkAt,
         workspace: []const u8,
         host: Host,
         /// The title the source shows; the fork gets it marked as a fork.
@@ -5840,16 +6051,16 @@ pub const Session = struct {
 
     pub const ChildCopy = sm.ChildCopy;
 
-    /// A new session holding this one's log up to the end of the turn before
-    /// `options.before_turn`, under a new id (D58). The manager copies the
-    /// lines and hard-links the blobs; this session is never written. The
-    /// caller owns the fork, open for writing.
+    /// A new session holding this one's log up to `options.at`, under a new
+    /// id (D58, D119). The manager copies the lines and hard-links the blobs;
+    /// this session is never written. The caller owns the fork, open for
+    /// writing.
     pub fn fork(self: *Session, alloc: Allocator, options: Fork) !*Session {
-        if (options.before_turn == 0) return error.InvalidForkPoint;
+        const at = try options.at.point();
         io_mod.e2eFailIfDurableMutationAttempted();
         const handle = try self.store.manager.openFork(.{
             .source = self.id(),
-            .at = .{ .turn = options.before_turn - 1 },
+            .at = at,
             .workspace = options.workspace,
             .host = options.host,
             .children = options.children,
@@ -6133,6 +6344,7 @@ fn listFolder(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, folde
             debug_trace.logf("session", "event=sessions_v2_move_dropped session={s} folder={s} kind={s}", .{ handle.id(), folder, @tagName(entry.kind) });
             continue;
         }
+        // check_alloc_literals: `a` is an arena: both callers of `sideFileLines`, which passes it here, give one.
         try bodies.append(a, .{ .dir = dir, .name = try a.dupe(u8, entry.name), .key = try a.print("{s}/{s}", .{ folder, entry.name }) });
     }
 }
@@ -6243,6 +6455,89 @@ const Source = struct {
         // whether the session is still open.
         if (src.host) |host| return host.readLog(sa, from, direction, limit);
         return src.store.manager.read(sa, src.id, from, direction, limit);
+    }
+
+    /// Where an open reads the cycle whose first line is at byte
+    /// `cycle_start`: null to read it whole, or, when more than
+    /// `maxOpenCycleBytes` of log follow that line, the oldest turn start
+    /// within that many bytes of the cycle's end. A cycle that size is one
+    /// whose compaction failed, and an open that read it whole would hold
+    /// all of it. When even the newest turn starts before that bound, the
+    /// open reads from the newest turn. A damaged line before the bound
+    /// refuses the open, as a replay that read the cycle whole refuses it
+    /// (D39).
+    fn openCycleCut(src: Source, cycle_start: u64) !?Session.PageTurn {
+        const cut = try src.oversizedCycleCut(cycle_start, null) orelse return null;
+        if (cut.damaged) return error.InvalidSessionFormat;
+        return cut.from;
+    }
+
+    /// Where a read of an oversized cycle starts (`oversizedCycleCut`).
+    const CycleCut = struct {
+        /// The turn start to read from; null only when `damaged` and no
+        /// turn starts after the damaged line.
+        from: ?Session.PageTurn,
+        /// The backward read stopped at a damaged line before the bound, so
+        /// turns before `from` that the bound would show are missing.
+        damaged: bool = false,
+    };
+
+    /// Where a read of the cycle whose first line is at byte `cycle_start`
+    /// and that ends at the compaction line `cycle_end`, or at the log's end
+    /// when null, starts: null to read it whole, or `openCycleCut`'s turn,
+    /// measured from the cycle's end. It reads back once, at most about
+    /// `maxOpenCycleBytes`, a page at a time in the store's allocator.
+    fn oversizedCycleCut(src: Source, cycle_start: u64, cycle_end: ?sm.Cursor) !?CycleCut {
+        const end = if (cycle_end) |cursor| cursor.offset else blk: {
+            var last = try src.readTo(src.store.manager.gpa, .end, .backward, 1);
+            defer last.deinit();
+            if (last.damaged or last.entries.len == 0) return null;
+            break :blk last.entries[0].offset;
+        };
+        const bound = maxOpenCycleBytes();
+        if (end -| cycle_start <= bound) return null;
+        const floor = end - bound;
+        // One backward pass with `historyPageStart`'s rule: a turn start
+        // qualifies once the line before it ends a turn.
+        var candidate: ?Session.PageTurn = null;
+        var newest: ?Session.PageTurn = null;
+        var oldest_inside: ?Session.PageTurn = null;
+        var damaged = false;
+        var from: sm.From = if (cycle_end) |cursor| .{ .at = cursor } else .end;
+        scan: while (true) {
+            var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
+            defer page.deinit();
+            for (page.entries) |entry| {
+                if (entry.offset <= cycle_start) break :scan;
+                switch (classifyForPageStart(entry)) {
+                    .turn_start => |turn| candidate = .{ .cursor = .{ .offset = entry.offset, .seq = entry.seq }, .turn = turn },
+                    .turn_end => if (candidate) |found| {
+                        candidate = null;
+                        if (newest == null) newest = found;
+                        if (found.cursor.offset < floor) break :scan;
+                        oldest_inside = found;
+                    },
+                    .carries => candidate = null,
+                    .neutral => {},
+                }
+            }
+            if (page.damaged) {
+                damaged = true;
+                break;
+            }
+            from = .{ .at = page.next orelse break };
+        }
+        const cut = oldest_inside orelse newest;
+        if (cut == null and !damaged) return null;
+        debug_trace.logf("session", "event=sessions_v2_open_cycle_cut session={s} cycle_start={d} cut={?d} end={d} turn={?d} damaged={}", .{
+            src.id,
+            cycle_start,
+            if (cut) |found| found.cursor.offset else null,
+            end,
+            if (cut) |found| found.turn else null,
+            damaged,
+        });
+        return .{ .from = cut, .damaged = damaged };
     }
 
     /// Where a replay of the display cycle opened by a compaction line
@@ -6497,13 +6792,25 @@ pub const CycleReader = struct {
     }
 
     /// `visitHistory` over one compaction cycle: the turns after the
-    /// compaction line at `start`, or from the log's start when null, up to
-    /// the next compaction line. A turn the next compaction splits is not
-    /// visited; the next cycle shows it whole (`cycleStart`). Returns true
-    /// when reading stopped at a damaged line, so turns are missing.
-    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
-        return visitCycle(self.source(), alloc, start, visitor);
+    /// compaction line at `cycle.start`, or from the log's start when null,
+    /// up to the next compaction line. A turn the next compaction splits is
+    /// not visited; the next cycle shows it whole (`cycleStart`). A cycle
+    /// that failed to compact is visited from its newest turns, as an open
+    /// visits one (`Source.oversizedCycleCut`), and the visitor hears of the
+    /// cut first when it asks (`cycleCut`). Returns true when reading stopped
+    /// at a damaged line, so turns are missing.
+    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, cycle: Cycle, visitor: anytype) !bool {
+        return visitCycle(self.source(), alloc, cycle, visitor);
     }
+
+    /// Where a compaction cycle is in the log.
+    pub const Cycle = struct {
+        /// The compaction line it opens at, or null at the log's start.
+        start: ?sm.Cursor,
+        /// The compaction line that ends it, or null when it runs to the
+        /// log's end. Bounds the read of a cycle that failed to compact.
+        end: ?sm.Cursor,
+    };
 };
 
 /// A session's log as a background thread scans it for pending accepted
@@ -6584,18 +6891,30 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
 
 /// The turns of one compaction cycle from `src`, each handed to
 /// `visitor.append` and freed after it returns (`CycleReader.visitHistoryCycle`).
-fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
+fn visitCycle(src: Source, alloc: Allocator, cycle: CycleReader.Cycle, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
     var damaged = false;
     var from: sm.From = .start;
-    if (start) |cursor| {
+    if (cycle.start) |cursor| {
         // A damaged line can hide where the turn the compaction splits
         // starts: the cycle shows the turns after it, and says so.
-        const cycle = try src.cycleStart(cursor);
-        damaged = cycle.hidden;
-        from = .{ .at = cycle.at orelse return damaged };
+        const start = try src.cycleStart(cursor);
+        damaged = start.hidden;
+        from = .{ .at = start.at orelse return damaged };
     }
-    const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
+    const first_offset: u64 = switch (from) {
+        .at => |cursor| cursor.offset,
+        else => 0,
+    };
+    if (try src.oversizedCycleCut(first_offset, cycle.end)) |cut| {
+        // A damaged line among the turns the bound would show leaves them
+        // out, as a whole read stops at it; the turns after it show.
+        damaged = damaged or cut.damaged;
+        const at = cut.from orelse return damaged;
+        try tellCycleCut(visitor);
+        from = .{ .at = at.cursor };
+    }
+    const skip_offset: ?u64 = if (cycle.start) |cursor| cursor.offset else null;
     var replay_sink = ReplaySink.init(&sink);
     replay_sink.damaged = &damaged;
     replay(src, alloc, from, skip_offset, replay_sink) catch |err| switch (err) {
@@ -7353,12 +7672,15 @@ fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *
     }
     for (state.children.items) |child| {
         if (!leftFolder(store, child.id)) continue;
-        const peeked = store.manager.peek(a, child.id) catch |err| {
+        var peeked = store.manager.peek(store.manager.gpa, child.id) catch |err| {
             debug_trace.logf("convert", "action=CleanRefused session={s} err={s}", .{ child.id, @errorName(err) });
             continue;
         };
+        defer peeked.deinit(store.manager.gpa);
+        // Only the source outlives the state, which is freed before the next child's.
+        const source = if (peeked.state.v1_source) |raw| a.dupe(u8, raw) catch return else null;
         ids.append(a, child.id) catch return;
-        sources.append(a, peeked.state.v1_source) catch return;
+        sources.append(a, source) catch return;
     }
     if (ids.items.len == 0) return;
     var v1 = session_store.Store.initReadOnlyFromHome(alloc, store.home, "/") catch |err| {
@@ -7765,13 +8087,18 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     var keep_from_turn: ?u64 = null;
     if (state.compaction_offset) |offset| {
         const cursor: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq.? };
-        var page = try src.read(sa, .{ .at = cursor }, 1);
+        // The line, and the summary decoded from it, live only in this
+        // block: the history keeps its own copy, so neither stays in `sa`
+        // while the replay builds the turns after it.
+        var page = try src.read(src.store.manager.gpa, .{ .at = cursor }, 1);
         defer page.deinit();
         const data = compactedData(&page) orelse {
             debug_trace.logf("session", "event=sessions_v2_compaction_unreadable session={s} offset={d}", .{ src.id, offset });
             return error.InvalidSessionFormat;
         };
-        const compacted = try decodeCompacted(sa, data);
+        var line_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer line_arena.deinit();
+        const compacted = try decodeCompacted(line_arena.allocator(), data);
         const line_turn = page.entries[0].body.?.compacted.turn;
         try history.ensureUnusedCapacity(alloc, 1);
         if (numbers) |n| try n.list.append(n.alloc, null);
@@ -7796,6 +8123,38 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
             from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
+    }
+    const cycle_start: u64 = switch (from) {
+        .at => |cursor| cursor.offset,
+        else => 0,
+    };
+    if (try src.openCycleCut(cycle_start)) |cut| {
+        // The turns of the cycle before the cut stay in the log; the note
+        // tells the model so, and the compaction's kept turns and cut steps
+        // are among them.
+        try history.ensureUnusedCapacity(alloc, 1);
+        if (numbers) |n| try n.list.append(n.alloc, null);
+        history.appendAssumeCapacity(.{ .compacted_summary = .{
+            .summary = try alloc.dupe(u8, open_cut_model_note),
+            .removed_turn_count = if (skip_offset == null) std.math.cast(usize, cut.turn -| 1) orelse 0 else 0,
+            .compaction_count = 0,
+            .root_user_messages_complete = false,
+            .permission_feedback_complete = false,
+        } });
+        from = .{ .at = cut.cursor };
+        // The cut starts after the turn the compaction split, so no loaded
+        // step is one it covered. A cut before the compaction's line falls
+        // among the turns it kept: the replay still skips that line, and
+        // counts the loaded turns before it as the kept ones.
+        if (skip_offset) |offset| {
+            if (cut.cursor.offset < offset) {
+                keep_from_turn = cut.turn;
+            } else {
+                skip_offset = null;
+                keep_from_turn = null;
+            }
+        }
+        covered = .{};
     }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
     var replay_sink = ReplaySink.init(&sink);
@@ -9211,12 +9570,13 @@ fn endsTurnUnfinished(events: []const sm.Event) bool {
 /// (`endFailedContinuation`), are passed over, since readers drop them
 /// whole. Null when the newest turn did not stop that way, completed, or has
 /// no prompt, and `error.InvalidSessionFormat` when a damaged line hides
-/// part of the turn. Each page goes back to `alloc` before the next.
-fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
+/// part of the turn. Each page is read in the store's allocator and freed
+/// before the next; the scan keeps only values, never a slice of a page.
+fn readStoppedTurn(src: Source) !?Session.InterruptedRequest {
     var scan: StoppedTurnScan = .{};
     var from: sm.From = .end;
     while (true) {
-        var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+        var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             const body = entry.body orelse continue;
@@ -10652,7 +11012,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
-        inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+        inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }
     }
@@ -11062,19 +11422,26 @@ const TestHome = struct {
     tmp: testing.TmpDir,
     home: []u8,
     store: Store,
+    /// The allocator the store was opened in.
+    gpa: Allocator,
 
     fn init(t: *TestHome) !void {
+        try t.initWith(testing.allocator);
+    }
+
+    fn initWith(t: *TestHome, gpa: Allocator) !void {
         // Iterable, so Linux gives a real descriptor that `fsync` accepts
         // when a test makes `.fx` here (`io_mod.syncVerifiedDir`).
         t.tmp = testing.tmpDir(.{ .iterate = true });
         errdefer t.tmp.cleanup();
         t.home = try io_mod.dirRealpathAlloc(testing.allocator, t.tmp.dir, ".");
         errdefer testing.allocator.free(t.home);
-        t.store = try Store.open(testing.allocator, t.home);
+        t.gpa = gpa;
+        t.store = try Store.open(gpa, t.home);
     }
 
     fn deinit(t: *TestHome) void {
-        t.store.deinit(testing.allocator);
+        t.store.deinit(t.gpa);
         testing.allocator.free(t.home);
         t.tmp.cleanup();
     }
@@ -11815,6 +12182,456 @@ test "a resume frees a big page of the log before it keeps the turns after it" {
     try testing.expect(both -| turns_only < page_only / 4);
 }
 
+/// A counted profile for the page reader tests: the store, its sessions and
+/// the caller's arena share one counted allocator, so every page a reader
+/// reads, in whichever allocator, is counted.
+const CountedProfile = struct {
+    tmp: testing.TmpDir,
+    home: []u8,
+    live: testing_allocator.LiveBytes,
+    store: Store,
+
+    fn init(p: *CountedProfile) !void {
+        p.tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer p.tmp.cleanup();
+        p.home = try io_mod.dirRealpathAlloc(testing.allocator, p.tmp.dir, ".");
+        errdefer testing.allocator.free(p.home);
+        // Without resizes, so an arena grows the same way in every build
+        // mode and the peaks compare.
+        p.live = .{ .child = testing_allocator.no_resize };
+        p.store = try Store.open(p.live.allocator(), p.home);
+    }
+
+    fn deinit(p: *CountedProfile) void {
+        p.store.deinit(p.live.allocator());
+        testing.allocator.free(p.home);
+        p.tmp.cleanup();
+    }
+
+    fn counted(p: *CountedProfile) Allocator {
+        return p.live.allocator();
+    }
+
+    /// Starts a peak count from what is live now.
+    fn mark(p: *CountedProfile) usize {
+        p.live.peak = p.live.live;
+        return p.live.live;
+    }
+};
+
+/// Writes `pages` pages of about 1 KB settings lines.
+fn writeSettingsPages(s: *Session, pages: usize) !void {
+    try writeSettingsPagesOf(s, pages, 1024);
+}
+
+/// Writes `pages` pages of settings lines of about `line_bytes` bytes.
+fn writeSettingsPagesOf(s: *Session, pages: usize, comptime line_bytes: usize) !void {
+    var name: [line_bytes]u8 = @splat('m');
+    for (0..pages * replay_page_lines) |line| {
+        name[0] = if (line % 2 == 0) 'a' else 'b';
+        try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
+    }
+}
+
+/// The most bytes the report lines read holds, its pages and the lines it
+/// keeps in the caller's arena both counted, after one page of about 4 KB
+/// settings lines, when `big_page`, and then `works` works that each ended.
+/// That page is several times one page of the report lines.
+fn reportLinesPeakAfterBigPage(big_page: bool, works: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    if (big_page) try writeSettingsPagesOf(s, 1, 4096);
+    var data: [256]u8 = @splat('d');
+    data[0] = '"';
+    data[data.len - 1] = '"';
+    // One child with many works, so the state, and each snapshot of it,
+    // stays small and the pages hold report lines.
+    var work_buffer: [32]u8 = undefined;
+    for (0..works) |index| {
+        const work = try std.mem.print(&work_buffer, "w{d}", .{index});
+        try s.appendChildLines(&.{
+            .{ .spawned = .{ .child = "child", .work_id = work, .data = &data } },
+            .{ .finished = .{ .child = "child", .work_id = work, .outcome = .ok, .data = &data } },
+        });
+    }
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(p.counted(), &p.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const lines = try r.reportLines(arena.allocator());
+    try testing.expectEqual(works * 2, lines.len);
+    return p.live.peak - before;
+}
+
+test "the report lines read frees a big page of the log before it keeps the report lines after it" {
+    // As a resume does: a read that keeps the largest page's blocks until
+    // it ends adds about that page's own peak to the lines' peak.
+    const page_only = try reportLinesPeakAfterBigPage(true, 0);
+    const works_only = try reportLinesPeakAfterBigPage(false, 4000);
+    const both = try reportLinesPeakAfterBigPage(true, 4000);
+    try testing.expect(both -| works_only < page_only / 4);
+}
+
+test "the session ids keep only the ids in the caller's arena, not the catalog pages or states they read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    for (0..60) |_| {
+        const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try commitPlainTurn(s, "first");
+    }
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const ids = p.store.sessionIds(arena.allocator()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 60), ids.len);
+    // The ids and their list, whose earlier copies an arena keeps.
+    var needed: usize = 0;
+    for (ids) |id| needed += id.len;
+    needed += 2 * (std.math.ceilPowerOfTwo(usize, ids.len) catch unreachable) * @sizeOf([]const u8);
+    try testing.expect(arena_live.live <= needed + 8 * 1024);
+}
+
+/// The most bytes a read of a session's newest preferences holds, when
+/// `pages` pages of turns came after them.
+fn childPreferencesPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try s.setPreferences(.{ .model = @constCast("kept-model"), .effort = .auto, .fast_mode = false });
+    var reply: [1024]u8 = @splat('r');
+    for (0..pages * replay_page_lines / 4) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const prefs = try p.store.childPreferences(arena.allocator(), id);
+    try testing.expectEqualStrings("kept-model", prefs.model);
+    return p.live.peak - before;
+}
+
+test "a read of a child's newest preferences holds one page of its log at a time, however far back they are" {
+    const short = try childPreferencesPeak(2);
+    const long = try childPreferencesPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
+/// The most bytes a scan of the accepted inputs holds over a log with
+/// `pages` pages of settings lines after one input.
+fn pendingInputsPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    _ = try s.recordInputAccepted("pending one");
+    try writeSettingsPages(s, pages);
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const pending = try s.pendingAcceptedInputs(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), pending.ids.len);
+    return p.live.peak - before;
+}
+
+test "a scan of the accepted inputs holds one page of the log at a time, however long the log is" {
+    const short = try pendingInputsPeak(2);
+    const long = try pendingInputsPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
+/// The most bytes a resume holds after a compaction whose summary is about
+/// 256 KB, when `big_summary`, and then `turns` short turns.
+fn restorePeakAfterBigSummary(big_summary: bool, turns: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const summary = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    var short_summary = "summary".*;
+    try s.commitCompaction(.{ .summary = if (big_summary) summary else &short_summary, .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    var reply: [256]u8 = @splat('r');
+    for (0..turns) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(p.counted(), &p.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const before = p.mark();
+    var restored = try r.restore(p.counted());
+    const peak = p.live.peak - before;
+    defer restored.deinit(p.counted());
+    try testing.expectEqual(turns + 1, restored.history.len);
+    return peak;
+}
+
+test "a resume frees the compaction line it read before it keeps the turns after it" {
+    // The history keeps its own copy of the summary. The line read, and the
+    // summary decoded from it, are free before the turns' history grows, so
+    // they add only that copy to the turns' peak.
+    const summary_only = try restorePeakAfterBigSummary(true, 0);
+    const turns_only = try restorePeakAfterBigSummary(false, 3000);
+    const both = try restorePeakAfterBigSummary(true, 3000);
+    try testing.expect(both -| turns_only < summary_only / 2);
+}
+
+/// The most bytes a read of whether fx stopped a session's newest turn holds,
+/// when that turn holds `pages` pages of settings lines.
+fn stoppedTurnPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try writeSettingsPages(s, pages);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // The close leaves the turn open for the next launch.
+    s.close();
+
+    const before = p.mark();
+    try testing.expect(try p.store.childTurnStoppedByFx(id));
+    return p.live.peak - before;
+}
+
+test "a read of how a turn stopped holds one page of the log at a time, however long the turn is" {
+    const short = try stoppedTurnPeak(2);
+    const long = try stoppedTurnPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
+test "a read of the pending inputs the folded state names keeps only the inputs in the caller's arena, not the lines it read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const inputs = 32;
+    var text: [4096]u8 = @splat('t');
+    for (0..inputs) |_| _ = try s.recordInputAccepted(&text);
+    var reader = s.pendingInputsReader();
+    defer reader.deinit();
+    try testing.expect(reader.folded != null);
+    reader.up_to_seq = null;
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const pending = try reader.read(arena.allocator(), null);
+    try testing.expectEqual(@as(usize, inputs), pending.ids.len);
+    // The texts the result keeps, and room for its lists. A read that
+    // keeps each accept line it read holds every text twice.
+    try testing.expect(arena_live.live < inputs * text.len * 3 / 2);
+}
+
+/// The most bytes a recover holds in its caller's allocator, for a session
+/// saved in a folder whose path is `workspace_bytes` long.
+fn recoverPeak(workspace_bytes: usize) !usize {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var workspace: [4096]u8 = @splat('w');
+    workspace[0] = '/';
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, workspace[0..workspace_bytes], .ask, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var recovered = try recover(&t.store, live.allocator(), id);
+    defer recovered.deinit(live.allocator());
+    try testing.expectEqual(@as(usize, 1), recovered.history_len);
+    return live.peak;
+}
+
+test "a recover keeps none of the source's first line in its caller's memory while it restores the copy" {
+    // Line 1 names the folder. A recover that keeps it until the end holds
+    // a longer folder path in its caller's memory through the restore.
+    const short = try recoverPeak(2);
+    const long = try recoverPeak(4096);
+    try testing.expect(long -| short < 1024);
+}
+
+/// The most bytes a live listing holds over one live session with `agents`
+/// subagents, each with 64 KB of instructions.
+fn liveListingPeak(agents: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const instructions = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(instructions);
+    @memset(instructions, 'i');
+    var id_buffer: [32]u8 = undefined;
+    var data_buffer: [32]u8 = undefined;
+    for (0..agents) |index| {
+        const child_id = try std.mem.print(&id_buffer, "1786460757753-kid{d}", .{index});
+        const data = try std.mem.print(&data_buffer, "{{\"agent\":\"helper-{d}\"}}", .{index});
+        try s.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = data } }});
+        // A child reaches the disk with its first turn.
+        const child = try Session.openChild(p.counted(), &p.store, s.id(), child_id, "/w", childSeed(&model, instructions));
+        defer child.close();
+        try commitPlainTurn(child, "task");
+    }
+    const before = p.mark();
+    var list = try listLive(&p.store, p.counted(), null);
+    defer list.deinit();
+    try testing.expectEqual(@as(usize, 1), list.sessions.len);
+    try testing.expectEqual(agents, list.sessions[0].agents.len);
+    return p.live.peak - before;
+}
+
+test "a live listing holds one subagent's state at a time, however many subagents a session has" {
+    const few = try liveListingPeak(2);
+    const many = try liveListingPeak(8);
+    try testing.expect(many < few + few / 2);
+}
+
+test "an agent address keeps only what it found in the caller's arena, not the states it read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const reviewer_id = "1786460757753-reviewer";
+    const helper_id = "1786460757753-helper";
+    try s.appendChildLines(&.{.{ .spawned = .{ .child = reviewer_id, .work_id = "w1", .data = "{\"agent\":\"reviewer\"}" } }});
+    // The reviewer's own state holds 256 KB of instructions.
+    const instructions = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(instructions);
+    @memset(instructions, 'i');
+    {
+        const reviewer = try Session.openChild(p.counted(), &p.store, s.id(), reviewer_id, "/w", childSeed(&model, instructions));
+        defer reviewer.close();
+        try commitPlainTurn(reviewer, "task");
+        try reviewer.appendChildLines(&.{.{ .spawned = .{ .child = helper_id, .work_id = "w1", .data = "{\"agent\":\"helper\"}" } }});
+    }
+    const text = try std.mem.concat(testing.allocator, u8, &.{ s.id(), "/reviewer/helper" });
+    defer testing.allocator.free(text);
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const lookup = try resolveAgent(&p.store, arena.allocator(), (try parseSessionTarget(text)).agent);
+    try testing.expectEqualStrings(helper_id, lookup.found);
+    try testing.expect(arena_live.live < 16 * 1024);
+}
+
+/// The size of the title `bigConvertedFamily` gives each subagent.
+const big_title_bytes = 512 * 1024;
+
+/// Converts a v1 family of a root and two subagents whose every v1 folder
+/// stays, as a file too large to copy keeps it (D62), and gives each
+/// subagent's converted copy a `big_title_bytes` title. Returns their ids,
+/// root first.
+fn bigConvertedFamily(t: *TestHome, v1: *V1Home) ![]const []const u8 {
+    const io = io_mod.getIo();
+    const family = try v1.fixture("family", 3);
+    for (family) |id| {
+        var commands = try t.tmp.dir.createDirPathOpen(io, try v1.sessionPath(id, "logs/commands"), .{});
+        defer commands.close(io);
+        var file = try commands.createFile(io, "replay.bin", .{});
+        defer file.close(io);
+        // Sparse: no disk for the hole.
+        try file.setLength(io, sm.max_blob_bytes + 1);
+    }
+    var report = try convertAll(&t.store, testing.allocator);
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), report.converted);
+    const title = try testing.allocator.alloc(u8, big_title_bytes);
+    defer testing.allocator.free(title);
+    @memset(title, 't');
+    var model = "m".*;
+    for (family[1..]) |id| {
+        const child = try Session.openChild(testing.allocator, &t.store, family[0], id, v1.workspace, testSeed(&model));
+        defer child.close();
+        try child.rename(title);
+    }
+    for (family) |id| try testing.expect(V1Home.exists(t, id));
+    return family;
+}
+
+/// The most bytes one peek of a `bigConvertedFamily` subagent holds, in
+/// the store's allocator, which `live` counts.
+fn bigSubagentPeekPeak(t: *TestHome, live: *testing_allocator.LiveBytes, family: []const []const u8) !usize {
+    const before = live.live;
+    live.peak = before;
+    var peeked = try t.store.manager.peek(t.store.manager.gpa, family[1]);
+    peeked.deinit(t.store.manager.gpa);
+    return live.peak - before;
+}
+
+test "doctor holds one converted subagent's state at a time while it counts what older fx folders keep" {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var t: TestHome = undefined;
+    try t.initWith(live.allocator());
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    const family = try bigConvertedFamily(&t, &v1);
+    const one_peek = try bigSubagentPeekPeak(&t, &live, family);
+    var report: Doctor = .{};
+    defer report.deinit(live.allocator());
+    const before = live.live;
+    live.peak = before;
+    try doctorV1(&t.store, live.allocator(), &report, 64, null);
+    try testing.expectEqual(@as(usize, 3), report.keeps_left_out);
+    // A doctor that keeps the first subagent's state while it reads the
+    // second holds that state on top of one peek's own peak.
+    try testing.expect(live.peak - before < one_peek + big_title_bytes / 2);
+}
+
+test "a leftover clean holds one converted subagent's state at a time" {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var t: TestHome = undefined;
+    try t.initWith(live.allocator());
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    const family = try bigConvertedFamily(&t, &v1);
+    const one_peek = try bigSubagentPeekPeak(&t, &live, family);
+    var root = try t.store.manager.peek(testing.allocator, family[0]);
+    defer root.deinit(testing.allocator);
+    const before = live.live;
+    live.peak = before;
+    cleanLeftovers(&t.store, live.allocator(), family[0], &root.state);
+    // Each member's copy left a file out, so each keeps its folder.
+    for (family) |id| try testing.expect(V1Home.exists(&t, id));
+    try testing.expect(live.peak - before < one_peek + big_title_bytes / 2);
+}
+
 test "a resume and a history range hold one page of the log at a time, however long the log is" {
     // Two pages of settings lines, then eight: a read that keeps the pages
     // it read holds four times as much for the longer log.
@@ -11993,6 +12810,124 @@ test "a session's usage, compaction and map values read as fx writes them" {
     const map = try decodeBlobMap(a, "{\"a.txt\":\"" ++ hash ++ "\"}");
     try testing.expectEqualStrings(hash, map.map.get("a.txt").?.text);
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
+}
+
+/// The providers record the session's newest `set usage` holds, read into
+/// `arena`, and its D92 totals.
+fn savedProviderUsage(s: *Session, arena: Allocator) !struct { totals: types.Usage, saved: session_usage.Saved } {
+    const raw = (try s.handle.state(arena)).usage orelse return error.TestExpectedUsage;
+    return .{ .totals = try decodeUsage(arena, raw), .saved = try session_usage.decode(arena, raw) };
+}
+
+test "a session keeps each provider's requests across a stop and a resume, and the same request again adds nothing (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const gateway: session_usage.Source = .{ .provider = "gateway", .billing = .metered };
+
+    // An fx from before D121 saved totals with no providers record.
+    experiments.forceForTest(.provider_usage, false);
+    defer experiments.forceForTest(.provider_usage, true);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 500, .output_tokens = 50 }, .source = gateway });
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    try testing.expect((try savedProviderUsage(s, a)).saved == .absent);
+    experiments.forceForTest(.provider_usage, true);
+
+    // Two requests of one turn, then the first again, as a duplicate
+    // confirmation brings it, and usage tied to no request.
+    var first = gateway;
+    first.request_id = "gen_1";
+    var second = gateway;
+    second.request_id = "gen_2";
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .cache_read_tokens = 80 }, .source = first });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 50, .output_tokens = 3 }, .source = second });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7, .cache_read_tokens = 80 }, .source = first });
+    try s.recordUsage(.{ .usage = .{ .cache_read_tokens = 9 } });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // The turn never ends: the process stops here.
+    s.close();
+
+    const resumed = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer resumed.close();
+    const after_stop = try savedProviderUsage(resumed, a);
+    try testing.expectEqual(@as(?u64, 650), after_stop.totals.input_tokens);
+    try testing.expectEqual(@as(?u64, 89), after_stop.totals.cache_read_tokens);
+    const ledger = &after_stop.saved.ledger;
+    try testing.expectEqual(@as(usize, 1), ledger.rows().len);
+    try testing.expectEqual(@as(u32, 2), ledger.total(0).requests);
+    try testing.expectEqual(@as(?u64, 150), ledger.total(0).usage.input_tokens);
+    try testing.expectEqual(@as(?u64, 80), ledger.total(0).usage.cache_read_tokens);
+    try testing.expectEqual(session_usage.CostStatus.unavailable, ledger.total(0).costStatus());
+
+    // The resume replays nothing into the record; a new request counts.
+    try resumed.recordUsage(.{ .usage = .{ .input_tokens = 12_000, .output_tokens = 800 }, .source = .{ .provider = "codex", .billing = .subscription, .request_id = "resp_1" } });
+    const after_resume = try savedProviderUsage(resumed, a);
+    try testing.expectEqual(@as(?u64, 12_650), after_resume.totals.input_tokens);
+    try testing.expectEqual(@as(usize, 2), after_resume.saved.ledger.rows().len);
+    try testing.expectEqual(@as(u32, 2), after_resume.saved.ledger.total(0).requests);
+    try testing.expectEqual(@as(?session_usage.Billing, .subscription), after_resume.saved.ledger.rows()[1].billing);
+    try testing.expectEqual(@as(?u64, 12_000), after_resume.saved.ledger.total(1).usage.input_tokens);
+}
+
+test "with experimental.provider_usage off, a session saves its D92 totals as before" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "test-model".*;
+    experiments.forceForTest(.provider_usage, false);
+    defer experiments.forceForTest(.provider_usage, true);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 3 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 3 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    try testing.expectEqualStrings(
+        "{\"input_tokens\":6,\"output_tokens\":null,\"cache_read_tokens\":null,\"cache_write_tokens\":null,\"reasoning_tokens\":null}",
+        (try s.handle.state(arena.allocator())).usage.?,
+    );
+}
+
+test "a providers record a newer fx saved is kept as it is while the totals go on counting (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    _ = try s.write(&.{.{ .set = .{ .key = .usage, .value = "{\"input_tokens\":4,\"providers\":{\"v\":9,\"rows\":\"new\"}}" } }});
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 1 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    const saved = try savedProviderUsage(s, a);
+    try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
+    try testing.expectEqualStrings("{\"v\":9,\"rows\":\"new\"}", saved.saved.foreign);
+}
+
+test "a providers record nested past the depth Stringify writes is kept while the totals go on counting (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const levels = 300;
+    const deep = @as([levels]u8, @splat('[')) ++ @as([levels]u8, @splat(']'));
+    _ = try s.write(&.{.{ .set = .{ .key = .usage, .value = "{\"input_tokens\":4,\"providers\":" ++ deep ++ "}" } }});
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 1 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    const saved = try savedProviderUsage(s, a);
+    try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
+    try testing.expectEqualStrings(&deep, saved.saved.foreign);
 }
 
 test "a saved item's or piece's text reads only from a JSON string" {
@@ -12496,7 +13431,7 @@ test "a damaged line before the start of the turn a compaction splits starts the
     // damaged, instead of failing every retry.
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
 }
 
 test "a split turn whose start a damaged line hides drops out of its cycle, and the turns after it show" {
@@ -12556,7 +13491,7 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     const src: Source = .{ .store = &t.store, .id = id };
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &cycle));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &cycle));
     try testing.expectEqual(@as(usize, 2), cycle.lines.items.len);
     try testing.expect(std.mem.find(u8, cycle.lines.items[0], "user=after") != null);
     // Resume: the window holds the same turns.
@@ -12564,7 +13499,7 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     defer r.close();
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 2), shown.lines.items.len);
     try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=after") != null);
 }
@@ -12618,7 +13553,7 @@ test "a split turn whose start a damaged line hides leaves nothing of its cycle 
         // does not fail.
         var shown: TurnLines = .{};
         defer shown.deinit();
-        try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+        try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
         try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
     }
 }
@@ -12742,7 +13677,7 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     defer r.close();
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect((try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 1), shown.lines.items.len);
     try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=second") != null);
     // Ctrl+O shows the same cycle whole, with no damaged line in it.
@@ -12750,7 +13685,8 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     defer cycles.deinit();
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, first, &cycle));
+    const second = (try r.previousCompactionCursor(null)).cursor.?;
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = first, .end = second }, &cycle));
     try testing.expectEqual(@as(usize, 1), cycle.lines.items.len);
 }
 
@@ -12774,7 +13710,7 @@ test "a damaged line before the newest compaction shows no earlier cycle in its 
     var shown: TurnLines = .{};
     defer shown.deinit();
     // Not the session's first cycle in place of the hidden one.
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
 }
 
@@ -12892,7 +13828,7 @@ test "a line damaged inside the newest turn points plain fx at nothing and conti
     defer testing.allocator.free(id);
     try damageLineWith(&t, id, "DAMAGE_ME");
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/damaged"));
-    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(id));
 }
 
 test "a turn longer than a page of the log reads as stopped by fx as a short one does" {
@@ -12908,7 +13844,7 @@ test "a turn longer than a page of the log reads as stopped by fx as a short one
     for (0..replay_page_lines + 10) |_| try events.append(a, .{ .item = .{ .type = model_recovery_type, .data = "{}" } });
     const id = "1786460757753-long-closed-turn";
     try importOpenTurn(&t, id, events.items);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
     try testing.expect(try resumeFindsFxStop(&t, id));
 }
 
@@ -12958,6 +13894,43 @@ test "plain fx points at an interrupted turn exactly when a resume finds its req
         defer r.close();
         try testing.expectEqual(case.interrupted, (try r.interruptedRequest()) != null);
     }
+}
+
+test "plain fx's start check reads no other session's log" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const other = try Session.create(testing.allocator, &t.store, "/other", .app, testSeed(&model));
+    try other.commitTurn(assistantTurn("hello", "hi"), types.ConversationLanguage.default());
+    const other_id = try closeForId(other);
+    defer testing.allocator.free(other_id);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    const id = try crashForId(s);
+    defer testing.allocator.free(id);
+
+    // The other session's log moved on since its entry was written, as one
+    // an older fx wrote does: a listing reads that log again and rewrites the
+    // entry, but the check plain fx runs at every start must read only what
+    // it needs, so its cost does not grow with saved sessions (R2.2).
+    const other_log = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{other_id});
+    defer testing.allocator.free(other_log);
+    const log_bytes = try t.tmp.dir.readFileAlloc(io, other_log, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(log_bytes);
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ log_bytes, "{\"torn\":" });
+    defer testing.allocator.free(grown);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = other_log, .data = grown });
+
+    const index_path = ".fx/sessions/v2/index.jsonl";
+    const before = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(before);
+    try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
+    try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/other"));
+    const after = try t.tmp.dir.readFileAlloc(io, index_path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "a cleared record leaves the turn resumable without one" {
@@ -13071,7 +14044,7 @@ test "a child whose newest turn ends in the yield marker reads as yielded" {
     try testing.expect(try s.markYielded());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a model recovery status still reads as yielded" {
@@ -13085,7 +14058,7 @@ test "a child's yield marker followed by a model recovery status still reads as 
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a tool call, in a turn a crash stopped, does not read as stopped by fx" {
@@ -13101,7 +14074,7 @@ test "a child's yield marker followed by a tool call, in a turn a crash stopped,
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a turn end does not read as yielded" {
@@ -13116,7 +14089,7 @@ test "a child's yield marker followed by a turn end does not read as yielded" {
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's turn that began after a yielded one, and that a crash stopped, does not read as stopped by fx" {
@@ -13132,14 +14105,14 @@ test "a child's turn that began after a yielded one, and that a crash stopped, d
     try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
     const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child with no log does not read as yielded" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, "1786460757753-none"));
+    try testing.expect(!try t.store.childTurnStoppedByFx("1786460757753-none"));
 }
 
 test "a child's turn that fx's close marked reads as stopped by fx, after the step it saved later too" {
@@ -13156,7 +14129,7 @@ test "a child's turn that fx's close marked reads as stopped by fx, after the st
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's turn whose request a close saved clean reads as stopped by fx, also once a reopen ended it" {
@@ -13167,10 +14140,10 @@ test "a child's turn whose request a close saved clean reads as stopped by fx, a
     defer arena.deinit();
     const open_id = "1786460757753-child-clean-open";
     try importTurn(&t, open_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true) });
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, open_id));
+    try testing.expect(try t.store.childTurnStoppedByFx(open_id));
     const repaired_id = "1786460757753-child-clean-repaired";
     try importTurn(&t, repaired_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true), .{ .turn_interrupted = .crash } });
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, repaired_id));
+    try testing.expect(try t.store.childTurnStoppedByFx(repaired_id));
 }
 
 test "a child's turn that crashed, or that a cancel or a commit ended after the close's mark, does not read as stopped by fx" {
@@ -13182,10 +14155,10 @@ test "a child's turn that crashed, or that a cancel or a commit ended after the 
     const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
     const crashed_id = "1786460757753-child-crashed";
     try importTurn(&t, crashed_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), false), .{ .turn_interrupted = .crash } });
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, crashed_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(crashed_id));
     const cancelled_id = "1786460757753-child-cancelled";
     try importTurn(&t, cancelled_id, &.{ .turn_started, try userItem(arena.allocator()), closing, .{ .turn_interrupted = .cancel } });
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, cancelled_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(cancelled_id));
 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
@@ -13195,7 +14168,7 @@ test "a child's turn that crashed, or that a cancel or a commit ended after the 
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const committed_id = try closeForId(s);
     defer testing.allocator.free(committed_id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, committed_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(committed_id));
 }
 
 test "a turn that fx's close stopped reads as closed, and a crashed one does not" {
@@ -13270,10 +14243,10 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.id});
         try importOpenTurn(&t, case.id, case.events);
-        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(testing.allocator, case.id));
+        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(case.id));
         try testing.expectEqual(case.stopped, try resumeFindsFxStop(&t, case.id));
         // The resume repaired the log; the question still has the same answer.
-        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(testing.allocator, case.id));
+        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(case.id));
     }
 }
 
@@ -15687,9 +16660,9 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
 }
 
-test "a compaction whose checkpoint keeps a turn in progress in part records raises the session's format version from its line on, even one that cuts no turn (R3.5)" {
-    const Case = enum { whole_turns, inside_turn, no_open_turn };
-    for ([_]Case{ .whole_turns, .inside_turn, .no_open_turn }) |case| {
+test "a compaction inside a turn, or of whole turns, writes every line in the first format, so an older fx resumes the session (R3.5)" {
+    const Case = enum { whole_turns, inside_turn };
+    for ([_]Case{ .whole_turns, .inside_turn }) |case| {
         var t: TestHome = undefined;
         try t.init();
         defer t.deinit();
@@ -15703,31 +16676,25 @@ test "a compaction whose checkpoint keeps a turn in progress in part records rai
         try commitPlainTurn(s, "first");
         const steps = try stepsUpTo(a, 2);
         try s.appendProgress(user, .{ .tool_steps = steps }, .{});
-        // The compactor says whether its checkpoint keeps the turn in
-        // progress in part records; the session's own cut does not.
-        const parts = case != .no_open_turn;
         const cut: types.ContextHistoryCut = switch (case) {
-            .whole_turns, .no_open_turn => .{ .turns = 1 },
+            .whole_turns => .{ .turns = 1 },
             .inside_turn => .{ .turns = 1, .tool_steps = 1 },
         };
-        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1, .open_turn_in_parts = parts }, true, cut);
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, cut);
         try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         s.close();
-        // Every line from that compaction on has the raised version, so an
-        // fx that knows only the first one opens the session read-only.
         const io = io_mod.getIo();
         const log_path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
         const bytes = try t.tmp.dir.readFileAlloc(io, log_path, a, .limited(1 << 20));
-        var raised = false;
+        var compacted = false;
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
         while (lines.next()) |line| {
-            const is_raised = std.mem.startsWith(u8, line, "{\"v\":2,");
-            if (parts and std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) raised = true;
-            try testing.expectEqual(raised, is_raised);
+            if (std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) compacted = true;
+            try testing.expect(std.mem.startsWith(u8, line, "{\"v\":1,"));
         }
-        try testing.expectEqual(parts, raised);
+        try testing.expect(compacted);
     }
 }
 
@@ -17530,7 +18497,7 @@ test "workspace capture: a fork keeps the captures of the turns it copies, and o
     defer Session.freeForkPoints(testing.allocator, points);
     try testing.expectEqual(@as(usize, 2), points.len);
 
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     const first_turn: []const []const u8 = &.{
         "turn_started",
@@ -18973,7 +19940,7 @@ test "a fork holds the turns before its prompt under a new id and leaves the sou
     const points = try s.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
 
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app, .title = "Plan" });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app, .title = "Plan" });
     defer copy.close();
     try testing.expect(!std.mem.eql(u8, s.id(), copy.id()));
     try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
@@ -18987,6 +19954,43 @@ test "a fork holds the turns before its prompt under a new id and leaves the sou
     try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
 }
 
+test "a fork now holds every turn with its reply and the preferences set after it, and leaves the source as it was (D119)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPrompt(s, "first");
+    try commitPrompt(s, "second");
+    // A model change after the last reply, as `/model` saves it between turns.
+    var later = "later-model".*;
+    try s.setPreferences(.{ .model = &later, .effort = types.ReasoningEffort.literal("high"), .fast_mode = true });
+    const source_lines = try lineCount(t.store.manager, s.id());
+
+    var preferences = try s.forkPreferences(testing.allocator, .now);
+    defer preferences.deinit(testing.allocator);
+    try testing.expectEqualStrings("later-model", preferences.model);
+    const children = try s.forkChildren(testing.allocator, .now);
+    defer freeChildren(testing.allocator, children);
+    try testing.expectEqual(@as(usize, 0), children.len);
+
+    const copy = try s.fork(testing.allocator, .{ .at = .now, .workspace = "/w", .host = .app, .title = "Plan" });
+    defer copy.close();
+    try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
+    var restored = try copy.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqualStrings("second", restored.history[1].assistant.user.text);
+    try testing.expectEqualStrings("ok", restored.history[1].assistant.assistant);
+    try testing.expectEqualStrings("later-model", restored.preferences.?.model);
+    try testing.expect(restored.preferences.?.fast_mode);
+    try testing.expectEqualStrings("Plan (fork)", restored.title.?);
+    // The fork goes on with a turn of its own; the source is still untouched.
+    try commitPrompt(copy, "third, in the fork");
+    try testing.expectEqual(source_lines, try lineCount(t.store.manager, s.id()));
+}
+
 test "a fork of a fork keeps one fork mark, and a fork before the first prompt is empty (D58)" {
     var t: TestHome = undefined;
     try t.init();
@@ -18997,13 +20001,13 @@ test "a fork of a fork keeps one fork mark, and a fork before the first prompt i
     try commitPrompt(s, "first");
     const points = try s.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try s.fork(testing.allocator, .{ .before_turn = points[0].turn, .workspace = "/w", .host = .app, .title = "Plan (fork)" });
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[0].turn }, .workspace = "/w", .host = .app, .title = "Plan (fork)" });
     defer copy.close();
     var restored = try copy.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), restored.history.len);
     try testing.expectEqualStrings("Plan (fork)", restored.title.?);
-    try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .before_turn = 0, .workspace = "/w", .host = .app }));
+    try testing.expectError(error.InvalidForkPoint, s.fork(testing.allocator, .{ .at = .{ .before_turn = 0 }, .workspace = "/w", .host = .app }));
 }
 
 /// Applies `event` to `rules` and saves the result to `s`, as
@@ -19066,7 +20070,7 @@ test "a fork takes every saved permission rule its source has when it forks, and
     const points = try s.forkPoints(alloc);
     defer Session.freeForkPoints(alloc, points);
 
-    const copy = try s.fork(alloc, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try s.fork(alloc, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var fork_rules: session_permission_state.State = blk: {
         var restored = try copy.restore(alloc);
@@ -19191,6 +20195,288 @@ test "a finished turn keeps no trace of its running calls" {
     try testing.expectEqual(@as(usize, 0), restored.history[0].assistant.execution.tool_steps.len);
 }
 
+/// Saves `count` turns, `prompt 0` to `prompt <count-1>`, in `s`.
+fn commitNumberedTurns(s: *Session, first: usize, count: usize) !void {
+    var prompt_buf: [32]u8 = undefined;
+    for (first..first + count) |index| {
+        const prompt = try std.mem.print(&prompt_buf, "prompt {d}", .{index});
+        try s.commitTurn(assistantTurn(prompt, "answer"), types.ConversationLanguage.default());
+    }
+}
+
+/// The prompts a `visitHistorySinceCompaction` visitor got, and how many
+/// times it heard of a cut.
+const CutVisitor = struct {
+    prompts: std.ArrayList([]u8) = .empty,
+    cuts: usize = 0,
+
+    pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+        try self.prompts.append(testing.allocator, try testing.allocator.dupe(u8, turn.assistant.user.text));
+    }
+
+    pub fn cycleCut(self: *@This()) !void {
+        // A notice goes before any turn of the cut cycle.
+        try testing.expectEqual(@as(usize, 0), self.prompts.items.len);
+        self.cuts += 1;
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.prompts.items) |prompt| testing.allocator.free(prompt);
+        self.prompts.deinit(testing.allocator);
+    }
+};
+
+test "an open reads only the newest turns of a cycle that failed to compact" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    // The model reads the note, then the newest turns, never all 40.
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[0].compacted_summary.summary);
+    try testing.expect(restored.history.len > 2 and restored.history.len < 40);
+    try testing.expectEqualStrings("prompt 39", restored.history[restored.history.len - 1].assistant.user.text);
+
+    // The screen gets the same turns, after the notice, and Ctrl+O nothing older.
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.cut);
+    try testing.expect(!visit.holds_previous_cycle);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expectEqual(restored.history.len - 1, visitor.prompts.items.len);
+    try testing.expectEqualStrings(restored.history[1].assistant.user.text, visitor.prompts.items[0]);
+
+    // Under the bound, the same session opens whole.
+    test_max_open_cycle_bytes = null;
+    var whole = try r.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 40), whole.history.len);
+}
+
+test "a cut after a compaction keeps its summary and adds the note" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 2);
+        var summary = "turns zero and one".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
+        try commitNumberedTurns(s, 2, 40);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("turns zero and one", restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[1].compacted_summary.summary);
+    try testing.expect(restored.history.len < 42);
+    try testing.expectEqualStrings("prompt 41", restored.history[restored.history.len - 1].assistant.user.text);
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.cut);
+    try testing.expectEqual(restored.history.len - 2, visitor.prompts.items.len);
+}
+
+test "a cut among the turns a compaction kept counts the kept turns it loaded" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        // The compaction keeps turns 2 to 39 raw, more than the bound.
+        var summary = "turns zero and one".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
+        try commitNumberedTurns(s, 40, 1);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("turns zero and one", restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[1].compacted_summary.summary);
+    try testing.expectEqualStrings("prompt 40", restored.history[restored.history.len - 1].assistant.user.text);
+    // The cut falls among the kept turns: the loaded ones before the
+    // compaction's line are its kept turns, and the turn after it is not.
+    const loaded_kept = restored.history.len - 3;
+    try testing.expect(loaded_kept > 0 and loaded_kept < 38);
+    try testing.expectEqual(loaded_kept, restored.history[0].compacted_summary.kept_turns);
+}
+
+test "an open that cuts a cycle refuses a damaged line among the turns it reads, as a whole open does (D39)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitNumberedTurns(s, 0, 600);
+        try commitPlainTurn(s, "DAMAGE_ME");
+        // A turn longer than `snapshot_every_bytes` writes a snapshot after
+        // the damaged line, so the open folds past it (D37).
+        const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+        defer testing.allocator.free(long);
+        @memset(long, 'x');
+        try commitPlainTurn(s, long);
+        try commitNumberedTurns(s, 600, 3);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    // The damaged line is well inside the newest 100 KiB.
+    test_max_open_cycle_bytes = 100 << 10;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+
+    try testing.expectError(error.InvalidSessionFormat, r.restore(testing.allocator));
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expectError(error.InvalidSessionFormat, r.visitHistorySinceCompaction(testing.allocator, &visitor));
+}
+
+test "an open of a cycle whose newest turn alone passes the bound reads that turn, and a cycle of one turn whole" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const big = try testing.allocator.alloc(u8, 8 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const many_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitNumberedTurns(s, 0, 3);
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(many_id);
+    const one_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(one_id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    const many = try Session.resumeSession(testing.allocator, &t.store, .{ .id = many_id }, "/w", .ask);
+    defer many.close();
+    var restored = try many.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(big, restored.history[1].assistant.user.text);
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect((try many.visitHistorySinceCompaction(testing.allocator, &visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expectEqual(@as(usize, 1), visitor.prompts.items.len);
+
+    // Its only turn is the whole cycle: nothing is left out.
+    const one = try Session.resumeSession(testing.allocator, &t.store, .{ .id = one_id }, "/w", .ask);
+    defer one.close();
+    var whole = try one.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), whole.history.len);
+    try testing.expectEqualStrings(big, whole.history[0].assistant.user.text);
+    var one_visitor: CutVisitor = .{};
+    defer one_visitor.deinit();
+    try testing.expect(!(try one.visitHistorySinceCompaction(testing.allocator, &one_visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), one_visitor.prompts.items.len);
+}
+
+test "a resume right after a compaction shows only the newest turns of the cycle before it when that cycle is too large" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        var summary = "turns zero to thirty-nine".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.holds_previous_cycle);
+    try testing.expect(visit.cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+}
+
+test "Ctrl+O reads only the newest turns of an older cycle that failed to compact, and says so" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try commitNumberedTurns(s, 0, 40);
+    var summary = "turns zero to thirty-nine".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+    try commitNumberedTurns(s, 40, 2);
+    const newest = (try s.previousCompactionCursor(null)).cursor.?;
+    var cycles = try s.cycleReader(testing.allocator);
+    defer cycles.deinit();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = newest }, &visitor));
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+
+    // The newest cycle is small: it reads whole, with no notice.
+    var newest_visitor: CutVisitor = .{};
+    defer newest_visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &newest_visitor));
+    try testing.expectEqual(@as(usize, 0), newest_visitor.cuts);
+    try testing.expectEqual(@as(usize, 2), newest_visitor.prompts.items.len);
+}
+
 test "the history splits into compaction cycles that Ctrl+O reads one at a time" {
     var t: TestHome = undefined;
     try t.init();
@@ -19235,13 +20521,13 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
     var cycles = try s.cycleReader(testing.allocator);
     defer cycles.deinit();
     var visitor: Visitor = .{};
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = older }, &visitor));
     try visitor.expectPrompts(&.{ "one", "two" });
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, older, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = older, .end = newest }, &visitor));
     try visitor.expectPrompts(&.{"three"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"four"});
-    try testing.expect(!try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"four"});
 }
 
@@ -19279,8 +20565,8 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
         }
     };
     const Read = struct {
-        fn run(reader: *const CycleReader, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
-            damaged.* = reader.visitHistoryCycle(testing.allocator, null, visitor) catch |err| {
+        fn run(reader: *const CycleReader, end: sm.Cursor, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
+            damaged.* = reader.visitHistoryCycle(testing.allocator, .{ .start = null, .end = end }, visitor) catch |err| {
                 failure.* = err;
                 return;
             };
@@ -19293,7 +20579,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var visitor: Visitor = .{};
     var damaged = true;
     var failure: ?anyerror = null;
-    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, &visitor, &damaged, &failure });
+    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, newest, &visitor, &damaged, &failure });
     thread.join();
     try testing.expectEqual(@as(?anyerror, null), failure);
     try testing.expect(!damaged);
@@ -19302,7 +20588,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     // The session closes under the reader, which reads on through the manager.
     s.close();
     open = false;
-    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"three"});
 }
 
@@ -19364,11 +20650,11 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     var visitor: Visitor = .{};
     // Forward, cycle 1 shows its turn before the damage and says the read
     // stopped there; the other cycles read whole.
-    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, opens_one, &visitor));
+    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_one, .end = opens_two }, &visitor));
     try visitor.expectPrompts(&.{"one-a"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, opens_two, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_two, .end = opens_three }, &visitor));
     try visitor.expectPrompts(&.{"two"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = opens_one }, &visitor));
     try visitor.expectPrompts(&.{"zero"});
     // Backward, the search across cycle 2 still finds the line opening it,
     // and the search across cycle 1 stops at the damage and says so instead
@@ -19408,16 +20694,16 @@ test "a resume right after a compaction shows the cycle before it" {
     var first = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
     // Nothing since the compaction: the cycle before it comes back.
-    try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect((try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{ "one", "two" });
     try s.commitTurn(assistantTurn("three", "3"), language);
-    try testing.expect(!try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"three"});
     // A second compaction with nothing after it brings back only the cycle
     // between the two.
     var second = "turn three".*;
     try s.commitCompaction(.{ .summary = &second, .removed_turn_count = 1, .compaction_count = 2 }, false, null);
-    try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect((try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"three"});
 }
 
@@ -19483,16 +20769,16 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     };
     var visitor: Visitor = .{};
     // Resume holds the split turn whole, from its prompt.
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{ "split", "after" });
     // Ctrl+O: the cycle before leaves the split turn out, and the one the
     // compaction opens shows it whole.
     const compaction = (try r.previousCompactionCursor(null)).cursor.?;
     var cycles = try r.cycleReader(testing.allocator);
     defer cycles.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = compaction }, &visitor));
     try visitor.expectPrompts(&.{"first"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, compaction, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = compaction, .end = null }, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
 }
 
@@ -20816,7 +22102,7 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -21309,7 +22595,7 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     // A fork copies the turns before its point with their items.
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[3].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[3].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -21361,7 +22647,7 @@ test "a cancel's line keeps on resume and in a fork whether it asked, in an item
     }
     const points = try r.forkPoints(testing.allocator);
     defer Session.freeForkPoints(testing.allocator, points);
-    const copy = try r.fork(testing.allocator, .{ .before_turn = points[1].turn, .workspace = "/w", .host = .app });
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[1].turn }, .workspace = "/w", .host = .app });
     defer copy.close();
     var forked = try copy.restore(testing.allocator);
     defer forked.deinit(testing.allocator);
@@ -27073,7 +28359,7 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
         const expected_copied = src_bytes[src_line1_end..cut_end];
 
         const forked = try s.fork(testing.allocator, .{
-            .before_turn = before_turn,
+            .at = .{ .before_turn = before_turn },
             .workspace = "/w",
             .host = .app,
         });

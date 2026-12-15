@@ -16,25 +16,16 @@ const Allocator = std.mem.Allocator;
 const RootSpec = skill_contract.RootSpec;
 
 /// Roots scanned at the workspace root and each ancestor directory below
-/// home, in precedence order. `.fx/skills` and `skills/` belong to the product;
-/// the rest are compatibility roots for other agent installs.
+/// home, in precedence order: fx's own folder, then the `.agents` folder of
+/// the Agent Skills standard. fx reads no other tool's folder.
 const workspace_roots = [_]RootSpec{
     .{ .source = .workspace_fx, .path = ".fx/skills" },
-    .{ .source = .workspace_shared, .path = "skills" },
-    .{ .source = .workspace_opencode, .path = ".opencode/skills" },
-    .{ .source = .workspace_codex, .path = ".codex/skills" },
-    .{ .source = .workspace_claude, .path = ".claude/skills" },
     .{ .source = .workspace_agents, .path = ".agents/skills" },
-    .{ .source = .workspace_claw, .path = ".claw/skills" },
 };
 
-/// Home-relative compatibility roots scanned after the managed install root.
+/// Home-relative roots scanned after the managed install root.
 const global_roots = [_]RootSpec{
-    .{ .source = .global_opencode, .path = ".config/opencode/skills" },
-    .{ .source = .global_codex, .path = ".codex/skills" },
-    .{ .source = .global_claude, .path = ".claude/skills" },
     .{ .source = .global_agents, .path = ".agents/skills" },
-    .{ .source = .global_claw, .path = ".claw/skills" },
 };
 
 pub const root_policy: skill_contract.RootPolicy = .{
@@ -137,9 +128,8 @@ fn executeCommand(alloc: Allocator, command: Command, request: CommandRequest) !
         .remove => |name| removeCommandResult(alloc, request, name),
         .path => noticeFmt(
             alloc,
-            "fx workspace roots are auto-discovered from .fx/skills and skills/.\n" ++
-                "fx managed install root: {s}\n" ++
-                "compatibility roots are auto-discovered from workspace and home (.opencode/.codex/.claude/.agents/.claw).",
+            "fx reads skills from .fx/skills and .agents/skills in the workspace, and from ~/.agents/skills.\n" ++
+                "fx managed install root: {s}",
             .{request.skills_dir},
             false,
         ),
@@ -283,25 +273,9 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     const known = input_loop_guard.beginKnownWait(.skills_install_clone, &.{.process_spawn});
     var known_open = true;
     defer if (known_open) known.end();
-    const spawned = try process_group.spawn(io_mod.getIo(), .{
-        .argv = &argv,
-        .stderr = .pipe,
-        .stdout = .pipe,
-    }, .{});
-    var child = spawned.child;
-
-    var child_needs_cleanup = true;
-    errdefer if (child_needs_cleanup) child.kill(io_mod.getIo());
-    errdefer process_group.release(spawned.slot);
-
-    try drainCloneOutput(alloc, &child);
-    const term = try child.wait(io_mod.getIo());
+    const term = try runClone(alloc, &argv);
     known_open = false;
     known.end();
-    // Reaped, so its id is free: the listing ends before the install copies
-    // the files.
-    process_group.release(spawned.slot);
-    child_needs_cleanup = false;
 
     switch (term) {
         .exited => |code| if (code != 0) return error.SkillInstallFailed,
@@ -562,6 +536,31 @@ fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
         return alloc.dupe(u8, url);
     }
     return alloc.print("https://github.com/{s}.git", .{url});
+}
+
+/// Runs the clone in `argv` to its end, reading its output, and returns how
+/// it ended. Its listing at the process door ends before the install copies
+/// the files.
+fn runClone(alloc: Allocator, argv: []const []const u8) !std.process.Child.Term {
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stderr = .pipe,
+        .stdout = .pipe,
+    }, .{});
+    var child = spawned.child;
+    // A clone left running is killed while it is listed; one the wait
+    // reaped only loses its listing.
+    errdefer {
+        process_group.killAndReap(&child, spawned.slot, "skill clone");
+        if (child.stdout) |file| file.close(io_mod.getIo());
+        if (child.stderr) |file| file.close(io_mod.getIo());
+    }
+
+    try drainCloneOutput(alloc, &child);
+    const term = try child.wait(io_mod.getIo());
+    // Reaped, so its id is free.
+    process_group.release(spawned.slot);
+    return term;
 }
 
 fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
@@ -1173,46 +1172,58 @@ test "copySkillDir preserves the installed skill across allocation failures" {
     }
 }
 
-test "workspace skill roots scan the product root before compatibility roots" {
-    const expected = [_]RootSpec{
-        .{ .source = .workspace_fx, .path = ".fx/skills" },
-        .{ .source = .workspace_shared, .path = "skills" },
-        .{ .source = .workspace_opencode, .path = ".opencode/skills" },
-        .{ .source = .workspace_codex, .path = ".codex/skills" },
-        .{ .source = .workspace_claude, .path = ".claude/skills" },
-        .{ .source = .workspace_agents, .path = ".agents/skills" },
-        .{ .source = .workspace_claw, .path = ".claw/skills" },
+test "fx loads skills only from its own folders and the .agents folders" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const folders = [_]struct { path: []const u8, name: []const u8, loads: bool }{
+        .{ .path = "home/ws/.fx/skills", .name = "workspace-fx", .loads = true },
+        .{ .path = "home/ws/.agents/skills", .name = "workspace-agents", .loads = true },
+        .{ .path = "home/.fx/skills", .name = "home-fx", .loads = true },
+        .{ .path = "home/.agents/skills", .name = "home-agents", .loads = true },
+        .{ .path = "home/ws/skills", .name = "workspace-bare", .loads = false },
+        .{ .path = "home/ws/.claude/skills", .name = "workspace-claude", .loads = false },
+        .{ .path = "home/ws/.codex/skills", .name = "workspace-codex", .loads = false },
+        .{ .path = "home/ws/.opencode/skills", .name = "workspace-opencode", .loads = false },
+        .{ .path = "home/ws/.cursor/skills", .name = "workspace-cursor", .loads = false },
+        .{ .path = "home/ws/.claw/skills", .name = "workspace-claw", .loads = false },
+        .{ .path = "home/.claude/skills", .name = "home-claude", .loads = false },
+        .{ .path = "home/.codex/skills", .name = "home-codex", .loads = false },
+        .{ .path = "home/.config/opencode/skills", .name = "home-opencode", .loads = false },
+        .{ .path = "home/.cursor/skills", .name = "home-cursor", .loads = false },
+        .{ .path = "home/.claw/skills", .name = "home-claw", .loads = false },
     };
-
-    try std.testing.expectEqual(expected.len, workspace_roots.len);
-    for (expected, workspace_roots) |exp, actual| {
-        try std.testing.expectEqual(exp.source, actual.source);
-        try std.testing.expectEqualStrings(exp.path, actual.path);
+    for (folders) |folder| {
+        const sub_path = try alloc.print("{s}/{s}/SKILL.md", .{ folder.path, folder.name });
+        defer alloc.free(sub_path);
+        const content = try alloc.print("---\nname: {s}\ndescription: a skill\n---\nbody\n", .{folder.name});
+        defer alloc.free(content);
+        try writeTempFile(&tmp, sub_path, content);
     }
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/ws/.git");
 
-    for (workspace_roots) |spec| {
-        try std.testing.expect(spec.source != .global_fx);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/ws");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx/skills" });
+    defer alloc.free(managed);
+
+    var discovery = try skill_runtime.loadDiscoveryWithMods(alloc, workspace, home, managed, root_policy);
+    defer discovery.deinit(alloc);
+
+    for (folders) |folder| {
+        var found = false;
+        for (discovery.skills) |skill| {
+            if (std.mem.eql(u8, skill.name, folder.name)) found = true;
+        }
+        std.testing.expectEqual(folder.loads, found) catch |err| {
+            std.debug.print("skill folder {s}: loads={} found={}\n", .{ folder.path, folder.loads, found });
+            return err;
+        };
     }
-}
-
-test "global skill roots cover compatibility installs only" {
-    const expected = [_]RootSpec{
-        .{ .source = .global_opencode, .path = ".config/opencode/skills" },
-        .{ .source = .global_codex, .path = ".codex/skills" },
-        .{ .source = .global_claude, .path = ".claude/skills" },
-        .{ .source = .global_agents, .path = ".agents/skills" },
-        .{ .source = .global_claw, .path = ".claw/skills" },
-    };
-
-    try std.testing.expectEqual(expected.len, global_roots.len);
-    for (expected, global_roots) |exp, actual| {
-        try std.testing.expectEqual(exp.source, actual.source);
-        try std.testing.expectEqualStrings(exp.path, actual.path);
-    }
-
-    for (global_roots) |spec| {
-        try std.testing.expect(spec.source != .global_fx);
-    }
+    try std.testing.expectEqual(@as(usize, 4), discovery.skills.len);
 }
 
 fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) !void {
@@ -1734,6 +1745,28 @@ test "install_skill clone output drain consumes stdout and stderr" {
     }
 }
 
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var clone_kill_seen: std.atomic.Value(bool) = .init(false);
+var clone_listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordCloneListedAtKill(pid: std.posix.pid_t) void {
+    clone_listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    clone_kill_seen.store(true, .seq_cst);
+}
+
+test "a clone whose output fails to read is killed while it is still listed at the process door" {
+    clone_kill_seen.store(false, .seq_cst);
+    clone_listed_at_kill.store(false, .seq_cst);
+    process_group.test_before_kill = recordCloneListedAtKill;
+    defer process_group.test_before_kill = null;
+    // No byte of the output fits, so the read fails while the clone runs.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }));
+    try std.testing.expect(clone_kill_seen.load(.seq_cst));
+    try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
+}
+
 test "normalizeInstallRequest rejects blank input" {
     try std.testing.expectError(error.InvalidSkillInstallSource, normalizeInstallRequest(std.testing.allocator, " \t\r\n", null));
 }
@@ -2008,9 +2041,8 @@ test "built-in skills path reports native workspace roots" {
 
     switch (result) {
         .notice => |notice| try std.testing.expectEqualStrings(
-            "fx workspace roots are auto-discovered from .fx/skills and skills/.\n" ++
-                "fx managed install root: /tmp/skills\n" ++
-                "compatibility roots are auto-discovered from workspace and home (.opencode/.codex/.claude/.agents/.claw).",
+            "fx reads skills from .fx/skills and .agents/skills in the workspace, and from ~/.agents/skills.\n" ++
+                "fx managed install root: /tmp/skills",
             notice.text,
         ),
         else => return error.TestExpectedEqual,
@@ -2023,7 +2055,7 @@ test "built-in skills command focuses existing skills and reports missing names"
         .name = "workspace",
         .info = .{
             .path = "/tmp/workspace/skills/workspace",
-            .source_label = "workspace skills/",
+            .source_label = "workspace .fx/skills",
             .managed_install = false,
         },
     }};
@@ -2224,7 +2256,7 @@ test "built-in skills command refuses to remove compatibility roots" {
         .name = "workspace",
         .info = .{
             .path = "/tmp/workspace/skills/workspace",
-            .source_label = "workspace skills/",
+            .source_label = "workspace .fx/skills",
             .managed_install = false,
         },
     }};

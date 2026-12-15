@@ -10,6 +10,8 @@ const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const slack = @import("slack.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
+const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -64,6 +66,9 @@ pub const Server = struct {
     /// for all of them (`isShared`); the runtime routes it to the owner once
     /// that lands (`src/core/mcp_host/share_key.zig`).
     shared: bool = false,
+    /// Which file keeps the names of its tools from the last list fx got
+    /// (`saved_tool_names.zig`): null for a server held back.
+    list_key: ?saved_tool_names.Key = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
@@ -221,7 +226,16 @@ pub fn resolve(
         timeouts.start_ms = c.startup_timeout_ms;
         timeouts.idle_ms = c.operation_timeout_ms;
         timeouts.hard_ms = @max(timeouts.hard_ms, c.operation_timeout_ms);
-        try engine.append(arena, .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts });
+        const engine_config: mcp.engine.Config = .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts };
+        // A process lists tools for the folder it runs in: where its config says, else fx's own, the
+        // workspace's. An HTTP server lists them for the login it has, which a project server keeps for its
+        // workspace alone (`credentialKey`).
+        const scope: ?[]const u8 = switch (transport) {
+            .stdio => |p| p.cwd orelse workspace_root,
+            .http => s.workspace,
+        };
+        s.list_key = saved_tool_names.keyOf(share_key.ofMod(engine_config, s.mod_name), scope);
+        try engine.append(arena, engine_config);
         try engine_server.append(arena, i);
     }
     return .{ .servers = servers, .shared = shared, .engine = engine.items, .engine_server = engine_server.items };
@@ -431,6 +445,40 @@ test "stdio and HTTP servers become engine configs; the rest are held back with 
     try testing.expectEqual(@as(?Held, .missing_env), r.servers[7].held);
     try testing.expectEqual(@as(?Held, .unsupported), r.servers[8].held);
     try testing.expectEqualStrings("NOT_SET", r.servers[7].missing.?);
+}
+
+test "a server's saved tool names are keyed by its launch config and the folder or login it lists them for, and a held server has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"other.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false, .cwd = "/tmp" },
+        .{ .name = "docs", .transport = .http, .url = "https://docs.example/mcp" },
+        .{ .name = "kit", .command = "kit" },
+        .{ .name = "off", .command = "x", .enabled = false },
+        .{ .name = "team", .transport = .http, .url = "https://docs.example/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
+    };
+    const here = try resolve(arena, &configs, &inherited, "/Users/example/repo", "/Users/example");
+    const there = try resolve(arena, &configs, &inherited, "/Users/example/other", "/Users/example");
+
+    for (here.servers[0..5]) |s| try testing.expect(s.list_key != null);
+    try testing.expect(here.servers[5].list_key == null);
+    // Another command, or another folder, is another file: a server that runs in fx's folder runs in the workspace.
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[1].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[2].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &there.servers[0].list_key.?));
+    // A server whose folder its config names, an HTTP server, and a shared profile server, which runs in the
+    // user's home, are the same in every workspace.
+    try testing.expect(here.shared[4]);
+    for ([_]usize{ 2, 3, 4 }) |k| try testing.expectEqualStrings(&here.servers[k].list_key.?, &there.servers[k].list_key.?);
+    // A project HTTP server signs in for its workspace alone, so each workspace has its own names, and none are the
+    // profile server's at the same address.
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &there.servers[6].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &here.servers[3].list_key.?));
 }
 
 test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unless the config names its own app or port; no other server does" {

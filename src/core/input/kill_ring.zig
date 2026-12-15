@@ -101,6 +101,7 @@ pub const State = struct {
         var next = try capturePayload(alloc, active, actual);
         errdefer next.deinit(alloc);
 
+        active.vertical_navigation.reset();
         active.picker.resetFilePickerIndex();
         removeBackingMetadata(alloc, active, actual);
         next.owns_snapshots = true;

@@ -11,9 +11,11 @@ const io_mod = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 
 pub const Job = struct {
+    /// Owns the job and `name`.
+    alloc: std.mem.Allocator,
     /// The host the login starts on, leased by the caller until it takes the result.
     host: *mcp_host.Host,
-    /// The server, owned by `std.heap.c_allocator`.
+    /// The server, owned by `alloc`.
     name: []u8,
     open_browser: bool,
     /// How many reloads had landed when the job started; a later one makes its result stale.
@@ -33,11 +35,11 @@ pub const Job = struct {
         if (job.wake) |wake| wake();
     }
 
-    /// Starts the login. Takes `name` only when it returns the job.
-    pub fn start(host: *mcp_host.Host, name: []u8, open_browser: bool, landed: u32, wake: ?*const fn () void) !*Job {
-        const job = try std.heap.c_allocator.create(Job);
-        errdefer std.heap.c_allocator.destroy(job);
-        job.* = .{ .host = host, .name = name, .open_browser = open_browser, .landed = landed, .wake = wake };
+    /// Starts the login. Takes `name`, which `alloc` owns, only when it returns the job.
+    pub fn start(alloc: std.mem.Allocator, host: *mcp_host.Host, name: []u8, open_browser: bool, landed: u32, wake: ?*const fn () void) !*Job {
+        const job = try alloc.create(Job);
+        errdefer alloc.destroy(job);
+        job.* = .{ .alloc = alloc, .host = host, .name = name, .open_browser = open_browser, .landed = landed, .wake = wake };
         if (comptime builtin.single_threaded) {
             job.run();
         } else {
@@ -53,8 +55,9 @@ pub const Job = struct {
     /// Awaits the task and frees the job, but not the lease on `host`. Once it returns, the task has ended.
     pub fn finish(job: *Job) void {
         if (job.future) |*future| future.await(io_mod.getIo());
-        std.heap.c_allocator.free(job.name);
-        std.heap.c_allocator.destroy(job);
+        const alloc = job.alloc;
+        alloc.free(job.name);
+        alloc.destroy(job);
     }
 
     /// At exit: a login still queued at the owner ends without starting, and one the owner runs ends with its step.
@@ -63,3 +66,25 @@ pub const Job = struct {
         job.finish();
     }
 };
+
+const fake_server = @import("../mcp_host/fake_server.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+
+test "an MCP sign-in job allocates from the allocator it is given and frees its name with it" {
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &.{}, &f.inherited, f.options(), .{});
+    defer host.destroy();
+
+    // The name is the first allocation, so the job's own is the one that fails.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+    const unstarted_name = try failing.allocator().dupe(u8, "web");
+    try std.testing.expectError(error.OutOfMemory, Job.start(failing.allocator(), host, unstarted_name, false, 0, null));
+    failing.allocator().free(unstarted_name);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+
+    const name = try std.testing.allocator.dupe(u8, "web");
+    const job = try Job.start(std.testing.allocator, host, name, false, 0, null);
+    job.finish();
+}

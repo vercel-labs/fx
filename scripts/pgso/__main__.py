@@ -9,6 +9,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
 from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
@@ -26,7 +27,9 @@ from scripts.pgso.pipeline import (
     link_candidate,
     merge_profile_batch,
     run_with_cold_pre_minsize_fallback,
+    run_with_outliner_suffix_fallback,
     verify_candidate,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
@@ -175,9 +178,9 @@ def _git_output(
     log_name: str,
 ) -> str:
     result = run_checked(
-        ("git", *arguments),
+        git_command(repo_root, *arguments),
         cwd=repo_root,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=paths.logs / log_name,
         require_empty_stderr=True,
@@ -500,17 +503,24 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 cold_rodata_exclude_functions=cold_rodata_exclude,
                 **extra_kwargs,
             )
-            link_candidate(toolchain, paths)
-            verified = verify_candidate(
-                toolchain,
-                paths,
-                control_identity,
-            )
-            if not verified.artifact.preferred_headroom_met:
-                raise PgsoError(
-                    "candidate meets the hard size ceiling but lacks "
-                    "0.250 MiB preferred adoption headroom"
+            def link_and_verify(enable_outliner_suffix: bool):
+                if enable_outliner_suffix:
+                    link_candidate(toolchain, paths)
+                else:
+                    link_candidate(toolchain, paths, enable_outliner_suffix=False)
+                verified = verify_candidate(
+                    toolchain,
+                    paths,
+                    control_identity,
                 )
+                if not verified.artifact.preferred_headroom_met:
+                    raise PgsoError(
+                        "candidate meets the hard size ceiling but lacks "
+                        "0.250 MiB preferred adoption headroom"
+                    )
+                return verified
+
+            verified = run_with_outliner_suffix_fallback(paths, link_and_verify)
             ir_text = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
             for linked in linked_benchmarks.values():
                 verify_supplement_functions(
@@ -543,6 +553,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "linker": json.loads(
                 read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
+            "zeroext_i16": zeroext_i16_evidence(paths),
             "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
                 paths.logs, heavy_root=paths.root / "heavy"
             ),

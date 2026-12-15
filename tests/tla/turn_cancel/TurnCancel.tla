@@ -47,6 +47,16 @@
 (* earlier notice could wait below a later turn. So the model keeps the    *)
 (* screen's notices (Begins, EscNoTurn, ext.lost): NoticeKept says none   *)
 (* is lost before it settles, and HeldNoticesSettle that each names a turn.*)
+(*                                                                         *)
+(* #6052's deep review found that an earlier turn's notice wrote           *)
+(* "Cancelled" below the later turn and left its own line saying           *)
+(* "Cancelling…". A notice on a line of its own now says it on that line,  *)
+(* wherever later lines put it; a notice on tool rows still writes below   *)
+(* (Esc's kind, NoticeLineSettles). That line stays pinned, which holds    *)
+(* every later line out of scrollback, so the screen releases the pin once *)
+(* the later turn that moved the notice below ended (Release,              *)
+(* NoticePinBounded), and a released line is never rewritten               *)
+(* (NoticeOnScreenLine): its notice writes below.                          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -57,6 +67,7 @@ CONSTANTS
   Faults,    \* whether a write can fail (out of memory, a full disk)
   Full,      \* whether the disk can fill and stay full
   Space,     \* "today", or "reserved": the log keeps a reserve for the mark
+  Pins,      \* whether the model tracks each notice's kind and line pin (Release)
   Bug        \* "none", or one old behavior
 
 Bugs == {"none",
@@ -91,10 +102,15 @@ Bugs == {"none",
   "no_turn_notice",          \* a press that cancelled no turn keeps a notice, in a one-notice slot
   "one_closing_slot",        \* one earlier notice waits below a later turn; a second is lost
   \* #5918's deep review
-  "mark_takes_records"}      \* a live session's lone mark takes the compaction records that wait
+  "mark_takes_records",      \* a live session's lone mark takes the compaction records that wait
+  \* #6052's deep review
+  "notice_below",            \* an earlier line notice writes below, and its own line stays "Cancelling"
+  \* found while building its fix
+  "pin_held",                \* a waiting notice's pin is never released
+  "settle_released"}         \* a released line is rewritten in place
 
 ASSUME /\ Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
-       /\ Full \in BOOLEAN /\ Space \in {"today", "reserved"}
+       /\ Full \in BOOLEAN /\ Space \in {"today", "reserved"} /\ Pins \in BOOLEAN
 
 \* What a write can come to.
 Outcomes == IF Faults THEN BOOLEAN ELSE {TRUE}
@@ -129,7 +145,9 @@ VARIABLES
           \* whether it carries its turn's mark; lost: the turns whose notice
           \* the screen dropped while it said "Cancelling"; noTurnSlot,
           \* noTurnParked: no_turn_notice's notice of no turn, on the screen's
-          \* slot or below a later turn
+          \* slot or below a later turn; line: the notices on a line of their
+          \* own; pin: those whose line is still pinned; after: the later turn
+          \* whose begin moved each notice below it
 
 core == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
           running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
@@ -148,9 +166,10 @@ TypeOK ==
   /\ notice \in [Ids -> {"none", "cancelling", "cancelled"}]
   /\ disk \in [full : BOOLEAN, poisoned : BOOLEAN, reserve : BOOLEAN, triedFull : SUBSET Ids,
               due : BOOLEAN]
-  /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later"}],
+  /\ ext \in [lastBegun : 0..MaxTurns, on : [Ids -> {"none", "own", "below", "later", "stuck", "rewrote"}],
              opening : 0..MaxTurns, openingMark : BOOLEAN, lost : SUBSET Ids,
-             noTurnSlot : BOOLEAN, noTurnParked : BOOLEAN]
+             noTurnSlot : BOOLEAN, noTurnParked : BOOLEAN,
+             line : SUBSET Ids, pin : SUBSET Ids, after : [Ids -> 0..MaxTurns]]
 
 Init ==
   /\ next = 1 /\ owner = [t \in Ids |-> None] /\ sessOf = [t \in Ids |-> 0]
@@ -169,7 +188,8 @@ Init ==
   /\ crashed = FALSE /\ resumed = {} /\ owed = {}
   /\ disk = [full |-> FALSE, poisoned |-> FALSE, reserve |-> FALSE, triedFull |-> {}, due |-> FALSE]
   /\ ext = [lastBegun |-> 0, on |-> [t \in Ids |-> "none"], opening |-> 0, openingMark |-> FALSE,
-            lost |-> {}, noTurnSlot |-> FALSE, noTurnParked |-> FALSE]
+            lost |-> {}, noTurnSlot |-> FALSE, noTurnParked |-> FALSE,
+            line |-> {}, pin |-> {}, after |-> [t \in Ids |-> 0]]
 
 Fresh == next <= MaxTurns
 
@@ -544,7 +564,7 @@ Switch ==
   /\ scr' = 1
   /\ notice' = IF Bug = "notice_survives_switch" THEN notice
                ELSE [t \in Ids |-> IF notice[t] = "cancelling" THEN "none" ELSE notice[t]]
-  /\ ext' = [ext EXCEPT !.noTurnSlot = FALSE, !.noTurnParked = FALSE]
+  /\ ext' = [ext EXCEPT !.noTurnSlot = FALSE, !.noTurnParked = FALSE, !.pin = {}]
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
@@ -667,14 +687,49 @@ MarkDisk(ok) ==
              !.triedFull = IF ok /\ disk.full /\ ~MarkLands(ok)
                            THEN @ \cup logHolds ELSE @]
 
-\* Where the screen writes "Cancelled" for turn t: on t's own rows while t is
-\* the turn that began last, and below a later turn's lines once one began.
-\* notice_final_first: a turn final at the notice's tick gets its rows
-\* rewritten, which are the later turn's when one began.
-NoticeRows(t) ==
-  IF ext.lastBegun \in {0, t} THEN "own"
-  ELSE IF Bug = "notice_final_first" THEN "later"
-  ELSE "below"
+\* Where the screen writes "Cancelled" for turn t: a notice on a line of
+\* its own says it on that line, wherever later lines put it, while the
+\* line is pinned; one on tool rows, or whose pin was released, says it on
+\* t's rows while t is the turn that began last, and below a later turn's
+\* lines once one began. notice_final_first: a turn final at the notice's
+\* tick gets its rows rewritten, which are the later turn's when one began.
+\* notice_below: a line notice also writes below once a later turn began,
+\* and its own line keeps saying "Cancelling". settle_released: a released
+\* line is rewritten in place.
+\* Without Pins, the settle picks the notice's kind k, and a line's pin
+\* holds until it settles; with Pins, Esc picked the kind (ext.line) and the
+\* pin can be released first. The two are split because the pin's state
+\* makes the model too large for three turns.
+NoticeRows(t, k) ==
+  LET line == IF Pins THEN t \in ext.line ELSE k = "line"
+      pinned == ~Pins \/ t \in ext.pin
+  IN IF ext.lastBegun \in {0, t} THEN "own"
+     ELSE IF Bug = "notice_final_first" THEN "later"
+     ELSE IF ~line THEN "below"
+     ELSE IF Bug = "notice_below" THEN "stuck"
+     ELSE IF pinned THEN "own"
+     ELSE IF Bug = "settle_released" THEN "rewrote"
+     ELSE "below"
+
+\* The kinds the settle picks from, and those Esc picks from.
+SettleKinds == IF Pins THEN {"line"} ELSE {"line", "rows"}
+EscKinds == IF Pins THEN {"line", "rows"} ELSE {"rows"}
+
+\* Esc's notice for the running turn, on a line of its own (pinned) or on
+\* the turn's tool rows.
+EscNotice(k) ==
+  IF k = "line" THEN [ext EXCEPT !.line = @ \cup {running}, !.pin = @ \cup {running}]
+  ELSE ext
+
+\* The screen releases the pin of a waiting notice once the later turn that
+\* moved it below ended; the line keeps saying "Cancelling". pin_held never
+\* releases it.
+Release ==
+  /\ Bug /= "pin_held"
+  /\ \E u \in ext.pin :
+       /\ ext.after[u] /= 0 /\ ext.after[u] \in ended
+       /\ ext' = [ext EXCEPT !.pin = @ \ {u}]
+  /\ UNCHANGED <<core, disk>>
 
 \* How many earlier notices the screen keeps below a later turn: one in
 \* no_turn_notice and one_closing_slot, as many as there are turns in the
@@ -699,7 +754,9 @@ Begins(e, t) ==
   IN [e EXCEPT !.lastBegun = t,
                !.noTurnSlot = FALSE,
                !.noTurnParked = @ \/ (e.noTurnSlot /\ ~full),
-               !.lost = IF real /\ full THEN @ \cup {u} ELSE @]
+               !.lost = IF real /\ full THEN @ \cup {u} ELSE @,
+               !.pin = IF real /\ full THEN @ \ {u} ELSE @,
+               !.after = IF Pins /\ real /\ ~full THEN [@ EXCEPT ![u] = t] ELSE @]
 
 \* The person presses Esc right after the turn that began last ended on its
 \* own, while the screen still shows its rows: the press cancels no turn
@@ -734,15 +791,22 @@ Next ==
         /\ \/ /\ UNCHANGED <<disk, ext>>
               /\ \/ \E w \in Works : Begin(w) \/ Name(w) \/ Enqueue(w) \/ Fail(w)
                                      \/ Stop(w) \/ StopAct(w) \/ Poll(w)
-                 \/ Other \/ Reapply \/ Close \/ Esc
+                 \/ Other \/ Reapply \/ Close
+           \/ \E k \in EscKinds : Esc /\ ext' = EscNotice(k) /\ UNCHANGED disk
+           \/ Release
            \/ Switch /\ UNCHANGED disk
            \/ EscNoTurn
            \/ (DiskFills \/ RecordsPut) /\ UNCHANGED ext
            \/ ext.opening = 0 /\ SessionStep
            \/ \E ok \in Outcomes : RewriteLand(Lands(ok)) /\ WriteDisk(ok)
-           \/ \E t \in Ids : Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t)] /\ UNCHANGED disk
+           \/ \E t \in Ids, k \in SettleKinds :
+                Settle(t) /\ ext' = [ext EXCEPT !.on[t] = NoticeRows(t, k), !.pin = @ \ {t}]
+                /\ UNCHANGED disk
 
 Spec == Init /\ [][Next]_vars
+
+\* The screen's tick comes round: a pin that can be released is.
+FairSpec == Spec /\ WF_vars(Release)
 
 (***************************************************************************)
 (* The facts (DESIGN.md), as rules                                         *)
@@ -786,6 +850,20 @@ ReserveWhole == (logOpen /\ ~logMarked) => disk.reserve
 
 \* F7: "Cancelled" never lands on a later turn's rows or lines.
 NoticeOffLaterRows == \A t \in Ids : ext.on[t] /= "later"
+
+\* F7: a notice on a line of its own says "Cancelled" on that line, so no
+\* line keeps saying "Cancelling" once its turn's notice settled.
+NoticeLineSettles == \A t \in Ids : ext.on[t] /= "stuck"
+
+\* F7: "Cancelled" is never written on a line whose pin was released: the
+\* line may be in scrollback already, where the screen cannot change it.
+NoticeOnScreenLine == \A t \in Ids : ext.on[t] /= "rewrote"
+
+\* F7: a pinned line holds every later line out of scrollback, so the pin of
+\* a waiting notice is released once the later turn that moved it below
+\* ended, also when its own turn never becomes final.
+NoticePinBounded ==
+  \A t \in Ids : (t \in ext.pin /\ ext.after[t] \in ended) ~> (t \notin ext.pin \/ crashed)
 
 \* F7: the screen keeps every notice that says "Cancelling" until it settles,
 \* below a later turn too, so each says "Cancelled" once its turn is final

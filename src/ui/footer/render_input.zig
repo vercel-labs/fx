@@ -482,6 +482,13 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
 
 pub const max_static_status_activity_rows: u16 = 3;
 
+/// The work that runs for the person while the screen shows other things:
+/// hidden subagents that work and the monitors of the agent on screen.
+pub const BackgroundWork = struct {
+    working_subagents: usize = 0,
+    monitors: usize = 0,
+};
+
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
@@ -535,9 +542,12 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
+    /// A request waits for the sign-in fx opened for it, or for the person's
+    /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,
+    /// A request waits for the person's answer, which a provider switch
+    /// ends, so the provider picker shows while the turn is active.
+    provider_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
         .available_sources = .empty,
@@ -579,9 +589,9 @@ pub const RenderContext = struct {
     status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right after the status above it; it gives way first when the row is short.
-    working_note: []const u8 = "",
+    /// What runs out of sight, such as "1 subagent working · 2 monitors",
+    /// shown on the right after the status above it (`input_presentation.composeHintRow`).
+    background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",
@@ -1327,11 +1337,11 @@ pub fn activityProjectionLabel(projection: ActivityProjection) ?[]const u8 {
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
     runtime.menu.active = true;
-    runtime.menu.source_filter = .workspace;
+    runtime.menu.source_filter = .fx;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
 
@@ -1339,7 +1349,7 @@ test "skillsMenuProjection mirrors runtime menu state" {
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, projection.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, projection.source_filter);
     try std.testing.expectEqual(@as(usize, 1), projection.selected_index);
     try std.testing.expectEqual(@as(usize, 1), projection.window_start);
     try std.testing.expectEqualStrings("work", projection.query);
@@ -1530,7 +1540,7 @@ test "a pending prompt's activity row says Working before its wait shows and the
     }
 }
 
-test "a waiting prompt's activity row says what it waits for, with seconds, and Working once its request goes out" {
+test "a waiting prompt's activity row says what it waits for, with its seconds" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1552,7 +1562,6 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .switching_team, .label = "• Switching team (2s)" },
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
-        .{ .name = .loading_models, .label = "• Loading models (2s)" },
         .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
     };
     for (cases) |case| {
@@ -1570,16 +1579,6 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
     try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.now_ms = 12_600;
     try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
-
-    // The turn's own wait for the model list shows in the turn's row while the stream runs.
-    ctx.pending_prompt_activity = false;
-    ctx.stream = .{ .active = true, .turn_started_ms = 17_000 };
-    ctx.now_ms = 20_000;
-    ctx.shown_wait = .{ .name = .loading_models, .started_ms = 19_000 };
-    try std.testing.expectEqualStrings("• Loading models (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    // Once the model list is in, the request goes out and the row says Working until the model reasons.
-    ctx.shown_wait = null;
-    try std.testing.expectEqualStrings("• Working (3s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
 
 test "a turn that has not sent its first request says Working from its first frame, with its seconds after the grace, and once its request goes out" {
@@ -1645,7 +1644,7 @@ test "a row a wait holds never leaves its bullet to the animation phase" {
     }
 }
 
-test "a running turn's own status keeps the row while it waits for the model list, and a waiting prompt's wait replaces a leftover status" {
+test "a running turn's own status keeps the row while it waits to start, and a waiting prompt's wait replaces a leftover status" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1655,7 +1654,7 @@ test "a running turn's own status keeps the row while it waits for the model lis
     var ctx: RenderContext = .{
         .stream = .{ .active = true, .turn_started_ms = 10_000 },
         .activity = .{ .turn_thinking = retrying },
-        .shown_wait = .{ .name = .loading_models, .started_ms = 18_000 },
+        .shown_wait = .{ .name = .starting_turn, .started_ms = 18_000 },
         .has_api_key = true,
         .model = "gpt-5.1",
         .input = &input,

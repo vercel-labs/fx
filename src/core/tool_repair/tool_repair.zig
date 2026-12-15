@@ -266,6 +266,17 @@ fn repairAt(arena: Allocator, object: *std.json.ObjectMap, problem: Problem) All
     return null;
 }
 
+/// Moves `alias` to `field` when the call has no `field`, for a tool's
+/// `repair_fn`, and returns `alias`, the field it changed. A call that sends
+/// both is left as sent: which one it meant would be a guess.
+pub fn moveAlias(arena: Allocator, object: *std.json.ObjectMap, alias: []const u8, field: []const u8) Allocator.Error!?[]const u8 {
+    if (object.contains(field)) return null;
+    const value = object.get(alias) orelse return null;
+    _ = object.orderedRemove(alias);
+    try object.put(arena, field, value);
+    return alias;
+}
+
 /// A null, or text a model writes to mean no value.
 pub fn isAbsentPlaceholder(value: std.json.Value) bool {
     return switch (value) {
@@ -442,6 +453,25 @@ test "a tool's own check decides validity, and its own repair runs after the sha
     try std.testing.expectEqual(Kind.tool_rule, outcome.repaired.applied[0].kind);
     // A repair the tool's check still refuses leaves the call as sent.
     try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"action\":\"pwd\"}") == .invalid);
+}
+
+test "moveAlias renames an alias only when the call lacks its field" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const contract: Contract = .{ .closed = true, .fields = &.{ .{ .name = "path", .expected = .path, .required = true }, .{ .name = "count", .expected = .integer } } };
+    const Alias = struct {
+        fn repair(_: ?*const anyopaque, repair_arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+            return moveAlias(repair_arena, object, "limit", "count");
+        }
+    };
+    const rules: ToolRules = .{ .repair_fn = Alias.repair };
+    const moved = try validateThenRepair(arena, contract, rules, "{\"limit\":\"2\",\"path\":\"a\"}");
+    try std.testing.expectEqualStrings("{\"path\":\"a\",\"count\":2}", moved.repaired.arguments_json);
+    try std.testing.expectEqual(Kind.tool_rule, moved.repaired.applied[0].kind);
+    try std.testing.expectEqualStrings("limit", moved.repaired.applied[0].field);
+    try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"path\":\"a\",\"count\":1,\"limit\":2}") == .invalid);
+    try std.testing.expect(try validateThenRepair(arena, contract, rules, "{\"path\":\"a\",\"limt\":2}") == .invalid);
 }
 
 /// The most bytes of arguments text that `fuzzValidateThenRepair` reads.
