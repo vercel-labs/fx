@@ -6,6 +6,7 @@ import {
   SCENARIOS,
   agentPrompt,
   loadCacheAbConfigFromEnv,
+  newTokensOf,
   parseStreamUsage,
   prefixBreaks,
   runCacheAbComparison,
@@ -18,6 +19,8 @@ import {
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 const system = (text: string) => ({ role: "system", content: text });
+const finish = (usage?: unknown) =>
+  `data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop" }, ...(usage === undefined ? {} : { usage }) })}\n\n`;
 
 describe("prompt cache A/B helpers", () => {
   test("a request that repeats the previous one before adding to it is no break", () => {
@@ -45,13 +48,46 @@ describe("prompt cache A/B helpers", () => {
       'data: {"type":"stream-start"}\n\n' +
       'data: {"type":"text-delta","delta":"finish"}\n\n' +
       'data: {"type":"finish","usage":{"inputTokens":{"total":120,"noCache":20,"cacheRead":90,"cacheWrite":10}}}\n\n';
-    expect(parseStreamUsage(stream)).toEqual({ noCache: 20, cacheRead: 90, cacheWrite: 10 });
-    expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":50,"cacheRead":30}}}\n')).toEqual({
-      noCache: 20,
-      cacheRead: 30,
-      cacheWrite: 0,
-    });
+    expect(parseStreamUsage(stream)).toEqual({ total: 120, noCache: 20, cacheRead: 90, cacheWrite: 10 });
     expect(parseStreamUsage("data: {\"type\":\"text-delta\"}\n")).toBeNull();
+  });
+
+  test("a count the finish part leaves out is unknown, not a measured zero", () => {
+    expect(parseStreamUsage(finish())).toBeNull();
+    expect(parseStreamUsage(finish({ inputTokens: {} }))).toBeNull();
+    expect(parseStreamUsage(finish({ inputTokens: { total: -1, cacheRead: 1.5, cacheWrite: "3" } }))).toBeNull();
+    const totalOnly = parseStreamUsage(finish({ inputTokens: { total: 200 } }));
+    const zeroRead = parseStreamUsage(finish({ inputTokens: { total: 200, noCache: 200, cacheRead: 0, cacheWrite: 0 } }));
+    expect(totalOnly).toEqual({ total: 200, noCache: null, cacheRead: null, cacheWrite: null });
+    expect(zeroRead).toEqual({ total: 200, noCache: 200, cacheRead: 0, cacheWrite: 0 });
+  });
+
+  test("new tokens are uncached input plus cache writes, or the total less cache reads", () => {
+    expect(newTokensOf({ total: 120, noCache: 20, cacheRead: 90, cacheWrite: 10 })).toBe(30);
+    expect(newTokensOf({ total: 120, noCache: 30, cacheRead: 90, cacheWrite: null })).toBe(30);
+    expect(newTokensOf({ total: null, noCache: 30, cacheRead: null, cacheWrite: 0 })).toBe(30);
+    expect(newTokensOf({ total: 200, noCache: null, cacheRead: null, cacheWrite: null })).toBeNull();
+  });
+
+  test("a summary total is unknown when an agent request did not report its part", () => {
+    const scenario = SCENARIOS.find((s) => s.name === "control")!;
+    const run = (...streams: string[]): ScenarioRun => ({
+      scenario: "control",
+      side: "baseline",
+      model: "fake/model",
+      turns: [{ prompt: "t1", exit: 0, output: "", requestsEnd: streams.length }],
+      requests: streams.map((stream, index) => ({
+        seq: index + 1,
+        path: "/",
+        body: { prompt: [user("read")], tools: [{}] },
+        usage: parseStreamUsage(stream),
+      })),
+    });
+    const totalOnly = finish({ inputTokens: { total: 200 } });
+    const zeroRead = finish({ inputTokens: { total: 200, noCache: 200, cacheRead: 0, cacheWrite: 0 } });
+    expect(summarize(run(finish(), finish()), scenario)).toMatchObject({ newTokens: null, cacheRead: null, usageMissing: 2 });
+    expect(summarize(run(zeroRead, totalOnly), scenario)).toMatchObject({ newTokens: null, cacheRead: null, usageMissing: 0 });
+    expect(summarize(run(zeroRead, zeroRead), scenario)).toMatchObject({ newTokens: 400, cacheRead: 0, usageMissing: 0 });
   });
 
   test("the stale shell check counts a later call that names an earlier handle", () => {
@@ -94,9 +130,9 @@ describe("prompt cache A/B helpers", () => {
         { prompt: "t2", exit: 0, output: "auto", requestsEnd: 3 },
       ],
       requests: [
-        { seq: 1, path: "/", body: { prompt: first, tools: [{}] }, usage: { noCache: 100, cacheRead: 0, cacheWrite: 50 } },
-        { seq: 2, path: "/", body: { prompt: [user("title")], tools: [] }, usage: { noCache: 9, cacheRead: 0, cacheWrite: 0 } },
-        { seq: 3, path: "/", body: { prompt: [system("changed"), user("read")], tools: [{}] }, usage: null },
+        { seq: 1, path: "/", body: { prompt: first, tools: [{}] }, usage: { total: 150, noCache: 100, cacheRead: 0, cacheWrite: 50 } },
+        { seq: 2, path: "/", body: { prompt: [user("title")], tools: [] }, usage: { total: 9, noCache: 9, cacheRead: 0, cacheWrite: 0 } },
+        { seq: 3, path: "/", body: { prompt: [system("changed"), user("read")], tools: [{}] }, usage: { total: 80, noCache: 10, cacheRead: 70, cacheWrite: 0 } },
       ],
     };
     expect(summarize(run, scenario)).toEqual({
@@ -106,11 +142,13 @@ describe("prompt cache A/B helpers", () => {
       exitedCleanly: true,
       agentRequests: 2,
       prefixBreaks: 1,
-      newTokens: 150,
-      cacheRead: 0,
-      usageMissing: 1,
+      newTokens: 160,
+      cacheRead: 70,
+      usageMissing: 0,
       answersRight: true,
     });
+    run.requests[2].usage = null;
+    expect(summarize(run, scenario)).toMatchObject({ newTokens: null, cacheRead: null, usageMissing: 1 });
   });
 
   test("the recording proxy forwards a request and keeps its body and usage", async () => {
@@ -130,7 +168,7 @@ describe("prompt cache A/B helpers", () => {
       expect(proxy.requests).toHaveLength(1);
       expect(proxy.requests[0].path).toBe("/v4/ai/language-model");
       expect(proxy.requests[0].body).toEqual({ prompt: [], tools: [] });
-      expect(proxy.requests[0].usage).toEqual({ noCache: 3, cacheRead: 7, cacheWrite: 0 });
+      expect(proxy.requests[0].usage).toEqual({ total: null, noCache: 3, cacheRead: 7, cacheWrite: 0 });
     } finally {
       proxy.stop();
       upstream.stop(true);
@@ -171,7 +209,7 @@ describe("prompt cache A/B helpers", () => {
       await reader.cancel();
       await proxy.flush();
       expect(proxy.requests).toHaveLength(1);
-      expect(proxy.requests[0].usage).toEqual({ noCache: 4, cacheRead: 8, cacheWrite: 2 });
+      expect(proxy.requests[0].usage).toEqual({ total: null, noCache: 4, cacheRead: 8, cacheWrite: 2 });
     } finally {
       await reader?.cancel().catch(() => {
         // Client reader may already be closed when the test cleans up.

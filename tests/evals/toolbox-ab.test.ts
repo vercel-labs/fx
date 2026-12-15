@@ -26,7 +26,7 @@ const request = (toolNames: string[], usage: RecordedRequest["usage"]): Recorded
   body: { prompt: [{ role: "user", content: "x" }], tools: tools(...toolNames) },
   usage,
 });
-const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ noCache, cacheRead, cacheWrite });
+const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ total: noCache + cacheRead + cacheWrite, noCache, cacheRead, cacheWrite });
 
 describe("toolbox A/B helpers", () => {
   test("only requests whose tools include read_file are the main agent's", () => {
@@ -50,6 +50,17 @@ describe("toolbox A/B helpers", () => {
     expect(summary.laterCacheRead).toBe(2700);
     expect(summary.answerRight).toBe(true);
     expect(summary.usageMissing).toBe(0);
+  });
+
+  test("a later request that did not report its input leaves the later totals unknown", () => {
+    const info = { task: "mcp", side: "baseline", model: "m", answer: MARKERS.mcp, exitedCleanly: true } as const;
+    const first = request(["read_file"], usage(1000, 0, 500));
+    const noUsage = summarizeConversation([first, request(["read_file"], null)], info);
+    expect(noUsage).toMatchObject({ laterInput: null, laterCacheRead: null, usageMissing: 1 });
+    const totalOnly = { total: 900, noCache: null, cacheRead: null, cacheWrite: null };
+    expect(summarizeConversation([first, request(["read_file"], totalOnly)], info)).toMatchObject({ laterInput: 900, laterCacheRead: null, usageMissing: 0 });
+    const totals = sideTotals([noUsage, summarizeConversation([first, request(["read_file"], usage(10, 90))], info)], "baseline");
+    expect(totals).toMatchObject({ laterInput: null, laterCacheRead: null, laterUncached: null });
   });
 
   test("each task is right only with its marker", () => {

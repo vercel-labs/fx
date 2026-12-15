@@ -35,10 +35,42 @@ export interface RecordedRequest {
   usage: StreamUsage | null;
 }
 
+/**
+ * The input token counts a stream's `finish` part reported. A count it left
+ * out is null, never 0, so a missing counter never reads as a cache miss.
+ */
 export interface StreamUsage {
-  noCache: number;
-  cacheRead: number;
-  cacheWrite: number;
+  total: number | null;
+  noCache: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+}
+
+/** A token count as fx's own Gateway parser takes one: a non-negative integer. Anything else is unknown. */
+export function reportedCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** The sum of `counts`, or null when one of them is unknown. */
+export function sumOrUnknown(counts: Array<number | null>): number | null {
+  let sum = 0;
+  for (const count of counts) {
+    if (count === null) return null;
+    sum += count;
+  }
+  return sum;
+}
+
+/** Uncached input plus cache writes, or the total less cache reads; null when the counts cannot tell. */
+export function newTokensOf(usage: StreamUsage): number | null {
+  if (usage.noCache !== null && usage.cacheWrite !== null) return usage.noCache + usage.cacheWrite;
+  if (usage.total !== null && usage.cacheRead !== null) return usage.total - usage.cacheRead;
+  return null;
+}
+
+/** All input tokens: the reported total, or the sum of its parts. */
+export function inputTotalOf(usage: StreamUsage): number | null {
+  return usage.total ?? sumOrUnknown([usage.noCache, usage.cacheRead, usage.cacheWrite]);
 }
 
 interface PromptMessage {
@@ -73,7 +105,7 @@ export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; 
   return breaks;
 }
 
-/** The usage the stream's `finish` part reports, or null. */
+/** The usage the stream's last `finish` part reports, or null when it reports no input count. */
 export function parseStreamUsage(stream: string): StreamUsage | null {
   let usage: StreamUsage | null = null;
   for (const line of stream.split("\n")) {
@@ -81,14 +113,22 @@ export function parseStreamUsage(stream: string): StreamUsage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const cacheRead = Number(input.cacheRead ?? 0);
-      const cacheWrite = Number(input.cacheWrite ?? 0);
-      const noCache = Number(input.noCache ?? Math.max(0, Number(input.total ?? 0) - cacheRead - cacheWrite));
-      usage = { noCache, cacheRead, cacheWrite };
+      usage = inputUsage(part.usage?.inputTokens);
     } catch {}
   }
   return usage;
+}
+
+function inputUsage(input: unknown): StreamUsage | null {
+  if (!input || typeof input !== "object") return null;
+  const counts = input as Record<string, unknown>;
+  const usage: StreamUsage = {
+    total: reportedCount(counts.total),
+    noCache: reportedCount(counts.noCache),
+    cacheRead: reportedCount(counts.cacheRead),
+    cacheWrite: reportedCount(counts.cacheWrite),
+  };
+  return Object.values(usage).every((count) => count === null) ? null : usage;
 }
 
 export interface RecordingProxy {
@@ -401,14 +441,18 @@ export interface RunSummary {
   exitedCleanly: boolean;
   agentRequests: number;
   prefixBreaks: number;
-  newTokens: number;
-  cacheRead: number;
+  /** Uncached input plus cache writes; null when an agent request did not report its part. */
+  newTokens: number | null;
+  /** Cache reads; null when an agent request did not report its reads. */
+  cacheRead: number | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   answersRight: boolean | null;
 }
 
 export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
   const agent = run.requests.filter((r) => agentPrompt(r.body) !== null);
+  const usages = agent.map((r) => r.usage);
   return {
     scenario: run.scenario,
     side: run.side,
@@ -416,9 +460,9 @@ export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
     exitedCleanly: run.turns.every((t) => t.exit === 0),
     agentRequests: agent.length,
     prefixBreaks: prefixBreaks(agent.map((r) => agentPrompt(r.body)!)).length,
-    newTokens: agent.reduce((sum, r) => sum + (r.usage ? r.usage.noCache + r.usage.cacheWrite : 0), 0),
-    cacheRead: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-    usageMissing: agent.filter((r) => r.usage === null).length,
+    newTokens: sumOrUnknown(usages.map((usage) => (usage ? newTokensOf(usage) : null))),
+    cacheRead: sumOrUnknown(usages.map((usage) => usage?.cacheRead ?? null)),
+    usageMissing: usages.filter((usage) => usage === null).length,
     answersRight: scenario.check ? scenario.check(run) : null,
   };
 }
