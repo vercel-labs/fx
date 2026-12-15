@@ -108,6 +108,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/lexical_relevance.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/provider_order.zig");
