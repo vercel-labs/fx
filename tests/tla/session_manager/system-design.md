@@ -3233,7 +3233,7 @@ prompt back in the input box):
   two commands; open the session read-only, which fx has no mode for;
   or let `f` edit the search while the row shows, which forks when the
   person meant to search for a word that starts with f.
-- **D123 Decision:** a listing's first page reads the recent file,
+- **D124 Decision:** a listing's first page reads the recent file,
   `.index-recent` in the store's root, never the whole index
   (`src/core/session_manager/recent.zig`, `Catalog.recentPage`). The file
   keeps, for each workspace and for every workspace together, the newest

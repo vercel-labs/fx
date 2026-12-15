@@ -549,7 +549,7 @@ pub const Manager = struct {
     /// The first page of `list(filter, null, limit)`, without `skip_id`,
     /// plus every later session with the last one's time, read from the
     /// recent file and the index lines appended since, or null when that
-    /// file cannot say and the caller must `list` (D123).
+    /// file cannot say and the caller must `list` (D124).
     pub fn recentPage(m: *Manager, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) ListError!?ListPage {
         if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
         return m.catalog().recentPage(gpa, filter, @max(limit, 1), skip_id);

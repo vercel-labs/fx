@@ -1,7 +1,7 @@
 ---------------------------- MODULE RecentPage ----------------------------
 (***************************************************************************)
 (* Step: the recent file, `.index-recent`, and the first page read from   *)
-(* it (D123, `src/core/session_manager/recent.zig`).                       *)
+(* it (D124, `src/core/session_manager/recent.zig`).                       *)
 (*                                                                         *)
 (* The index (`index.jsonl`) lists sessions in no order. The recent file   *)
 (* keeps one scope's newest K root sessions as the folded index held them *)
@@ -24,7 +24,7 @@
 (*                                                                         *)
 (* A log ahead of its index line (a lost put, Catalog.tla Repair) is not  *)
 (* modeled: only a stat of every session finds it, and the next full      *)
-(* listing repairs it (D123).                                             *)
+(* listing repairs it (D124).                                             *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
