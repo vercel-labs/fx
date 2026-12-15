@@ -1456,7 +1456,8 @@ pub fn Handlers(comptime App: type) type {
 
         /// Shows the result of the install job that ended, and frees retired jobs, whose results are dropped.
         pub fn collectSkillsInstallFacts(app: *App) !void {
-            if (comptime !@hasField(App, "skills_install_job")) return;
+            // A host without skills starts no install (`commandHandleSkills`).
+            if (comptime !@hasField(App, "skills_install_job") or !runtime_profile.allows(App, .skills)) return;
             const job = &app.skills_install_job;
             job.reapRetired();
             const outcome = job.finished() orelse return;
