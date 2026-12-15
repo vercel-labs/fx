@@ -385,7 +385,9 @@ pub fn Runtime(comptime App: type) type {
         fn draftNotice(app: *App, agent: *AppAgent) ?[]const u8 {
             const other_screen_draft_notice = "submit or clear the prompt on another screen before updating";
             if (comptime @hasField(App, "input_runtime")) {
-                if (app.input_runtime.paste.active()) return "finish the paste before updating";
+                // A stalled paste's late rest still comes: the new fx would
+                // read it as keys.
+                if (app.input_runtime.paste.active() or app.input_runtime.late_paste.active()) return "finish the paste before updating";
                 if (app.input_runtime.composerHoldsInput()) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
@@ -1481,6 +1483,24 @@ test "app_upgrade_runtime waits for a draft to be sent or cleared before the res
     try std.testing.expect(!app.should_exit);
 
     app.input_runtime.edit_state.input.clearRetainingCapacity();
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime waits while a stalled paste's late rest is dropped, so the new fx reads none of it as keys" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.late_paste.begin(.composer, 0);
+    var deps_state = TestDepsState{};
+
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
 }
