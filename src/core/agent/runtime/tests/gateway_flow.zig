@@ -10650,6 +10650,134 @@ test "steering after a reply that follows a provider-run tool keeps the reply's 
     }
 }
 
+/// Every assistant text part in request `body_index` that carries provider
+/// options holds `signed_text`, and the parts join to `reply`.
+fn expectSignedReplyText(gateway: *FakeGateway, body_index: usize, signed_text: []const u8, reply: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[body_index], .{});
+    defer parsed.deinit();
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    for (parsed.value.object.get("prompt").?.array.items) |message| {
+        if (!std.mem.eql(u8, message.object.get("role").?.string, "assistant")) continue;
+        const content = message.object.get("content").?;
+        if (content == .string) {
+            try joined.appendSlice(alloc, content.string);
+            continue;
+        }
+        for (content.array.items) |part| {
+            if (!std.mem.eql(u8, part.object.get("type").?.string, "text")) continue;
+            const text = part.object.get("text").?.string;
+            try joined.appendSlice(alloc, text);
+            if (part.object.get("providerOptions") != null) try std.testing.expectEqualStrings(signed_text, text);
+        }
+    }
+    try std.testing.expectEqualStrings(reply, joined.items);
+}
+
+test "a paragraph break after a tool with no row never moves the provider's signature onto other text" {
+    const alloc = std.testing.allocator;
+    // Two text parts with no item id, as Gemini sends them: the second is
+    // signed. The provider's content has no break between them.
+    const state = "[{\"type\":\"text\",\"offset\":0,\"length\":15},{\"type\":\"text\",\"offset\":15,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]";
+    const reply = "Let me compute.\n\nThe answer is 2.";
+    const calls = [_]ToolCall{.{
+        .id = "provider_tool_1",
+        .name = "code_execution",
+        .arguments_json = "{}",
+        .provider_result = "{\"result\":\"2\"}",
+        .provenance = .provider_executed,
+    }};
+    const first: FakeCompletion = .{
+        .chunks = &.{"Let me compute."},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"The answer is 2."},
+        .content = "Let me compute.The answer is 2.",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+        .provider_state_json = state,
+    };
+    const follow_up: FakeCompletion = .{ .chunks = &.{"Here is the follow-up answer, 3."}, .content = "Here is the follow-up answer, 3." };
+
+    // Steering that continues the turn sends the reply in the next request.
+    {
+        const completions = [_]FakeCompletion{ first, follow_up };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        const steering = [_][]const u8{"a new model?"};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.steering_messages = &steering;
+        hooks.steering_take_at = 2;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectSignedReplyText(&gateway, 1, "The answer is 2.", reply);
+    }
+
+    // The saved turn sends the reply in the next turn's request.
+    {
+        const completions = [_]FakeCompletion{first};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqualStrings(reply, hooks.finish_assistant_text.?);
+
+        const next_completions = [_]FakeCompletion{follow_up};
+        var next_gateway = FakeGateway.init(alloc, &next_completions);
+        defer next_gateway.deinit();
+        var next_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer next_hooks.deinit();
+        var next_fixture = PromptFixture{};
+        var next_job = next_fixture.job();
+        next_job.history = hooks.history_turns.items;
+
+        try runFakePrompt(&next_gateway, &next_hooks, next_fixture.config(), next_job);
+        try expectSignedReplyText(&next_gateway, 0, "The answer is 2.", reply);
+    }
+}
+
+test "a reply after a provider-run tool keeps its provider replay when only the provider's content holds its text" {
+    const alloc = std.testing.allocator;
+    const state = "[{\"type\":\"text\",\"offset\":0,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]";
+    const calls = [_]ToolCall{.{
+        .id = "provider_tool_1",
+        .name = "exa_search",
+        .arguments_json = "{}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    // Only line breaks stream, so the turn's text is the provider's content.
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"\n"},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .content = "The answer is 2.",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+        .provider_state_json = state,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqualStrings("The answer is 2.", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    const replay = hooks.history_turns.items[0].assistant.provider_replay orelse return error.TestExpectedProviderReplay;
+    try std.testing.expect(std.mem.find(u8, replay.parts_json, "sig_abc") != null);
+}
+
 test "processQueuedPrompt ends a failed turn with an answer break after its text" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};

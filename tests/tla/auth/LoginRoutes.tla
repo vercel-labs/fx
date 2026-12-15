@@ -226,7 +226,8 @@ LockTake(k) ==
                    diedAfterRedeem, env>>
 
 \* The owner leaves the lock and the slot, with the slot holding v.
-\* coverage: TLC counts its parts where each action calls it.
+\* coverage: TLC counts its parts where each action calls it, so they read 0
+\* for the call in Decide's out-of-generations branch, which no behavior reaches.
 Release(k, v, next) ==
     LET c == turn[k]
         s == Slot(k, c)

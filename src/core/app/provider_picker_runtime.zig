@@ -473,10 +473,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Enter: open the next column, or hand the completed choice to the
-        /// auth runtime.
+        /// auth runtime. Right at the end of the text and a Space that
+        /// advances act through here too, so active or queued work refuses
+        /// all three alike.
         pub fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
+            if (try AuthRuntime.reject_provider_picker_if_busy(app, agents.screenAgentOf(app))) return true;
             if (columnStatus(app)) |status| {
                 debug_trace.logf("provider", "provider picker ignored enter reason={t}", .{status});
                 return true;
@@ -1379,6 +1382,11 @@ const FakeAuthRuntime = struct {
 
     pub fn applyPickerChoice(app: *ColumnTestApp, _: *Agent, _: auth_runtime.Choice) !void {
         app.auth.handoffs += 1;
+    }
+
+    /// No work runs in these tests, so nothing refuses a key.
+    pub fn reject_provider_picker_if_busy(_: *ColumnTestApp, _: *Agent) !bool {
+        return false;
     }
 
     /// The same three answers as the real `applySourceChoice`.
