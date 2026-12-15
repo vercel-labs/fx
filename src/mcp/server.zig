@@ -2109,6 +2109,7 @@ pub const Server = struct {
             errdefer arena.deinit();
             const a = arena.allocator();
             const copies = try a.alloc(std.http.Header, headers.len + 1);
+            // check_alloc_literals: `a` is `arena.allocator()`, the `std.heap.ArenaAllocator` declared above.
             for (headers, copies[0..headers.len]) |h, *c| c.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
             try r.outbox.append(r.gpa, .{ .key = key, .method = method, .body = if (body) |b| try a.dupe(u8, b) else null, .headers = copies, .arena = arena });
         }

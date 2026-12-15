@@ -233,6 +233,7 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 - A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
 - `build.zig` or `build.zig.zon`
 - The macOS signing script
+- The signing tests that the macOS unit job runs, `scripts/tests/test_macos_signing.py` and `scripts/tests/test_signed_macos.py`, and every file they load, such as `scripts/compare_signed_macos.py` and the `scripts/pgso/` modules it imports
 - The native SDK addon
 - An end-to-end file listed in `tests/e2e/macos-platform-tests.json`
 - A shared end-to-end helper that reads the platform
@@ -284,7 +285,7 @@ The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks 
 - The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
 - The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and the saved-session helpers in `tests/e2e/saved-sessions.ts`
 
-All six run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+All six run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
 
 Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
 

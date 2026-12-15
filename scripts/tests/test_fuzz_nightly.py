@@ -1106,7 +1106,7 @@ class WorkflowPathTests(unittest.TestCase):
         for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
             with self.subTest(workflow=workflow):
                 runs = scripts_run_by(workflow)
-                self.assertEqual({"scripts/fuzz_nightly.py"}, runs)
+                self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
                 self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
 
     def read_written(self, reader, text: str):

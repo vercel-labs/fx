@@ -2203,3 +2203,184 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "closing an instance whose abandoned open still finalizes hands the open off, and fx exits cleanly once it ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,input_loop",
+      });
+      // TmuxSession runs fx with the strict input-loop guard: a wait on the
+      // input loop that the guard does not list ends fx.
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
+      // Esc gives the open up while its worker finalizes, which does not stop midway.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // The close of the first instance hands the running open off with its store, without waiting for it.
+      await active.sendText("/close");
+      await waitForTrace(fixture.tracePath, "event=task_handed_off");
+      await active.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+      // The composer is back while the open's finalize is still held.
+      expect(existsSync(finalizeRelease)).toBe(false);
+
+      // Once the open ended, the loop frees it.
+      writeFileSync(finalizeRelease, "");
+      await waitForTrace(fixture.tracePath, "event=handed_off_task_freed");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(trace).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// Opens the first of two instances' picker, starts the newer row's open,
+/// gives it up while its finalize is held, and closes that instance, which
+/// hands the still-running open off.
+async function closeInstanceWhileFinalizing(fixture: ReturnType<typeof setup>, finalizeHeld: string): Promise<TmuxSession> {
+  const active = await TmuxSession.create({
+    cmd: `"${FX_BIN}" --instances 2`,
+    cwd: fixture.workspace,
+    env: fixture.env,
+    stderrPath: fixture.stderrPath,
+    width: 100,
+    height: 30,
+  });
+  await active.waitForComposer(TIMEOUT);
+  await active.sendText("/resume");
+  await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+  await active.sendKeys("Enter");
+  await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
+  // Esc gives the open up while its worker finalizes, which does not stop midway.
+  await active.sendKeys("Escape");
+  await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+  await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+  await active.sendKeys("Escape");
+  await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+  await active.sendText("/close");
+  await waitForTrace(fixture.tracePath, "event=task_handed_off");
+  await active.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+  return active;
+}
+
+// From #6064's deep review: the theme hold read only the agents' opens, so a
+// theme change landed while a closed instance's handed-off open still
+// finalized, which reads the theme.
+test.skipIf(!tmuxAvailable())(
+  "a theme change waits while a closed instance's handed-off open still finalizes",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,input_loop",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      turnTerminalLight(active);
+      const held = await waitForTrace(fixture.tracePath, "theme_update_held reason=session_picker_open");
+      expect(held).not.toContain("theme_update_settled");
+
+      writeFileSync(finalizeRelease, "");
+      await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// From #6064's deep review: past the exit's handover a closed instance's
+// finalize still ran, and the exit freed the named theme it read.
+test.skipIf(!tmuxAvailable())(
+  "the exit keeps the named theme while a finalize it left past the handover still reads it",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      Object.assign(fixture.env, {
+        FX_THEME: "geist",
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,shutdown",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      // The finalize stays held, so the exit leaves it past the handover.
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(trace).toContain("event=handed_off_tasks_left_at_exit count=1");
+      expect(trace).toContain("event=applied_themes_left reason=handed_off_finalize");
+      expect(trace.indexOf("event=handed_off_tasks_left_at_exit")).toBeLessThan(trace.indexOf("event=applied_themes_left"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      writeFileSync(finalizeRelease, "");
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
