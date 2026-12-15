@@ -86,6 +86,10 @@ class StrictSizeTests(test_run.CiCase):
         self.assertEqual(1, self.size_ci([], BODY, self.both(100)))
         self.assertIn("grows 100 bytes and needs exactly one filled `Size reason:` line", self.shown())
 
+    def test_planted_growth_of_1_byte_with_no_reason_fails(self) -> None:
+        self.assertEqual(1, self.size_ci([], BODY, self.both(1)))
+        self.assertIn("grows 1 bytes and needs exactly one filled `Size reason:` line", self.shown())
+
     def test_planted_growth_on_one_target_only_fails(self) -> None:
         reports = {"x86_64-linux": report("x86_64-linux", -50), "aarch64-linux": report("aarch64-linux", 8)}
         self.assertEqual(1, self.size_ci([], BODY, reports))
