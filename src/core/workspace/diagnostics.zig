@@ -4,7 +4,7 @@
 //! low-level event log, while diagnostics are small in-memory summaries that
 //! make the user-initiated trace report useful without requiring tracing.
 
-const std = @import("std");
+const builtin = @import("builtin");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
@@ -246,8 +246,17 @@ pub fn subagentTurnTotal() u64 {
 }
 
 /// The next chat number; numbers are never reused, so a record of a closed
-/// chat never counts as a later chat's.
-var next_chat = std.atomic.Value(u64).init(1);
+/// chat never counts as a later chat's. Threaded builds reach it only
+/// atomically; a single-threaded build may lack 64-bit atomics.
+var next_chat: u64 = 1;
+
+fn takeChatNumber() u64 {
+    if (comptime builtin.single_threaded) {
+        defer next_chat += 1;
+        return next_chat;
+    }
+    return @atomicRmw(u64, &next_chat, .Add, 1, .monotonic);
+}
 
 /// Opens a chat: one instance's conversation, with its subagents, until it
 /// switches to another session or closes. Returns the chat's number, which
@@ -255,7 +264,7 @@ var next_chat = std.atomic.Value(u64).init(1);
 /// own work. Process-wide records, such as sign-ins and the model catalog,
 /// belong to no chat.
 pub fn openChat() u64 {
-    const chat = next_chat.fetchAdd(1, .monotonic);
+    const chat = takeChatNumber();
     network_metrics.openChat(chat);
     tool_call_metrics.openChat(chat);
     subagent_turn_metrics.openChat(chat);
