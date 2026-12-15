@@ -647,7 +647,7 @@ test "web_fetch rejects invalid arguments" {
 
 test "web_fetch requires only url and rejects unknown fields" {
     try expectDecodeFailure("{}", "web_fetch field \"url\" is required");
-    try expectDecodeFailure("{\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
+    try expectDecodeFailure("{\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed; field \"url\" is required");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"prompt\":\"extract\"}", "web_fetch field \"prompt\" is not allowed");
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"extra\":true}", "web_fetch field \"extra\" is not allowed");
 }
