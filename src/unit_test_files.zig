@@ -46,6 +46,7 @@ test {
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/agent/question_answer.zig");
+    _ = @import("core/agent/question_form.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
     _ = @import("core/agent/runtime/assistant_stream.zig");

@@ -20,6 +20,7 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -62,6 +63,9 @@ pub const Config = struct {
     /// The built-in tools the parent offers through toolbox; the child offers
     /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
+    /// Reads the tool names the child's first toolbox menu lists for the
+    /// servers of its view; null lists them by name.
+    mcp_tool_names: ?toolbox.ToolNamesReader = null,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
     custom_tool_guidance: []const u8 = "",
@@ -509,6 +513,11 @@ pub fn run(
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
+            ),
+            .toolbox_mcp_tools = childMenuTools(
+                config.mcp_tool_names,
+                context.turn.liveToolAuthorityProvider().livePermissionMode(arena_for_toolbox) orelse admission.permission_mode,
+                admission.rules,
             ),
             .gateway_retry_count = config.tool_context.gateway_retry_count,
             .gateway_chat_url = config.tool_context.gateway_chat_url,
@@ -1021,6 +1030,36 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
     }, arena, messages);
     // The toolbox menu lists the child's MCP servers (its config's
     // toolbox_mcp_servers), so there is no MCP block here.
+}
+
+/// Where the child's first toolbox menu reads its servers' tool names: under
+/// the rules of the mode its tool calls resolve now, as they hide a tool
+/// (`permissions.mcpRules`). `rules` are the admission's, which outlive the turn.
+fn childMenuTools(reader: ?toolbox.ToolNamesReader, mode: types.PermissionMode, rules: types.PermissionRuleSet) ?toolbox.MenuTools {
+    return .{ .reader = reader orelse return null, .rules = permissions.mcpRules(mode, rules) };
+}
+
+test "a subagent's first menu reads its servers' tool names under the rules of its own mode" {
+    const Reader = struct {
+        rules_seen: usize = 0,
+
+        fn read(raw: *anyopaque, _: Allocator, _: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.rules_seen = rules.rules.len;
+            return &.{};
+        }
+    };
+    var reader: Reader = .{};
+    const names: toolbox.ToolNamesReader = .{ .context = &reader, .read_fn = Reader.read };
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_paper_*"), .pattern = @constCast("*"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny };
+
+    try std.testing.expect(childMenuTools(null, .auto, rules) == null);
+    _ = childMenuTools(names, .auto, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 1), reader.rules_seen);
+    // Full access hides no MCP tool, whatever the rules say.
+    _ = childMenuTools(names, .yolo, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 0), reader.rules_seen);
 }
 
 /// The names of the MCP servers in the child's captured view, for its

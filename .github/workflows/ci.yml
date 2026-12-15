@@ -600,6 +600,9 @@ jobs:
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
 
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
       - name: Share the binary with E2E jobs
         uses: actions/upload-artifact@v4
         with:
