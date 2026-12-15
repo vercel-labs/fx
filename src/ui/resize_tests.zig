@@ -6203,6 +6203,54 @@ test "a pinned welcome over a long overflow writes every row once" {
     try expectNamedRowsOnceInOrder(rows.items, &names);
 }
 
+test "a row after a frame the terminal took no byte of lands in a free row of the TUI and scrolls nothing" {
+    // FXC-3851: the frame after one that took no byte recovers it, and its
+    // new row fits under the others, so no row leaves the top.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for ([_][]const u8{ "row 1\n", "row 2\n" }) |line| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 3\n", .unknown_raw);
+    var none = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = none.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 4\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 4) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    errdefer std.debug.print("scrollback rows: {d}\n", .{screen.rows.items.len});
+    try std.testing.expectEqual(@as(usize, 0), screen.rows.items.len);
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var named: usize = 0;
+    for (rows.items) |row| {
+        if (row.len == 0) continue;
+        var want_buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&want_buf, "row {d}", .{named + 1}), row);
+        named += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), named);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
 test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
     // The pin lasts while no frame reached the terminal whole
     // (`has_committed_frame`), so a busy terminal that cuts the first frames
@@ -11887,6 +11935,311 @@ fn renderToolRows(h: *Harness, input: *InputRuntime, approval: *approval_prompt.
     try h.flush();
 }
 
+const CompactCall = struct {
+    tool: []const u8,
+    kind: types.ToolActivityKind,
+    args: []const u8,
+    progress: []const u8,
+    summary: []const u8,
+    outcome: types.ToolOutcomeKind = .completed,
+};
+
+fn paintCompactGroup(h: *Harness, minimum: usize) !usize {
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const grid = try captureTrimmedGrid(h, h.alloc);
+    defer h.alloc.free(grid);
+    var lines = std.mem.splitScalar(u8, grid, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const text = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, text, "● ") or std.mem.startsWith(u8, text, "├ ") or std.mem.startsWith(u8, text, "└ ")) count += 1;
+    }
+    errdefer std.debug.print("tool group: {d} -> {d}\n{s}\n", .{ minimum, count, grid });
+    try std.testing.expect(count >= minimum);
+    return count;
+}
+
+fn checkCompactGroup(cols: u16, calls: []const CompactCall, parallel: bool, expected: usize, marker: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, cols, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
+    var height: usize = 1;
+    for (calls, 0..) |call, i| {
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = ids[i] };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.tool,
+            .activity_kind = call.kind,
+            .arguments_json = call.args,
+        } });
+        if (call.kind == .command) try h.shell.setToolCommandMetadata(alloc, id, call.summary["Ran ".len..], "Ran");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
+        height = try paintCompactGroup(&h, height);
+        if (!parallel) {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = call.outcome, .summary = call.summary } } });
+            height = try paintCompactGroup(&h, height);
+        }
+    }
+    if (parallel) for (0..calls.len) |index| {
+        const i = calls.len - 1 - index;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = .{ .turn_id = 1, .call_id = ids[i] },
+            .outcome = .{ .kind = calls[i].outcome, .summary = calls[i].summary },
+        } });
+        height = try paintCompactGroup(&h, height);
+    };
+    try std.testing.expectEqual(expected, height);
+    try expectGridContains(&h, marker);
+    try h.driveResize(80, 18, 3, true);
+    try std.testing.expectEqual(expected, try paintCompactGroup(&h, height));
+    try expectGridContains(&h, marker);
+}
+
+test "compact tool rows survive the handoff from streamed input to execution" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "search" };
+    const args = "{\"pattern\":\"needle\"}";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = group,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Searching needle" } });
+    _ = try paintCompactGroup(&h, 3);
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "└ Searching needle");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .deferred, .summary = "Reading project instructions before continuing: needle" } } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Reading project instructions");
+}
+
+test "compact tool rows keep the failed search beside the third and fourth matches" {
+    for ([_]u16{ 40, 92, 160 }) |cols| {
+        const search = CompactCall{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"界é\"}", .progress = "● Searching 界é", .summary = "Searched 界é" };
+        const glob = CompactCall{ .tool = "glob_files", .kind = .list, .args = "{\"pattern\":\"*.txt\"}", .progress = "● Matching *.txt", .summary = "Matched *.txt" };
+        for ([_]CompactCall{ search, glob }) |call| {
+            var failed = call;
+            failed.summary = "Failed to search";
+            failed.outcome = .failed;
+            try checkCompactGroup(cols, &.{ call, call, failed, call, failed, call }, false, 4, "×4");
+        }
+    }
+}
+
+test "compact tool rows count parallel lookups before any of them finish" {
+    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Opening monitor", .summary = "Opened monitor" };
+    const search = CompactCall{ .tool = "toolbox", .kind = .read, .args = "{\"search\":\"monitor\"}", .progress = "● Searching skills and tools for monitor", .summary = "Searched skills and tools for monitor" };
+    const web = CompactCall{ .tool = "exa_search", .kind = .read, .args = "{\"query\":\"help\"}", .progress = "● Searching help", .summary = "Searched help" };
+    const history = CompactCall{ .tool = "read_tool_result", .kind = .read, .args = "{\"search\":[\"hello\"]}", .progress = "● Searching earlier conversation", .summary = "Searched earlier conversation" };
+    for ([_]CompactCall{ lookup, search, web, history }) |call| {
+        try checkCompactGroup(92, &.{ call, call, call, call }, true, 1, "4 calls");
+    }
+}
+
+test "compact tool rows keep the detail of a subagent when its next status has none" {
+    const status = CompactCall{ .tool = "subagent", .kind = .subagent, .args = "{\"action\":\"status\"}", .progress = "● Checking agents", .summary = "Checked agents" };
+    var detailed = status;
+    detailed.summary = "Checked agents\n  scout · working";
+    try checkCompactGroup(92, &.{ detailed, status }, false, 3, "scout · working");
+}
+
+test "compact tool rows keep failed edits after another edit lands" {
+    const change = CompactCall{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", .progress = "● Editing a.txt", .summary = "Edited a.txt +1/-1" };
+    var failed = change;
+    failed.outcome = .failed;
+    failed.summary = "Failed a.txt";
+    try checkCompactGroup(92, &.{ change, failed, change }, false, 3, "2 edits");
+}
+
+test "compact tool rows keep a second sequence when the last command makes both read alike" {
+    const pwd = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"pwd\"}", .progress = "● Running pwd", .summary = "Ran pwd" };
+    const list = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"ls\"}", .progress = "● Running ls", .summary = "Ran ls" };
+    const read = CompactCall{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.txt\"}", .progress = "● Reading a.txt", .summary = "Read a.txt" };
+    try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Ran pwd, ls · 2 calls");
+}
+
+test "compact tool rows join a plain progress command with an earlier running command before paint" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const first_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-1" };
+    const first_cmd = "sh ./rexboard/send.sh 925 \"note\" | tail -1;";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = first_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh ./rexboard/send.sh 925 \\\"note\\\" | tail -1;\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, first_id, first_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = first_id,
+        .text = "Running " ++ first_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = first_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ first_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+
+    const second_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-2" };
+    const second_cmd = "API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \"hi\"";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = second_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=[redacted] sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+        .own_arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, second_id, second_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = second_id,
+        .text = "Running " ++ second_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = second_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ second_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+}
+
+test "compact tool rows keep a refused command when a different command follows and Ctrl+O shows every attempt" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 20, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const read_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "read-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = read_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = read_id,
+        .outcome = .{ .kind = .completed, .summary = "Read a.txt" },
+    } });
+    _ = try paintCompactGroup(&h, 1);
+
+    const refused_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "refused-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = refused_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\",\"profile\":\"clean\",\"tty\":true}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, refused_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = refused_id,
+        .outcome = .{ .kind = .failed, .summary = "Failed printf RETRY_OK · 1 invalid field" },
+        .result = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"Choose either profile or shell.\"]}}",
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Couldn't run printf RETRY_OK");
+
+    const other_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "other-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = other_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf OTHER_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, other_id, "printf OTHER_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = other_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf OTHER_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    try expectGridContains(&h, "└ Ran printf OTHER_OK");
+
+    const retry_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "retry-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = retry_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, retry_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = retry_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf RETRY_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    try expectGridContains(&h, "└ Ran printf · 2 calls");
+
+    var projection = try h.shell.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &projection,
+        null,
+        h.shell.layout.cols,
+        64,
+        0,
+        null,
+    );
+    defer alloc.free(full);
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var i: usize = 0;
+    while (i < full.len) {
+        const next = display_width.ansiSequenceEnd(full, i);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        try plain.append(alloc, full[i]);
+        i += 1;
+    }
+    errdefer std.debug.print("full plain:\n{s}\n", .{plain.items});
+    try std.testing.expect(std.mem.find(u8, plain.items, "Failed printf RETRY_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf OTHER_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf RETRY_OK") != null);
+}
+
 test "a started call that core has not named yet shows no tool name on the grid" {
     const alloc = std.testing.allocator;
     const edit_args = "{\"path\":\"src/tool_host.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";
@@ -15250,6 +15603,20 @@ fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *
     try expectFillScrollbackIsStore(h, screen, &.{});
 }
 
+/// As `expectLiveRowsAfterCutLandOnce`, but the three live rows land before
+/// the first recovery frame, which then has more rows than free screen rows.
+fn expectLiveRowsInOneFrameAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, row, .unknown_raw);
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h)) : (frames += 1) {
+        if (frames >= 40) return error.TestLiveRowsNeverWritten;
+        try fillFrame(h, screen, input, approval);
+    }
+    try expectFillScrollbackIsStore(h, screen, &.{});
+}
+
 /// The length of the band replay of `kind`, the frame after
 /// `setUpBandReplay`, taken whole on a fresh terminal.
 fn bandReplayFrameLen(kind: BandReplayKind, shifted: bool) !usize {
@@ -15455,6 +15822,9 @@ const RewriteShrink = struct {
     /// A two-row draft grows the footer before the next frame, so that
     /// frame also displaces rows into history (`geometry_rebase`).
     footer_growth: bool = true,
+    /// The live rows after the cut land before one frame, so the first
+    /// recovery frame scrolls rows from its progress.
+    live_rows_in_one_frame: bool = false,
 };
 
 /// Brings `h` to a stable anchor that shows a six-row notice, then
@@ -15539,6 +15909,11 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
 
 test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows, keeps every row once" {
     for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows });
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows in one frame, keeps every row once" {
+    // The sweep that catches a proof one row too long, without the plant.
+    try sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true });
 }
 
 test "a rewrite that shrinks a notice with no footer growth, cut after any byte, then live rows, keeps every row once" {
@@ -16104,7 +16479,11 @@ fn sweepRewriteShrink(shape: RewriteShrink) !void {
         defer approval.deinit(alloc);
         try std.testing.expectEqual(frame_len, try cutRewriteShrink(&h, &screen, &input, &approval, shape, accept));
         _ = h.last_frame.cut orelse return error.TestFrameNotCut;
-        try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        if (shape.live_rows_in_one_frame) {
+            try expectLiveRowsInOneFrameAfterCutLandOnce(&h, &screen, &input, &approval);
+        } else {
+            try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        }
     }
 }
 
@@ -16352,10 +16731,12 @@ test "the cut sweeps catch a screen proof that counts one row too many" {
     // The planted bug proves one row under the rows the shadow shows. It
     // breaks a law only when a scroll pushes that row before a paint
     // repairs it, which a rewrite cut at every byte reaches
-    // (`tests/tla/screen_proof/ScreenProof.tla` Trust).
+    // (`tests/tla/screen_proof/ScreenProof.tla` Trust). Live rows that land
+    // one per frame fit the free rows under the cut and scroll nothing
+    // (FXC-3851), so they land in one frame here, which must scroll.
     screen_proof.test_plant = .one_row_too_many;
     defer screen_proof.test_plant = .none;
-    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0 }));
+    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true }));
 }
 
 fn expectHistoryFillCompletesOnSmallWriteTty(per_write: usize, lines: usize) !void {

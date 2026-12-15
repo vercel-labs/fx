@@ -2893,15 +2893,17 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             };
             const prompter = input.permission_prompter orelse break :blk unavailable;
             var authorization = pending.authorization;
+            // A change that stopped before fx read its file, as a control-file change does where no person answers,
+            // has nothing to show a prompt, so it waits as it would with no prompter.
+            const review = if (authorization.prepared) |*prepared|
+                &prepared.review
+            else
+                break :blk unavailable;
             var request_view = try fileMutationPermissionRequest(
                 "file_mutation",
                 authorization,
             );
             if (pending.unavailable_review) |hold| request_view.explanation = hold.review_explanation;
-            const review = if (authorization.prepared) |*prepared|
-                &prepared.review
-            else
-                return error.RequestProjectionTooLarge;
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
@@ -12044,6 +12046,58 @@ test "/189: a subagent in a tree no person answers stops a control-file edit bef
         try std.testing.expect(std.mem.find(u8, failure.*, "~/.fx/mcp.json is one of fx's control files") != null);
     }
     try std.testing.expectEqualStrings(failures[0], failures[1]);
+    try std.testing.expectEqual(@as(usize, 0), parent.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "FXC-4782: a subagent in a tree no person answers gets a plain permission refusal for a settings change it may not read" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var parent = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = fx.workspace;
+    // A subagent under `fx ask`: its parent checks its calls, and no person answers the parent.
+    input.permission_prompter = parent.parentPrompter();
+    const path = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "settings.json" });
+
+    const Change = struct { tool: []const u8, field: []const u8, value: []const u8 };
+    const changes = [_]Change{
+        .{ .tool = "edit_file", .field = "old_string", .value = "\"permission_mode\":\"auto\"" },
+        .{ .tool = "edit_file", .field = "old_string", .value = "not-in-the-file" },
+        .{ .tool = "write_file", .field = "content", .value = "{\"theme\":\"light\",\"permission_mode\":\"auto\"}" },
+    };
+    for ([_]types.PermissionAction{ .deny, .ask }) |read_action| {
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = read_action }};
+        input.permission_rules = .{ .rules = &rules };
+        for ([_]PermissionMode{ .auto, .ask }) |mode| {
+            for (changes) |change| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                try out.writer.writeAll("{\"path\":");
+                try std.json.Stringify.value(path, .{}, &out.writer);
+                try out.writer.print(",\"{s}\":", .{change.field});
+                try std.json.Stringify.value(change.value, .{}, &out.writer);
+                if (std.mem.eql(u8, change.tool, "edit_file")) try out.writer.writeAll(",\"new_string\":\"x\"");
+                try out.writer.writeAll("}");
+                const call: ToolCall = .{ .id = "cf-child-settings", .name = change.tool, .arguments_json = out.written() };
+                const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+                // The same answer whether the guess matches or not: no failure text that quotes or counts the file.
+                try std.testing.expect(outcome.execution_authority == null);
+                try std.testing.expect(outcome.tool_failure == null);
+                try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+            }
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), parent.calls);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }

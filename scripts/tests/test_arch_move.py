@@ -26,7 +26,7 @@ AUTHOR = {
     "GIT_COMMITTER_NAME": "Test",
     "GIT_COMMITTER_EMAIL": "test@example.com",
 }
-REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh", "scripts/clean-git.sh")
+REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh", "scripts/detect-macos-need.sh", "scripts/clean-git.sh")
 # Small detectors in the shape of the real ones: first-match case arms in
 # two blocks, an arm whose patterns span two lines, and clean-git.sh sourced
 # from beside them. The tests use these, not the real files, so a later
@@ -76,23 +76,39 @@ while IFS= read -r path; do
 done < <(clean_git . diff --name-only "$1" "$2")
 printf 'needed=%s\\n' "$needed" >>"$GITHUB_OUTPUT"
 """,
+    # The script reads its case arms only: the real one needs files and
+    # tools that a scratch folder does not have.
+    "scripts/detect-macos-need.sh": """#!/usr/bin/env bash
+set -euo pipefail
+zig_paths=()
+while IFS= read -r -d '' path; do
+  case "$path" in
+    src/napi_*.zig | sdk/node.js)
+      require_sdk_native "$path" ;;
+    *.zig)
+      zig_paths+=("$path") ;;
+  esac
+done < "$tmp"
+""",
 }
 # Where the real move takes its file: a new folder, one level deeper than
 # src/, so the file's relative imports change.
 PROBE_FOLDER = "src/arch_move_probe/inner/"
 
 
-def load_script():
-    spec = importlib.util.spec_from_file_location("arch_move", SCRIPT)
+def load_script(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     # dataclasses looks the module up by name.
-    sys.modules["arch_move"] = module
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
-arch_move = load_script()
+arch_move = load_script("arch_move", SCRIPT)
+# The arch-v2 rules that a move PR must pass; their folder is no package.
+pr_rules = load_script("arch_v2_pr_rules", REPO_ROOT / "ci" / "arch-v2" / "pr_rules.py")
 
 
 def git(repo: pathlib.Path, *args: str) -> str:
@@ -163,6 +179,31 @@ class ZigPathsTest(unittest.TestCase):
             self.assertFalse((repo / "src/a/x.zig").exists())
             # The file is too small for git to call it a rename once its imports change.
             self.assertEqual(git(repo, "status", "--short", "--", "src/a/x.zig", "src/d/e/x.zig"), "D  src/a/x.zig\nA  src/d/e/x.zig\n")
+
+    def test_an_import_in_a_comment_or_a_string_stays_and_is_listed(self) -> None:
+        # The shape of src/core/session/session_sink.zig: a test whose
+        # multiline string holds Zig source that pretends to sit elsewhere.
+        sink = (
+            "/// for its writer alone (`@import(\"../../acp/rpc.zig\").write`).\n"
+            "const url = \"http://example.com\"; const quote = '\"';\n"
+            "const rpc = @import(\"../../acp/rpc.zig\");\n"
+            "// const old = @import(\"../../acp/rpc.zig\");\n"
+            "test \"x\" {\n"
+            "    try check(\n"
+            "        \\\\const rpc = @import(\"../../acp/rpc.zig\");\n"
+            "        \\\\// const rpc = @import(\"../../acp/rpc.zig\");\n"
+            "    );\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/acp/rpc.zig": "", "src/core/session/sink.zig": sink})
+            status, out, err = move(repo, "src/acp/ -> src/host/serve/\n")
+            self.assertEqual(status, 0, err)
+            # Only the import on line 3 is code.
+            code = 'const rpc = @import("../../acp/rpc.zig");\n// const old'
+            self.assertEqual(read(repo, "src/core/session/sink.zig"), sink.replace(code, code.replace("acp/", "host/serve/")))
+            listed = "".join(f"  src/core/session/sink.zig:{line}\n" for line in (1, 4, 7, 8))
+            self.assertIn(f"names a moved file in a Zig import outside Zig source; check it by hand:\n{listed}", out)
 
     def test_a_module_name_or_a_path_to_no_file_stays(self) -> None:
         tracked = {"src/a/x.zig"}
@@ -266,6 +307,42 @@ class RootPathsTest(unittest.TestCase):
         with self.assertRaisesRegex(arch_move.MoveError, "core/app, whose files move to host/a, ui/b"):
             arch_move.rewrite_weights(text, {"src/core/app/a.zig": "src/host/a.zig", "src/core/app/b.zig": "src/ui/b.zig"}, tracked)
 
+    def test_two_groups_that_move_into_one_new_group_are_refused(self) -> None:
+        # Two keys of one name in the JSON would drop one group's seconds.
+        tested = {"src/acp/x.zig", "src/builtins/mcp.zig"}
+        text = '{\n  "run_seconds": {\n    "acp/x": 8.4,\n    "builtins/mcp": 12.2\n  }\n}\n'
+        files = {"src/acp/x.zig": "src/shared/merged/x.zig", "src/builtins/mcp.zig": "src/shared/merged/mcp.zig"}
+        with self.assertRaisesRegex(arch_move.MoveError, "acp/x and builtins/mcp, whose files all move to shared/merged"):
+            arch_move.rewrite_weights(text, files, tested)
+
+    def test_a_group_follows_its_unit_test_files_only(self) -> None:
+        # A group's seconds are its unit tests' (scripts/unit_test_shards.py):
+        # a file with no named test, or one fx's test binary does not build
+        # (OUTSIDE_FX_TESTS), stays behind without keeping the group's name.
+        weights = '{\n  "run_seconds": {\n    "core/flight_recorder": 5.0\n  }\n}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(
+                pathlib.Path(folder),
+                {
+                    "src/core/flight_recorder/a.zig": 'test "a" {}\n',
+                    "src/core/flight_recorder/b.zig": "test b {}\n",
+                    "src/core/flight_recorder/lab.zig": 'test "lab" {}\n',
+                    "src/core/flight_recorder/test_support.zig": "pub const x = 1;\n",
+                    "scripts/unit_test_weights.json": weights,
+                },
+            )
+            status, _, err = move(repo, "src/core/flight_recorder/a.zig -> src/core/rec_new/a.zig\nsrc/core/flight_recorder/b.zig -> src/core/rec_new/b.zig\n")
+            self.assertEqual(status, 0, err)
+            self.assertEqual(read(repo, "scripts/unit_test_weights.json"), weights.replace("core/flight_recorder", "core/rec_new"))
+
+    def test_a_weights_file_that_is_not_json_is_refused_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a/x.zig": 'test "x" {}\n', "scripts/unit_test_weights.json": '{"run_seconds": {'})
+            status, _, err = move(repo, "src/a/x.zig -> src/b/x.zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn("scripts/unit_test_weights.json is not JSON", err)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
 
 class DetectorTest(unittest.TestCase):
     def test_a_file_that_leaves_a_glob_folder_gets_its_own_pattern_in_the_arm(self) -> None:
@@ -318,6 +395,22 @@ class DetectorTest(unittest.TestCase):
             self.assertEqual(git(repo, "status", "--porcelain"), "")
             self.assertTrue((repo / "src/acp/x.zig").exists())
 
+    def test_the_macos_detector_takes_the_new_path_in_the_same_arm(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/napi_core_main.zig": ""})
+            status, out, err = move(repo, "src/napi_core_main.zig -> src/sdk/napi_core_main.zig\n")
+            self.assertEqual(status, 0, err)
+            self.assertIn("    src/napi_*.zig | sdk/node.js | src/sdk/napi_core_main.zig)\n", read(repo, "scripts/detect-macos-need.sh"))
+            self.assertIn("; 1 case arm got a new path", out)
+
+    def test_a_move_into_an_earlier_macos_arm_stops_before_the_tree_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/x.zig": ""})
+            status, _, err = move(repo, "src/x.zig -> src/napi_x.zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn("scripts/detect-macos-need.sh takes src/x.zig in", err)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
     def test_case_arms_reads_each_block(self) -> None:
         arms = arch_move.case_arms(FIXTURE_DETECTORS["scripts/detect-ci-need.sh"])
         self.assertEqual(
@@ -329,7 +422,7 @@ class DetectorTest(unittest.TestCase):
 
     def test_the_real_detectors_stay_readable(self) -> None:
         # Only that the script can read them: their arms change with CI.
-        for detector in arch_move.DETECTORS:
+        for detector in (*arch_move.DETECTORS, *arch_move.ARM_DETECTORS):
             with self.subTest(detector=detector):
                 self.assertTrue(arch_move.case_arms(read(REPO_ROOT, detector)))
 
@@ -363,6 +456,29 @@ class WorkflowFilterTest(unittest.TestCase):
             status, _, err = move(repo, "src/c.zig -> src/d.zig\n")
             self.assertEqual(status, 0, err)
             self.assertEqual(read(repo, ".github/workflows/w.yml"), workflow.replace("src/c.zig", "src/d.zig"))
+
+    def test_a_list_at_its_keys_indent_and_a_list_with_a_comment_are_read(self) -> None:
+        # YAML lets a block list start at its key's own indent.
+        workflow = "on:\n  pull_request:\n    paths:\n    - 'src/a/**'\n    - src/c.zig\n    branches: [main]\n  push:\n    paths: [src/c.zig, 'src/a/**'] # the root\n"
+        self.assertEqual(
+            arch_move.workflow_filters(workflow),
+            [(2, "paths", ("src/a/**", "src/c.zig")), (7, "paths", ("src/c.zig", "src/a/**"))],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a/x.zig": "", ".github/workflows/w.yml": workflow})
+            status, _, err = move(repo, "src/a/x.zig -> src/b/x.zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn(".github/workflows/w.yml line 3: its paths filter takes src/a/x.zig but not src/b/x.zig", err)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_a_filter_it_cannot_read_stops_the_move(self) -> None:
+        for workflow in ("on:\n  push:\n    paths: [\n      src/a.zig ]\n", "on:\n  push:\n    paths: src/a.zig\n"):
+            with self.subTest(workflow=workflow), tempfile.TemporaryDirectory() as folder:
+                repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", ".github/workflows/w.yml": workflow})
+                status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+                self.assertEqual(status, 1)
+                self.assertIn(".github/workflows/w.yml line 3: cannot read this paths filter", err)
+                self.assertEqual(git(repo, "status", "--porcelain"), "")
 
 
 class MapTest(unittest.TestCase):
@@ -420,7 +536,7 @@ class MapTest(unittest.TestCase):
         # move check runs them from a scratch folder, so it cannot see a
         # move of either break them.
         tracked = set(REAL_FILES) | {"scripts/other.py"}
-        for pairs in ([("scripts/clean-git.sh", "scripts/ci/clean-git.sh")], [("scripts/detect-ci-need.sh", "ci/detect-ci-need.sh")], [("scripts/", "tools/")]):
+        for pairs in ([("scripts/clean-git.sh", "scripts/ci/clean-git.sh")], [("scripts/detect-ci-need.sh", "ci/detect-ci-need.sh")], [("scripts/detect-macos-need.sh", "ci/detect-macos-need.sh")], [("scripts/", "tools/")]):
             with self.subTest(pairs=pairs), self.assertRaisesRegex(arch_move.MoveError, "move it by hand"):
                 arch_move.expand(pairs, tracked)
 
@@ -437,6 +553,82 @@ class MapTest(unittest.TestCase):
                     self.assertEqual(status, 1)
                     self.assertIn(f"its folder {folder_file} is a file", err)
                     self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_an_untracked_symlink_in_the_way_stops_the_move_before_the_tree_changes(self) -> None:
+        # A broken symlink does not exist to Path.exists(), but git mv still
+        # refuses to write over it, which would leave the first move done.
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", "src/b.zig": ""})
+            (repo / "src/d.zig").symlink_to("missing.zig")
+            (repo / "lib").symlink_to("missing")
+            (repo / "out").symlink_to("src")
+            for map_text, message in (
+                ("src/a.zig -> src/c.zig\nsrc/b.zig -> src/d.zig\n", "src/d.zig exists already"),
+                ("src/a.zig -> src/c.zig\nsrc/b.zig -> lib/b.zig\n", "lib/b.zig: its folder lib is a symlink"),
+                ("src/a.zig -> src/c.zig\nsrc/b.zig -> out/b.zig\n", "out/b.zig: its folder out is a symlink"),
+            ):
+                with self.subTest(map_text=map_text):
+                    status, _, err = move(repo, map_text)
+                    self.assertEqual(status, 1)
+                    self.assertIn(message, err)
+                    self.assertEqual(git(repo, "status", "--porcelain", "--untracked-files=no"), "")
+                    self.assertTrue((repo / "src/a.zig").exists())
+
+    def test_input_that_cannot_be_read_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": ""})
+            map_file = pathlib.Path(folder) / "map.txt"
+            map_file.write_bytes(b"\xff\xfe -> src/c.zig\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                status = arch_move.main([str(map_file), "--no-zig", "--repo", str(repo)])
+            self.assertEqual(status, 1)
+            self.assertIn(f"arch-move: {map_file} is not UTF-8", err.getvalue())
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", "ci/arch-v2/pr_rules.py": "FROZEN_PATHS = (\n"})
+            status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+            self.assertEqual(status, 1)
+            self.assertIn("ci/arch-v2/pr_rules.py cannot be read: ", err)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_a_zig_that_is_not_there_stops_the_move_before_the_tree_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": ""})
+            (repo.parent / "map.txt").write_text("src/a.zig -> src/b.zig\n", encoding="utf-8")
+            missing = str(pathlib.Path(folder) / "no-zig")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                status = arch_move.main([str(repo.parent / "map.txt"), "--zig", missing, "--repo", str(repo)])
+            self.assertEqual(status, 1)
+            self.assertIn(f"cannot run {missing}", err.getvalue())
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_zig_formats_the_changed_zig_files_and_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(
+                pathlib.Path(folder),
+                {"src/a/x.zig": 'const y = @import("../y.zig");\n', "src/y.zig": "", "src/user.zig": 'const x = @import("a/x.zig");\n', "src/z.zig": ""},
+            )
+            log = pathlib.Path(folder) / "zig.log"
+            fake = pathlib.Path(folder) / "zig"
+            fake.write_text(f'#!/bin/sh\nprintf "%s|%s\\n" "$(pwd -P)" "$*" >> "{log}"\n', encoding="utf-8")
+            fake.chmod(0o755)
+            (repo.parent / "map.txt").write_text("src/a/x.zig -> src/b/c/x.zig\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = arch_move.main([str(repo.parent / "map.txt"), "--zig", str(fake), "--repo", str(repo)])
+            self.assertEqual(status, 0)
+            real = repo.resolve()
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [f"{real}|fmt src/b/c/x.zig src/user.zig", f"{real}|build"])
+
+    def test_the_report_makes_names_from_the_tree_terminal_safe(self) -> None:
+        # A tracked file's name is outside text (RULES.md R4.6).
+        plan = arch_move.Plan(files={}, texts={}, kept=["docs/evil\x1b[31mred.md:1"], symbols=["a\udcff.md:2"], imports=["b\u202e.md:3"], arms_added=0)
+        shown = arch_move.report(plan)
+        self.assertIn("  docs/evil\\x1b[31mred.md:1\n", shown)
+        self.assertIn("  a\\xff.md:2", shown)
+        self.assertIn("  b\\u202e.md:3\n", shown)
+        self.assertNotIn("\x1b", shown)
+        shown.encode("utf-8")
 
     def test_a_second_run_in_the_same_tree_waits_for_none(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -466,7 +658,8 @@ def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:
     found = set()
     for path in sorted(p for p in tracked if p.endswith(".zig")):
         text = zig_text.read(repo / path)
-        for match in arch_move.ZIG_PATH_BUILTIN.finditer(text):
+        code, _ = arch_move.zig_path_builtins(text)
+        for match in code:
             target = posixpath.normpath(posixpath.join(posixpath.dirname(path), match.group(3)))
             if target in tracked:
                 found.add((path, target))
@@ -538,6 +731,12 @@ class RealMoveTest(unittest.TestCase):
                 if text is not None and rewriter.mention_lines(text):
                     left.append(path)
             self.assertEqual(left, [])
+            # The arch-v2 rules take the result as a `Kind: move` PR. The
+            # commit is made with plumbing: `git commit` can start git's
+            # maintenance in the background, which writes into the clone
+            # while the folder is removed.
+            moved_commit = git(repo, "commit-tree", git(repo, "write-tree").strip(), "-p", head, "-m", "move").strip()
+            self.assertEqual(pr_rules.kind_problems("move", pr_rules.diff_changes(repo, head, moved_commit)), [])
 
 
 if __name__ == "__main__":
