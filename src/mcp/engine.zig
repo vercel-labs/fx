@@ -268,6 +268,11 @@ pub const Engine = struct {
         return e.slots.items.len;
     }
 
+    /// The config server `index` runs from, in the engine's own copy: valid until the next `reload`.
+    pub fn configOf(e: *const Engine, index: usize) Config {
+        return e.slots.items[index].config;
+    }
+
     pub fn status(e: *const Engine, index: usize) Status {
         const slot = e.slots.items[index];
         return .{
