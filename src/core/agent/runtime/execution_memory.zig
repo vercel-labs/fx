@@ -1228,7 +1228,11 @@ fn prepareCapturedOutputIn(
         candidate.policy() == .required
     else
         false;
-    if (!required_command_replay) {
+    const saved = storage.session_child_capability != null or storage.tool_result_dir != null;
+    if (!required_command_replay and (saved or types.isMcpToolName(tool_call.name))) {
+        // The store copies the model view and writes the full result before returning.
+        const sanitized = try text_utils.sanitizeModelText(arena, raw_output);
+        defer if (sanitized.ptr != raw_output.ptr) arena.free(sanitized);
         if (storage.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
@@ -1236,7 +1240,7 @@ fn prepareCapturedOutputIn(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                sanitized,
                 effective_cap,
             );
         }
@@ -1247,14 +1251,10 @@ fn prepareCapturedOutputIn(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                sanitized,
                 effective_cap,
             );
         }
-    }
-    if (!required_command_replay and types.isMcpToolName(tool_call.name)) {
-        const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
-        defer arena.free(sanitized);
         return result_store.prepareUnsavedPreview(
             arena,
             raw_output.len,
@@ -2526,6 +2526,52 @@ test "saved preparation externalizes complete output verbatim without cap loss" 
     try std.testing.expectEqualStrings(raw, prepared.memory.preview.?);
     try std.testing.expect(!prepared.memory.truncated);
     try std.testing.expectEqualStrings(raw, prepared.model_output);
+}
+
+test "stored tool views own the replacement for non-text output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const expected = "binary or non-utf8 tool output omitted (3 bytes)";
+    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null);
+    try std.testing.expectEqualStrings(expected, result.model_output);
+    const stored = try result_store.readWhole(alloc, dir, result.memory.output_handle.?);
+    defer alloc.free(stored);
+    try std.testing.expectEqualStrings(expected, stored);
+}
+
+test "saved reads do not allocate a second full result while preparing the model view" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const call = toolCall("owned-view", "read_file", "{}");
+    const body = try alloc.alloc(u8, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(body);
+    for ([_]usize{ body.len, tool_result_limits.min_configured_tool_result_bytes }) |cap| {
+        @memset(body, 'x');
+        var turn = TurnArena.init();
+        defer turn.deinit();
+        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null);
+        const handle = result.memory.output_handle orelse return error.TestExpectedStoredResult;
+        try std.testing.expectEqual(cap < body.len, result.memory.truncated);
+        try std.testing.expect(result.model_output.len <= cap);
+        if (turn.requested_bytes >= result.model_output.len + body.len) {
+            std.debug.print("{d} bytes allocated to prepare a {d}-byte view of {d} bytes\n", .{ turn.requested_bytes, result.model_output.len, body.len });
+            return error.RedundantResultCopy;
+        }
+        @memset(body, 'y');
+        const stored = try result_store.readWhole(alloc, dir, handle);
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(text_utils.repeat("x", tool_result_limits.default_max_tool_result_bytes), stored);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "xxxxxxxx") != null);
+    }
 }
 
 test "saved inline read retains full file evidence with its external copy" {

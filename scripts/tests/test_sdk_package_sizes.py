@@ -22,7 +22,7 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.tests.git_env import PlainGitModule
+from scripts.tests.git_env import PlainGitModule, run_git
 from scripts.tests.workflow_text import (
     comment_out,
     has_line,
@@ -256,7 +256,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    return run_git(cwd, *args).strip()
 
 
 class BaseScriptTests(unittest.TestCase):
@@ -283,7 +283,7 @@ class BaseScriptTests(unittest.TestCase):
         # Like actions/checkout with fetch-depth 2 on a pull request: a merge
         # commit whose first parent is the base.
         self.checkout = root / "checkout"
-        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout)], check=True)
+        run_git(root, "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout))
         git(self.checkout, "config", "user.email", "ci@example.com")
         git(self.checkout, "config", "user.name", "CI")
         git(self.checkout, "config", "commit.gpgsign", "false")

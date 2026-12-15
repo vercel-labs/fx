@@ -1233,7 +1233,7 @@ describe("custom connection options", () => {
       expect(f.requests.filter(request => request.path === responsesFake.path)).toHaveLength(1);
       // The server's own words still reach every place, without the secrets.
       expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
-      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("detail=invalid_api_key: refused");
       for (const place of [result.stdout, result.stderr, trace, saved]) {
@@ -1244,10 +1244,10 @@ describe("custom connection options", () => {
   }, 20000);
 
   test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
-    // The detail keeps its first 253 bytes, then "...". The key starts at
-    // byte 236 of it, so the cut takes all of the key but its last byte.
+    // The detail keeps its first 597 bytes, then "...". The key starts at
+    // byte 580 of it, so the cut takes all of the key but its last byte.
     const detailPrefix = "invalid_api_key: ";
-    const keyStart = 236;
+    const keyStart = 580;
     const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
     const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
     const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;

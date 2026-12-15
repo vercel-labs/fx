@@ -124,7 +124,7 @@ pub fn unsupportedOutputTexts(
     carried_by: ?[]const u8,
     mcp_tool: ?core_types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
+    if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, .{}, name);
     const texts = try model_context_encoding.formatModelAndDisplay(
         alloc,
         "{f} is no longer available. Use toolbox search to find current tools.",
@@ -297,6 +297,27 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     }
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
     try @import("fuzz_seed").expectEqualEscaped(name, decoded);
+
+    // With tools offered, the text only adds a suggestion: one offered tool,
+    // never the name itself (FXC-4153).
+    const offered: tool_dispatch.OfferedTools = .{
+        .builtin = &.{ "read_file", "read_tool_result", "grep_files", "glob_files", "shell" },
+        .dynamic = &.{"mcp_fixture_echo"},
+    };
+    const hinted = (try tool_dispatch.unsupportedToolOutputTexts(arena, .{}, offered, name)).model;
+    try std.testing.expect(std.mem.startsWith(u8, hinted, shown));
+    const added = hinted[shown.len..];
+    if (added.len > 0) {
+        const lead = ". Did you mean ";
+        try std.testing.expect(std.mem.startsWith(u8, added, lead) and std.mem.endsWith(u8, added, "?"));
+        const suggestion = added[lead.len .. added.len - 1];
+        try std.testing.expect(!std.mem.eql(u8, suggestion, name));
+        var named = false;
+        for ([_][]const []const u8{ offered.builtin, offered.dynamic }) |names| {
+            for (names) |candidate| named = named or std.mem.eql(u8, candidate, suggestion);
+        }
+        try std.testing.expect(named);
+    }
 
     var plain = std.mem.find(u8, name, "\xc2\x85") == null and
         std.mem.find(u8, name, "\xe2\x80\xa8") == null and

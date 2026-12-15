@@ -239,6 +239,19 @@ const JoinedPageStore = struct {
             if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
                 range.start -= 1;
             }
+            // The entries before the command open its page too, while they
+            // fit in half the budget. A page anchored among them takes the
+            // entries before its anchor the same way
+            // (`full_transcript_page.weightedSourceRange`), so both pages
+            // stop at the same trimmed command and paging up shows each
+            // command once.
+            var lead_left: usize = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
+            while (range.start > self.trimmed) {
+                const lead_cost = self.cost(range.start - 1);
+                if (lead_cost > lead_left) break;
+                lead_left -= lead_cost;
+                range.start -= 1;
+            }
         }
         while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
             range.end += 1;
@@ -2194,8 +2207,9 @@ test "full transcript page boundaries preserve monotonic navigation" {
     );
     runtime.full_transcript = selected.state;
     const after_page_up = installed.source.range.start + @as(usize, @intCast(selected.offset));
-    try std.testing.expectEqual(@as(usize, 743), after_page_up);
-    try std.testing.expect(after_page_up < tail_start);
+    // The view ends on the anchor, right above where the page before started.
+    try std.testing.expectEqual(@as(usize, 743 + 1 - 20), after_page_up);
+    try std.testing.expectEqual(tail_start, after_page_up + 20);
 
     const max_offset = installed.projection.measured_total_rows - 20;
     runtime.full_transcript.scroll_rows = max_offset;
@@ -6269,6 +6283,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "shadow_vt",
     "shadow_vt_alloc",
     "terminal_owed",
+    "keeps_held_screen",
     "inline_images",
     "screen_paint_cut",
     "detached_commit_alloc",
@@ -6578,6 +6593,10 @@ pub const TranscriptRuntime = struct {
     /// Bytes the terminal must get before any other byte, such as the rest
     /// of a cut frame's cleanup a busy terminal did not take.
     terminal_owed: transcript_io.OwedBytes = .{},
+    /// Keep what the terminal holds while a frame's tail is owed
+    /// (`OwedBytes.held`), for fx ask, whose restart after a suspend reads
+    /// it (`firstRowTerminalLacks`).
+    keeps_held_screen: bool = false,
     /// The tool images the transcript shows, for the terminal to draw.
     inline_images: inline_images.Screen = .{},
     /// The first bytes of a full-screen paint a busy terminal cut, up to the
@@ -9693,10 +9712,6 @@ pub const TranscriptRuntime = struct {
     /// is an assistant turn; otherwise null. Used by the pacer to
     /// append to the in-progress response instead of opening a new
     /// turn when mid-stream.
-    pub fn tailAssistantSegments(self: *TranscriptRuntime) ?*AssistantTurnSegments {
-        return transcript_store.tailAssistantSegments(self);
-    }
-
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {
@@ -10106,7 +10121,15 @@ pub const TranscriptRuntime = struct {
             debug_trace.logf("full_transcript_cache", "archive_requested back={d} land_index={d} reason=trimmed", .{ back, land_index });
             return;
         };
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
+    }
+
+    /// A page down shows the entry from its start, a page up up to its end.
+    fn landOnPageEntry(self: *TranscriptRuntime, entry_id: u32, land: ArchiveLanding) void {
+        self.full_transcript = switch (land) {
+            .first => self.full_transcript.select_page_boundary(entry_id),
+            .last => self.full_transcript.select_page_end(entry_id),
+        };
     }
 
     /// Installs a cycle the app replayed from the session log for Ctrl+O,
@@ -10182,7 +10205,7 @@ pub const TranscriptRuntime = struct {
             .tail, .entry_index => .{ .entry_index = index },
         };
         const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
     }
 
     /// The app could not load the requested cycle: Ctrl+O stays on the held
@@ -10451,6 +10474,41 @@ pub const TranscriptRuntime = struct {
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
+    }
+
+    /// Starts the viewport at `start_row` as a committed view of no rows, so
+    /// the next frame writes the flow from there top down, as each frame of
+    /// a growing transcript appends it. A viewport that starts with no
+    /// committed view paints its last rows first and owes the rows above
+    /// them (`flow_unwritten`), and a busy terminal can then take a row of
+    /// that first paint into scrollback before the rows it owes. For fx
+    /// ask's restarts at the screen's top (FXC-3850).
+    pub fn startEmptyCommittedView(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, start_row: u16) !void {
+        try self.initViewport(metrics, start_row);
+        self.flow_unwritten = false;
+        self.transcript_commit_state.deinit(alloc);
+        const empty_view_layout_id: u64 = 0;
+        self.committed_frame_layout = .{
+            .layout_id = empty_view_layout_id,
+            .owned_top = start_row,
+            .terminal_rows = self.layout.rows,
+            .terminal_cols = self.layout.cols,
+        };
+        self.transcript_commit_state = .{ .stable = .{
+            .selection = .{ .top_row = start_row, .bottom_row = start_row, .start_line = 0, .partial_skip_rows = 0, .line_count = 0 },
+            .visual_offset = 0,
+            .history_visual_offset = 0,
+            .total_visual_rows = 0,
+            .flow = &.{},
+            .cursor_row = start_row,
+            .cursor_col = 1,
+            .occupied_last_row = 0,
+            .occupied_last_row_blank = true,
+            .layout_id = empty_view_layout_id,
+            .normal_buffer_recovery_pending = false,
+            .history_catchup_pending = false,
+        } };
+        self.has_committed_frame = true;
     }
 
     pub fn requestTerminalReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
@@ -13342,6 +13400,124 @@ pub const TranscriptRuntime = struct {
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
 
+    /// The flow's final rows from the first one the terminal does not hold
+    /// whole (`firstRowTerminalLacks`), for fx ask's restart after a suspend,
+    /// which writes them from the screen's top (FXC-3850).
+    pub const LackedRows = struct {
+        /// Transcript bytes of the rows, after the presentation state the
+        /// first of them starts in. The caller owns them; empty when the
+        /// terminal holds every final row.
+        bytes: []u8,
+        first_row: u32,
+    };
+
+    /// The rows the terminal lacks (`LackedRows`). A provisional assistant
+    /// tail is never among them: its next update shows it again.
+    pub fn lackedRows(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !LackedRows {
+        var source = try self.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        const final_end = source.finality.assistant_tail_start orelse source.bytes.len;
+        const screen: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = self.layout.rows };
+        var prepared = try self.prepareTranscriptSurfacePaintFromSourceForArea(alloc, metrics, &source, screen);
+        defer prepared.deinit(alloc);
+        const flow = prepared.bytes;
+        const first_row = try self.firstRowTerminalLacks(alloc, &prepared);
+        const start = transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(&prepared, self.layout.cols, first_row) orelse flow.len;
+        const end = @min(flow.len, final_end);
+        if (start >= end) return .{ .bytes = &.{}, .first_row = first_row };
+        var at_start = try transcript_painter.controlBoundaryAt(alloc, flow, self.layout.cols, start, null);
+        defer at_start.deinit(alloc);
+        const bytes = try std.mem.concat(alloc, u8, &.{ at_start.resume_bytes, flow[start..end] });
+        return .{ .bytes = bytes, .first_row = first_row };
+    }
+
+    /// The first visual row of the flow `prepared` lays out that the
+    /// terminal does not hold whole. The rows above it scrolled off the
+    /// screen, or show on it cell for cell at or above the cursor, which
+    /// nothing written after fx stopped reaches. The screen is the shadow,
+    /// or the held screen while a frame's tail is owed (`OwedBytes.held`).
+    /// Rows owed behind the view never reached the terminal.
+    fn firstRowTerminalLacks(
+        self: *const TranscriptRuntime,
+        alloc: Allocator,
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    ) !u32 {
+        const view: struct { first: u32, written: u32 } = switch (self.transcript_commit_state) {
+            .invalid => return 0,
+            .stable => |anchor| view: {
+                const first = committedProjectionVisualOffset(anchor);
+                const owed_behind = anchor.history_catchup_pending and anchor.history_visual_offset < first;
+                break :view .{ .first = first, .written = if (owed_behind) anchor.history_visual_offset else std.math.maxInt(u32) };
+            },
+            .recovering => |receipt| .{
+                .first = receipt.accepted_visual_offset,
+                .written = if (recoveryOwesRows(receipt, receipt.accepted_history_visual_offset, receipt.accepted_visual_offset))
+                    receipt.accepted_history_visual_offset
+                else
+                    std.math.maxInt(u32),
+            },
+        };
+        const held = self.terminal_owed.heldScreen();
+        if (held == null and self.terminal_owed.hasOwedFrame()) {
+            debug_trace.logf("terminal", "first row the terminal lacks unknown: no held screen for the owed frame; replaying from the view row={d}", .{view.first});
+            return @min(view.first, view.written);
+        }
+        const screen = if (held) |value| &value.grid else self.shadow_vt orelse return 0;
+        const behind: u32 = if (held) |value| value.rest_scrolls else 0;
+        const stale_from = if (held != null) std.math.maxInt(u16) else self.render_requests.shadowStaleFrom();
+        const start = heldViewStart(self.committed_frame_layout.transcript_area.top, view.first, behind, screen.rows) orelse return 0;
+        // What fx writes when it stops, an echoed ^Z, and the shell write
+        // from the cursor on, so its row counts only when the cursor stands
+        // after the row's last character.
+        const cursor_row_kept = screen.cursor_col > lastCharacterCol(screen, screen.cursor_row);
+        const rows_to_cursor = (screen.cursor_row + @intFromBool(cursor_row_kept)) -| start.screen_row;
+        if (rows_to_cursor == 0) return @min(start.flow_row, view.written);
+        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null)) orelse
+            return @min(start.flow_row, view.written);
+        defer wire.deinit(alloc);
+        const run = try screen_proof.run(alloc, screen, wire.expected(self.frame_presentation), start.screen_row, stale_from);
+        debug_trace.logf("terminal", "first row the terminal lacks row={d} from={d} at_screen_row={d} run={d} behind={d} held={}", .{ @min(start.flow_row + run, view.written), start.flow_row, start.screen_row, run, behind, held != null });
+        return @min(start.flow_row + run, view.written);
+    }
+
+    /// The column of the last character on `row` of `screen`, or 0 when the
+    /// row shows none.
+    fn lastCharacterCol(screen: *const vt_emulator.Grid, row: u16) u16 {
+        var col = screen.cols;
+        while (col > 0) : (col -= 1) {
+            const cell = screen.cellAt(row, col) orelse continue;
+            if (cell.codepoint != ' ') return col;
+        }
+        return 0;
+    }
+
+    /// Where the flow's rows sit on the terminal's screen, for
+    /// `firstRowTerminalLacks`: the top screen row that shows a flow row, and
+    /// that row. The frame puts flow row `first` at `area_top`, and the
+    /// screen shows each row `behind` rows lower. Null when the screen shows
+    /// no flow row yet.
+    fn heldViewStart(area_top: u16, first: u32, behind: u32, screen_rows: u16) ?struct { screen_row: u16, flow_row: u32 } {
+        const flow_start_row = @as(i64, area_top) + behind - first;
+        const screen_row = @max(1, flow_start_row);
+        if (screen_row > screen_rows) return null;
+        return .{ .screen_row = @intCast(screen_row), .flow_row = @intCast(screen_row - flow_start_row) };
+    }
+
+    test "the held screen's flow rows start lower by the rows the owed tail still scrolls" {
+        // A full screen whose view starts at row 100 shows it at the top.
+        try std.testing.expectEqual(@as(u32, 100), heldViewStart(1, 100, 0, 20).?.flow_row);
+        // Five scrolls still owed: the top row shows row 95.
+        const behind = heldViewStart(1, 100, 5, 20).?;
+        try std.testing.expectEqual(@as(u16, 1), behind.screen_row);
+        try std.testing.expectEqual(@as(u32, 95), behind.flow_row);
+        // An area under the shell's rows starts where the flow does.
+        const below = heldViewStart(3, 0, 2, 20).?;
+        try std.testing.expectEqual(@as(u16, 5), below.screen_row);
+        try std.testing.expectEqual(@as(u32, 0), below.flow_row);
+        // A flow that has not reached the screen shows on no row.
+        try std.testing.expectEqual(null, heldViewStart(18, 0, 5, 20));
+    }
+
     /// Where in its flow the stable anchor's cursor stands: the flow's end,
     /// or the line feed before it when the cursor still owes that line end
     /// (`cursor_line_end_owed`). Null when an owed line end has no line feed
@@ -15074,6 +15250,7 @@ pub const TranscriptRuntime = struct {
             .write_frame = writeFrameSink,
             .owe_bytes = oweFrameSink,
             .owe_frame_bytes = oweFrameTailSink,
+            .hold_screen = if (self.keeps_held_screen) holdScreenSink else null,
         };
     }
 
@@ -15194,6 +15371,11 @@ pub const TranscriptRuntime = struct {
         return transcript_io.frameMayGoOut(self, metrics);
     }
 
+    /// Whether the terminal takes a byte now (`transcript_io.terminalHasRoom`).
+    pub fn terminalHasRoom(self: *TranscriptRuntime) bool {
+        return transcript_io.terminalHasRoom(self);
+    }
+
     pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
         return transcript_io.hasOwedFrameBytes(self);
     }
@@ -15220,6 +15402,18 @@ pub const TranscriptRuntime = struct {
     fn oweFrameTailSink(ctx: *anyopaque, alloc: Allocator, bytes: []const u8) bool {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
         return transcript_io.oweFrameTail(self, self.shadow_vt_alloc orelse alloc, bytes);
+    }
+
+    fn holdScreenSink(ctx: *anyopaque, before: *const vt_emulator.Grid, cols: u16, rows: u16, wire: []const u8, taken: usize) void {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        const alloc = self.shadow_vt_alloc orelse return;
+        // Without it fx cannot tell which rows the terminal holds, and a
+        // restart replays the rows the frame's view shows (`firstRowTerminalLacks`).
+        const held = render_engine.terminal_diff.heldScreen(alloc, before, cols, rows, wire, taken) catch |err| {
+            debug_trace.logf("terminal", "held screen not kept err={s}", .{@errorName(err)});
+            return;
+        };
+        self.terminal_owed.holdScreen(held);
     }
 
     pub fn writeNotificationBell(
@@ -15940,7 +16134,7 @@ pub const TranscriptRuntime = struct {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
             const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
-            const range = full_transcript_page.weightedSourceRange(request, cycle);
+            const range = cycle.sourceRange(request);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;

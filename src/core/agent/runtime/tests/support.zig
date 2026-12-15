@@ -618,6 +618,8 @@ fn captureReviewAuthority(
 
 pub const FakeAgentRuntimeDeps = struct {
     alloc: Allocator,
+    /// `AgentRuntimeDeps.turn_failure_told`.
+    turn_failure_told: bool = false,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     live_tool_authority: ?runtime_deps.LiveToolAuthorityProvider = null,
     tool_activity_recorder: ?runtime_deps.ToolActivityRecorder = null,
@@ -789,6 +791,13 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_auto_retry_attempt: ?usize = null,
     /// Presses Enter (sets the flag) when a request waits for the user.
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `continue_on_need_user`: only a wait whose wording holds this.
+    continue_on_need_user_text: ?[]const u8 = null,
+    /// Picks `continue_model` (sets the flag) when a request waits for the
+    /// user and the wait's wording holds `pick_on_need_user_text`, as the
+    /// view's picker does (`session_commands.zig` continueWaitingRequest).
+    pick_on_need_user: ?*std.atomic.Value(bool) = null,
+    pick_on_need_user_text: ?[]const u8 = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -1192,6 +1201,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_tool_lifecycle = pushToolLifecycle,
             .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
+            .turn_failure_told = &self.turn_failure_told,
             .push_session_notice = sessionNotice,
             .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
             .push_context_notice = contextNotice,
@@ -2509,7 +2519,14 @@ pub const FakeAgentRuntimeDeps = struct {
             if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
         }
         if (status.kind == .need_user) {
-            if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
+            const says = struct {
+                fn holds(wait: types.RouteRecoveryStatus, text: ?[]const u8) bool {
+                    const wanted = text orelse return true;
+                    return std.mem.find(u8, wait.text.slice(), wanted) != null;
+                }
+            }.holds;
+            if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| {
                 const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
                 const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;

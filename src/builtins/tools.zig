@@ -1656,7 +1656,7 @@ test "built-in ask_user_question dispatch uses live interactive callback" {
     try std.testing.expectEqualStrings("[{\"question\":\"Proceed?\",\"answer\":\"Yes\"}]", result.body);
 }
 
-test "built-in ask_user_question dispatch returns noninteractive sentinel before parsing" {
+test "built-in ask_user_question with no one to answer fails before parsing and says what to do instead" {
     var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
         .id = "ask_1",
         .name = "ask_user_question",
@@ -1664,8 +1664,8 @@ test "built-in ask_user_question dispatch returns noninteractive sentinel before
     });
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.success, result.status);
-    try std.testing.expectEqualStrings(ask_user_question_impl.not_available_sentinel, result.body);
+    try std.testing.expectEqual(.failure, result.status);
+    try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
 }
 
 test "built-in vision owns product metadata schema and callbacks" {

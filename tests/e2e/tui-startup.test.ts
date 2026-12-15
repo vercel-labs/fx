@@ -313,12 +313,12 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         for (const command of ["/clear", "/reset", "/new"]) {
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 5_000);
+          await session.waitForText("» allowlist: effective", 5_000);
           await session.sendText(command);
           const pane = await session.waitForPane(
             (value) =>
               value.includes(banner) &&
-              !value.includes("* allowlist:") &&
+              !value.includes("» allowlist:") &&
               hasEmptyComposer(value),
             5_000,
           );
@@ -375,20 +375,20 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           await session.waitForComposer(5_000);
         }
         const before = await session.captureFullScrollback();
-        const lastNotice = before.slice(before.lastIndexOf("* allowlist:"));
-        expect(lastNotice).toContain("* allowlist: effective persistent allow rules: (none)");
+        const lastNotice = before.slice(before.lastIndexOf("» allowlist:"));
+        expect(lastNotice).toContain("» allowlist: effective persistent allow rules: (none)");
 
         await session.sendText("/new");
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           5_000,
         );
         const after = await session.captureFullScrollback();
-        const priorNotice = after.slice(after.lastIndexOf("* allowlist:"), after.lastIndexOf(banner)).trimEnd();
+        const priorNotice = after.slice(after.lastIndexOf("» allowlist:"), after.lastIndexOf(banner)).trimEnd();
         expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
         expect(priorNotice).not.toContain("Commands 1");
         expect(priorNotice).not.toContain("run /login ·");
-        expect(await session.capturePane()).not.toContain("* allowlist:");
+        expect(await session.capturePane()).not.toContain("» allowlist:");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -666,27 +666,27 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         // Three local notices, one after another.
         for (const view of ["effective", "workspace", "global"]) {
           await session.sendText(`/allowlist view ${view}`);
-          await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
+          await session.waitForPane((pane) => pane.includes(`» allowlist: ${view} persistent allow rules`), 5_000);
         }
         const before = await session.captureFullScrollback();
-        const expectedNotice = before.slice(before.lastIndexOf("* allowlist: effective")).split("\n┃")[0]?.trimEnd();
-        expect(expectedNotice).toContain("* allowlist: global persistent allow rules: (none)");
+        const expectedNotice = before.slice(before.lastIndexOf("» allowlist: effective")).split("\n┃")[0]?.trimEnd();
+        expect(expectedNotice).toContain("» allowlist: global persistent allow rules: (none)");
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 18, 0);
         await Bun.sleep(40);
         session.sendKeysImmediate(["Enter"]);
 
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           10_000,
         );
         const history = await session.captureFullScrollback();
-        const oldNotice = history.slice(history.lastIndexOf("* allowlist: effective"), history.lastIndexOf(banner));
+        const oldNotice = history.slice(history.lastIndexOf("» allowlist: effective"), history.lastIndexOf(banner));
         let lastIndex = -1;
         for (const field of [
-          "* allowlist: effective persistent allow rules: (none)",
-          "* allowlist: workspace persistent allow rules: (none)",
-          "* allowlist: global persistent allow rules: (none)",
+          "» allowlist: effective persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: global persistent allow rules: (none)",
         ]) {
           const index = oldNotice.indexOf(field);
           expect(index).toBeGreaterThan(lastIndex);
@@ -697,7 +697,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
         await session.sendText("/allowlist");
-        await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
+        await session.waitForPane((pane) => pane.includes("» allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
@@ -732,7 +732,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("/allowlist");
-        await session.waitForText("* allowlist: effective persistent allow rules", 5_000);
+        await session.waitForText("» allowlist: effective persistent allow rules", 5_000);
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 3, 0);
         session.sendKeysImmediate(["Enter"]);
@@ -763,7 +763,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "an unresponsive MCP server blocks neither startup nor quitting",
+    "a launch starts no MCP server, and an unresponsive one blocks neither /mcp nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
@@ -804,8 +804,10 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
+        // A launch starts no server: nothing reached this one by the time the composer is up. The first `/mcp`
+        // command starts it in the background; it never answers, and quitting waits for no server.
+        expect(requests).toBe(0);
+        await session.sendText("/mcp list");
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -2264,6 +2266,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
         session = await startTrustSession(repo, home, restartStderrPath);
         await session.waitForComposer(15_000);
+        // The trust is remembered: the next launch starts no server, and `/mcp show` needs it, which starts it.
+        await session.sendText("/mcp show project");
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
         expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");

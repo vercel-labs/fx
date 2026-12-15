@@ -4524,7 +4524,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("/mode");
       await session.sendKeys("Enter");
       await waitForModelsMenu(session, 4);
-      expect(await session.captureFullScrollback()).not.toContain(`* model: ${currentModel}`);
+      expect(await session.captureFullScrollback()).not.toContain(`» model: ${currentModel}`);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !/^models\s/m.test(current),
@@ -4628,7 +4628,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
 
       const settings = JSON.parse(readFileSync(fixture.settingsPath, "utf8")) as { models?: { gateway?: string } };
       expect(settings.models?.gateway).toBe(selectedModel);
@@ -4731,7 +4731,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
       pane = await session.capturePane();
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
@@ -4767,7 +4767,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText("normal");
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${currentModel}`, 5_000);
+      await session.waitForText(`» Switched to ${currentModel}`, 5_000);
       await session.waitForPane((current) => composerContains(current, "hello drXaft"), 5_000);
       pane = await session.capturePane();
       expect(composerContains(pane, "/model")).toBe(false);
@@ -5067,7 +5067,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // The left-out model is still in the catalog, so its id selects it.
       await session.sendLiteralText(`/model ${foldedModel}`);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${foldedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${foldedModel}`, 5_000);
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(foldedModel);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -5117,7 +5117,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText(selectedModel, 10_000);
       await session.sendLiteralText(selectedModel);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
 
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(hasEmptyComposer(pane)).toBe(true);
@@ -5171,7 +5171,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("/model acme");
       await session.waitForText(shown, 10_000);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${shown}`, 5_000);
+      await session.waitForText(`» Switched to ${shown}`, 5_000);
 
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);

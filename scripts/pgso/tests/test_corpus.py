@@ -155,6 +155,7 @@ EXCLUDED_E2E_TESTS = (
     "tui-command-permissions.test.ts",
     "tui-direct-write-audit.test.ts",
     "tui-hooks.test.ts",
+    "tui-intercom.test.ts",
     "tui-keybindings.test.ts",
     "tui-monitor.test.ts",
     "tui-performance.test.ts",

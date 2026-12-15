@@ -34,7 +34,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
-  isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -54,8 +54,6 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
-/** The composer's row: the last row that starts like one, below sent prompts in the transcript. */
-const activeComposerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
 // How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
 const WAIT_GRACE_MS = 300;
@@ -2570,7 +2568,7 @@ async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): P
   await session!.waitForText("/provider codex", TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Switched to Codex subscription", TIMEOUT);
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
   const scrollback = await session!.captureFullScrollback();
@@ -2689,9 +2687,12 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await session!.pasteText("grok-code");
     await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
     expect(await session!.capturePane()).not.toContain("grok-code");
+    // The code field below the composer has a bar too, but it is not the
+    // composer, which stays empty until the switch puts the prompt back.
+    expect(lastComposerLine(await session!.capturePane())).toBe("┃");
     await session!.sendKeys("Enter");
     await session!.waitForText("Switched to Grok subscription", TIMEOUT);
-    await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+    await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("grok-code");
     expect(grok.tokenCalls()).toBe(1);
@@ -2760,7 +2761,7 @@ tmuxTest("out of credits after a /fork made inside a second instance offers a sw
   await session!.sendKeys("Up");
   await session!.sendKeys("Enter");
   const prompt = "Fork prompt two.";
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt) && !pane.includes("enter fork"), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}` && !pane.includes("enter fork"), TIMEOUT);
   await session!.sendKeys("Enter");
   await chooseSwitchProviderForCredits();
   await switchToCodexAndSendAgain(prompt, 4);
@@ -2846,6 +2847,77 @@ for (const { what, provider, notice } of [
       expect(firstAgain).not.toContain("not changed: you left this chat");
       expect(firstAgain).not.toContain("Provider preparation cancelled");
       expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      releaseList();
+    }
+  }, TIMEOUT * 3);
+}
+
+// Esc while a team pick still prepares cancels it, and the notice names what
+// the person started: on Codex the pick switches to AI Gateway, so it is a
+// provider switch; on AI Gateway it is a team change.
+for (const { what, provider, notice, other } of [
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. The current provider is unchanged.", other: "Team change cancelled" },
+  { what: "a team change", provider: "gateway", notice: "Team change cancelled. The current team is unchanged.", other: "Provider preparation cancelled" },
+] as const) {
+  tmuxTest(`Esc while ${what} still prepares says what stayed unchanged`, async () => {
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    home = mkdtempSync(join(tmpdir(), "fx-team-pick-esc-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // AI Gateway's model list, held once armed: the team pick prepares until
+    // the test lets it go.
+    gateway = startFakeGateway([], {
+      models: async () => {
+        if (armed) {
+          armed = false;
+          listAsked();
+          await released;
+        }
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [
+        { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+        { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+      provider,
+      models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    }), { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendLiteral("/provider vercel oauth");
+      await session.waitForPane((pane) => pane.includes("┃ /provider vercel oauth") && /^\s+oauth/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("alpha-team") && pane.includes("beta-team"), TIMEOUT);
+      await session.sendLiteral("beta");
+      await session.waitForPane((pane) => pane.includes("beta-team") && !pane.includes("alpha-team"), TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      // The first Esc arms the cancel, and the second one cancels.
+      await session.sendKeys("Escape");
+      await session.sendKeys("Escape");
+      const screen = await session.waitForText(notice, TIMEOUT);
+      expect(screen).not.toContain(other);
+      releaseList();
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe(provider);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } catch (err) {
       console.error(await session.captureFullScrollback());
@@ -5096,7 +5168,7 @@ for (const [provider, previousProvider] of [
             await session.sendText("/resume");
             await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
             await session.sendKeys("Enter");
-            await session.waitForText("* session resumed:", TIMEOUT);
+            await session.waitForText("» session resumed:", TIMEOUT);
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
@@ -7867,7 +7939,7 @@ tmuxTest(
   60_000,
 );
 
-test("Codex refresh save failure retires the consumed session", async () => {
+test("Codex refresh save failure keeps the saved login and says it could not be saved", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-chatgpt-refresh-save-failure-"));
   gateway = startFakeGateway([]);
   const authPath = join(home, ".fx", "chatgpt-auth.json");
@@ -7900,7 +7972,12 @@ test("Codex refresh save failure retires the consumed session", async () => {
     result.code,
     `signal: ${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
   ).toBe(1);
-  expect(existsSync(authPath)).toBe(false);
+  expect(JSON.parse(result.stdout).error).toBe("CredentialRefreshPersistenceUncertain");
+  // The read-only file refused the refreshed login and the kept one with the
+  // rotated token, so the saved login is as it was.
+  const saved = JSON.parse(readFileSync(authPath, "utf8"));
+  expect(saved.refresh_token).toBe("chatgpt-refresh");
+  expect(saved.access_token).toBe(chatgptOauth.accessToken);
   expect(gateway.requests).toHaveLength(0);
 });
 
@@ -14379,7 +14456,7 @@ tmuxTest(
     expect(creditsGateway.requests).toEqual([]);
 
     await session.sendText("/credits");
-    await session.waitForText("* credits: balance=42", TIMEOUT);
+    await session.waitForText("» credits: balance=42", TIMEOUT);
 
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       "GET /.well-known/openid-configuration",
@@ -14431,7 +14508,7 @@ tmuxTest(
     await session.sendKeys("C-u");
     await session.sendKeys("C-k");
 
-    await session.waitForText("* credits: balance=42", TIMEOUT);
+    await session.waitForText("» credits: balance=42", TIMEOUT);
     expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(1);
     // The Token Pass check at launch, with the login that was current
     // then, and /credits with the renewed one.
@@ -16202,7 +16279,7 @@ async function showGatewayInstanceBesideCodexFirst() {
   await session.sendText("/resume");
   await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
-  await session.waitForText("* session resumed:", TIMEOUT);
+  await session.waitForText("» session resumed:", TIMEOUT);
   await waitForTrace(tracePath, "check answered");
   return { fx: session, tracePath, creditsBeforeShow, credits: () => credits };
 }
@@ -16238,7 +16315,7 @@ tmuxTest(
     );
     const scrollback = await shown.fx.captureFullScrollback();
     expect(scrollback).not.toContain("Credits are unavailable for the selected provider");
-    expect(scrollback).toContain("* credits: balance=12.50");
+    expect(scrollback).toContain("» credits: balance=12.50");
     expect(shown.credits()).toBe(before + 1);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
@@ -17403,7 +17480,7 @@ async function showInstanceBesideFirst(
   await session.sendText("/resume");
   await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
-  await session.waitForText("* session resumed:", TIMEOUT);
+  await session.waitForText("» session resumed:", TIMEOUT);
   await session.waitForComposer(TIMEOUT);
   await session.sendText("/new");
   await readStatusPanel(session, TIMEOUT, (panel) =>

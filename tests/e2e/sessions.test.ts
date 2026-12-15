@@ -26,7 +26,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
   fakeGatewayFinalText,
@@ -36,12 +35,14 @@ import {
   fakeShellRun,
   heldFakeGatewayFinalText,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  droppedPath,
   shellQuote,
   answeredToolRun,
   ProcessToolFailed,
@@ -934,6 +935,59 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+  const fixture = createFixture("fx-newer-fork-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
+  const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+  try {
+    const created = await ask(fixture, gateway, ["First question."]);
+    expect(created.code).toBe(0);
+    const id: string = JSON.parse(created.stdout).session_id;
+    // A newer fx saved permissions after the turn and closed the session,
+    // both in a format this fx does not read.
+    const newer = 3;
+    rebuildLog(fixture.home, id, (line) => line.kind !== "closed" ? line : [
+      { v: newer, seq: 0, ts: line.ts, kind: "set", key: "permissions", value: { schema_version: 2, next_generation: 1, rules: [] } },
+      { ...line, v: newer },
+    ]);
+    const log = join(storeRoot(fixture.home), id, "log.jsonl");
+    const before = readFileSync(log);
+    const lines = endedLogLines(fixture.home, id) as { v: number; kind: string }[];
+    expect(lines.map((line) => line.v)).toEqual([...lines.slice(0, -2).map(() => 1), newer, newer]);
+    expect(lines.findLastIndex((line) => line.kind === "turn_committed")).toBeLessThan(lines.length - 2);
+
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+    expect(resumed.code).toBe(1);
+    expect(JSON.parse(resumed.stdout).error).toBe("UnsupportedSessionFormat");
+
+    const forkedJson = await run(["session", "fork", id, "--json"]);
+    expect(forkedJson.signal).toBeNull();
+    expect(forkedJson.code).toBe(1);
+    expect(forkedJson.stderr).toBe("");
+    expect(JSON.parse(forkedJson.stdout)).toMatchObject({ kind: "session", code: "UnsupportedSessionSchema" });
+
+    for (const source of [id, "last"]) {
+      const forked = await run(["session", "fork", source]);
+      expect(forked.signal).toBeNull();
+      expect(forked.code).toBe(1);
+      expect(forked.stdout).toBe("");
+      expect(forked.stderr).toBe(`fx session: session ${id} uses an unsupported session version\n`);
+    }
+
+    expect(rootSessionIds(fixture.home)).toEqual([id]);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    // fx still shows it, without writing to it.
+    const shown = await run(["session", "--id", id, "--json"]);
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout).id).toBe(id);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    expect(gateway.requests.length).toBe(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("fx sessions finds a saved conversation whose first index entry was torn off", async () => {
   const fixture = createFixture("fx-missing-entry-");
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("KEPT_ANSWER"));
@@ -1247,7 +1301,15 @@ test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and e
     const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
-    expect(JSON.parse(result.stdout).output).toBe("DANGLING_ANSWER");
+    const answer = JSON.parse(result.stdout);
+    expect(answer.output).toBe("DANGLING_ANSWER");
+    // A script reads the warning in `notices` too, and has no session to resume.
+    expect(answer.session_id).toBe("");
+    expect(answer.notices).toContainEqual({
+      topic: "session",
+      tone: "warning",
+      text: "session persistence unavailable; error=NotDir; continuing without saving",
+    });
     expect(existsSync(join(fixture.root, "missing"))).toBe(false);
   } finally {
     gateway.stop();
@@ -3201,6 +3263,12 @@ function keepRunForOfflineCheck(fixture: Fixture, name: string, traces: string[]
 /// The line above the command that reopens a fork's source.
 const FORK_RESUME_LABEL = "Resume the original session with:";
 
+/// Whether the composer holds `prompt`. The sent prompts stay in the
+/// transcript with the composer's bar, so only the composer's own row counts.
+function composerHolds(pane: string, prompt: string) {
+  return lastComposerLine(pane) === `┃ ${prompt}`;
+}
+
 /// The pane once the fork notice has settled at its end: the label, the
 /// command alone on the next line, and a blank row above the composer, which
 /// holds `prompt`. A long replay draws in steps, so earlier frames can lack
@@ -3209,7 +3277,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
   return session.waitForPane((pane) => {
     const lines = pane.split("\n");
     const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerContains(pane, prompt);
+    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerHolds(pane, prompt);
   }, TIMEOUT);
 }
 
@@ -3218,7 +3286,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
 /// then the command alone on its line, so selecting that line copies it.
 function expectForkNoticeAfterReplay(lines: string[], lastReplayed: string, title: string, source: string) {
   const replayed = lines.findLastIndex((line) => line.includes(lastReplayed));
-  const notice = lines.lastIndexOf(`* session forked: ${title}`);
+  const notice = lines.lastIndexOf(`» session forked: ${title}`);
   const label = lines.lastIndexOf(FORK_RESUME_LABEL);
   expect(replayed).toBeGreaterThanOrEqual(0);
   expect(notice).toBeGreaterThan(replayed);
@@ -3457,11 +3525,12 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     await app.session.sendKeys("Up");
     await app.session.sendKeys("Up");
     expect((await forkMenuRows(app.session)).map((row) => row.selected)).toEqual([false, true, false]);
+    expect(composerHolds(await app.session.capturePane(), "Fork prompt two.")).toBe(false);
     await app.session.sendKeys("Enter");
 
     await waitForForkNotice(app.session, source, "Fork prompt two.");
     expectForkNoticeAfterReplay((await app.session.captureFullScrollback()).split("\n"), "FORK_ONE", "Fork source (fork)", source);
-    await app.session.waitForPane((pane) => composerContains(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
+    await app.session.waitForPane((pane) => composerHolds(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
     const ids = savedSessionIds(fixture.home);
     expect(ids.length).toBe(2);
     const fork = ids.find((id) => id !== source)!;
@@ -3857,13 +3926,14 @@ test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell co
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
     await selectForkPrompt(app.session, "Fork shell prompt two.");
+    expect(composerHolds(await app.session.capturePane(), "Fork shell prompt two.")).toBe(false);
     const started = Date.now();
     await app.session.sendKeys("Enter");
     try {
       await app.session.waitForPane((pane) => {
         const lines = pane.split("\n");
         const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerContains(pane, "Fork shell prompt two.");
+        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerHolds(pane, "Fork shell prompt two.");
       }, 10_000);
     } catch (error) {
       console.log(`<timeout> the fork did not switch within 10 s while the subagent waited on its shell; screen:\n${await app.session.capturePane()}`);
@@ -5259,12 +5329,6 @@ test("fx ask saves an image as its session's blob, names it to the model, and re
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 2);
-
-/// `path` as a terminal pastes a dropped file, with a backslash before each
-/// space, quote, and backslash, so fx reads it as one word.
-function droppedPath(path: string): string {
-  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
-}
 
 test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its session's blob and named to the model (D89)", async () => {
   const fixture = createFixture("fx-v2-app-image-");

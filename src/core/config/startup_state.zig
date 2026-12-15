@@ -145,6 +145,10 @@ pub const StartupState = struct {
     sandbox_execution: bool = false,
     /// `experimental.monitor`: offer the monitor tool.
     monitor: bool = false,
+    /// `experimental.intercom`: true only when the profile's top level holds
+    /// the JSON boolean true. Read once at launch, so a change takes effect at
+    /// the next launch.
+    intercom: bool = false,
     /// `experimental.respond_style_short`: add "respond simply" to each request.
     respond_style_short: bool = false,
     /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
@@ -1032,6 +1036,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
         state.workspace_capture = settings.experimental_workspace_capture orelse false;
         state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
         state.monitor = settings.experimental_monitor orelse false;
+        state.intercom = settings.experimental_intercom orelse false;
         state.respond_style_short = settings.experimental_respond_style_short orelse false;
         state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
         state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
@@ -1039,6 +1044,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
         state.workspace_capture = false;
         state.sandbox_execution = false;
         state.monitor = false;
+        state.intercom = false;
         state.respond_style_short = false;
         state.sandbox_team = &.{};
         state.sandbox_project = &.{};

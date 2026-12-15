@@ -25,6 +25,7 @@ const ui_terminal = @import("terminal/terminal.zig");
 const late_answers = @import("terminal/late_answers.zig");
 pub const paste_marks = @import("terminal/paste_marks.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const ready_read = @import("terminal/ready_read.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
 const activity_status = @import("../core/output/activity_status.zig");
@@ -35,6 +36,8 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
+/// CAN, which ends a sequence the terminal is inside of.
+const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
 /// model works or thinks, as the TUI says it (R1.4).
 const ActivityRow = enum { hidden, working, thinking };
@@ -51,6 +54,11 @@ const giveback = struct {
     var colors = std.atomic.Value(u8).init(0);
     /// A SIGCONT ended a suspend; the next push starts a new live area.
     var resumed = std.atomic.Value(bool).init(false);
+    /// Set from the suspend handler's start until it set `resumed`: other
+    /// threads wake at the SIGCONT too and may take the lock before the
+    /// handler marks the resume, and a frame they drew then would land on
+    /// rows the shell wrote over (`waitOutSuspend`).
+    var suspending = std.atomic.Value(bool).init(false);
     /// A Ctrl+C asked fx ask to stop: a wait for a busy terminal ends at
     /// once, and what the terminal is still owed stays unsent (R2.5).
     var stop_waiting = std.atomic.Value(bool).init(false);
@@ -129,6 +137,7 @@ const giveback = struct {
     /// answers are still owed. Async-signal-safe: atomics, write(2),
     /// tcsetattr(3), sigaction(2), sigprocmask(2), and raise(3).
     fn suspendHandler(_: std.posix.SIG) callconv(.c) void {
+        suspending.store(true, .release);
         giveBackTerminal();
         const default_action = actionOf(std.posix.SIG.DFL);
         std.posix.sigaction(std.posix.SIG.TSTP, &default_action, null);
@@ -145,8 +154,21 @@ const giveback = struct {
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
         resumed.store(true, .release);
+        suspending.store(false, .release);
     }
 };
+
+/// Waits until a suspend handler that runs on another thread marked the
+/// resume (`giveback.suspending`), so a check of `resumed` after it sees
+/// every SIGCONT that woke the caller. The handler clears it right after the
+/// SIGCONT, and a handler on the caller's own thread runs to its end first.
+/// A signal handler can wake no condition, so the wait polls; while fx is
+/// stopped no thread runs, so it polls only the moments after the SIGCONT.
+fn waitOutSuspend() void {
+    while (giveback.suspending.load(.acquire)) io_mod.sleep(suspend_poll_ns);
+}
+
+const suspend_poll_ns = std.time.ns_per_ms;
 
 /// Ends a wait of fx ask's presentation for a busy terminal at once, and
 /// every later one: a Ctrl+C must end fx ask, also while the terminal does
@@ -179,6 +201,195 @@ pub fn giveBackTerminal() void {
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
+/// fx ask's terminal goes back to the shell at exit only once no paste
+/// that fx read part of is open: the shell would run the lines of its rest
+/// (vercel-labs/fx/188). At `finish` and a normal teardown, it reads and
+/// drops the input through the paste tracker, with no bound and no timer,
+/// until the read that carries the paste's end marker ended and nothing
+/// waits. The terminal says so once, when the wait for the rest begins. A Ctrl+C,
+/// a hang-up, or the end of the input ends it at once; after a Ctrl+C, what
+/// is queued is dropped. Never its bytes in the trace: they may be a secret.
+pub fn settleOpenPasteAtExit() void {
+    settleOpenPasteAtExitOn(std.posix.STDIN_FILENO);
+}
+
+/// `settleOpenPasteAtExit` for fx ask's input `fd`.
+pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    if (!paste_marks.holdsTerminalAtExit()) return;
+    if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
+    if (terminal_hangup.terminalHungUp(fd)) return;
+    const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
+        debug_trace.logf("ask", "open paste at exit not read err={s}: queued input is dropped", .{@errorName(err)});
+        return dropQueuedInputTraced(fd, "no wake pipe");
+    };
+    defer {
+        _ = std.c.close(wake[0]);
+        _ = std.c.close(wake[1]);
+    }
+    // A Ctrl+C on any thread wakes this wait (`stopWaitingForTerminal`).
+    const old_wake = giveback.wake_fd.swap(wake[1], .acq_rel);
+    defer giveback.wake_fd.store(old_wake, .release);
+    // The notice goes to the terminal, where paste mode went: stderr when it
+    // is one, else stdout (`beginRunPasteMode`).
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    const outcome = readOpenPasteToEnd(fd, &paste_marks.fx_ask_stdin, paste_marks.fx_ask_line_open.load(.acquire), wake[0], &giveback.stop_waiting, notice_fd);
+    debug_trace.logf("ask", "open paste at exit read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
+    if (outcome.end == .stopped) return dropQueuedInputTraced(fd, "cancel");
+    paste_marks.fx_ask_line_open.store(false, .release);
+}
+
+/// How a `[y/N]` prompt's read of an open paste ended.
+pub const PromptPasteEnd = enum { ended, input_gone };
+
+/// A `[y/N]` prompt outside fx ask read part of a paste or, with
+/// `line_open`, of a line: reads and drops the input through `marks` until
+/// the paste's end marker and the line's end came and nothing waits, with no
+/// timer and the exit notice (vercel-labs/fx/206, vercel-labs/fx/228). The
+/// prompt's close signals end it: their handler puts back the terminal mode
+/// saved here (`giveBackTerminal`) and ends fx. Never its bytes in the trace.
+pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, line_open: bool) PromptPasteEnd {
+    if (comptime builtin.target.os.tag == .wasi) return .ended;
+    const saved = io_mod.tcgetattr(fd) catch null;
+    const takes_mode = saved != null and !giveback.own_mode_saved.load(.acquire);
+    if (takes_mode) {
+        giveback.own_mode = saved.?;
+        giveback.own_mode_saved.store(true, .release);
+    }
+    defer if (takes_mode) giveback.own_mode_saved.store(false, .release);
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    // Nothing sets it: a close signal ends fx through its handler instead,
+    // and poll(2) skips the wake fd -1.
+    const never_stops: std.atomic.Value(bool) = .init(false);
+    const outcome = readOpenPasteToEnd(fd, marks, line_open, -1, &never_stops, notice_fd);
+    debug_trace.logf("decision", "open paste at a [y/N] prompt read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
+    return if (outcome.end == .input_gone) .input_gone else .ended;
+}
+
+/// A close signal's step before the give-back: a paste that fx read part of
+/// is not waited for (R2.5), its queued rest is dropped, so the shell runs
+/// none of it (vercel-labs/fx/188). With `may_trace`, on a plain thread, the
+/// trace says how many bytes it dropped. Without it, async-signal-safe:
+/// atomic loads and one tcflush(3).
+pub fn dropOpenPasteAtClose(may_trace: bool) void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    if (!paste_marks.holdsTerminalAtExit()) return;
+    if (may_trace) return dropQueuedInputTraced(std.posix.STDIN_FILENO, "close signal");
+    // A terminal that takes no drop has hung up or gone; signal context
+    // cannot trace it.
+    _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+}
+
+fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
+    const queued = shell_runtime.queuedInputBytes(fd) catch 0;
+    const dropped = io_mod.dropQueuedInput(fd);
+    debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s} taken={}", .{ queued, reason, dropped });
+}
+
+const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
+
+/// `open_paste_notice` when no paste is open but a line is.
+const open_line_notice = "Waiting for the end of a line before fx exits. Press Enter to go on.\n";
+
+const OpenPasteRead = struct {
+    end: enum { ended, input_gone, stopped },
+    dropped: usize = 0,
+    /// Whether it waited for more input, and so said it on `notice_fd`.
+    waited: bool = false,
+};
+
+/// Reads `fd` through the paste tracker `marks` until no paste, no line and
+/// no marker is left unfinished and nothing waits, waiting with no timer
+/// while one is (`paste_marks.leftUnfinished`). `line_open` says whether the
+/// bytes read before left a line open. Ends at a stop request, which
+/// `wake_fd` wakes, or when the input ends.
+fn readOpenPasteToEnd(
+    fd: std.posix.fd_t,
+    marks: *paste_marks.Tracker,
+    line_open_before: bool,
+    wake_fd: std.posix.fd_t,
+    stop: *const std.atomic.Value(bool),
+    notice_fd: std.posix.fd_t,
+) OpenPasteRead {
+    var result: OpenPasteRead = .{ .end = .ended };
+    var line_open = line_open_before;
+    if (terminal_hangup.terminalHungUp(fd)) return .{ .end = .input_gone };
+    const own = io_mod.tcgetattr(fd) catch null;
+    if (own) |mode| {
+        var reading = mode;
+        reading.lflag.ICANON = false;
+        reading.lflag.ECHO = false;
+        reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+        reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+        // A terminal that takes no mode is read as it is: the wait still
+        // ends at the end marker, a stop, or the end of the input.
+        io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
+            debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+        };
+    }
+    defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
+        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
+    };
+    // It says once what it waits for: a paste, then a line that the paste's
+    // text left open.
+    var said: enum { nothing, paste, line } = .nothing;
+    while (true) {
+        if (stop.load(.acquire)) {
+            result.end = .stopped;
+            break;
+        }
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        const waiting = paste_marks.leftUnfinished(marks, line_open);
+        const waits_for: @TypeOf(said) = if (marks.inside) .paste else .line;
+        if (waiting and said != waits_for and !inputWaits(fd)) {
+            result.waited = true;
+            said = waits_for;
+            const notice = if (waits_for == .paste) open_paste_notice else open_line_notice;
+            _ = std.c.write(notice_fd, notice.ptr, notice.len);
+        }
+        const ready = std.c.poll(&fds, fds.len, if (waiting) -1 else 0);
+        if (ready < 0) {
+            if (std.posix.errno(ready) == .INTR) continue;
+            result.end = .input_gone;
+            break;
+        }
+        if (fds[1].revents != 0) {
+            var wake_bytes: [16]u8 = undefined;
+            _ = std.c.read(wake_fd, &wake_bytes, wake_bytes.len);
+            continue;
+        }
+        if (ready == 0) break;
+        if (fds[0].revents & std.posix.POLL.IN == 0) {
+            result.end = .input_gone;
+            break;
+        }
+        var bytes: [4096]u8 = undefined;
+        const n = switch (ready_read.afterReady(std.posix.read(fd, &bytes))) {
+            .bytes => |count| count,
+            .again => continue,
+            .ended, .failed => {
+                result.end = .input_gone;
+                break;
+            },
+        };
+        line_open = paste_marks.feedLine(marks, bytes[0..n], line_open);
+        result.dropped += n;
+    }
+    if (result.end != .stopped) paste_marks.fx_ask_read_cut.store(false, .release);
+    return result;
+}
+
+fn inputWaits(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+}
+
 const paste_mode_on = "\x1b[?2004h";
 const paste_mode_off = "\x1b[?2004l";
 
@@ -187,13 +398,24 @@ const paste_mode_off = "\x1b[?2004l";
 /// `ESC [ 201 ~` and never answers it by itself. `endPasteMode` turns it
 /// off; until then a close signal or a suspend does (`giveBackTerminal`).
 pub fn beginPasteMode(fd: std.posix.fd_t) void {
-    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+    // Published before the write, so a signal between them still turns the
+    // mode off (vercel-labs/fx#5971 review B2).
     giveback.paste_mode_fd.store(fd, .release);
+    // A Ctrl+Z turns the mode off and the resume on again, also with no
+    // presentation (vercel-labs/fx#6281 review B4).
+    giveback.installSuspend();
+    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+}
+
+/// Whether a prompt already turned bracketed paste mode on.
+pub fn pasteModeHeld() bool {
+    return giveback.paste_mode_fd.load(.acquire) >= 0;
 }
 
 pub fn endPasteMode() void {
     const fd = giveback.paste_mode_fd.swap(-1, .acq_rel);
     if (fd >= 0) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
+    if (!giveback.prepared.load(.acquire)) giveback.uninstallSuspend();
 }
 
 /// The tools and workspace a started command's row is read against
@@ -439,6 +661,7 @@ pub const Runtime = struct {
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+                .keeps_held_screen = true,
             },
             .no_color = no_color,
             .activity_row = .hidden,
@@ -646,7 +869,7 @@ pub const Runtime = struct {
     /// dropped bytes would have ended, so the terminal reads the restore
     /// bytes whole.
     fn dropReplyAfterCancel(self: *Runtime) !void {
-        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes("\x18");
+        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes(&.{cancel_sequence});
     }
 
     fn pushTable(raw: *anyopaque, table: assistant_presentation.TablePayload) !void {
@@ -685,13 +908,16 @@ pub const Runtime = struct {
 
     fn lock(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
+        waitOutSuspend();
         if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
     }
 
     /// After a suspend the shell wrote below fx's rows and the terminal has
-    /// its own colors, so fx starts a new live area below the cursor, as
+    /// its own colors, so fx starts a new live area at the screen's top, as
     /// after an outside prompt, whose next frame sets the theme's colors
-    /// again (`tests/tla/theme/TerminalColors.tla` Shows).
+    /// again (`tests/tla/theme/TerminalColors.tla` Shows). The new area
+    /// starts with the rows the terminal never got whole, so each row of the
+    /// reply shows once (FXC-3850).
     fn restartAfterResume(self: *Runtime) void {
         if (self.finished or !self.terminal_prepared) return;
         if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
@@ -706,10 +932,24 @@ pub const Runtime = struct {
         // after a Ctrl+C nothing asks the terminal.
         if (self.live_place != .known) return;
         const layout = self.shell.layout;
+        // Read before the owed bytes go: they say which rows the terminal lacks.
+        const lacked = self.shell.lackedRows(self.alloc, &self.metrics) catch |err| blk: {
+            debug_trace.logf("ask", "rows the terminal lacks not found err={s}: the new area starts empty", .{@errorName(err)});
+            break :blk transcript_runtime.TranscriptRuntime.LackedRows{ .bytes = &.{}, .first_row = 0 };
+        };
+        var seed = lacked.bytes;
+        defer if (seed.len > 0) self.alloc.free(seed);
+        // The rest of what the old area owed points at rows the shell has
+        // written over since; the new area writes those rows again.
+        const cut_open = self.shell.terminal_owed.dropAll("resume");
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
-        self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
+        debug_trace.logf("ask", "presentation restarts at the screen's top after a suspend cursor={d},{d} first_row_lacked={d} bytes={d}", .{ cursor.row, cursor.col, lacked.first_row, seed.len });
+        self.restartAtTop(layout, cursor, .{}, cut_open) catch |err| return self.rememberFailure(err);
+        if (seed.len == 0) return;
+        _ = self.shell.appendRawBytesEntryClassifiedAt(self.alloc, seed, .unknown_raw, io_mod.milliTimestamp()) catch |err| return self.rememberFailure(err);
+        seed = &.{};
+        self.shell.render_requests.request(.transcript);
     }
 
     /// The default text color and background the shadow says the terminal
@@ -740,11 +980,12 @@ pub const Runtime = struct {
     /// Counts the caller as a taker and stops the room task, then holds the
     /// lock, so the caller alone writes to the terminal and waits for it; no
     /// task starts until `releaseTerminal`. A Ctrl+Z that stopped fx ask
-    /// meanwhile restarts below the shell only once the task is stopped.
+    /// meanwhile restarts the area only once the task is stopped.
     fn takeOverTerminal(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         self.takers += 1;
         self.stopRoomTask();
+        waitOutSuspend();
         if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
     }
 
@@ -930,8 +1171,9 @@ pub const Runtime = struct {
                 .hung_up => return error.TerminalHungUp,
             }
             // A Ctrl+Z stopped fx ask while it waited: the shell wrote below
-            // the old area, so a new area starts below the cursor, as at the
-            // next lock, and what the old one still owed is not sent there.
+            // the old area, so a new area starts at the screen's top, as at
+            // the next lock, with the rows the old one still owed.
+            waitOutSuspend();
             if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
             try self.sendWhatWaited();
         }
@@ -974,10 +1216,11 @@ pub const Runtime = struct {
         // `finish` to drop after a Ctrl+C.
         if (self.live_place != .known) return;
         // The TUI's rule (`transcript_io.frameMayGoOut`): owed bytes first,
-        // and no new frame while a busy terminal holds the last one back.
-        // The request stays, and the task sends it once the terminal takes
+        // and no new frame while a busy terminal holds the last one back,
+        // or takes no byte at all (`transcript_io.terminalHasRoom`). The
+        // request stays, and the task sends it once the terminal takes
         // bytes again.
-        if (!try self.shell.frameMayGoOut(&self.metrics)) {
+        if (!try self.shell.frameMayGoOut(&self.metrics) or !self.shell.terminalHasRoom()) {
             self.startRoomWait();
             return;
         }
@@ -1133,7 +1376,8 @@ pub const Runtime = struct {
         try self.writeTerminalBytes(restore_terminal_sequence);
         if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
             giveback.prepared.store(false, .release);
-            giveback.uninstallSuspend();
+            // Paste mode still on keeps the suspend handler until it ends.
+            if (giveback.paste_mode_fd.load(.acquire) < 0) giveback.uninstallSuspend();
         }
     }
 
@@ -1170,9 +1414,10 @@ pub const Runtime = struct {
     }
 
     /// Called after a prompt has read its answers. The rows the prompt wrote
-    /// stay as they are: the presentation starts a new live area below the
-    /// cursor, so it never paints over them; after a Ctrl+C what is pushed
-    /// stays pending. Releases the lock that `beginOutsidePrompt` took.
+    /// stay as they are: the presentation starts a new live area at the
+    /// screen's top once they went to the scrollback (`restartAtTop`), so it
+    /// never paints over them; after a Ctrl+C what is pushed stays pending.
+    /// Releases the lock that `beginOutsidePrompt` took.
     pub fn endOutsidePrompt(self: *Runtime) void {
         defer self.releaseTerminal();
         if (self.finished or !self.terminal_prepared) return;
@@ -1186,10 +1431,10 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        debug_trace.logf("ask", "presentation restarts at the screen's top after an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
         // The terminal keeps the text color and background the old area gave
         // it, so the new area gives them back at fx ask's end and on a signal.
-        self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
+        self.restartAtTop(layout, cursor, self.heldColors(), false) catch |err| self.rememberFailure(err);
     }
 
     /// Called before the prompt of a command's request, which another thread
@@ -1230,8 +1475,9 @@ pub const Runtime = struct {
 
     /// Called after a command's request prompt has read its answer or was
     /// cancelled. The live area that the pushes since `beginRequestPrompt`
-    /// went to starts below the cursor, which comes from the terminal, and
-    /// is drawn; after a Ctrl+C it stays pending.
+    /// went to starts at the screen's top once the rows down to the cursor,
+    /// which comes from the terminal, went to the scrollback, and is drawn;
+    /// after a Ctrl+C it stays pending.
     pub fn endRequestPrompt(self: *Runtime) void {
         self.takeOverTerminal();
         defer self.releaseTerminal();
@@ -1245,9 +1491,40 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation starts below a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
-        self.anchorAt(layout, cursor) catch |err| return self.rememberFailure(err);
+        debug_trace.logf("ask", "presentation starts at the screen's top after a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        const top = self.scrollCursorRowToTop(layout, cursor, false) catch |err| return self.rememberFailure(err);
+        self.anchorAt(layout, top) catch |err| return self.rememberFailure(err);
+        self.shell.startEmptyCommittedView(self.alloc, &self.metrics, top.row) catch |err| return self.rememberFailure(err);
         self.renderPending() catch |err| self.rememberFailure(err);
+    }
+
+    /// Scrolls the screen up until the cursor's row is row 1, so what the
+    /// terminal shows above the cursor goes to its scrollback and nothing is
+    /// erased, then clears the rows from there down, which hold nothing
+    /// written since fx stopped or the prompt read its line. A row the cursor
+    /// stands inside goes up too. With `cut_open`, CAN first ends a sequence
+    /// that dropped owed bytes would have ended. Returns the cursor, at row 1.
+    /// A live area that starts there writes its rows top down, and the rows
+    /// it holds above its screen in order (FXC-3850).
+    fn scrollCursorRowToTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, cut_open: bool) !shell_runtime.CursorPosition {
+        const start = shell_runtime.normalizeStartCursor(layout, cursor);
+        const scrolls: usize = start.row - 1 + @intFromBool(start.col > 1);
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(self.alloc);
+        if (cut_open) try bytes.append(self.alloc, cancel_sequence);
+        try bytes.print(self.alloc, "\x1b[{d};1H", .{layout.rows});
+        try bytes.appendNTimes(self.alloc, '\n', scrolls);
+        try bytes.appendSlice(self.alloc, "\x1b[1;1H\x1b[J");
+        try self.writeTerminalBytes(bytes.items);
+        return .{ .row = 1, .col = 1 };
+    }
+
+    /// Replaces the live area with an empty one at the screen's top
+    /// (`scrollCursorRowToTop`), on a terminal that holds `held`.
+    fn restartAtTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors, cut_open: bool) !void {
+        try self.restartBelow(layout, .{ .row = 1, .col = 1 }, held);
+        _ = try self.scrollCursorRowToTop(layout, cursor, cut_open);
+        try self.shell.startEmptyCommittedView(self.alloc, &self.metrics, 1);
     }
 
     /// Moves a live area that has drawn nothing yet to `cursor`.
@@ -1425,12 +1702,27 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
 /// (R2.5). `at` names the place in the trace.
 fn settleLateAnswers(at: []const u8) void {
     if (!probe_answers.answers.owes()) return;
+    const before = paste_marks.fx_ask_stdin;
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
         probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
+    noteAnswerRead(before);
+    // What the bound left unread may be a paste's rest (vercel-labs/fx/188).
+    if (result.cut) paste_marks.fx_ask_read_cut.store(true, .release);
     releaseLateAnswers();
+}
+
+/// After a read of the terminal's answers through fx ask's tracker, from its
+/// state `before`: when the read took any of a paste, the answer it stopped
+/// at may be the paste's own text after an end marker of its own, with the
+/// paste's next lines still waiting. fx ask's end then reads the line it may
+/// have left open to its end, and what waits (vercel-labs/fx/240).
+fn noteAnswerRead(before: paste_marks.Tracker) void {
+    if (!paste_marks.readTouchedPaste(before, &paste_marks.fx_ask_stdin)) return;
+    paste_marks.fx_ask_line_open.store(true, .release);
+    debug_trace.logf("ask", "a read of the terminal's answers took part of a paste: fx ask's end reads its line to its end", .{});
 }
 
 /// Puts the terminal's own mode back with no read, for a teardown, which
@@ -1472,12 +1764,16 @@ fn probeTerminal(
         ui_render.initTheme(fallback_light, null);
     }
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
+    // Every byte the probe reads goes through the paste tracker too.
+    terminal.paste_seen = &paste_marks.fx_ask_stdin;
+    const before = paste_marks.fx_ask_stdin;
+    defer noteAnswerRead(before);
     // Answers an earlier probe gave up on come first, so this probe reads its own.
     settleLateAnswers("probe");
     terminal.captureOriginalTermios() catch return fallback;
     terminal.enableRawMode() catch return fallback;
     var answers_owed = false;
-    defer if (!answers_owed) terminal.disableRawMode();
+    defer if (!answers_owed) terminal.disableRawModeKeepingInput();
 
     const asks_background = sets_theme and !no_color and !theme_locked and ui_render.explicitThemeOverride() == null;
     if (sets_theme and !no_color and !theme_locked) {
@@ -3214,4 +3510,121 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
     var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
     defer file.close(io_mod.getIo());
     try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
+}
+
+fn testOpenPastePipes() ![3][2]std.posix.fd_t {
+    return .{
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }),
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }),
+        try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }),
+    };
+}
+
+fn closeOpenPastePipes(pipes: [3][2]std.posix.fd_t) void {
+    for (pipes) |pipe| for (pipe) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+}
+
+fn testNoticeText(notice_fd: std.posix.fd_t, out: []u8) []const u8 {
+    var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return "";
+    if (ready == 0) return "";
+    const n = std.c.read(notice_fd, out.ptr, out.len);
+    return if (n > 0) out[0..@intCast(n)] else "";
+}
+
+test "an open paste at exit is read to its end marker however late its rest comes, and the wait says so once" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    const input = pipes[0];
+    const notice = pipes[1];
+    const wake = pipes[2];
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    const Rest = struct {
+        /// The paste's rest, after the wait began.
+        fn write(write_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
+            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            // A failed or timed-out poll only acts sooner; the test's checks decide.
+            _ = std.posix.poll(&fds, 5_000) catch {};
+            // The end marker may be forged, so the line after it is read
+            // to its end too (vercel-labs/fx/250).
+            const rest = "echo two\n\x1b[201~\r";
+            _ = std.c.write(write_fd, rest, rest.len);
+        }
+    };
+    var writer = try std.Io.concurrent(io_mod.getIo(), Rest.write, .{ input[1], notice[0] });
+    defer writer.await(io_mod.getIo());
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(input[0], &marks, false, wake[0], &stop, notice[1]);
+    try std.testing.expectEqual(.ended, result.end);
+    try std.testing.expect(result.waited);
+    try std.testing.expect(!marks.inside);
+    try std.testing.expectEqual(@as(usize, "echo two\n\x1b[201~\r".len), result.dropped);
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(open_paste_notice, testNoticeText(notice[0], &text));
+}
+
+test "no open paste at exit reads nothing and says nothing" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.ended, result.end);
+    try std.testing.expect(!result.waited);
+    try std.testing.expectEqual(@as(usize, 0), result.dropped);
+    var text: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("", testNoticeText(pipes[1][0], &text));
+}
+
+test "the end of the input ends the wait for an open paste at exit" {
+    var pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    _ = std.c.close(pipes[0][1]);
+    pipes[0][1] = -1;
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.input_gone, result.end);
+}
+
+test "a terminal that hangs up ends the wait for an open paste at exit" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    const pty = try test_pty.TestPty.open();
+    defer test_pty.closeTestFd(pty.slave);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    // The terminal emulator goes away: its side of the terminal closes.
+    test_pty.closeTestFd(pty.master);
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pty.slave, &marks, false, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.input_gone, result.end);
+}
+
+test "a stop request wakes the wait for an open paste at exit at once" {
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    var stop = std.atomic.Value(bool).init(false);
+    const Stop = struct {
+        /// The Ctrl+C handler's two steps, after the wait began.
+        fn send(flag: *std.atomic.Value(bool), wake_fd: std.posix.fd_t, notice_fd: std.posix.fd_t) void {
+            var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            // A failed or timed-out poll only acts sooner; the test's checks decide.
+            _ = std.posix.poll(&fds, 5_000) catch {};
+            flag.store(true, .release);
+            _ = std.c.write(wake_fd, "x", 1);
+        }
+    };
+    var stopper = try std.Io.concurrent(io_mod.getIo(), Stop.send, .{ &stop, pipes[2][1], pipes[1][0] });
+    defer stopper.await(io_mod.getIo());
+    const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.stopped, result.end);
+    try std.testing.expect(marks.inside);
 }

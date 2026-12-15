@@ -24,6 +24,8 @@ MARKERS = (
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
     b"provider_usage",
+    b"gatewayCost",
+    b"Intercom, still being built",
     b"/trust yes",
     b"live steering on ",
     b"respond_style_short",
@@ -60,7 +62,7 @@ def check_commands(binary: Path, home: Path) -> None:
         text = run(*args)
         if any(word in text for word in ("experimental.", "Install and manage fx mods", "hook <command>")):
             raise ValueError(f"fx {' '.join(args)} exposes experiments")
-    for name in ("hooks", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
+    for name in ("hooks", "intercom", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
                  "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering", "respond_style_short"):
         run("config", "set", f"experimental.{name}", "true", status=2)
     run("config", "set", "fast_mode", "true")

@@ -587,6 +587,37 @@ test("a retried prompt with the same messageId runs its turn once", async () => 
   await agent.close();
 });
 
+// A route that returns a retry's `readable` sends the outcome its `result`
+// has, also while the turn runs.
+test("a retried prompt while its turn runs sends repeated on its readable's turn_end, as on its result", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const held = gate("lookup");
+  try {
+    const session = agent.session();
+    const first = session.prompt("use lookup once", { messageId: "live-1" });
+    await held.started;
+    // The retry follows the turn once the log says the turn took its id.
+    const log = await agent[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    await until(async () => foldSessionLog(await log.read()).taken("live-1"), "the turn's start in the log");
+    const before = requests.length;
+    const live = session.prompt("use lookup once", { messageId: "live-1" });
+    await live.accepted;
+    const liveLines = readLines(live.readable, 64, 15_000 * timeScale);
+    held.open();
+    gates.delete("lookup");
+    const ended = (await liveLines).find((line) => line.type === "turn_end");
+    assert.equal(ended?.stopReason, "end_turn");
+    assert.equal(ended.repeated, true, "the retry's readable reports a repeat");
+    assert.equal((await live.result).repeated, true, "the retry's result reports a repeat");
+    assert.equal((await first.result).repeated, undefined, "the first send is not a repeat");
+    assert.equal(requests.slice(before).filter((prompt) => userTexts(prompt).at(-1) === "use lookup once").length, 1, "the turn ran once: only its answer after the tool reached the model");
+  } finally {
+    held.open();
+    gates.delete("lookup");
+    await agent.close();
+  }
+});
+
 test("two servers prompting one session run its turns one at a time, in one history", async () => {
   const durability = await durabilityFor();
   const one = createFxAgent(agentOptions(durability));
@@ -697,6 +728,19 @@ test("an early claim another worker took over before its check runs no tool and 
 });
 
 if (durabilityKind === "memory") {
+  // The drivers' --lease-lag counts on holdWrites' lag, held or not.
+  test("a lagged write lands only after its lag, also with landFirst", async () => {
+    for (const landFirst of [false, true]) {
+      const [lagged] = holdWrites(memory(), () => false, { landFirst, lag: () => 50 });
+      const log = await lagged.create().session("lagged");
+      const landing = log.append({ k: "lease", holder: "h", epoch: 1 });
+      await new Promise((next) => setImmediate(next));
+      assert.equal((await log.read()).length, 0, `landFirst ${landFirst}: the write has not landed during its lag`);
+      await landing;
+      assert.equal((await log.read()).length, 1, `landFirst ${landFirst}: the write lands after its lag`);
+    }
+  });
+
   test("an early claim whose log hid a competing claim runs no tool and writes nothing", async () => {
     const shared = await durabilityFor();
     const [held, writes] = holdWrites(shared, (entry) => entry.k === "lease", { unreported: true });

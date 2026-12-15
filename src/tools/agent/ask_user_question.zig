@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const observation = @import("../../core/agent/runtime/observation.zig");
 const question_answer = @import("../../core/agent/question_answer.zig");
+const question_form = @import("../../core/agent/question_form.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
@@ -24,7 +25,18 @@ pub const cancel_sentinel = "(user cancelled the question)";
 pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
 const not_sent_lead = "fx could not send your question to your parent: ";
 const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
-pub const not_available_sentinel = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+/// What a call reads where no one can answer it, such as `fx ask`, which
+/// does not offer the tool: from a session saved where it was offered, or a
+/// model that calls it anyway.
+pub const no_answer_route_text = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the person gave no answer in the time the host
+/// waits for one.
+pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the host's form cannot show its questions in full.
+pub const too_long_text = std.fmt.comptimePrint(
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+    .{ question_form.max_title_bytes, question_form.max_message_bytes },
+);
 
 const invalid_args_sentinel = "(ask_user_question: invalid arguments; provide {questions})";
 const question_count_sentinel = std.fmt.comptimePrint(
@@ -112,37 +124,57 @@ pub fn validate(
     if (parsed.object.get("permission_request_id") != null) {
         return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
     }
-    const unknown = (try findUnknownField(arena, parsed.object)) orelse return null;
-    return try unknownFieldText(ctx.allocator, unknown);
+    const unknown = try findUnknownFields(arena, parsed.object);
+    if (unknown.count == 0) return null;
+    return try unknownFieldsText(ctx.allocator, &unknown);
 }
 
-/// A field the schema does not name, and where it sits in the batch.
-const UnknownField = struct {
-    name: []const u8,
-    position: ParsePosition = .{},
+/// The most places, the batch, a question, or an option, that one refusal
+/// names; it counts the rest.
+const max_named_places = 8;
+
+/// The fields outside the schema at one place in the batch.
+const PlaceUnknownFields = struct {
+    names: tool_args.FieldNames,
+    position: ParsePosition,
 };
 
-/// The first field outside the schema in the batch, a question, or an
-/// option, so a field such as a multi-select flag never reads as if the
-/// call had left it out. Parts that are not objects or arrays are skipped:
-/// call explains those. JSON text read on the way is allocated in `arena`.
-fn findUnknownField(arena: Allocator, args: std.json.ObjectMap) Allocator.Error!?UnknownField {
-    if (tool_args.firstUnknownField(args, &fields)) |name| return .{ .name = name };
+/// Every place in the batch that has fields outside the schema: the first
+/// `max_named_places`, and how many there are in all.
+const UnknownFields = struct {
+    places: [max_named_places]PlaceUnknownFields = undefined,
+    count: usize = 0,
+
+    fn add(self: *UnknownFields, names: tool_args.FieldNames, position: ParsePosition) void {
+        if (names.count == 0) return;
+        if (self.count < max_named_places) self.places[self.count] = .{ .names = names, .position = position };
+        self.count += 1;
+    }
+
+    fn named(self: *const UnknownFields) []const PlaceUnknownFields {
+        return self.places[0..@min(self.count, max_named_places)];
+    }
+};
+
+/// Every field outside the schema in the batch, each question, and each
+/// option, so a field such as a multi-select flag never reads as if the call
+/// had left it out, and one refusal names them all. Parts that are not
+/// objects or arrays are skipped: call explains those. JSON text read on the
+/// way is allocated in `arena`, and the names borrow from it and `args`.
+fn findUnknownFields(arena: Allocator, args: std.json.ObjectMap) Allocator.Error!UnknownFields {
+    var unknown: UnknownFields = .{};
+    unknown.add(tool_args.unknownFields(args, &fields), .{});
     const questions = try arrayItems(arena, args.get("questions"));
     for (questions, 1..) |question, question_number| {
         if (question != .object) continue;
-        if (tool_args.firstUnknownField(question.object, &question_fields)) |name| {
-            return .{ .name = name, .position = .{ .question = question_number } };
-        }
+        unknown.add(tool_args.unknownFields(question.object, &question_fields), .{ .question = question_number });
         const options = try arrayItems(arena, question.object.get("options"));
         for (options, 1..) |option, option_number| {
             if (option != .object) continue;
-            if (tool_args.firstUnknownField(option.object, &option_fields)) |name| {
-                return .{ .name = name, .position = .{ .question = question_number, .option = option_number } };
-            }
+            unknown.add(tool_args.unknownFields(option.object, &option_fields), .{ .question = question_number, .option = option_number });
         }
     }
-    return null;
+    return unknown;
 }
 
 /// The items of an array, or of an array sent as JSON text, as
@@ -157,27 +189,47 @@ fn arrayItems(arena: Allocator, maybe_value: ?std.json.Value) Allocator.Error![]
     return value.array.items;
 }
 
-/// The refusal for an unknown field, owned by the caller.
-fn unknownFieldText(alloc: Allocator, unknown: UnknownField) Allocator.Error![]u8 {
-    const name = std.json.fmt(unknown.name, .{});
-    if (unknown.position.option > 0) {
-        return alloc.print("ask_user_question question {d}, option {d} has no field {f}; its fields are {s}", .{
-            unknown.position.question, unknown.position.option, name, comptime tool_args.fieldList(&option_fields),
+/// The refusal that names every place's unknown fields, such as
+/// `ask_user_question has no field "a"; its fields are questions; question 2
+/// has no field "b"; its fields are question, options`. Owned by the caller.
+fn unknownFieldsText(alloc: Allocator, unknown: *const UnknownFields) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    writeUnknownFields(&out.writer, unknown) catch return error.OutOfMemory;
+    return try out.toOwnedSlice();
+}
+
+fn writeUnknownFields(out: *std.Io.Writer, unknown: *const UnknownFields) std.Io.Writer.Error!void {
+    try out.writeAll("ask_user_question");
+    for (unknown.named(), 0..) |place, index| {
+        if (index > 0) try out.writeByte(';');
+        try writePlaceUnknownFields(out, place);
+    }
+    const unnamed = unknown.count - unknown.named().len;
+    if (unnamed == 1) try out.writeAll("; and 1 more question or option has fields it does not take");
+    if (unnamed > 1) try out.print("; and {d} more questions or options have fields they do not take", .{unnamed});
+}
+
+fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.Io.Writer.Error!void {
+    const position = place.position;
+    if (position.option > 0) {
+        return out.print(" question {d}, option {d} {s} {f}; its fields are {s}", .{
+            position.question, position.option, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&option_fields),
         });
     }
-    if (unknown.position.question > 0) {
-        return alloc.print("ask_user_question question {d} has no field {f}; its fields are {s}", .{
-            unknown.position.question, name, comptime tool_args.fieldList(&question_fields),
+    if (position.question > 0) {
+        return out.print(" question {d} {s} {f}; its fields are {s}", .{
+            position.question, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&question_fields),
         });
     }
-    return alloc.print("ask_user_question has no field {f}; its fields are {s}", .{ name, comptime tool_args.fieldList(&fields) });
+    return out.print(" {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
 }
 
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
     if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
     const request = ctx.ask_question_batch orelse {
-        return .{ .success = try ctx.allocator.dupe(u8, not_available_sentinel) };
+        return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
     };
     const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
@@ -187,6 +239,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .request = request,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.QuestionTimedOut => return .{ .failure = try ctx.allocator.dupe(u8, timed_out_text) },
+        error.QuestionsTooLong => return .{ .failure = try ctx.allocator.dupe(u8, too_long_text) },
         else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
@@ -245,7 +299,7 @@ fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.Quest
             try writer.writeAll("\n");
         }
     }
-    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.");
+    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.");
 }
 
 /// The caller owns the returned text, allocated in `result_alloc`. The parsed
@@ -418,6 +472,49 @@ test "validate refuses a field outside the schema in the batch, a question, or a
             try std.testing.expectEqual(@as(?[]u8, null), reason);
         }
     }
+}
+
+test "FXC-4866: validate names every field outside the schema, in every place, in one refusal" {
+    const Case = struct { args: []const u8, refusal: []const u8 };
+    const ten_questions = "{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}" ++
+        text_utils.repeat(",{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}", 9);
+    for ([_]Case{
+        .{
+            .args = "{\"multi_select\":true,\"questions\":[{\"question\":\"Q?\",\"header\":\"H\",\"multiSelect\":true,\"options\":[{\"label\":\"Yes\",\"value\":1},{\"label\":\"No\"}]}],\"title\":\"T\"}",
+            .refusal = "ask_user_question has no fields \"multi_select\", \"title\"; its fields are questions" ++
+                "; question 1 has no fields \"header\", \"multiSelect\"; its fields are question, options" ++
+                "; question 1, option 1 has no field \"value\"; its fields are label, description",
+        },
+        .{
+            .args = "{\"questions\":[" ++ ten_questions ++ "]}",
+            .refusal = "ask_user_question question 1 has no field \"x\"; its fields are question, options" ++
+                "; question 2 has no field \"x\"; its fields are question, options" ++
+                "; question 3 has no field \"x\"; its fields are question, options" ++
+                "; question 4 has no field \"x\"; its fields are question, options" ++
+                "; question 5 has no field \"x\"; its fields are question, options" ++
+                "; question 6 has no field \"x\"; its fields are question, options" ++
+                "; question 7 has no field \"x\"; its fields are question, options" ++
+                "; question 8 has no field \"x\"; its fields are question, options" ++
+                "; and 2 more questions or options have fields they do not take",
+        },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(.{ .allocator = std.testing.allocator }, input);
+        defer if (reason) |text| std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case.refusal, reason orelse return error.TestExpectedRefusal);
+    }
+}
+
+/// Whether `args_json` is a question batch this tool would ask, by the same
+/// rules. Scratch memory comes from `arena`.
+pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    var position: ParsePosition = .{};
+    _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
 }
 
 /// Parses the batch into `arena`. On a question or option error, `position`
@@ -897,7 +994,8 @@ fn expectValidateTakesOrNamesField(args_json: []const u8) !void {
     const reason = (try validate(.{ .allocator = alloc }, input)) orelse return;
     defer alloc.free(reason);
     try std.testing.expect(std.mem.startsWith(u8, reason, "ask_user_question "));
-    try std.testing.expect(std.mem.find(u8, reason, " has no field ") != null);
+    // " has no field " for one name, " has no fields " for more.
+    try std.testing.expect(std.mem.find(u8, reason, " has no field ") != null or std.mem.find(u8, reason, " has no fields ") != null);
 }
 
 fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
@@ -1410,25 +1508,48 @@ test "ask_user_question validation rejects legacy permission references before p
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);
 }
 
-test "ask_user_question noninteractive returns sentinel before parsing" {
+test "ask_user_question with no one to answer fails before parsing, and one the user leaves too long or the form cannot show fails with why" {
     const alloc = std.testing.allocator;
-    const decoded = try decode(.{ .allocator = alloc }, "not-json");
-    const input = switch (decoded) {
-        .failure => |body| {
-            defer alloc.free(body);
-            return error.TestExpectedEqual;
-        },
-        .input => |owned| owned,
+    const Late = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionTimedOut;
+        }
     };
-    defer input.deinit(alloc);
+    const TooLong = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionsTooLong;
+        }
+    };
+    const cases = [_]struct { args: []const u8, ctx: tool_dispatch.DispatchContext, says: []const u8 }{
+        .{ .args = "not-json", .ctx = .{ .allocator = alloc }, .says = no_answer_route_text },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = Late.request },
+            .says = timed_out_text,
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = TooLong.request },
+            .says = too_long_text,
+        },
+    };
+    for (cases) |case| {
+        const decoded = try decode(case.ctx, case.args);
+        const input = switch (decoded) {
+            .failure => |body| {
+                defer alloc.free(body);
+                return error.TestExpectedEqual;
+            },
+            .input => |owned| owned,
+        };
+        defer input.deinit(alloc);
 
-    const result = try call(.{ .allocator = alloc }, input);
-    defer result.deinit(alloc);
-
-    switch (result) {
-        .rich => return error.TestUnexpectedRichResult,
-        .success => |body| try std.testing.expectEqualStrings(not_available_sentinel, body),
-        .failure => return error.TestExpectedEqual,
+        const result = try call(case.ctx, input);
+        defer result.deinit(alloc);
+        switch (result) {
+            .failure => |body| try std.testing.expectEqualStrings(case.says, body),
+            else => return error.TestExpectedEqual,
+        }
     }
 }
 
@@ -1518,7 +1639,7 @@ test "a subagent's question goes to its parent as its message, with every option
     try std.testing.expectEqualStrings("parent", fixture.agent.?);
     try std.testing.expectEqualStrings(
         "I have a question for you. fx sends it to you instead of the user.\n\n1. What should I inspect?\n   - The open file: Name it.\n   - The workspace\n\n" ++
-            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.",
+            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.",
         fixture.sent.?,
     );
     try std.testing.expectEqualStrings(sent_to_parent_text, result.success);
