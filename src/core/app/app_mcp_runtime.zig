@@ -20,6 +20,7 @@ const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
+const HostState = @import("../mcp_host/runtime.zig").State;
 const login_words = @import("../mcp_host/login_words.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -125,9 +126,13 @@ pub const State = struct {
     /// When the status line's MCP text last changed to say something, so a status note shown before it gives way
     /// (`App.statusNoteText`).
     host_status_said_ms: i64 = 0,
-    /// When the host loaded or `startHostServers` last started its servers;
-    /// the status line waits for them to finish starting from then.
+    /// When `startUnlistedServers` last started servers; the status line
+    /// waits for them to finish starting from then.
     host_started_ms: i64 = 0,
+    /// The person sent a prompt or used `/mcp` in this session: from then on a
+    /// host that a reload changes starts its unlisted servers at once
+    /// (`noteFirstUse`).
+    used: bool = false,
     /// Once the user sends a prompt, the servers that needed attention then:
     /// the status line stops repeating them and names only new ones.
     /// Null until the first prompt.
@@ -361,7 +366,8 @@ pub const State = struct {
             .loaded => |next| {
                 // At exit a new host is still taken, so the exit stops it with the rest.
                 if (next != current) self.replaceHost(next);
-                if (servers == .start_servers) self.startHostServers();
+                // Before the first use it starts them (`noteFirstUse`).
+                if (servers == .start_servers and self.used) self.startUnlistedServers();
             },
             .failed => |err| {
                 debug_trace.logf("mcp", "MCP reload failed err={s}", .{@errorName(err)});
@@ -464,25 +470,62 @@ pub const State = struct {
         return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount());
     }
 
-    /// The user sent a prompt: what needs attention has been seen, so the
-    /// status line clears it and speaks up only about new problems. Servers
-    /// still starting are recorded once they finish.
+    /// The user sent a prompt: what needs attention now has been seen, so the
+    /// status line clears it and speaks up only about new problems. It is
+    /// recorded at once, before the servers this prompt starts can fail
+    /// (`noteFirstUse`), so a server that fails then is a new problem.
+    /// When the statuses can't be read now, the next refresh records them.
     pub fn dismissHostStatus(self: *State) void {
-        self.host_status_dismiss_requested = true;
         // The next refresh shows the change instead of waiting its turn.
         self.host_status_at_ms = 0;
+        const lease = self.leaseHost() orelse return;
+        defer lease.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const statuses = lease.host.runtime.statusesNow(arena.allocator()) catch {
+            self.host_status_dismiss_requested = true;
+            return;
+        };
+        var seen: mcp_menu.Seen = .{};
+        seen.record(statuses);
+        self.host_status_seen = seen;
+        self.host_status_dismiss_requested = false;
     }
 
-    /// Starts every server in the background, so each is ready before it's
-    /// needed. Nothing waits: the host's own thread connects them, and quitting
-    /// still signals them all at once.
-    pub fn startHostServers(self: *State) void {
+    /// The person's first prompt or `/mcp` command of the session: starts
+    /// every server whose tool names fx holds none of, so the model gets them
+    /// for the next prompt and `/mcp` shows how each stands. A launch starts
+    /// no server, and a server whose names fx kept waits until something
+    /// needs it (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterUse`).
+    pub fn noteFirstUse(self: *State) void {
+        if (self.used) return;
+        self.used = true;
+        self.startUnlistedServers();
+    }
+
+    /// Starts, in the background, every server whose tool names fx holds none
+    /// of (`Runtime.prepareUnlisted`). Nothing waits: the host's own thread
+    /// connects them, and quitting still signals them all at once.
+    fn startUnlistedServers(self: *State) void {
         const lease = self.leaseHost() orelse return;
         defer lease.deinit();
         self.host_started_ms = io_mod.milliTimestamp();
-        for (lease.host.runtime.servers()) |s| lease.host.runtime.prepare(s.name) catch |err| {
-            debug_trace.logf("mcp", "MCP servers not started in the background server={s} err={s}", .{ s.name, @errorName(err) });
-            return;
+        lease.host.runtime.prepareUnlisted() catch |err| {
+            debug_trace.logf("mcp", "MCP servers not started in the background err={s}", .{@errorName(err)});
+        };
+    }
+
+    /// After the first frame: the host reads, on its own thread, whether
+    /// each stdio server's command names a program, so the status line names
+    /// one that would fail before a prompt starts it. It reads only the file
+    /// system and starts no process, and nothing here waits for it
+    /// (`Runtime.checkCommands`).
+    pub fn checkHostCommands(self: *State) void {
+        const lease = self.leaseHost() orelse return;
+        defer lease.deinit();
+        lease.host.runtime.checkCommands() catch |err| {
+            debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
         };
     }
 
@@ -1629,6 +1672,8 @@ pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.Commit
         },
         .outcome => {},
     }
+    // The person just trusted these servers to run: a use of MCP, as a first prompt is, so the reload starts them.
+    app.mcp.noteFirstUse();
     app.mcp.host_reload_requested.store(true, .release);
     if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
         app.applyMcpHostReload(app.screenAgent());
@@ -2406,7 +2451,7 @@ test "a server that becomes ready changes what /mcp completes, and that asks for
     // Rebuilt after its wait, with the same rows: nothing to paint.
     try std.testing.expect(!state.refreshViews("", 1600));
 
-    // The server starts and lists its tools, as `startHostServers` has it do after a reload lands: its row changes
+    // The server starts and lists its tools, as `startUnlistedServers` has it do after a reload lands: its row changes
     // from idle to ready while no reload runs.
     _ = try host.runtime.tools(arena.allocator(), "fake", null);
     try std.testing.expect(!state.refreshViews("", 1700));
@@ -2418,6 +2463,77 @@ test "a server that becomes ready changes what /mcp completes, and that asks for
         ready = std.mem.find(u8, entry.description orelse "", "ready") != null;
     };
     try std.testing.expect(ready);
+}
+
+test "a launch starts no MCP server, and the first prompt starts only the ones whose tool names fx holds none of" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "mcp-tools" });
+    defer std.testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // An earlier launch listed fake's tools, so fx kept their names.
+        const earlier = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, options, .{});
+        defer earlier.destroy();
+        _ = try earlier.runtime.tools(a, "fake", null);
+    }
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, options, .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    const host = state.host.?;
+
+    // The first frame and its views start nothing.
+    _ = state.refreshViews("", io_mod.milliTimestamp());
+    for (try host.runtime.statuses(a)) |status| try std.testing.expectEqual(HostState.idle, status.state);
+
+    state.dismissHostStatus();
+    state.noteFirstUse();
+    // Two requests after the start: the owner took the start first, then the need it queued for each server.
+    _ = try host.runtime.knownTools(a, "fake");
+    _ = try host.runtime.knownTools(a, "fake");
+    const statuses = try host.runtime.statuses(a);
+    try std.testing.expectEqualStrings("fake", statuses[0].name);
+    try std.testing.expectEqual(HostState.idle, statuses[0].state);
+    try std.testing.expect(statuses[1].state != .idle);
+    // A second prompt starts nothing more.
+    state.noteFirstUse();
+    try std.testing.expectEqual(HostState.idle, (try host.runtime.statuses(a))[0].state);
+}
+
+test "a server that fails once the first prompt started it is named on the status line, not taken as seen" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const missing = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "no-such-server" });
+    defer std.testing.allocator.free(missing);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "broken", .command = missing }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    const host = state.host.?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // As a prompt does: what needs attention now is seen, then the servers start.
+    state.dismissHostStatus();
+    state.noteFirstUse();
+    // Waits for the start to fail.
+    _ = try host.runtime.tools(arena.allocator(), "broken", null);
+    _ = state.refreshViews("", io_mod.milliTimestamp() + mcp_menu.startup_quiet_ms);
+    try std.testing.expect(std.mem.find(u8, state.hostStatusText(), "broken") != null);
 }
 
 /// A reload that waits until the test lets it go or the reload is cancelled, as one does on a mod pin another fx holds.

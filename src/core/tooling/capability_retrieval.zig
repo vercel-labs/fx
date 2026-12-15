@@ -120,13 +120,16 @@ pub const Page = struct {
     }
 
     /// Returns an owned continuation cursor after the retained prefix. Null
-    /// means the retained prefix reaches the final match.
+    /// means the retained prefix reaches the final match, or keeps none: a
+    /// cursor after no match would start this same page again, so a caller
+    /// could never get past it.
     pub fn cursorAfter(
         self: Page,
         alloc: Allocator,
         retained_count: usize,
     ) (Allocator.Error || error{InvalidRetainedCount})!?[]u8 {
         if (retained_count > self.matches.len) return error.InvalidRetainedCount;
+        if (retained_count == 0) return null;
         const next_offset = std.math.add(usize, self.start_offset, retained_count) catch
             return error.InvalidRetainedCount;
         if (next_offset >= self.total_matches) return null;
@@ -254,7 +257,7 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
     for (0..request.query.token_count) |index| {
         const token = request.query.tokenAt(index);
         document_frequencies[index] = corpusDocumentFrequency(documents, token);
-        server_word[index] = if (request.server) |server| termFrequency(server, token) > 0 else false;
+        server_word[index] = if (request.server) |server| lexical_relevance.wordFrequency(server, token) > 0 else false;
         if (!server_word[index]) other_tokens += 1;
     }
     const lists_all = request.query.raw.len == 0 or
@@ -384,14 +387,14 @@ fn corpusDocumentFrequency(documents: []const Document, token: []const u8) usize
 
 fn primaryTermFrequency(document: Document, token: []const u8) usize {
     var count: usize = 0;
-    for (document.primary) |field| count +|= termFrequency(field, token);
-    for (document.primary_extra) |field| count +|= termFrequency(field, token);
+    for (document.primary) |field| count +|= lexical_relevance.wordFrequency(field, token);
+    for (document.primary_extra) |field| count +|= lexical_relevance.wordFrequency(field, token);
     return count;
 }
 
 fn secondaryTermFrequency(document: Document, token: []const u8) usize {
     var count: usize = 0;
-    for (document.secondary) |field| count +|= termFrequency(field, token);
+    for (document.secondary) |field| count +|= lexical_relevance.wordFrequency(field, token);
     return count;
 }
 
@@ -428,43 +431,14 @@ fn clearMatch(
 
 fn primaryLength(document: Document) usize {
     var count: usize = 0;
-    for (document.primary) |field| count +|= tokenCount(field);
-    for (document.primary_extra) |field| count +|= tokenCount(field);
+    for (document.primary) |field| count +|= lexical_relevance.wordCount(field);
+    for (document.primary_extra) |field| count +|= lexical_relevance.wordCount(field);
     return count;
 }
 
 fn secondaryLength(document: Document) usize {
     var count: usize = 0;
-    for (document.secondary) |field| count +|= tokenCount(field);
-    return count;
-}
-
-fn tokenCount(text: []const u8) usize {
-    var count: usize = 0;
-    var in_token = false;
-    for (text) |byte| {
-        if (std.ascii.isAlphanumeric(byte)) {
-            if (!in_token) count += 1;
-            in_token = true;
-        } else {
-            in_token = false;
-        }
-    }
-    return count;
-}
-
-fn termFrequency(text: []const u8, token: []const u8) usize {
-    if (token.len == 0 or token.len > text.len) return 0;
-    var count: usize = 0;
-    var start: usize = 0;
-    while (start <= text.len - token.len) : (start += 1) {
-        const end = start + token.len;
-        if (!std.ascii.eqlIgnoreCase(text[start..end], token)) continue;
-        if (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) continue;
-        if (end < text.len and std.ascii.isAlphanumeric(text[end])) continue;
-        count += 1;
-        start = end - 1;
-    }
+    for (document.secondary) |field| count +|= lexical_relevance.wordCount(field);
     return count;
 }
 
@@ -963,6 +937,45 @@ test "a query of more words than a hit counter holds, each in a description, mat
     try std.testing.expectEqualSlices(usize, &.{0}, matchIndexes(&indexes, page));
 }
 
+test "words of any script find the entries whose descriptions hold them" {
+    const alloc = std.testing.allocator;
+    const documents = [_]Document{
+        .{
+            .identities = .{ "order-history", "" },
+            .stable_key = "skill:order-history",
+            .primary = .{ "order-history", "", "", "" },
+            .secondary = .{ "注文履歴を検索します。", "", "" },
+        },
+        .{
+            .identities = .{ "reservations", "" },
+            .stable_key = "skill:reservations",
+            .primary = .{ "reservations", "", "", "" },
+            .secondary = .{ "Faire une réservation d'hôtel.", "", "" },
+        },
+        .{
+            .identities = .{ "changelog-helper", "" },
+            .stable_key = "skill:changelog-helper",
+            .primary = .{ "changelog-helper", "", "", "" },
+            .secondary = .{ "Keep the changelog.", "", "" },
+        },
+    };
+    const Case = struct { query: []const u8, found: []const usize };
+    const cases = [_]Case{
+        .{ .query = "検索", .found = &.{0} },
+        .{ .query = "検索 注文 履歴", .found = &.{0} },
+        .{ .query = "注文履歴　検索", .found = &.{0} },
+        .{ .query = "réservation", .found = &.{1} },
+        .{ .query = "log", .found = &.{} },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        var page = try retrieve(alloc, .{ .query = &query, .relevance_policy = .intent }, .skill, &documents);
+        defer page.deinit(alloc);
+        var indexes: [documents.len]usize = undefined;
+        try std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page));
+    }
+}
+
 test "inventory cursor partitions twenty eight tools without gaps" {
     const alloc = std.testing.allocator;
     const query = try lexical_relevance.prepare("");
@@ -1007,6 +1020,36 @@ test "inventory cursor partitions twenty eight tools without gaps" {
     }
     try std.testing.expectEqual(@as(usize, 28), total_seen);
     for (seen) |value| try std.testing.expect(value);
+}
+
+test "a page offers a cursor only after a match it keeps, so every cursor moves on" {
+    const alloc = std.testing.allocator;
+    const query = try lexical_relevance.prepare("");
+    var documents: [3]Document = undefined;
+    const names = [_][]const u8{ "mcp_datadog_a", "mcp_datadog_b", "mcp_datadog_c" };
+    for (&documents, names) |*document, name| document.* = .{
+        .identities = .{ name, "" },
+        .stable_key = name,
+        .primary = .{ "datadog", name, "", "" },
+    };
+    const request: Request = .{ .query = &query, .kind = .mcp, .server = "datadog", .limit = 2 };
+    var first = try retrieve(alloc, request, .mcp, &documents);
+    defer first.deinit(alloc);
+    try std.testing.expect(try first.cursorAfter(alloc, 0) == null);
+    const cursor = (try first.cursorAfter(alloc, 1)).?;
+    defer alloc.free(cursor);
+
+    var next = request;
+    next.cursor = cursor;
+    var second = try retrieve(alloc, next, .mcp, &documents);
+    defer second.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), second.start_offset);
+    // A cursor that keeps no match would start this same page again.
+    try std.testing.expect(try second.cursorAfter(alloc, 0) == null);
+    const last = (try second.cursorAfter(alloc, 1)).?;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings(cursor[0 .. cursor.len - 1], last[0 .. last.len - 1]);
+    try std.testing.expectEqual(@as(u8, '2'), last[last.len - 1]);
 }
 
 test "cursor is bound to request and catalog fingerprint" {
