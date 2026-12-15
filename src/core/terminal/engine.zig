@@ -3991,6 +3991,10 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // link must not stop the links after it from being taken out.
+        .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
+        .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
     };
     for (cases) |case| {
         for ([_]RawStyles{ .none, .no_colors }) |styles| {

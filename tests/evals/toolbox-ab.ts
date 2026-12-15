@@ -13,12 +13,14 @@
  * - many: run one tool of an MCP server with 100 tools.
  *
  * A recording proxy in front of AI Gateway keeps every request and the usage
- * its stream reports. The main agent's requests are the ones whose tools
- * include read_file, so auto mode's reviewer and title requests are left out.
- * Per conversation it reports how many different tool lists the requests
- * sent (1 means the tools never changed), the input of every request after
- * the first and how much of it was read from the cache, the request count,
- * the bytes of the first request's tools, and whether the answer is right.
+ * its stream reports. The main agent's requests are the ones that send
+ * tools, but auto mode's reviewer's, so the reviewer and title requests are
+ * left out. Per conversation it reports how many different tool lists the
+ * requests sent (1 means the tools never changed), the input of every request
+ * after the first and how much of it was read from the cache, the request
+ * count, the bytes of the first request's tools, and whether the answer is
+ * right. A conversation with no main-agent request, or with a request whose
+ * stream reported no usage, is no evidence, and the live check fails on it.
  *
  * It compares two explicit fx binaries on the same models. Results vary
  * between runs. It makes billed calls and is not a pull request check.
@@ -87,9 +89,19 @@ interface Body {
   tools?: Array<{ name?: string }>;
 }
 
-/** The main agent's requests: those whose tools include read_file. */
+/** The tool only auto mode's safety reviewer sends (src/core/permissions/auto_classifier.zig). */
+const REVIEWER_TOOL = "permission_decision";
+
+/**
+ * The main agent's requests: those that send tools, but the safety
+ * reviewer's. Title requests send none. No built-in tool's name marks the
+ * main agent, since a tool placement can move any of them behind toolbox.
+ */
 export function mainAgentRequests(requests: RecordedRequest[]): RecordedRequest[] {
-  return requests.filter((r) => ((r.body as Body | null)?.tools ?? []).some((tool) => tool.name === "read_file"));
+  return requests.filter((r) => {
+    const tools = (r.body as Body | null)?.tools ?? [];
+    return tools.length > 0 && !tools.some((tool) => tool.name === REVIEWER_TOOL);
+  });
 }
 
 export interface ConversationSummary {
@@ -130,6 +142,34 @@ export function summarizeConversation(
     laterCacheRead: later.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
     usageMissing: agent.filter((r) => r.usage === null).length,
   };
+}
+
+/**
+ * Why a conversation is no evidence for the comparison: the proxy saw no
+ * request of the main agent, so the task never ran there, or a request's
+ * stream reported no usage, so its cache numbers are unknown. Empty when it
+ * is evidence.
+ */
+export function missingEvidence(summary: ConversationSummary): string[] {
+  const missing: string[] = [];
+  if (summary.requests === 0) missing.push("no main-agent request reached the proxy");
+  if (summary.usageMissing > 0) {
+    missing.push(`${summary.usageMissing} main-agent request${summary.usageMissing === 1 ? "" : "s"} reported no usage`);
+  }
+  return missing;
+}
+
+/**
+ * Why a candidate conversation fails: it is no evidence, its answer is wrong,
+ * fx did not exit cleanly, or the main agent's tools changed. Empty when it
+ * passes.
+ */
+export function candidateFailures(summary: ConversationSummary): string[] {
+  const failures = missingEvidence(summary);
+  if (!summary.answerRight) failures.push("the answer is wrong");
+  if (!summary.exitedCleanly) failures.push("fx did not exit cleanly");
+  if (summary.toolLists > 1) failures.push(`the main agent sent ${summary.toolLists} tool lists`);
+  return failures;
 }
 
 export interface SideTotals {

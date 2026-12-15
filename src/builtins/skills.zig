@@ -315,29 +315,7 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
-    // A group of its own, so a stop ends the helpers git starts too.
-    const spawned = try process_group.spawn(io_mod.getIo(), .{
-        .argv = &argv,
-        .stdin = .ignore,
-        .stderr = .pipe,
-        .stdout = .pipe,
-        .pgid = 0,
-    }, .{});
-    var child = spawned.child;
-
-    var child_needs_cleanup = true;
-    errdefer if (child_needs_cleanup) {
-        process_group.stopChild(spawned.slot);
-        child.kill(io_mod.getIo());
-        process_group.release(spawned.slot);
-    };
-
-    try drainCloneOutput(alloc, &child, stop);
-    const term = try child.wait(io_mod.getIo());
-    // Reaped, so its id is free: the listing ends before the install copies
-    // the files.
-    process_group.release(spawned.slot);
-    child_needs_cleanup = false;
+    const term = try runClone(alloc, &argv, stop);
 
     switch (term) {
         .exited => |code| if (code != 0) return error.SkillInstallFailed,
@@ -594,6 +572,36 @@ fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
         return alloc.dupe(u8, url);
     }
     return alloc.print("https://github.com/{s}.git", .{url});
+}
+
+/// Runs the clone in `argv` to its end, reading its output, and returns how
+/// it ended. `stop` ends it early with error.Canceled or
+/// error.SkillInstallTimedOut. Its listing at the process door ends before
+/// the install copies the files.
+fn runClone(alloc: Allocator, argv: []const []const u8, stop: InstallStop) !std.process.Child.Term {
+    // A group of its own, so a stop ends the helpers git starts too.
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stderr = .pipe,
+        .stdout = .pipe,
+        .pgid = 0,
+    }, .{});
+    var child = spawned.child;
+    // A clone left running is stopped with its group and killed while it is
+    // listed; one the wait reaped only loses its listing.
+    errdefer {
+        process_group.stopChild(spawned.slot);
+        process_group.killAndReap(&child, spawned.slot, "skill clone");
+        if (child.stdout) |file| file.close(io_mod.getIo());
+        if (child.stderr) |file| file.close(io_mod.getIo());
+    }
+
+    try drainCloneOutput(alloc, &child, stop);
+    const term = try child.wait(io_mod.getIo());
+    // Reaped, so its id is free.
+    process_group.release(spawned.slot);
+    return term;
 }
 
 /// Reads the clone's output until it ends. With a cancel or a deadline in
@@ -1804,6 +1812,28 @@ test "a held clone stops at its cancel and at its deadline, between reads" {
     var timed_out = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stderr = .pipe, .stdout = .pipe });
     defer timed_out.kill(io);
     try std.testing.expectError(error.SkillInstallTimedOut, drainCloneOutput(std.testing.allocator, &timed_out, .{ .deadline_ms = io_mod.awakeMilliTimestamp() }));
+}
+
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var clone_kill_seen: std.atomic.Value(bool) = .init(false);
+var clone_listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordCloneListedAtKill(pid: std.posix.pid_t) void {
+    clone_listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    clone_kill_seen.store(true, .seq_cst);
+}
+
+test "a clone whose output fails to read is killed while it is still listed at the process door" {
+    clone_kill_seen.store(false, .seq_cst);
+    clone_listed_at_kill.store(false, .seq_cst);
+    process_group.test_before_kill = recordCloneListedAtKill;
+    defer process_group.test_before_kill = null;
+    // No byte of the output fits, so the read fails while the clone runs.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }, .{}));
+    try std.testing.expect(clone_kill_seen.load(.seq_cst));
+    try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
 }
 
 test "normalizeInstallRequest rejects blank input" {
