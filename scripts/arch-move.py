@@ -104,7 +104,7 @@ ZIG_PATH_BUILTIN = re.compile(r'@(import|embedFile)(\s*\(\s*")([^"\\\n]*)("\s*,?
 # What Zig source holds that is not code: a comment, a line of a multiline
 # string, a character literal, and a string. A builtin's name is code, and
 # none of the others starts with `@`.
-ZIG_TOKEN = re.compile(r"""//[^\n]*|\\\\[^\n]*|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|@(?:import|embedFile)(?![A-Za-z0-9_])""")
+ZIG_TOKEN = re.compile(r"""//[^\n]*|\\\\[^\n]*|'(?:[^'\\\n]+|\\.)*'|"(?:[^"\\\n]+|\\.)*"|@(?:import|embedFile)(?![A-Za-z0-9_])""")
 # A path segment that stands for a folder the path starts from: `.`, `..`, a
 # shell variable, or a command's output, as in `$root/src` or `$(pwd)/src`.
 ROOT_SEGMENT = re.compile(r"(?:\.\.?|\$\{?\w+\}?|.*\))$")
@@ -267,13 +267,12 @@ def zig_path_builtins(text: str) -> tuple[list[re.Match[str]], list[re.Match[str
     return code, other
 
 
-def rewrite_zig(text: str, old_file: str, new_file: str, moves: Moves, tracked: set[str], rewriter: PathRewriter) -> str:
+def rewrite_zig(text: str, code: list[re.Match[str]], old_file: str, new_file: str, moves: Moves, tracked: set[str], rewriter: PathRewriter) -> str:
     """A Zig file's text after the move: the import and embed paths in its
-    code are relative to the file, and the rest of its text names paths from
-    the root."""
+    code, `code` from zig_path_builtins, are relative to the file, and the
+    rest of its text names paths from the root."""
     parts = []
     last = 0
-    code, _ = zig_path_builtins(text)
     for match in code:
         parts.append(rewriter.rewrite(text[last : match.start(3)]))
         parts.append(new_zig_path(match.group(1), match.group(3), old_file, new_file, moves.files, tracked))
@@ -692,7 +691,10 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
         new_path = moves.files.get(old_path, old_path)
         if symbols_re is not None and not old_path.startswith("src/"):
             symbols += [f"{new_path}:{text.count(chr(10), 0, m.start()) + 1}" for m in symbols_re.finditer(text)]
-        outside_code = zig_path_builtins(text)[1] if old_path.endswith(".zig") else ZIG_PATH_BUILTIN.finditer(text)
+        if old_path.endswith(".zig"):
+            code, outside_code = zig_path_builtins(text)
+        else:
+            code, outside_code = [], list(ZIG_PATH_BUILTIN.finditer(text))
         for match in outside_code:
             tail = "/".join(part for part in match.group(3).split("/") if part not in (".", ".."))
             if tail in tails:
@@ -701,7 +703,7 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
             kept += [f"{old_path}:{line}" for line in rewriter.mention_lines(text)]
             continue
         if old_path.endswith(".zig"):
-            new = rewrite_zig(text, old_path, new_path, moves, tracked, rewriter)
+            new = rewrite_zig(text, code, old_path, new_path, moves, tracked, rewriter)
         else:
             new = rewriter.rewrite(text)
         if new != text:
