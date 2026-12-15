@@ -56,6 +56,8 @@ describe("toolbox A/B helpers", () => {
 
     const noUsage = summarize([request(["toolbox"], null), request(["toolbox"], usage(2, 8))]);
     expect(missingEvidence(noUsage)).toEqual(["1 main-agent request reported no usage"]);
+    const totalOnly = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], { total: 10, noCache: null, cacheRead: null, cacheWrite: null })]);
+    expect(missingEvidence(totalOnly)).toEqual(["a later main-agent request did not report its input or cache reads"]);
 
     expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], "PINEAPPLE"))).toEqual(["the answer is wrong"]);
     expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], right, false))).toEqual(["fx did not exit cleanly"]);

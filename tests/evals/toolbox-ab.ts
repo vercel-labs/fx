@@ -151,14 +151,16 @@ export function summarizeConversation(
 /**
  * Why a conversation is no evidence for the comparison: the proxy saw no
  * request of the main agent, so the task never ran there, or a request's
- * stream reported no usage, so its cache numbers are unknown. Empty when it
- * is evidence.
+ * stream reported no usage, or a later request left out its input or cache
+ * reads, so its cache numbers are unknown. Empty when it is evidence.
  */
 export function missingEvidence(summary: ConversationSummary): string[] {
   const missing: string[] = [];
   if (summary.requests === 0) missing.push("no main-agent request reached the proxy");
   if (summary.usageMissing > 0) {
     missing.push(`${summary.usageMissing} main-agent request${summary.usageMissing === 1 ? "" : "s"} reported no usage`);
+  } else if (summary.laterInput === null || summary.laterCacheRead === null) {
+    missing.push("a later main-agent request did not report its input or cache reads");
   }
   return missing;
 }
