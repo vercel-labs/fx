@@ -5560,6 +5560,8 @@ pub const WorkerRuntime = struct {
         if (self.pending_question_shared != null) {
             waiter.next = self.question_waiters;
             self.question_waiters = &waiter;
+            // A test or host that waits for a queued question hears it here.
+            self.worker_cond.broadcast(io_mod.getIo());
             defer self.removeQuestionWaiterLocked(&waiter);
             while (self.pending_question_shared != null and
                 !waiter.cancelled and
@@ -5716,6 +5718,14 @@ pub const WorkerRuntime = struct {
 
     pub fn hasQuestionWaiters(self: *WorkerRuntime) bool {
         return self.questionWaiterCount() > 0;
+    }
+
+    /// Waits, on the worker's condition, until a question batch is shown. For a test that asks
+    /// from another thread.
+    pub fn waitForPendingQuestionBatch(self: *WorkerRuntime) !void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        while (self.pending_question_shared == null) try self.waitForChange();
     }
 
     pub fn snapshotPendingQuestionBatch(self: *WorkerRuntime, alloc: std.mem.Allocator) !?PendingQuestionBatchSnapshot {
@@ -15699,7 +15709,7 @@ test "two concurrent question requests serialize on the slot without panicking" 
 
     var second_state = QuestionThreadState{};
     const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
-    io_mod.sleep(15 * std.time.ns_per_ms);
+    try waitForQuestionWaiters(&runtime);
 
     try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
     try std.testing.expect(testing_event.setInTime(&first_state.returned));
@@ -15743,12 +15753,9 @@ fn runMcpElicitationRequestWithTicket(
 }
 
 fn waitForQuestionWaiters(worker: *WorkerRuntime) !void {
-    var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
-        if (worker.hasQuestionWaiters()) return;
-        io_mod.sleep(1 * std.time.ns_per_ms);
-    }
-    return error.TestExpectedEqual;
+    worker.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer worker.worker_mutex.unlock(io_mod.getIo());
+    while (worker.question_waiters == null) try worker.waitForChange();
 }
 
 test "cancelling a waiting question ticket removes only that waiter and leaves the shown question" {

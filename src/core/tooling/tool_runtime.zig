@@ -3788,10 +3788,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
 
 /// Waits, with a deadline, until the worker shows a question. A test thread answers or cancels it then.
 fn waitUntilQuestionShown(worker: *WorkerRuntime) void {
-    var waited: usize = 0;
-    while (!worker.hasPendingQuestionBatch() and waited < 5000) : (waited += 1) {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    worker.waitForPendingQuestionBatch() catch unreachable;
 }
 
 /// Answers the shown question with `label`. The answer is allocated with the allocator the
