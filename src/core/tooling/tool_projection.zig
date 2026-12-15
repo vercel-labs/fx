@@ -17,6 +17,10 @@ pub const Options = struct {
     subagent_available: bool = false,
     /// Whether this surface runs monitors: only the terminal UI does.
     monitor_available: bool = false,
+    /// Whether this agent's questions reach someone who can answer them:
+    /// the person at the terminal, an ACP client that shows forms, or the
+    /// agent's parent. fx's question tool is offered only then.
+    questions_answerable: bool = false,
     /// Profiles main can start a subagent in, listed beside the `subagent` tool.
     subagent_profiles: []const profiles.Entry = &.{},
     /// Built-in tools fx lists in the toolbox menu instead of sending.
@@ -548,6 +552,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (options.permission_mode != .yolo) {
@@ -850,6 +855,33 @@ test "subagent and shell selection follow host capability" {
     try expectContainsName(available.advertised_names, "subagent");
     try expectNotContainsName(available.advertised_names, "task");
     try expectContainsName(available.advertised_names, "shell");
+}
+
+test "fx's question tool is offered, directly or behind toolbox, only where a question can be answered" {
+    const alloc = std.testing.allocator;
+    var host_question = test_ask_user_question;
+    host_question.name = "host_question";
+    host_question.executor_kind = .host;
+    const tools = test_all_tools ++ [_]tool_dispatch.Tool{ test_toolbox, host_question };
+    const order = test_order ++ [_][]const u8{"toolbox"};
+    const set = tool_set_contract.ToolSet{
+        .registry = .{ .tools = &tools },
+        .order = &order,
+        .read_only_tool_names = test_read_only_names[0..],
+    };
+    const behind = [_][]const u8{ "install_skill", "ask_user_question" };
+    for ([_]bool{ false, true }) |answerable| {
+        var direct = try buildModelToolProjectionForSet(alloc, set, .{ .questions_answerable = answerable });
+        defer direct.deinit(alloc);
+        try std.testing.expectEqual(answerable, containsName(direct.advertised_names, "ask_user_question"));
+        // A host's own tool is the host's to offer.
+        try expectContainsName(direct.advertised_names, "host_question");
+
+        var on_demand = try buildModelToolProjectionForSet(alloc, set, .{ .questions_answerable = answerable, .behind_toolbox = &behind });
+        defer on_demand.deinit(alloc);
+        try expectNotContainsName(on_demand.advertised_names, "ask_user_question");
+        try std.testing.expectEqual(answerable, containsName(on_demand.toolbox_builtins, "ask_user_question"));
+    }
 }
 
 test "the subagent guidance lists each profile on one bounded line and marks the repository's own" {

@@ -73,6 +73,9 @@ pub const Read = struct {
     /// paste, keys typed, or the part of an answer cut by the probe's own
     /// read. They are dropped, each delivery whole.
     dropped_bytes: usize = 0,
+    /// The read stopped at `max_read_bytes`: input may still wait, and it
+    /// may be the rest of a paste whose start marker this read took.
+    cut: bool = false,
 };
 
 pub const LateAnswers = struct {
@@ -121,7 +124,12 @@ pub const LateAnswers = struct {
         var read_bytes: usize = 0;
         var answer_bytes: usize = 0;
         const outcome = self.readUntilLast(fd, deadline_ms, stop, marks, &read_bytes, &answer_bytes);
-        return .{ .outcome = outcome, .answer_bytes = answer_bytes, .dropped_bytes = read_bytes - answer_bytes };
+        return .{
+            .outcome = outcome,
+            .answer_bytes = answer_bytes,
+            .dropped_bytes = read_bytes - answer_bytes,
+            .cut = outcome == .timed_out and read_bytes >= max_read_bytes,
+        };
     }
 
     fn readUntilLast(
@@ -508,4 +516,42 @@ test "input that never stops ends the read soon after its deadline, and within a
     try testing.expectEqual(Outcome.timed_out, result.outcome);
     try testing.expect(io_mod.milliTimestamp() - started < 1_000);
     try testing.expect(result.dropped_bytes <= 128 * 1024);
+}
+
+test "a read that stops at its byte bound says it cut the input, and the tracker keeps the paste it started open" {
+    const fds = try testPipe();
+    defer closePipe(fds);
+    const start = "\x1b[200~";
+    const line: [64]u8 = @splat('p');
+    // More than the bound and one more delivery, so input always waits after it.
+    const lines = (max_read_bytes + 2 * delivery_bytes) / line.len;
+    const total = start.len + lines * line.len;
+    const Paste = struct {
+        /// A paste's start marker and more than the read takes, no end.
+        fn write(write_fd: std.posix.fd_t, count: usize) void {
+            writeAll(write_fd, start) catch return;
+            const chunk: [64]u8 = @splat('p');
+            for (0..count) |_| writeAll(write_fd, &chunk) catch return;
+        }
+    };
+    var writer = try std.Io.concurrent(io_mod.getIo(), Paste.write, .{ fds[1], lines });
+    defer writer.await(io_mod.getIo());
+    var answers: LateAnswers = .{};
+    noteOwed(&answers, false);
+    var stop = std.atomic.Value(bool).init(false);
+    var marks: paste_marks.Tracker = .{};
+    const result = answers.readMarked(fds[0], io_mod.milliTimestamp() + 2_000, &stop, &marks);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expect(result.cut);
+    try testing.expect(marks.inside);
+    // The rest of the paste waits for its reader (vercel-labs/fx/188).
+    const taken = result.answer_bytes + result.dropped_bytes;
+    try testing.expect(taken < total);
+    var left = total - taken;
+    var rest: [4096]u8 = undefined;
+    while (left > 0) {
+        const n = std.c.read(fds[0], &rest, @min(rest.len, left));
+        if (n <= 0) return error.TestRestMissing;
+        left -= @intCast(n);
+    }
 }

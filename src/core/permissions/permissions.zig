@@ -432,6 +432,8 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     };
     const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
     if (std.ascii.eqlIgnoreCase(target, resolved)) return true;
+    // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
+    // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
     const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -1232,6 +1234,38 @@ test "a hooks trust file that is a symlink is refused at the file it points to" 
     };
     defer beside.deinit(alloc);
     try std.testing.expectEqual(file_mutation_contract.ControlFile.none, beside.control_file);
+}
+
+test "a dangling relative hooks trust file under a symlinked home is refused at the file the system would make" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // The home folder is a symlink to `users/me`, so the link's `../..` leads from `users/me/.fx` to `users`.
+    try tmp.dir.createDirPath(io, "users/me/.fx");
+    try tmp.dir.symLink(io, "users/me", "home-link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../trust-real.json", "users/me/.fx/hooks-trust.json", .{});
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home-link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("users/trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
 }
 
 test "fx's control files are marked as file-mutation targets, missing or not, and a plain file is not" {

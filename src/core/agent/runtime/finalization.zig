@@ -81,6 +81,9 @@ pub const TurnFinalizationGuard = struct {
     /// its end is written, so a failure that ends it must end it there too
     /// (`AgentRuntimeDeps.session_log_turns`).
     turn_saved: bool = false,
+    /// The prompt's write at the turn's start failed, and no write of the
+    /// turn has landed since, so the next send writes it first.
+    prompt_unsaved: bool = false,
     /// The step an error ended had its request closed for a closed window,
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
