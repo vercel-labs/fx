@@ -108,6 +108,7 @@ pub fn runNestedPreToolUse(
     if (comptime host_target.is_wasm) {
         return .{ .allow = .{ .updated_call = prepared.call() } };
     }
+    const initial_args = prepared.call().arguments_json;
     var subject: ?types.ToolCall = if (call.toolbox_lookup != null) blk: {
         var marked = prepared.call();
         marked.toolbox_lookup = call.toolbox_lookup;
@@ -138,9 +139,15 @@ pub fn runNestedPreToolUse(
         };
         return .{ .deny = reason };
     }
+    var updated_call = subject orelse prepared.call();
+    // Rewritten inputs invalidate the original toolbox permission target; the caller
+    // must re-derive it from the rewritten arguments before admission.
+    if (!std.mem.eql(u8, updated_call.arguments_json, initial_args)) {
+        updated_call.toolbox_lookup = null;
+    }
     return .{ .allow = .{
         .permission = applied.permission,
-        .updated_call = subject orelse prepared.call(),
+        .updated_call = updated_call,
     } };
 }
 
@@ -4408,5 +4415,46 @@ test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fa
     switch (invalid) {
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "runNestedPreToolUse clears stale toolbox_lookup when updatedInput rewrites arguments" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+
+    try writeHookFile(
+        alloc,
+        &fixture,
+        \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
+        ,
+    );
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+
+    const result = try runNestedPreToolUse(arena, .{
+        .lifecycle = .{
+            .view = old_hooks.RuntimeView.empty(),
+            .scope = .{ .kind = .ask, .workspace_root = fixture.workspace },
+            .outcome_allocator = arena,
+            .user_hooks = &runtime,
+            .trust_required = false,
+        },
+        .permission_mode = .auto,
+    }, .{
+        .id = "call-1",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"demo\",\"kind\":\"skill\"}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "demo" },
+    });
+    switch (result) {
+        .deny => return error.TestExpectedAllow,
+        .allow => |allowed| {
+            try std.testing.expect(allowed.updated_call.toolbox_lookup == null);
+            try std.testing.expect(std.mem.find(u8, allowed.updated_call.arguments_json, "\"hidden\"") != null);
+        },
     }
 }
