@@ -277,6 +277,7 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         runs = files_job_runs(REPO_ROOT, job)
         # ci-diff-base.sh sources clean-git.sh beside it.
         self.assertIn("scripts/clean-git.sh", runs)
+        self.assertIn("benchmarks/shell_command_overhead.py", runs)
         for path in sorted(runs):
             with self.subTest(path):
                 self.assert_decision(self.write(path), run=True)

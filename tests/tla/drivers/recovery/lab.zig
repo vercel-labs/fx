@@ -69,6 +69,7 @@ const DiskOut = struct {
     clean: bool = false,
     deaths: u8 = 0,
     need: ?[]const u8 = null,
+    cause: ?[]const u8 = null,
 };
 
 const Result = struct {
@@ -146,7 +147,7 @@ fn stateOut(state: *const recovery.State) StateOut {
 
 /// The record as `recovery.zig` documents its layout: byte 0 version 1,
 /// byte 1 phase, byte 2 flags (bit 0 clean exit), byte 3 need, byte 7
-/// abrupt deaths, bytes 28 to 31 a CRC-32 of bytes 0 to 27. Anything else
+/// abrupt deaths, byte 9 cause, bytes 28 to 31 a CRC-32 of bytes 0 to 27. Anything else
 /// reads as torn, which the module never writes.
 fn diskOut(record: recovery.Record) DiskOut {
     const torn: DiskOut = .{ .ph = "torn" };
@@ -164,7 +165,13 @@ fn diskOut(record: recovery.Record) DiskOut {
         @tagName(value)
     else
         return torn;
-    return .{ .ph = ph, .clean = record[2] & 1 != 0, .deaths = record[7], .need = need };
+    const cause: ?[]const u8 = if (record[9] == 0)
+        null
+    else if (std.enums.fromInt(recovery.Failure.Kind, record[9])) |value|
+        @tagName(value)
+    else
+        return torn;
+    return .{ .ph = ph, .clean = record[2] & 1 != 0, .deaths = record[7], .need = need, .cause = cause };
 }
 
 fn planOut(plan: recovery.Plan) PlanOut {
@@ -183,6 +190,7 @@ fn eventNamed(name: []const u8) ?recovery.Event {
     if (std.mem.eql(u8, name, "responding")) return .responding;
     if (std.mem.eql(u8, name, "succeeded")) return .succeeded;
     if (std.mem.eql(u8, name, "user_continue")) return .user_continue;
+    if (std.mem.eql(u8, name, "model_picked")) return .model_picked;
     if (std.mem.eql(u8, name, "sign_in_closed")) return .sign_in_closed;
     if (std.mem.eql(u8, name, "user_cancel")) return .user_cancel;
     if (std.mem.eql(u8, name, "closing")) return .closing;

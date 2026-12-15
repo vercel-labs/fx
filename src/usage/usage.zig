@@ -3,6 +3,29 @@
 //! CLI call the `Dashboard` and render its `Snapshot`. AI Gateway sign-ins
 //! read usage reports; a ChatGPT plan through Codex reads its limits, and a
 //! Grok plan its allowance and credits. All usage logic lives here.
+//!
+//! `Accounts` reads every connected account at once, without switching
+//! providers: one `Dashboard` for each built-in provider fx is signed in to,
+//! and a row for each configured connection, which is never fetched.
+//!
+//! Each account's report has one of four states (`Status`):
+//!   ready        the last fetch stored its report, or none has run yet
+//!   fetching     a fetch for the account is in flight
+//!   failed       the last fetch failed; the last report stays, with its age
+//!   unavailable  nothing to fetch with: no usable sign-in, or a provider
+//!                whose usage fx cannot read, such as a configured connection
+//! A report carries the time its fetch started (`fetchedAtMs`), and an
+//! account shows only reports of the sign-in it holds now.
+//!
+//! Refresh rules, for each account on its own (`policy.zig`): at most one
+//! fetch in flight; opening and the timer wait for the 60-second floor after
+//! a fetch starts or fails; the 15-minute timer runs only while open; Ctrl+R
+//! (`refresh`) skips the floor but never starts a second fetch. Nothing
+//! fetches before the first open. A switched sign-in starts over with its own
+//! floor, and a dropped one cancels its fetch. A reply that arrives after a
+//! switch, a sign-out, or a close is cached for its own sign-in and never
+//! shown for another. `tests/tla/usage/ConnectedAccounts.tla` models these
+//! rules, and `tests/tla/usage/LeanUsage.tla` the floor, timer and days.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,6 +36,7 @@ pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
 pub const google = @import("google.zig");
+const accounts = @import("accounts.zig");
 const secret = @import("../core/auth/secret.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
@@ -22,6 +46,13 @@ const Io = std.Io;
 pub const Period = view.Period;
 pub const View = view.View;
 pub const Scope = report.Scope;
+pub const Accounts = accounts.Accounts;
+pub const Connections = accounts.Connections;
+pub const SignIn = accounts.SignIn;
+pub const Provider = accounts.Provider;
+pub const Account = accounts.Account;
+pub const Row = accounts.Row;
+pub const Overview = accounts.Overview;
 
 /// Which service a request goes to; fx resolves the origin.
 pub const Service = enum {
@@ -344,6 +375,25 @@ pub const Dashboard = struct {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.is_open = false;
+    }
+
+    /// The sign-in is gone: drops it and its numbers, and cancels its fetch,
+    /// whose answer then stores nothing. Never waits on the fetch. A later
+    /// `open` starts over, with a floor of its own.
+    pub fn forget(self: *Dashboard) void {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        self.is_open = false;
+        if (self.queued_job) |*job| {
+            job.deinit(self.gpa);
+            self.queued_job = null;
+            self.fetch_state.in_flight = false;
+        }
+        if (self.fetch_state.in_flight) self.cancel.store(true, .release);
+        self.dropSessionLocked(.no_gateway_sign_in);
+        self.failure = null;
+        self.fetch_owed = false;
+        self.bump();
     }
 
     /// `Ctrl+R`. Returns whether a fetch started.

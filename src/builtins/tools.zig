@@ -307,7 +307,7 @@ const toolbox_description =
 const install_skill_description =
     "Install a skill into fx's skill storage when the user asks. Pass the source as given; fx checks it.";
 const ask_user_question_description = std.fmt.comptimePrint(
-    "Ask the user 1-{d} multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option.",
+    "Ask the user 1-{d} multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option. The user may see the text you write before this call only as a short summary, so put everything the user needs to decide, such as findings and tradeoffs, in the questions.",
     .{question_answer.max_questions},
 );
 const ask_user_question_option_schema = model_tool_schema.ObjectSchemaSpec{
@@ -994,9 +994,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "c3b8752f7b7d4a3a97f76a6c9f14401ac887fc039d5afbd40a7c9e22c7dbf7be"
+            "b7a37dc7f65fcd9b31511ef5df23ccc58ddf447d7aa1ebc802a65a9ec7cc09d7"
         else
-            "0088f26bef17383fa105cef9b2731ee0902ea933189cee5d107d6d7fbe77f37a",
+            "4f251877e71fea69d7611dad98642e3fca9d875fc13715d5c252877aa6e62894",
         &actual_hex,
     );
 }
@@ -1589,6 +1589,9 @@ test "built-in ask_user_question owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "when a decision blocks you") != null);
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "the workspace cannot answer") != null);
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "The user can also type an answer") != null);
+    // Some models send the text before a call only as a short summary, so the
+    // question itself carries what the user needs to decide.
+    try std.testing.expect(std.mem.find(u8, ask_user_question.description, "put everything the user needs to decide") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"name\":\"ask_user_question\"") != null);
     try std.testing.expect(std.mem.startsWith(u8, ask_user_question.description, "Ask the user 1-20 multiple-choice questions"));
     try std.testing.expect(std.mem.find(u8, schema_json, "\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":20") != null);
@@ -1647,7 +1650,7 @@ test "built-in ask_user_question dispatch uses live interactive callback" {
     try std.testing.expectEqualStrings("[{\"question\":\"Proceed?\",\"answer\":\"Yes\"}]", result.body);
 }
 
-test "built-in ask_user_question dispatch returns noninteractive sentinel before parsing" {
+test "built-in ask_user_question with no one to answer fails before parsing and says what to do instead" {
     var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
         .id = "ask_1",
         .name = "ask_user_question",
@@ -1655,8 +1658,8 @@ test "built-in ask_user_question dispatch returns noninteractive sentinel before
     });
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.success, result.status);
-    try std.testing.expectEqualStrings(ask_user_question_impl.not_available_sentinel, result.body);
+    try std.testing.expectEqual(.failure, result.status);
+    try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
 }
 
 test "built-in vision owns product metadata schema and callbacks" {
