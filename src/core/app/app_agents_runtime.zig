@@ -2703,16 +2703,16 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether the run on screen has work going besides the screen
         /// agent's own turn: the instance at the top of its tree runs, waits,
-        /// or has events the loop has not applied, when another agent of the
-        /// run is on screen; a subagent anywhere in that tree works or holds
-        /// an unapplied result; or a host in the tree stays busy until its
-        /// report is posted or handed over. The terminal's program status
-        /// and the turn-end sound wait for all of it, whichever agent of the
-        /// run is on screen. Main loop only.
+        /// has events the loop has not applied, or still paces its reply out,
+        /// when another agent of the run is on screen; a subagent anywhere in
+        /// that tree works or holds an unapplied result; or a host in the
+        /// tree stays busy until its report is posted or handed over. The
+        /// terminal's program status and the turn-end sound wait for all of
+        /// it, whichever agent of the run is on screen. Main loop only.
         pub fn runWorkBesidesScreen(app: *App) bool {
             const screen = agents.screenAgentOf(app);
             const root = screenRunRoot(app);
-            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents())) return true;
+            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents() or hiddenPacerOf(app, root).hasPending())) return true;
             if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(root))) return true;
             for (app.child_agents.items) |child| {
                 // The cheap checks go first: the tree walk runs only for busy ones.
@@ -2837,6 +2837,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn runWorkGoing(app: *App) bool {
             const screen = agents.screenAgentOf(app);
             return turnInFlight(screen) or screen.worker.hasPendingEvents() or runWorkBesidesScreen(app);
+        }
+
+        /// Whether the terminal's program status reports how `agent`'s turns
+        /// end: it is on screen, or it is the instance at the top of the run
+        /// of the subagent on screen. It reads `agent_on_screen`, so a visit
+        /// to a hidden agent changes nothing.
+        pub fn reportsRunResult(app: *App, agent: *const AppAgent) bool {
+            const child = app.agent_on_screen orelse return agent == &app.main_agent;
+            if (agent == &child.agent) return true;
+            return child.agent.role == .subagent and rootInstance(app, child) == agent;
         }
 
         /// The activity row for an agent on screen whose turn ended while its
@@ -3589,28 +3599,41 @@ pub fn Runtime(comptime App: type) type {
         /// answer it (`parentRoutedApproval`); `announceUnansweredApprovals`
         /// covers a parent that does not.
         pub fn approvalWaitsOnPerson(app: *App, agent: *const agents.Agent) bool {
-            for (app.child_agents.items) |child| {
-                if (&child.agent == agent) return !parentRoutedApproval(app, child);
-            }
-            return true;
+            const child = hostedOf(app, agent) orelse return true;
+            return !parentRoutedApproval(app, child);
         }
 
         /// Sends the attention signal, once, for each subagent approval its
-        /// parent was to answer but no longer can: the parent has no turn
-        /// going or waiting, no event left to apply, and no delivery on its
-        /// way, so only the person can answer it now. Main loop only.
+        /// parent was to answer but no longer can: the parent was told of it
+        /// and has not answered it, and has no turn going or waiting, no
+        /// event left to apply, and no delivery on its way, so only the
+        /// person can answer it now. Main loop only.
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
+                const prompt = &child.agent.approval_prompt;
+                if (!prompt.isActive() or prompt.rule_management != null) continue;
                 // Each approval has its own stamp, so one that opens right
                 // after another closed is announced too.
-                if (!child.agent.approval_prompt.isActive() or child.announced_approval == child.approval_asked) continue;
+                if (child.announced_approval == child.approval_asked) continue;
                 if (!parentRoutedApproval(app, child)) continue;
+                // The registry, since the prompt stays until the child's next
+                // sync. The note is posted before the request counts as noted,
+                // so once it does, `parentMayAnswer` sees its delivery; still
+                // noted after, the parent did not answer it meanwhile.
+                if (!approvalWaitsNoted(app, child)) continue;
                 if (parentMayAnswer(app, child)) continue;
+                if (!approvalWaitsNoted(app, child)) continue;
                 child.announced_approval = child.approval_asked;
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(&child.agent, child.agent.worker.activeTurnId(), .permission);
                 }
             }
+        }
+
+        fn approvalWaitsNoted(app: *App, child: *ChildAgent) bool {
+            const host = hostOf(app, child) orelse return false;
+            const request = child.agent.approval_prompt.request orelse return false;
+            return host.approvalWaitsNoted(child.id, request.id);
         }
 
         fn parentMayAnswer(app: *App, child: *ChildAgent) bool {
@@ -3791,6 +3814,15 @@ pub fn Runtime(comptime App: type) type {
         /// child is on screen, its own slot's otherwise.
         fn pacerOf(app: *App, child: *ChildAgent) *AssistantPacer {
             return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
+        }
+
+        /// The pacer that holds the text of `agent`, which is not the screen
+        /// agent: its own slot's, or, while it is on screen and a visit puts
+        /// another agent's slot on the screen, that slot's (`visitScreen`).
+        fn hiddenPacerOf(app: *App, agent: *AppAgent) *AssistantPacer {
+            const on_screen: *AppAgent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            const holder = if (agent == on_screen) agents.screenAgentOf(app) else agent;
+            return &screenOf(app, hostedOf(app, holder)).pacer;
         }
 
         /// The app's subagents in the order they started, for `/trace` and a
@@ -4874,16 +4906,20 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones the person
-        /// typed that its worker had queued and not started, which leave with it, whether its session log kept
-        /// them or not. Call once its worker was told to stop: a stopped worker
-        /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
-        /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
-        /// exit line instead.
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts what the person typed
+        /// that its worker still held, which leaves with it: the prompts it had queued and not started and the
+        /// steering a cancelled turn took that no request carried, whether its session log kept them or not, and
+        /// the steering a request carried with no response byte back, as the exit counts it
+        /// (`closeQueuesForExit`). Call once its worker was told to stop. The count closes its queue in the same
+        /// step (`WorkerRuntime.closeQueueForExit`), so no prompt or steer it counts is sent after. The close or the
+        /// switch that drops it says so once, for every agent it drops (R3.8). At exit,
+        /// `discardChildSubmissions` counts the first kind for the exit line instead.
         fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
-            return .{
-                .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
-                .queued = agent.worker.countPendingUserPrompts().total(),
+            const unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
+            const held = agent.worker.closeQueueForExit();
+            return switch (agent.role) {
+                .subagent => .{ .unsent = unsent, .queued = held.total(), .subagent_unconfirmed = held.unconfirmed.total() },
+                .instance => .{ .unsent = unsent, .queued = held.total(), .unconfirmed = held.unconfirmed.unrecorded },
             };
         }
 
@@ -5938,4 +5974,233 @@ test "only a subagent has a purpose to show, and the list's search reads it with
     try std.testing.expect(matchesSearchText("auditor", "Review the parser", text, "parser"));
     try std.testing.expect(!matchesSearchText("auditor", "Review the parser", text, "giraffe"));
     try std.testing.expect(!matchesSearchText("auditor", "", "", "zebra"));
+}
+
+/// Main with one subagent on a real subagent host and its approval registry,
+/// for whether the person hears of the subagent's approval: as it opens
+/// (`approvalWaitsOnPerson`) or once main can no longer answer it
+/// (`announceUnansweredApprovals`).
+const ApprovalAttentionTest = struct {
+    const App = struct {
+        alloc: Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        child_handoffs: Handoffs = .{},
+        approval_lender: ?*ChildAgent = null,
+        attention_count: usize = 0,
+
+        pub fn dispatchAttentionRequired(self: *App, _: *agents.Agent, _: u64, _: @import("../hooks/hooks.zig").AttentionKind) void {
+            self.attention_count += 1;
+        }
+    };
+    const Agents = Runtime(App);
+    const work_id = "work-1";
+
+    parent: subagent_child_state.TestParent,
+    host: *subagent_tool_host.Runtime,
+    app: App,
+    child: ChildAgent,
+    child_id: [7]u8,
+    /// Only its address is read: a run in flight has a turn.
+    turn: subagent_execution.TurnContext,
+
+    fn init(self: *ApprovalAttentionTest, started_by: subagent_reports.StartedBy) !void {
+        const alloc = std.testing.allocator;
+        try self.parent.init(alloc);
+        errdefer self.parent.deinit();
+        self.host = try subagent_tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = noAuthority }, .{});
+        errdefer self.host.deinit();
+        self.app = .{};
+        self.app.main_agent.session_persistence.subagent_host = self.host;
+        self.child_id = "child-1".*;
+        self.child = .{ .id = &self.child_id, .agent = .{ .role = .subagent } };
+        self.child.agent.child_run = .{
+            .child_id = &self.child_id,
+            .admission = undefined,
+            .authority_resolver = self.host.authorityResolver(),
+            .work_id = if (started_by == .parent) @constCast(work_id) else &.{},
+            .turn = &self.turn,
+        };
+        try self.app.child_agents.append(alloc, &self.child);
+    }
+
+    fn deinit(self: *ApprovalAttentionTest) void {
+        const alloc = std.testing.allocator;
+        self.app.child_agents.deinit(alloc);
+        self.child.agent.approval_prompt.deinit(alloc);
+        self.app.main_agent.session_persistence.subagent_host = null;
+        self.host.deinit();
+        self.parent.deinit();
+    }
+
+    fn noAuthority(_: ?*anyopaque, _: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+        return error.HostAuthorityUnavailable;
+    }
+
+    /// Opens approval `id` on the child's prompt, as its worker's sync does,
+    /// stamped as the tree's next prompt.
+    fn ask(self: *ApprovalAttentionTest, id: u64) !void {
+        _ = try self.child.agent.approval_prompt.syncRequest(std.testing.allocator, .{ .id = id, .label = "run ls" });
+        self.child.approval_asked = id;
+    }
+
+    /// Registers approval `id` for main to answer, as the child's observer
+    /// does before it posts the note; `markNoted` then counts the note.
+    fn register(self: *ApprovalAttentionTest, id: u64) !void {
+        var key: [32]u8 = undefined;
+        try self.host.approvals.registerTool(
+            try keyOf(&key, id),
+            self.child.id,
+            self.host.root_id,
+            work_id,
+            .{ .id = id, .label = "run ls" },
+            .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+            &.{},
+            .{ .context = self, .submit_fn = takeAnswer, .cancel_fn = noop, .pin_fn = pinned, .release_fn = noop },
+            0,
+        );
+    }
+
+    fn markNoted(self: *ApprovalAttentionTest, id: u64) !void {
+        var key: [32]u8 = undefined;
+        self.host.approvals.markNoted(try keyOf(&key, id));
+    }
+
+    /// Main answers approval `id` on its own worker: the binding goes, and the
+    /// child's prompt still shows it until the child's next sync.
+    fn mainDenies(self: *ApprovalAttentionTest, id: u64) !void {
+        var key: [32]u8 = undefined;
+        _ = try self.host.approvals.resolve(try keyOf(&key, id), self.child.id, .deny, null, 0);
+    }
+
+    fn announce(self: *ApprovalAttentionTest) usize {
+        Agents.announceUnansweredApprovals(&self.app);
+        return self.app.attention_count;
+    }
+
+    fn keyOf(buffer: *[32]u8, id: u64) ![]const u8 {
+        return std.mem.print(buffer, "approval-{d}", .{id});
+    }
+
+    fn takeAnswer(
+        _: *anyopaque,
+        _: u64,
+        response: permission_request.OwnedPermissionResponse,
+        _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+        var owned = response;
+        owned.deinit();
+        return .accepted;
+    }
+
+    fn pinned(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn noop(_: *anyopaque) void {}
+};
+
+test "an approval main is to answer signals the person only after its note is posted and main can no longer answer it" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+
+    // The child's worker publishes the request before its observer posts
+    // the note, so main does not know of it yet.
+    try t.register(1);
+    try t.ask(1);
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+
+    // Main runs: it may still answer.
+    try t.markNoted(1);
+    try std.testing.expect(t.app.main_agent.worker.beginDirectProcessing(5));
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+
+    // Main ends its work with the approval left open: the person hears once.
+    t.app.main_agent.worker.finishProcessing();
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+}
+
+test "an approval whose note was never posted gives no signal" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+
+    // The note failed, so the observer withdrew the request and refuses it,
+    // while the child's prompt still shows it until its next sync.
+    try t.ask(1);
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+}
+
+test "an approval main answered gives no signal while the child's prompt still shows it" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+
+    try t.register(1);
+    try t.markNoted(1);
+    try t.ask(1);
+    try t.mainDenies(1);
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+
+    // The next approval main leaves open is announced on its own.
+    try t.register(2);
+    try t.markNoted(2);
+    try t.ask(2);
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+}
+
+test "the confirmation of /permissions remember on a subagent's screen gives no signal" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+
+    // Main answered an earlier approval, which left its stamp unannounced.
+    try t.register(1);
+    try t.markNoted(1);
+    try t.ask(1);
+    try t.mainDenies(1);
+    _ = try t.child.agent.approval_prompt.syncRequest(std.testing.allocator, null);
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+
+    try t.child.agent.approval_prompt.syncRuleManagement(
+        std.testing.allocator,
+        .{ .id = 2, .label = "Remember allow for this saved session", .confirmation_only = true },
+        .{ .revoke = .{ .id = .{ .value = 1 }, .expected_generation = 1 } },
+    );
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+}
+
+test "only an approval main is to answer waits for main before the person hears of it" {
+    // A turn the person typed on the subagent's screen.
+    {
+        var t: ApprovalAttentionTest = undefined;
+        try t.init(.user);
+        defer t.deinit();
+        try t.register(1);
+        try t.markNoted(1);
+        try t.ask(1);
+        try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
+        try std.testing.expectEqual(@as(usize, 0), t.announce());
+    }
+    // A command's `fx mcp call` in a run main started.
+    {
+        var t: ApprovalAttentionTest = undefined;
+        try t.init(.parent);
+        defer t.deinit();
+        try t.ask(1);
+        t.child.agent.approval_prompt.any_time = true;
+        try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
+        try std.testing.expectEqual(@as(usize, 0), t.announce());
+    }
+    // An approval main is to answer, and main's own.
+    {
+        var t: ApprovalAttentionTest = undefined;
+        try t.init(.parent);
+        defer t.deinit();
+        try t.ask(1);
+        try std.testing.expect(!ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
+        try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.app.main_agent));
+    }
 }
