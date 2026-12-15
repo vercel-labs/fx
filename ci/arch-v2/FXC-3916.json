@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-3916",
+  "state": "pending",
+  "checks": [
+    {
+      "name": "strict size tests: fixture report.json of +20000 bytes and no size-ok label fails, +100 bytes with a reason passes, no base is unknown (never 0) and fails",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_size_rule.py"],
+      "passes": false
+    }
+  ]
+}

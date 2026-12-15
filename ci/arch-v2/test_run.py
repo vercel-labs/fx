@@ -633,8 +633,9 @@ class SizeTests(unittest.TestCase):
         self.assertEqual("binary-size-evidence-linux-aarch64-42", size_report.artifact_name("aarch64-linux", 42))
 
 
-class CiTests(RepoTestCase):
-    """run.py ci, end to end: the event file, the label, and the step summary."""
+class CiCase(RepoTestCase):
+    """A fixture repository with one change, for running run.py ci on it. It
+    has no tests of its own, so other test files can build on it."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -662,6 +663,10 @@ class CiTests(RepoTestCase):
         args = ["ci", "--base", self.base, "--head", self.head, "--event", str(event), "--repo", "o/r"]
         with mock.patch("sys.stdout"):
             return run.main(args)
+
+
+class CiTests(CiCase):
+    """run.py ci, end to end: the event file, the label, and the step summary."""
 
     def test_an_unlabeled_pull_request_runs_the_check_files_and_the_lane_check(self) -> None:
         with mock.patch.object(size_report, "fetch") as fetch:
