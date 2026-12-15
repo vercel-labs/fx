@@ -11983,6 +11983,46 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
+  test("with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    enableChildCooperation(home);
+    const go = join(home, "go");
+    // The main agent's command asks, yields, and waits until the subagent's
+    // command has asked too, so both commands hold the bridge at once.
+    const mainCommand = `"$FX_BIN" session info --json > '${join(home, "main.json")}'; while [ ! -f '${go}' ]; do sleep 0.1; done`;
+    const childCommand = `"$FX_BIN" session info --json > '${join(home, "child.json")}'; touch '${go}'`;
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) {
+        if (body.includes('"worker_info"')) return fakeGatewayFinalText("CHILD_DONE\n");
+        return fakeGatewayToolCall("worker_info", "shell", { request: { action: "run", command: childCommand, profile: "clean" } });
+      }
+      if (body.includes('"delegate_info"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      if (body.includes('"main_wait"')) {
+        return fakeGatewayToolCall("delegate_info", "subagent", { request: { action: "message", agent: "worker", message: "Ask about your session." } });
+      }
+      return fakeGatewayToolCall("main_wait", "shell", { request: { action: "run", command: mainCommand, profile: "clean", yield_time_ms: 1000 } });
+    });
+    try {
+      const env = {
+        HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "info-both-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+      const result = await runFx(["ask", "--json", "Wait, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const chat: string = JSON.parse(result.stdout).session_id;
+      // The subagent asked while the main agent's command still ran.
+      expect(existsSync(go)).toBe(true);
+      const main = JSON.parse(readFileSync(join(home, "main.json"), "utf8"));
+      const child = JSON.parse(readFileSync(join(home, "child.json"), "utf8"));
+      expect({ session: main.session_id, agent: main.agent }).toEqual({ session: chat, agent: null });
+      expect({ session: child.session_id, agent: child.agent }).toEqual({ session: chat, agent: "worker" });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
   test("with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
