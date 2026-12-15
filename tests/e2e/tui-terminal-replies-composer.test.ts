@@ -78,6 +78,31 @@ test("waitFor gives up at its deadline and names what it waited for and the end 
   }
 }, 5_000);
 
+// FXC-4711: the test above leaves the trace empty, so nothing showed that the
+// failure cuts a long trace to its last 2000 bytes and escapes them.
+test("waitFor's failure shows the last 2000 bytes of a long trace, escaped", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "fx-wait-trace-"));
+  const text = `${"t".repeat(2100)}\nline\x1b[31mred\x1b[0m\n`;
+  tracePath = join(folder, "trace.log");
+  writeFileSync(tracePath, text);
+  try {
+    const failure = await waitFor(() => false, "a trace line that never comes", new Promise<never>(() => {}), 50).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const lines = failure?.message.split("\n") ?? [];
+    expect(lines).toEqual([
+      "waited 50 ms for a trace line that never comes; fx wrote 0 bytes",
+      `last 2000 bytes of output: ""`,
+      `last 2000 bytes of the trace: ${JSON.stringify(text.slice(-2000))}`,
+    ]);
+    expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+  } finally {
+    tracePath = "";
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5_000);
+
 // On macOS, Bun watches a directory through FSEvents, which reports a write
 // only when the writer closes the file, and fx keeps its trace open. So a
 // wait also checks again on this interval.

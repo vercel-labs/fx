@@ -387,6 +387,9 @@ test "credits lookup frees several retired lookups that ended in one pass, with 
     var second: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
     defer lookup.deinit();
+    // Before the deinit, which awaits the tasks, when a check fails first.
+    defer first.release();
+    defer second.release();
 
     try std.testing.expectEqual(Start.started, try lookup.start(first.provider(), .{ .credential = null, .tenant = null }, null, 0));
     // A failed yield only spins once more.
@@ -418,6 +421,12 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     var running: HeldCredits = .{ .ignores_cancel = true };
     var current: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
+    // Frees what the lookup still holds when a check fails before it is left
+    // for exit, after the releases below.
+    defer lookup.deinit();
+    defer ended.release();
+    defer running.release();
+    defer current.release();
 
     try std.testing.expectEqual(Start.started, try lookup.start(ended.provider(), .{ .credential = null, .tenant = null }, null, 0));
     // A failed yield only spins once more.
@@ -438,20 +447,22 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     input_loop_guard.enter();
     lookup.leaveForExit();
     input_loop_guard.leave();
+    // The process would end here; the test lets the two left finish and frees
+    // them, also when a check below fails.
+    defer {
+        running.release();
+        current.release();
+        var running_result = running_task.finish();
+        running_result.deinit();
+        var current_result = current_task.finish();
+        current_result.deinit();
+    }
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(lookup.task == null);
     try std.testing.expect(lookup.retired == null);
     try std.testing.expect(current_task.cancel.load(.seq_cst));
     try std.testing.expect(!running_task.done.isSet());
     try std.testing.expect(!current_task.done.isSet());
-
-    // The process would end here; the test lets the two left finish and frees them.
-    running.release();
-    current.release();
-    var running_result = running_task.finish();
-    running_result.deinit();
-    var current_result = current_task.finish();
-    current_result.deinit();
 }
 
 test "credits lookup shutdown cancels a stalled fetch and waits for it" {
