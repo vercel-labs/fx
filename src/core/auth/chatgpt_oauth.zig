@@ -216,8 +216,10 @@ fn pollBrowserToken(
     deadline: std.Io.Clock.Timestamp,
 ) !oauth.PollResult {
     if (comptime host_target.is_wasm) return error.ChatGptOAuthUnavailable;
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
+    // A failed poll ends the sign-in, so its fixed port is free for the next one.
+    errdefer context.closeListener();
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const listener = if (context.listener) |*server| server else return error.ChatGptOAuthCallbackListenerFailed;
     var accepted = (try awaitBrowserCallback(
         alloc,
@@ -336,6 +338,8 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCom
 fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
     context.finishCallback(alloc, saved);
+    // The worker ended, also on a timeout or cancel no poll saw.
+    context.closeListener();
 }
 
 pub fn runLogin(
@@ -1229,54 +1233,84 @@ test "a Codex refresh reply or code exchange gives back no block that still hold
     }
 }
 
-test "a Codex sign-in stops listening for the browser once it accepts the callback, before the code exchange" {
-    const alloc = std.testing.allocator;
-    const Issuer = struct {
-        callback_port: u16,
-        exchanges: usize = 0,
-        callback_port_open: bool = true,
+/// The token endpoint for a Codex browser sign-in test: it notes whether the
+/// callback port still took connections while the code was exchanged.
+const TestCodexIssuer = struct {
+    callback_port: u16,
+    fail: bool = false,
+    exchanges: usize = 0,
+    callback_port_open: bool = true,
 
-        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.exchanges += 1;
-            const address = try std.Io.net.IpAddress.parse("127.0.0.1", self.callback_port);
-            if (address.connect(io_mod.getIo(), .{ .mode = .stream })) |stream| {
-                stream.close(io_mod.getIo());
-                self.callback_port_open = true;
-            } else |err| switch (err) {
-                error.ConnectionRefused => self.callback_port_open = false,
-                else => return err,
-            }
-            return .{
-                .disposition = .accepted,
-                .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
-            };
-        }
-    };
+    fn provider(self: *TestCodexIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
 
-    const listener = try bindBrowserCallback(true);
-    const redirect_uri = try alloc.dupe(u8, "http://localhost:1/auth/callback");
-    const code_verifier = try alloc.dupe(u8, "test-verifier");
-    const state = try alloc.dupe(u8, "test-state");
-    var context: BrowserLoginContext = .{
-        .listener = listener,
-        .redirect_uri = redirect_uri,
-        .code_verifier = code_verifier,
-        .state = state,
-    };
-    defer context.deinit(alloc);
-    const port = listener.socket.address.getPort();
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *TestCodexIssuer = @ptrCast(@alignCast(raw.?));
+        self.exchanges += 1;
+        self.callback_port_open = try testPortTakesConnections(self.callback_port);
+        if (self.fail) return error.TestCodeExchangeFailed;
+        return .{
+            .disposition = .accepted,
+            .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
+        };
+    }
+};
 
-    // The browser's request waits in the listener's queue until the poll accepts it.
+fn testPortTakesConnections(port: u16) !bool {
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-    var browser = try address.connect(io_mod.getIo(), .{ .mode = .stream });
-    defer browser.close(io_mod.getIo());
-    var write_buffer: [256]u8 = undefined;
-    var writer = browser.writer(io_mod.getIo(), &write_buffer);
-    try writer.interface.writeAll("GET /auth/callback?code=test-code&state=test-state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    try writer.interface.flush();
+    const stream = address.connect(io_mod.getIo(), .{ .mode = .stream }) catch |err| switch (err) {
+        error.ConnectionRefused => return false,
+        else => return err,
+    };
+    stream.close(io_mod.getIo());
+    return true;
+}
 
-    var issuer: Issuer = .{ .callback_port = port };
+/// A sign-in's context that listens on a free port, with the state `test-state`.
+fn testCodexLoginContext(alloc: Allocator) !BrowserLoginContext {
+    var listener = try bindBrowserCallback(true);
+    errdefer listener.deinit(io_mod.getIo());
+    const redirect_uri = try alloc.dupe(u8, "http://localhost:1/auth/callback");
+    errdefer alloc.free(redirect_uri);
+    const code_verifier = try alloc.dupe(u8, "test-verifier");
+    errdefer alloc.free(code_verifier);
+    const state = try alloc.dupe(u8, "test-state");
+    return .{ .listener = listener, .redirect_uri = redirect_uri, .code_verifier = code_verifier, .state = state };
+}
+
+/// Sends the browser's GET to `target`. The request waits in the listener's
+/// queue until a poll accepts it.
+fn testBrowserGet(port: u16, target: []const u8) !std.Io.net.Stream {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var stream = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    errdefer stream.close(io_mod.getIo());
+    var buffer: [256]u8 = undefined;
+    var writer = stream.writer(io_mod.getIo(), &buffer);
+    try writer.interface.print("GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{target});
+    try writer.interface.flush();
+    return stream;
+}
+
+/// The page fx sent the browser, as much as fits in `out`, read once fx
+/// closed the connection. It gives up after 5 s without a byte, so a page
+/// that never comes fails the test instead of hanging it.
+fn testBrowserReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
+    var in: [512]u8 = undefined;
+    var reader = stream.reader(io_mod.getIo(), &in);
+    const got = reader.interface.readSliceShort(out) catch 0;
+    return out[0..got];
+}
+
+/// Polls the sign-in until it ends or 5 s pass.
+fn testPollCodexBrowser(
+    context: *BrowserLoginContext,
+    alloc: Allocator,
+    issuer: *TestCodexIssuer,
+    cancel_flag: *std.atomic.Value(bool),
+) !oauth.PollResult {
     var issuer_url_buffer = "http://127.0.0.1:1".*;
     var token_endpoint_buffer = "http://127.0.0.1:1/oauth/token".*;
     const metadata: oauth.Metadata = .{
@@ -1284,28 +1318,27 @@ test "a Codex sign-in stops listening for the browser once it accepts the callba
         .device_authorization_endpoint = &issuer_url_buffer,
         .token_endpoint = &token_endpoint_buffer,
     };
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
-        .raw = .fromSeconds(5),
-    });
-    var result: oauth.PollResult = .pending;
-    while (result == .pending) {
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) });
+    while (true) {
         if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
             return error.TimedOutWaitingForBrowserCallback;
         }
-        result = try pollBrowserToken(
-            &context,
-            alloc,
-            .{ .context = &issuer, .execute_fn = Issuer.execute },
-            metadata,
-            client_id,
-            "",
-            &cancel_flag,
-            deadline,
-        );
+        const result = try pollBrowserToken(context, alloc, issuer.provider(), metadata, client_id, "", cancel_flag, deadline);
+        if (result != .pending) return result;
     }
-    switch (result) {
+}
+
+test "a Codex sign-in stops listening for the browser once it accepts the callback, before the code exchange, and the browser still gets its page" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    switch (try testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag)) {
         .success => |token| {
             var owned = token;
             owned.deinit(alloc);
@@ -1314,4 +1347,123 @@ test "a Codex sign-in stops listening for the browser once it accepts the callba
     }
     try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
     try std.testing.expect(!issuer.callback_port_open);
+    try std.testing.expect(context.listener == null);
+
+    // The accepted connection outlives the listener: the saved sign-in's page reaches the browser.
+    context.finishCallback(alloc, true);
+    var page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(browser, &page), "HTTP/1.1 200 OK");
+}
+
+test "a Codex sign-in keeps listening after a request for another sign-in, and its own callback still signs in" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var stray = try testBrowserGet(port, "/auth/callback?code=stale-code&state=other-state");
+    defer stray.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var issuer_url_buffer = "http://127.0.0.1:1".*;
+    var token_endpoint_buffer = "http://127.0.0.1:1/oauth/token".*;
+    const metadata: oauth.Metadata = .{
+        .issuer = &issuer_url_buffer,
+        .device_authorization_endpoint = &issuer_url_buffer,
+        .token_endpoint = &token_endpoint_buffer,
+    };
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) });
+    const first = try pollBrowserToken(&context, alloc, issuer.provider(), metadata, client_id, "", &cancel_flag, deadline);
+    try std.testing.expect(first == .pending);
+    var stray_page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(stray, &stray_page), "HTTP/1.1 404");
+    try std.testing.expect(context.listener != null);
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+    switch (try testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag)) {
+        .success => |token| {
+            var owned = token;
+            owned.deinit(alloc);
+        },
+        else => return error.ExpectedTokens,
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(context.listener == null);
+}
+
+test "a Codex poll whose listener is already closed fails instead of waiting" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    context.closeListener();
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(
+        error.ChatGptOAuthCallbackListenerFailed,
+        testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag),
+    );
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+}
+
+test "a failed Codex code exchange still answers the browser with the failure page after the listener closed" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port, .fail = true };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.TestCodeExchangeFailed, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(!issuer.callback_port_open);
+    try std.testing.expect(context.pending_callback == null);
+    var page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(browser, &page), "HTTP/1.1 400");
+}
+
+test "a Codex sign-in the browser refuses stops listening at once" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?error=access_denied&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.ChatGptAuthorizationFailed, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+}
+
+test "a cancelled Codex sign-in stops listening at once" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
+}
+
+test "a Codex sign-in stops listening when it ends, however it ended" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+
+    // As the sign-in's worker does when it exits, also on a timeout no poll saw.
+    finishSignIn(&context, alloc, false);
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
 }
