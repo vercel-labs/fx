@@ -4722,14 +4722,48 @@ fn startHeldTitleRequest() !*session_title_generation.Task {
     return task;
 }
 
+/// A title load for a test whose title requests hold until it lets them go.
+/// A test defers `end` right after `begin`.
+const HeldTitles = struct {
+    load: TitleGenerationLoad = .{},
+
+    fn begin() HeldTitles {
+        CloseTestHold.arm();
+        return .{};
+    }
+
+    /// Lets the held requests go and ends the load, then awaits what it
+    /// handed off, so no request outlives its test on any path.
+    fn end(self: *HeldTitles) void {
+        CloseTestHold.letGo();
+        self.load.deinit();
+        awaitHandedOffTasks(null);
+    }
+};
+
+test "a title test that fails while its request holds still awaits the request it handed off" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const FailsWhileHeld = struct {
+        fn run() !void {
+            var held: HeldTitles = .begin();
+            defer held.end();
+            held.load.start(try startHeldTitleRequest());
+            CloseTestHold.waitInside();
+            return error.TestFailedWhileHeld;
+        }
+    };
+    // So a failure here leaves no task for the tests after this one.
+    defer awaitHandedOffTasks(null);
+    try std.testing.expectError(error.TestFailedWhileHeld, FailsWhileHeld.run());
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
 test "closing an agent while its title request runs returns at once, and the request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.start(try startHeldTitleRequest());
     CloseTestHold.waitInside();
 
@@ -4749,12 +4783,10 @@ test "closing an agent while its title request runs returns at once, and the req
 
 test "the person's own title drops a running bare /rename at once, and the request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.startRename(try startHeldTitleRequest());
     CloseTestHold.waitInside();
 
@@ -4774,12 +4806,10 @@ test "the person's own title drops a running bare /rename at once, and the reque
 
 test "a new title request drops the running one at once, and that request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.start(try startHeldTitleRequest());
     CloseTestHold.waitInside();
     const unstarted = try session_title_generation.Task.create(.{

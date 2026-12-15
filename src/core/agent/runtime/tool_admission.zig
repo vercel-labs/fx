@@ -427,6 +427,30 @@ pub const MalformedArgumentsRetryState = struct {
     }
 };
 
+/// A retry limit that ends the turn at a step's end.
+pub const RetryLimit = enum { malformed_arguments, terminal_validation, shell_execution_failure };
+
+/// Ends the step in every retry tracker, also when one of them reached its
+/// limit or steering takes the turn on, so each streak counts every step and
+/// none outlives a step that broke it
+/// (`tests/tla/shell_command/FailureStreak.tla` EditedRetryContinues).
+/// Returns the first limit the step reached, in the order the turn reports
+/// them. `files_changed` is whether the step wrote or edited a file.
+pub fn finishRetryBatches(
+    malformed_arguments: *MalformedArgumentsRetryState,
+    terminal_validation: *TerminalValidationRetryState,
+    shell_execution_failure: *ShellExecutionFailureRetryState,
+    files_changed: bool,
+) ?RetryLimit {
+    const malformed_limit = malformed_arguments.finishBatch();
+    const terminal_limit = terminal_validation.finishBatch();
+    const shell_limit = shell_execution_failure.finishBatch(files_changed);
+    if (malformed_limit) return .malformed_arguments;
+    if (terminal_limit) return .terminal_validation;
+    if (shell_limit) return .shell_execution_failure;
+    return null;
+}
+
 test "non-object arguments use the existing bounded invalid-argument retry budget" {
     var state = MalformedArgumentsRetryState{};
     const call: ToolCall = .{ .id = "bad", .name = "read_file", .arguments_json = "{}", .argument_integrity = .non_object_json };

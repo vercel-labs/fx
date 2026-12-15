@@ -1971,6 +1971,76 @@ fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count
     return readTmpFile(alloc, dir, name);
 }
 
+/// Streams one reply of `count` numbered rows through fx ask's presentation
+/// on `output` and returns what the terminal got. The frames of the first
+/// `zero_pushes` pushes meet a terminal that takes no byte, so each is
+/// retried; then the terminal takes every byte and `finish` draws the rest.
+fn askReplyAfterZeroByteFrames(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count: usize, zero_pushes: usize) ![]u8 {
+    var output = try dir.createFile(std.testing.io, name, .{ .read = true });
+    defer output.close(io_mod.getIo());
+    const layout = zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    });
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output };
+    if (zero_pushes > 0) {
+        runtime.shell.test_tty = &tty;
+        tty.budget = 0;
+        // The test lets the terminal take bytes again itself.
+        runtime.takers += 1;
+    }
+    for (1..count + 1) |n| {
+        if (n == zero_pushes + 1) tty.budget = std.math.maxInt(usize);
+        var buf: [64]u8 = undefined;
+        try runtime.pushText(try std.mem.print(&buf, "reply row {d:0>3}\n", .{n}));
+    }
+    tty.budget = std.math.maxInt(usize);
+    try runtime.finish();
+    try std.testing.expect(!runtime.shell.hasOwedBytes());
+    return readTmpFile(alloc, dir, name);
+}
+
+/// The readable rows of `zero_pushes` frames that took no byte, then the
+/// rest, equal those of a terminal that takes every byte.
+fn expectZeroByteFramesReadAsFree(count: usize, zero_pushes: usize) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const free = try askReplyAfterZeroByteFrames(alloc, tmp.dir, "ask-free.log", count, 0);
+    defer alloc.free(free);
+    const zero = try askReplyAfterZeroByteFrames(alloc, tmp.dir, "ask-zero.log", count, zero_pushes);
+    defer alloc.free(zero);
+    var want = try askReadableRows(alloc, 48, 12, free);
+    defer {
+        for (want.items) |row| alloc.free(row);
+        want.deinit(alloc);
+    }
+    var got = try askReadableRows(alloc, 48, 12, zero);
+    defer {
+        for (got.items) |row| alloc.free(row);
+        got.deinit(alloc);
+    }
+    try std.testing.expectEqual(want.items.len, got.items.len);
+    for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "a row after a frame the terminal took no byte of lands in a free row and scrolls nothing" {
+    // One frame took no byte, so the next one recovers it; its new row fits
+    // under the others and pushes no row off the top (FXC-3851).
+    try expectZeroByteFramesReadAsFree(2, 1);
+}
+
+test "a reply whose every push met a terminal that took no byte reads as on a free terminal" {
+    try expectZeroByteFramesReadAsFree(40, 40);
+}
+
 test "a reply a busy terminal holds back waits with no error, and finish sends all of it once the terminal takes bytes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2279,13 +2349,18 @@ test "fx ask under no_color proves the rows its neutral frames write, bold, dim 
 }
 
 /// Fails when `bytes` open a style or a link: an SGR with a parameter other
-/// than a reset, or an OSC 8 with a URI.
+/// than a reset, or an OSC 8 with a URI. An OSC 8 ends where the terminal
+/// ends it (`display_width.ansiSequenceEnd`), and the bytes inside it are no
+/// style.
 fn expectNoStyleOpens(bytes: []const u8) !void {
     var index: usize = 0;
-    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| {
+        index = escape + 1;
         const rest = bytes[escape..];
         if (std.mem.startsWith(u8, rest, link_rows.osc8_prefix)) {
-            const sequence = bytes[escape..display_width.ansiSequenceEnd(bytes, escape)];
+            index = display_width.ansiSequenceEnd(bytes, escape);
+            const sequence = bytes[escape..index];
+            test_osc8_read_bytes += sequence.len;
             const effect = link_rows.linkSequence(sequence) orelse continue;
             if (effect == .open) {
                 std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(sequence[0..@min(sequence.len, 40)]) });
@@ -2312,6 +2387,29 @@ test "expectNoStyleOpens reads each OSC 8 by itself" {
     try expectNoStyleOpens("\x1b]8;\x07plain");
     try expectNoStyleOpens("\x1b]8;id=1;\x07closed");
     try std.testing.expectError(error.TestUnexpectedResult, expectNoStyleOpens("\x1b]8;id=1;https://example.com\x07docs"));
+}
+
+/// How many bytes `expectNoStyleOpens` read to find where each OSC 8 ends.
+threadlocal var test_osc8_read_bytes: usize = 0;
+
+// From #6516's deep review (FXC-4757): it read on from the ESC after each
+// OSC 8, so it took an SGR inside one for a style, and each OSC 8 that no BEL
+// or ST ends read on to the end of the bytes, in quadratic time.
+test "expectNoStyleOpens reads an OSC 8 once, as the terminal does" {
+    try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x07plain");
+    try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x1b\\plain");
+    try std.testing.expectError(error.TestUnexpectedResult, expectNoStyleOpens("\x1b]8;id=1\x07\x1b[31mred"));
+    var read: [2]usize = undefined;
+    for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(std.testing.allocator);
+        for (0..openers) |_| try bytes.appendSlice(std.testing.allocator, link_rows.osc8_prefix ++ ";x");
+        const before = test_osc8_read_bytes;
+        try expectNoStyleOpens(bytes.items);
+        read[index] = test_osc8_read_bytes - before;
+    }
+    errdefer std.debug.print("{d} bytes read for 2048 openers, {d} for 4096\n", .{ read[0], read[1] });
+    try std.testing.expect(read[1] <= 2 * read[0] + 64);
 }
 
 test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {
