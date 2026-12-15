@@ -352,6 +352,8 @@ fn runAskChild(
             .permission_mode = admission.permission_mode,
             .permission_rules = admission.rules,
             .subagent_available = true,
+            // Its questions go to its parent, the run's own agent.
+            .questions_answerable = true,
             .behind_toolbox = ctx.toolbox_behind.slice(),
         },
         .{ .runner = ctx.sandbox_policy != null },
@@ -373,6 +375,7 @@ fn runAskChild(
     sign_in.apply(&tool_context);
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
+        .mcp_tool_names = if (ctx.mcp_host) |h| h.catalog.toolNamesReader() else null,
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
@@ -1081,12 +1084,7 @@ const AskContext = struct {
         if (self.presenter) |presenter| {
             if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
         }
-        // Terminals end with this process. Ending them first also releases
-        // any subagent still waiting on one.
-        self.terminal_client.closeOwnedTerminals();
-        self.endMcpCalls();
-        if (self.subagent_host) |subagent_host| subagent_host.deinit();
-        self.subagent_host = null;
+        self.endWorkBesideRun();
         if (self.v2_children) |children| {
             children.deinit();
             self.alloc.destroy(children);
@@ -1164,6 +1162,19 @@ const AskContext = struct {
             .user_hooks = if (self.user_hooks) |*rt| rt else null,
             .trust_required = true,
         };
+    }
+
+    /// Ends the work that runs beside the run and reads its state, the
+    /// credential the run routes with included, and waits for it: the
+    /// commands' `fx mcp call` requests and the subagents. The run's exit
+    /// calls it before it frees any of that state (R3.9).
+    fn endWorkBesideRun(self: *AskContext) void {
+        // Terminals end with this process. Ending them first also releases
+        // any subagent still waiting on one.
+        self.terminal_client.closeOwnedTerminals();
+        self.endMcpCalls();
+        if (self.subagent_host) |subagent_host| subagent_host.deinit();
+        self.subagent_host = null;
     }
 
     /// Ends the run's `fx mcp call` requests and waits for them; later ones
@@ -1454,8 +1465,7 @@ const AskContext = struct {
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress_ctx = @ptrCast(self),
             .on_mcp_progress = onMcpProgress,
-            .command_status_ctx = @ptrCast(self),
-            .on_command_status = onCommandStatus,
+            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
@@ -2282,8 +2292,9 @@ const AskExitScope = struct {
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
 
     noinline fn release(self: *const AskExitScope) void {
-        // Before anything goes: a command's request reads the run's state.
-        if (self.ctx) |c| c.endMcpCalls();
+        // Before anything goes: a command's request and a subagent read the
+        // run's state.
+        if (self.ctx) |c| c.endWorkBesideRun();
         // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
         if (self.toolbox_arena_state) |arena| arena.deinit();
@@ -2807,6 +2818,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .permission_rules = ctx.permission_rules,
         .subagent_available = ctx.subagent_host != null,
+        // No person and no parent answers a question in an fx ask run; the
+        // run's instructions ask for a plain-text question instead.
+        .questions_answerable = false,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;
@@ -2858,7 +2872,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
-    const toolbox_mcp_tools = toolboxMcpTools(toolbox_arena_state.allocator(), &ctx, toolbox_mcp_servers);
+    const toolbox_mcp_tools = try toolboxMcpTools(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
@@ -3623,9 +3637,14 @@ fn toolboxMcpServerNames(arena: Allocator, ctx: *AskContext) ![]const []const u8
     return live_host.catalog.serverNames(arena);
 }
 
-fn toolboxMcpTools(arena: Allocator, ctx: *AskContext, servers: []const []const u8) []const toolbox.ServerTools {
-    const live_host = ctx.mcp_host orelse return &.{};
-    return live_host.catalog.menuTools(arena, servers, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules));
+/// Where the run's first toolbox menu reads its servers' tool names, under a
+/// copy of the rules in `arena`, which outlives the turn.
+fn toolboxMcpTools(arena: Allocator, ctx: *AskContext) !?toolbox.MenuTools {
+    const live_host = ctx.mcp_host orelse return null;
+    return .{
+        .reader = live_host.catalog.toolNamesReader(),
+        .rules = try types.dupePermissionRuleSet(arena, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules)),
+    };
 }
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
@@ -3901,11 +3920,12 @@ fn promptCliPermissionApproval(
 ) !PermissionApprovalPromptResult {
     if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
+    const ends: ?PromptCancel = if (cancel) |flag| .{ .request = flag, .run = ctx.cancelFlag() } else null;
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
-    // A request whose cancel came while it waited for an earlier prompt
-    // shows nothing.
-    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    // A request whose cancel, or the run's, came while it waited for an
+    // earlier prompt shows nothing.
+    if (ends) |stop| if (stop.isSet()) return error.Cancelled;
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
@@ -3927,7 +3947,7 @@ fn promptCliPermissionApproval(
         label,
         ctx,
         notifyAskPermissionAttention,
-        if (cancel) |flag| PromptCancel{ .request = flag, .run = ctx.cancelFlag() } else null,
+        ends,
     );
 }
 
@@ -9753,6 +9773,27 @@ test "a command's request whose cancel came while it waited for an earlier promp
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
+test "a command's request whose run's Ctrl+C came while it waited for an earlier prompt shows no prompt" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .approve };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    ctx.cancelFlag().store(true, .release);
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectEqual(@as(usize, 0), prompt.calls);
+    try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+}
+
 test "a command's request prompt ends at the run's Ctrl+C as at the request's own cancel" {
     var request_cancel: std.atomic.Value(bool) = .init(false);
     var run_cancel: std.atomic.Value(bool) = .init(false);
@@ -9812,6 +9853,73 @@ test "the run's end stops its commands' fx mcp call requests before it frees the
     scope.release();
     try std.testing.expectEqual(@as(usize, 2), watched.frees);
     try std.testing.expectEqual(@as(usize, 0), watched.frees_while_requests_run);
+}
+
+test "the run's end joins its subagents before it frees the routed credential they read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const test_home = try TestAskHome.install(alloc, home);
+    defer test_home.deinit();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    // `release` ends the context.
+    var released = false;
+    defer if (!released) ctx.deinit();
+    ctx.session.setConversationLanguageFromUserMessage("run a command");
+    try ctx.initializeSessionStores();
+    try std.testing.expect(ctx.subagent_host != null);
+
+    // A subagent's start copies the sign-in `ctx.api_key` borrows from the
+    // routed credential (`runAskChild`), so each free of it counts whether
+    // the subagents were joined by then.
+    const Watched = struct {
+        ctx: *AskContext,
+        frees: usize = 0,
+        frees_while_subagents_run: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = watchedAlloc,
+                .resize = Allocator.noResize,
+                .remap = Allocator.noRemap,
+                .free = watchedFree,
+            } };
+        }
+
+        fn watchedAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn watchedFree(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frees += 1;
+            if (self.ctx.subagent_host != null) self.frees_while_subagents_run += 1;
+            std.testing.allocator.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var watched: Watched = .{ .ctx = &ctx };
+    const watched_alloc = watched.allocator();
+    var routed: ?credentials.Credential = .{
+        .token = try watched_alloc.dupe(u8, "routed-token"),
+        .source = .fx_login,
+        .team_id = try watched_alloc.dupe(u8, "team"),
+    };
+    const scope: AskExitScope = .{ .alloc = watched_alloc, .ctx = &ctx, .routed_credential = &routed };
+    released = true;
+    scope.release();
+    try std.testing.expectEqual(@as(usize, 2), watched.frees);
+    try std.testing.expectEqual(@as(usize, 0), watched.frees_while_subagents_run);
 }
 
 test "fx ask terminal permission prompt approves and denies run_command" {
@@ -11632,6 +11740,10 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
     const calls = [_][]const u8{
         "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"},\"note\":1}",
         "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"http://alice:hunter2@example.com/a\\\"}\",\"note\":1}",
+        "{\"run\":\"web_fetch\",\"url\":\"http://alice:hunter2@example.com/a\"}",
+        // Carried: the record names the run, with the spaces toolbox keeps.
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}},\"note\":1}",
     };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

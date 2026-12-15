@@ -130,6 +130,58 @@ function gatewayEnv(
   };
 }
 
+test("short response style keeps earlier prompts stable without changing saved text", async () => {
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"));
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  writeFileSync(join(workspace, "note.txt"), "note");
+  const gateway = startFakeGateway([
+    fakeGatewayToolCall("read-note", "read_file", { path: "note.txt" }),
+    fakeGatewayFinalText("First answer."),
+    fakeGatewayFinalText("Second answer."),
+    fakeGatewayFinalText("Third answer."),
+    fakeGatewayFinalText("Fourth answer."),
+    fakeGatewayFinalText("Fifth answer."),
+  ]);
+  gateways.push(gateway);
+  const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
+  const key = "experimental.respond_style_short";
+  const ask = async (...args: string[]) => {
+    const result = await runFx(["ask", "--json", ...args], options);
+    expect(result.code, result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+  const prompt = "Read note.txt";
+  const first = await ask("--config", `${key}=true`, prompt);
+  expect(first.session_id).toBeTruthy();
+  const saved = await runFx(["session", first.session_id, "--json"], options);
+  expect(saved.code).toBe(0);
+  expect(JSON.parse(saved.stdout).history[0].user.text).toBe(prompt);
+  await ask("--resume", first.session_id, "--config", `${key}=true`, "Follow up");
+  await ask("--resume", first.session_id, "Next question");
+  const set = await runFx(["config", "set", key, "true"], options);
+  expect(set.code, set.stderr).toBe(0);
+  await ask("--no-save", "Summarize");
+  await ask("--no-save", "--config", `${key}=false`, "Compare");
+  expect(gateway.requests).toHaveLength(6);
+  const prompts = gateway.requests.map(({ body }) => JSON.parse(body).prompt);
+  const base = readFileSync(join(import.meta.dir, "../../src/builtins/system_prompt.md"), "utf8");
+  for (const messages of prompts) expect(messages[0].content).toBe(base);
+  const users = prompts.map(messages => messages.filter((m: { role: string }) => m.role === "user")
+    .map((m: { content: { text: string }[] }) => m.content[0]!.text));
+  expect(users).toEqual([
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [prompt, "Follow up", "Next question"],
+    ["Summarize\n\nrespond simply"],
+    ["Compare"],
+  ]);
+  const get = await runFx(["config", "get", key], options);
+  expect(get.code).toBe(0);
+  expect(get.stdout.trim()).toBe("true");
+}, TIMEOUT);
+
 function terminalCommand(args: string[], stdinFrom?: string): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
   const redirect = stdinFrom === undefined ? "" : ` < ${shellQuote(stdinFrom)}`;
@@ -478,7 +530,7 @@ describe("fx ask gives back the colors its theme set", () => {
       // reply, whose output restarts the presentation after the suspend.
       process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTSTP");
       release!();
-      const restart = "presentation restarts below the shell after a suspend";
+      const restart = "presentation restarts at the screen's top after a suspend";
       expect(await waitForCondition(() => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1")), TIMEOUT)).toBe(true);
       const written = readFileSync(wire, "latin1");
       expect(written).toContain("HOLLY_LEADS_ITS_SESSION");
@@ -1248,13 +1300,13 @@ describe("fx ask presentation", () => {
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
     expect(firstPrompt).toContain(
-      "Before the first tool call in a tool-driven task, always send one brief user-visible update",
+      "Before the first tool call, state the goal and next step in one short update.",
     );
-    expect(firstPrompt).toContain("Never start the first tool silently.");
+    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
     expect(firstPrompt).toContain(
-      "If another tool call will follow, always first tell the user what failed",
+      "explain what failed and what's next before another call. Retry only with new evidence.",
     );
-    expect(firstPrompt).toContain("Do not narrate each routine tool call.");
+    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
@@ -3267,8 +3319,11 @@ describe("fx ask presentation", () => {
       expect(review).not.toContain("acme-playground");
 
       await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
+      // The reply starts at the screen's top after the form's prompt
+      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("Team saved.");
       expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain(
         '"answer":"acme-playground"',
       );
@@ -3324,8 +3379,11 @@ describe("fx ask presentation", () => {
       expect(review).toMatch(/^- Team: Decline \(c\)$/m);
 
       await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
+      // The reply starts at the screen's top after the form's prompt
+      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("Team saved.");
       expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"d"');
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("dropped an ambiguous typed choice answer");
@@ -3373,15 +3431,18 @@ describe("fx ask presentation", () => {
       expect(review).not.toContain("- Team: Beta");
 
       await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
+      // The reply starts at the screen's top after the form's prompt
+      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("Team saved.");
       expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"a"');
     },
     90_000,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
+    "fx ask in a terminal offers no ask_user_question, answers a call to it as unavailable, and opens no choice prompt",
     async () => {
       const root = createRoot();
       const gateway = startFakeGateway([
@@ -3412,7 +3473,8 @@ describe("fx ask presentation", () => {
       const screen = await session.captureFullScrollback();
       expect(screen).not.toContain("Choose a number or enter a value:");
       expect(screen).not.toContain("Pick one");
-      expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
+      expect(gateway.requests[0]?.body).not.toContain('"name":"ask_user_question"');
+      expect(gateway.requests[1]?.body).toContain("ask_user_question is not available in this run: no person or parent can answer a question here.");
     },
     TIMEOUT,
   );
@@ -3486,10 +3548,13 @@ describe("fx ask presentation", () => {
       await session.sendText("local-value");
       await session.waitForText("Current values:", MCP_TIMEOUT);
       await session.sendText("1");
-      await session.waitForText("Long prompt answered.", MCP_TIMEOUT);
+      // The reply starts at the screen's top after the form's prompt
+      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("Long prompt answered.");
       expect(withoutWhitespace(scrollback)).toContain(withoutWhitespace(question));
     },
     MCP_TIMEOUT,
@@ -3667,10 +3732,16 @@ describe("fx ask presentation", () => {
       expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
 
       // The restore sequence comes after the last autowrap change, and it turns autowrap on.
+      // The capture can start after fx's last autowrap change before the Ctrl-C.
       const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
       const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
-      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
+      expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
+      // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
+      // for its cursor first (R2.5).
+      const ctrlC = output.indexOf("^C");
+      expect(ctrlC).toBeGreaterThanOrEqual(0);
+      expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
     },
     MCP_TIMEOUT,
   );
@@ -4003,6 +4074,56 @@ describe("fx ask web_fetch URLs", () => {
       }
     }
   }, TIMEOUT * 2);
+
+  // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
+  // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
+  // toolbox keeps, and a run of toolbox that carries the fetch.
+  const httpUrl = "http://alice:hunter2@example.com/a";
+  const toolboxRuns = [
+    { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+    { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+    { id: "run_nested_url", input: { run: "web_fetch", extra: { url: httpUrl } } },
+    { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+    { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    { id: "run_nested_refused", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } }, note: 1 } },
+  ];
+
+  test("fx ask --json and --stream-events name no credential of a toolbox run of web_fetch, carried or refused", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...toolboxRuns.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FXC4706_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      for (const secret of ["hunter2", "alice:"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of toolboxRuns) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          expect(JSON.stringify(record?.arguments), call.id).toContain("http://[redacted]@example.com/a");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of toolboxRuns) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start, call.id).toBeDefined();
+      }
+    }
+  }, TIMEOUT * 2);
 });
 
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux
@@ -4072,6 +4193,10 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     };
   }
 
+  /// Like `NONBLOCKING_TTY`, for stdout only: it opens the terminal again, so
+  /// stdin, which an outside prompt reads, keeps reads that wait.
+  const NONBLOCKING_OWN_STDOUT = "use Fcntl; open(STDOUT, '>', '/dev/tty') or die; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
   /// After fx ask exits, reads what waits in the terminal's input, as the
   /// shell's next read would get it, and shows it as hex between
   /// `__LEFT_[` and `]__`. Echo stays off for the read, so the bytes show
@@ -4080,11 +4205,30 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   const LEFTOVER = /__LEFT_\[([0-9a-f]*)\]__/;
 
   async function startBusyAsk(
-    options: { jobControl?: boolean; held?: boolean; readLeftover?: boolean; modeCheck?: boolean; prompt?: boolean } = {},
+    options: {
+      jobControl?: boolean;
+      held?: boolean;
+      readLeftover?: boolean;
+      modeCheck?: boolean;
+      prompt?: boolean;
+      /// The reply's rows; `ROWS` when unset.
+      rows?: number;
+      /// The pane's height; 20 when unset.
+      height?: number;
+      /// The reply comes in one text delta, not in chunks of 20 rows.
+      onePiece?: boolean;
+      /// Lines the shell prints before fx ask starts.
+      linesBefore?: number;
+      /// With `prompt`, stdout is an open of the terminal of its own whose
+      /// writes do not wait, while stdin's reads still wait.
+      ownStdout?: boolean;
+    } = {},
   ) {
     const { root, home, workspace } = createShortRoot();
     const held = options.held ? heldReply() : null;
-    const deltas: object[] = rowChunks(1, ROWS).map((delta) => ({ type: "text-delta", id: "answer_1", delta }));
+    const rows = options.rows ?? ROWS;
+    const texts = options.onePiece ? [rowChunks(1, rows).join("")] : rowChunks(1, rows);
+    const deltas: object[] = texts.map((delta) => ({ type: "text-delta", id: "answer_1", delta }));
     deltas.push({ type: "finish", finishReason: { unified: "stop", raw: "stop" } });
     const files = {
       trace: join(root, "trace.log"),
@@ -4107,8 +4251,11 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const gateway = startFakeGateway(replies);
     gateways.push(gateway);
     // An outside prompt reads a terminal whose reads wait, so with `prompt`
-    // the terminal keeps its blocking writes and reads.
-    const wrapper = options.prompt ? "" : `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} `;
+    // the terminal keeps its blocking reads, and its writes too unless
+    // `ownStdout` gives stdout an open of its own that does not wait.
+    const wrapper = options.prompt
+      ? options.ownStdout ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_OWN_STDOUT)} ` : ""
+      : `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} `;
     const ask = `${wrapper}${shellQuote(FX_BIN)} ask --no-save "say many lines"`;
     // `exec` keeps the pid that the shell writes: perl and then fx run in it.
     // An outside prompt writes to stderr, so with `prompt` stderr stays on
@@ -4120,15 +4267,16 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     // The terminal's mode, as `stty -g` prints it, before and after fx ask.
     const modeBefore = options.modeCheck ? `stty -g > ${shellQuote(files.modeBefore)}; ` : "";
     const modeAfter = options.modeCheck ? `stty -g > ${shellQuote(files.modeAfter)}; ` : "";
-    const script = `${wait}; ${modeBefore}${fx}; code=$?; ${modeAfter}${leftover}echo "$code" > ${shellQuote(files.exit)}; printf '\\n__FX_EXIT_%s__\\n' "$code"`;
+    const before = options.linesBefore ? `seq 1 ${options.linesBefore}; ` : "";
+    const script = `${wait}; ${before}${modeBefore}${fx}; code=$?; ${modeAfter}${leftover}echo "$code" > ${shellQuote(files.exit)}; printf '\\n__FX_EXIT_%s__\\n' "$code"`;
     const session = await TmuxSession.create({
       width: 80,
-      height: 20,
+      height: options.height ?? 20,
       cwd: workspace,
       isolated: true,
       remainOnExit: true,
       // Every reply row must stay in the scrollback for the check.
-      minimumHistoryLines: ROWS + 200,
+      minimumHistoryLines: rows + 200,
       env: {
         ...gatewayEnv(home, gateway),
         FX_SOUND: "0",
@@ -4376,6 +4524,91 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
+  }, TIMEOUT * 4);
+
+  /// Fills the input of the stopped terminal, which its reader takes once it
+  /// reads again, with NUL bytes, which a terminal shows as nothing, so the
+  /// next write of fx ask takes no byte, whatever the kernel's buffer holds.
+  /// One byte each, so a short write never splits a sequence.
+  function fillStoppedTerminal(tty: string) {
+    // Bun's own writes wait out EAGAIN, so perl writes until the terminal
+    // refuses. The kernel then moves bytes on to the line discipline's own
+    // buffer, which frees room again, so it fills until a round writes none.
+    const fill = "use Fcntl; sysopen(my $t, $ARGV[0], O_WRONLY | O_NONBLOCK | O_NOCTTY) or die $!; my $z = \"\\0\" x 4096; my $wrote; do { $wrote = 0; while (defined(my $n = syswrite($t, $z))) { $wrote += $n; } $!{EAGAIN} or die $!; select(undef, undef, undef, 0.1); } while ($wrote > 0);";
+    execFileSync("/usr/bin/perl", ["-e", fill, tty], { timeout: 10_000 });
+  }
+
+  /// Ctrl+Z stops fx ask while its stopped terminal took only the reply's
+  /// first `before` rows, and `fg` continues it once the terminal reads
+  /// again: every row of the reply must show once, in order, and fx ask
+  /// exits 0 (FXC-3850). With `fill`, the terminal takes no byte after
+  /// those rows.
+  async function ctrlZWhileOwed(options: { rows: number; height: number; before: number; fill: boolean }) {
+    const ask = await startBusyAsk({ jobControl: true, held: true, rows: options.rows, height: options.height });
+    const reply = ask.held!;
+    let stopped = false;
+    try {
+      // tmux answers no command while it is stopped.
+      const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+      writeFileSync(ask.files.go, "");
+      reply.send(rowChunks(1, options.before).join(""));
+      await ask.session.waitForText(busyRow(options.before), TIMEOUT);
+      stoppedServers.push(ask.serverPid);
+      await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+      stopped = true;
+      if (options.fill) fillStoppedTerminal(tty);
+      reply.send(rowChunks(options.before + 1, options.rows).join(""));
+      expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+      const pid = await ask.fxPid();
+      process.kill(pid, "SIGTSTP");
+      expect(await waitForCondition(() => processState(pid).startsWith("T"), 5_000)).toBe(true);
+      process.kill(ask.serverPid, "SIGCONT");
+      stopped = false;
+      reply.end();
+      await ask.session.sendText(`fg; echo "__FX_EXIT_$?__"`);
+      await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
+      expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: options.rows }, (_, i) => i + 1));
+    } finally {
+      if (stopped) process.kill(ask.serverPid, "SIGCONT");
+    }
+  }
+
+  test("Ctrl+Z while fx ask owes a stopped terminal most of a 600-row reply: fg shows every row once", async () => {
+    await ctrlZWhileOwed({ rows: 600, height: 20, before: 20, fill: false });
+  }, TIMEOUT * 4);
+
+  test("Ctrl+Z while fx ask owes a stopped terminal fewer rows than the screen holds: fg shows each row once", async () => {
+    // The 24 rows the terminal lacks fit on its 30-row screen, so the
+    // screen after `fg` starts at the first of them, not at the reply's
+    // last 30 rows, which would show rows 31 to 36 twice.
+    await ctrlZWhileOwed({ rows: 60, height: 30, before: 36, fill: true });
+  }, TIMEOUT * 4);
+
+  test("a long reply that comes in one piece to a stopped terminal after an answered approval prompt shows every row once", async () => {
+    const ask = await startBusyAsk({ prompt: true, rows: 600, held: true, ownStdout: true });
+    const reply = ask.held!;
+    const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+    writeFileSync(ask.files.go, "");
+    await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
+    await ask.session.sendText("y");
+    expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
+    stoppedServers.push(ask.serverPid);
+    await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+    fillStoppedTerminal(tty);
+    reply.send(rowChunks(1, 600).join(""));
+    reply.end();
+    expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+    process.kill(ask.serverPid, "SIGCONT");
+    const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
+      timeoutMs: TIMEOUT * 2,
+      describe: "fx ask's exit status",
+    });
+    expect(exit?.trim()).toBe("0");
+    await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
+    const scrollback = await ask.session.captureFullScrollback();
+    expect(scrollback).toContain("Approve? [y/N] y");
+    expect(rowsShown(scrollback)).toEqual(Array.from({ length: 600 }, (_, i) => i + 1));
   }, TIMEOUT * 4);
 });
 

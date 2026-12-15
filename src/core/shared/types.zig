@@ -2713,6 +2713,9 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// A person's opening prompt, not a report or a resume note. Only for
+    /// request presentation, never permission authority or saved data.
+    human_prompt: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt

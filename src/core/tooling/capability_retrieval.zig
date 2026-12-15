@@ -181,34 +181,108 @@ pub fn retrieve(
         break :cursor parsed.offset;
     } else 0;
 
+    const ranking = try rankMatches(alloc, request, documents);
+    defer ranking.deinit(alloc);
+    const ranked = ranking.matches();
+    if (start_offset > ranked.len) return error.InvalidCursor;
+    const end = @min(
+        std.math.add(usize, start_offset, request.limit) catch ranked.len,
+        ranked.len,
+    );
+    const page_matches = try alloc.alloc(Match, end - start_offset);
+    errdefer alloc.free(page_matches);
+    for (ranked[start_offset..end], 0..) |match, index| {
+        page_matches[index] = .{
+            .document_index = match.document_index,
+        };
+    }
+    return .{
+        .matches = page_matches,
+        .total_matches = ranked.len,
+        .start_offset = start_offset,
+        .fingerprint = fingerprint,
+        .request_hash = request_hash,
+        .domain = domain,
+    };
+}
+
+/// The indexes of the documents that match `query`, best first, by the rules
+/// `retrieve` ranks with, for a list too short to page, such as the built-in
+/// tools behind toolbox. The caller owns the result.
+pub fn rankAll(
+    alloc: Allocator,
+    query: *const lexical_relevance.PreparedQuery,
+    relevance_policy: RelevancePolicy,
+    documents: []const Document,
+) Allocator.Error![]usize {
+    const ranking = try rankMatches(alloc, .{ .query = query, .relevance_policy = relevance_policy }, documents);
+    defer ranking.deinit(alloc);
+    const indexes = try alloc.alloc(usize, ranking.count);
+    for (ranking.matches(), indexes) |match, *index| index.* = match.document_index;
+    return indexes;
+}
+
+/// The documents that match a query, best first: `buffer` has a slot for
+/// each document, and the first `count` hold the matches.
+const Ranking = struct {
+    buffer: []Ranked,
+    count: usize,
+
+    fn matches(self: Ranking) []const Ranked {
+        return self.buffer[0..self.count];
+    }
+
+    fn deinit(self: Ranking, alloc: Allocator) void {
+        alloc.free(self.buffer);
+    }
+};
+
+/// Every document that matches `request`'s query, best first; an empty query
+/// lists every document in stable-key order. The caller frees the result
+/// with `deinit`.
+fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) Allocator.Error!Ranking {
     const ranked = try alloc.alloc(Ranked, documents.len);
-    defer alloc.free(ranked);
     var ranked_count: usize = 0;
     const stats = corpusStats(documents);
     var document_frequencies: [lexical_relevance.max_query_tokens]usize = undefined;
+    // In a search of one server, a word of its name chose the server, so it
+    // counts only for a tool whose own text holds it (`tool_search.rank`
+    // leaves the server's name and the aliases out of such a search's
+    // documents), and a query of only such words lists the server's tools.
+    var server_word: [lexical_relevance.max_query_tokens]bool = undefined;
+    var other_tokens: usize = 0;
     for (0..request.query.token_count) |index| {
         const token = request.query.tokenAt(index);
         document_frequencies[index] = corpusDocumentFrequency(documents, token);
+        server_word[index] = if (request.server) |server| termFrequency(server, token) > 0 else false;
+        if (!server_word[index]) other_tokens += 1;
     }
+    const lists_all = request.query.raw.len == 0 or
+        (request.query.token_count > 0 and other_tokens == 0);
 
     for (documents, 0..) |document, document_index| {
+        // In a search of every server, a server's name selects its tools.
         const exact_identity = lexical_relevance.containsCompleteIdentity(
             request.query.raw,
             &document.identities,
-        ) or lexical_relevance.containsCompleteIdentity(
+        ) or (request.server == null and lexical_relevance.containsCompleteIdentity(
             request.query.raw,
             document.primary[0..1],
-        );
+        ));
+        // A query holds up to `lexical_relevance.max_query_tokens` words, more
+        // than these counters hold, so they saturate.
         var primary_hits: u8 = 0;
         var secondary_hits: u8 = 0;
+        var held_tokens: u8 = 0;
         var score: f64 = 0;
         const primary_length = primaryLength(document);
         const secondary_length = secondaryLength(document);
+        var counted_tokens = other_tokens;
         for (0..request.query.token_count) |token_index| {
             const token = request.query.tokenAt(token_index);
             const primary_tf = primaryTermFrequency(document, token);
             const secondary_tf = secondaryTermFrequency(document, token);
-            if (primary_tf > 0) primary_hits += 1;
+            if (primary_tf > 0) primary_hits +|= 1;
             if (secondary_tf > 0 and secondaryTokenProvidesEvidence(
                 token,
                 document_frequencies[token_index],
@@ -216,9 +290,11 @@ pub fn retrieve(
                 request.relevance_policy,
                 request.server != null,
             )) {
-                secondary_hits += 1;
+                secondary_hits +|= 1;
             }
             if (primary_tf == 0 and secondary_tf == 0) continue;
+            if (server_word[token_index]) counted_tokens += 1;
+            held_tokens +|= 1;
 
             const idf = inverseDocumentFrequency(
                 documents.len,
@@ -236,14 +312,13 @@ pub fn retrieve(
                 ));
         }
 
-        const inventory = request.query.raw.len == 0;
         const clear_match = clearMatch(
-            request.query.token_count,
+            counted_tokens,
             exact_identity,
-            primary_hits,
-            secondary_hits,
+            held_tokens,
+            primary_hits +| secondary_hits,
         );
-        if (!inventory and !clear_match) continue;
+        if (!lists_all and !clear_match) continue;
         ranked[ranked_count] = .{
             .document_index = document_index,
             .exact_identity = exact_identity,
@@ -253,31 +328,12 @@ pub fn retrieve(
         ranked_count += 1;
     }
 
-    if (request.query.raw.len == 0) {
+    if (lists_all) {
         sort_utils.sort(Ranked, ranked[0..ranked_count], documents, lessInventory);
     } else {
         sort_utils.sort(Ranked, ranked[0..ranked_count], documents, lessRelevance);
     }
-    if (start_offset > ranked_count) return error.InvalidCursor;
-    const end = @min(
-        std.math.add(usize, start_offset, request.limit) catch ranked_count,
-        ranked_count,
-    );
-    const page_matches = try alloc.alloc(Match, end - start_offset);
-    errdefer alloc.free(page_matches);
-    for (ranked[start_offset..end], 0..) |match, index| {
-        page_matches[index] = .{
-            .document_index = match.document_index,
-        };
-    }
-    return .{
-        .matches = page_matches,
-        .total_matches = ranked_count,
-        .start_offset = start_offset,
-        .fingerprint = fingerprint,
-        .request_hash = request_hash,
-        .domain = domain,
-    };
+    return .{ .buffer = ranked, .count = ranked_count };
 }
 
 fn corpusStats(documents: []const Document) CorpusStats {
@@ -354,15 +410,20 @@ fn secondaryTokenProvidesEvidence(
         document_frequency < document_count;
 }
 
+/// Whether a document matches a query: it names an identity the query
+/// holds, or it holds a one-word query's word whole, in a name or a
+/// description, since that word is the whole intent. A longer query needs
+/// two of its words as evidence (`secondaryTokenProvidesEvidence`), so one
+/// generic word that rides along with others never matches alone.
 fn clearMatch(
     query_token_count: usize,
     exact_identity: bool,
-    primary_hits: u8,
-    secondary_hits: u8,
+    held_tokens: u8,
+    evidence_hits: u8,
 ) bool {
-    return exact_identity or
-        (query_token_count == 1 and primary_hits > 0) or
-        primary_hits + secondary_hits >= 2;
+    if (exact_identity) return true;
+    if (query_token_count == 1) return held_tokens > 0;
+    return evidence_hits >= 2;
 }
 
 fn primaryLength(document: Document) usize {
@@ -703,6 +764,203 @@ test "intent relevance rejects corpus-wide procedural description terms" {
 
     try std.testing.expectEqual(@as(usize, 0), page.total_matches);
     try std.testing.expectEqual(@as(usize, 0), page.matches.len);
+}
+
+/// The indexes of `page`'s matches, in order.
+fn matchIndexes(buffer: []usize, page: Page) []const usize {
+    for (page.matches, buffer[0..page.matches.len]) |match, *index| index.* = match.document_index;
+    return buffer[0..page.matches.len];
+}
+
+test "one word finds each entry whose description holds it whole, after an entry named by it" {
+    const alloc = std.testing.allocator;
+    const query = try lexical_relevance.prepare("invoice");
+    const documents = [_]Document{
+        .{
+            .identities = .{ "get_receipt", "mcp_shop_get_receipt" },
+            .stable_key = "mcp_shop_get_receipt",
+            .primary = .{ "shop", "get_receipt", "mcp_shop_get_receipt", "" },
+            .secondary = .{ "Return a printable invoice for one order.", "", "" },
+        },
+        .{
+            .identities = .{ "invoice", "mcp_shop_invoice" },
+            .stable_key = "mcp_shop_invoice",
+            .primary = .{ "shop", "invoice", "mcp_shop_invoice", "" },
+            .secondary = .{ "Bill one customer.", "", "" },
+        },
+        // Only a longer word holds it, so it is no match.
+        .{
+            .identities = .{ "list_orders", "mcp_shop_list_orders" },
+            .stable_key = "mcp_shop_list_orders",
+            .primary = .{ "shop", "list_orders", "mcp_shop_list_orders", "" },
+            .secondary = .{ "List the invoices and orders of one customer.", "", "" },
+        },
+    };
+    for ([_]RelevancePolicy{ .compatible, .intent }) |policy| {
+        var page = try retrieve(alloc, .{ .query = &query, .kind = .mcp, .relevance_policy = policy }, .mcp, &documents);
+        defer page.deinit(alloc);
+        var indexes: [documents.len]usize = undefined;
+        try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, matchIndexes(&indexes, page));
+        try std.testing.expectEqual(@as(usize, 2), page.total_matches);
+    }
+}
+
+test "one word finds the only entry, every entry that holds it, and a short word" {
+    const alloc = std.testing.allocator;
+    const only = [_]Document{.{
+        .identities = .{ "ledger-keeper", "" },
+        .stable_key = "skill:ledger-keeper",
+        .primary = .{ "ledger-keeper", "", "", "" },
+        .secondary = .{ "Keep quarterly bookkeeping tidy.", "", "" },
+    }};
+    const both = [_]Document{
+        .{
+            .identities = .{ "mcp_context7_query-docs", "" },
+            .stable_key = "mcp:context7:query-docs",
+            .primary = .{ "context7", "query-docs", "", "" },
+            .secondary = .{ "Query and list documentation", "", "" },
+        },
+        .{
+            .identities = .{ "mcp_context7_resolve-library-id", "" },
+            .stable_key = "mcp:context7:resolve-library-id",
+            .primary = .{ "context7", "resolve-library-id", "", "" },
+            .secondary = .{ "Query and list documentation", "", "" },
+        },
+        .{
+            .identities = .{ "mcp_files_convert", "" },
+            .stable_key = "mcp:files:convert",
+            .primary = .{ "files", "convert", "", "" },
+            .secondary = .{ "Turn a page into a PDF.", "", "" },
+        },
+    };
+    const Case = struct { query: []const u8, documents: []const Document, found: []const usize };
+    const cases = [_]Case{
+        .{ .query = "bookkeeping", .documents = &only, .found = &.{0} },
+        .{ .query = "documentation", .documents = both[0..2], .found = &.{ 0, 1 } },
+        .{ .query = "pdf", .documents = &both, .found = &.{2} },
+        .{ .query = "page", .documents = &both, .found = &.{2} },
+        .{ .query = "web", .documents = &both, .found = &.{} },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        var page = try retrieve(alloc, .{ .query = &query, .relevance_policy = .intent }, .mcp, case.documents);
+        defer page.deinit(alloc);
+        var indexes: [both.len]usize = undefined;
+        try std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page));
+    }
+}
+
+/// A document for MCP tool `name` as `tool_search.rank` builds it for a
+/// search of one server: no server field, and its alias only as an identity.
+fn scopedToolDocument(name: []const u8, alias: []const u8, description: []const u8) Document {
+    return .{
+        .identities = .{ name, alias },
+        .stable_key = alias,
+        .primary = .{ "", name, "", "" },
+        .secondary = .{ description, "", "" },
+    };
+}
+
+test "in a search of one server, a word of its name counts only for a tool whose own text holds it" {
+    const alloc = std.testing.allocator;
+    const shop = [_]Document{
+        scopedToolDocument("get_receipt", "mcp_shop_get_receipt", "Return a printable invoice for one order."),
+        scopedToolDocument("list_orders", "mcp_shop_list_orders", "List the orders of one customer."),
+        scopedToolDocument("echo", "mcp_shop_echo", "Echo shop text back."),
+    };
+    const acme = [_]Document{
+        scopedToolDocument("get_receipt", "mcp_acme-billing_get_receipt", "Return a printable invoice for one order."),
+        scopedToolDocument("billing_report", "mcp_acme-billing_billing_report", "Sum up a month."),
+    };
+    const Case = struct { server: []const u8, documents: []const Document, query: []const u8, found: []const usize };
+    const cases = [_]Case{
+        .{ .server = "shop", .documents = &shop, .query = "shop whalebone zzz", .found = &.{} },
+        .{ .server = "shop", .documents = &shop, .query = "whalebone zzz", .found = &.{} },
+        .{ .server = "shop", .documents = &shop, .query = "shop invoice", .found = &.{0} },
+        // As without the server's name: one word of evidence is too little.
+        .{ .server = "shop", .documents = &shop, .query = "SHOP invoice extra", .found = &.{} },
+        // A tool's own description holds the server's name, which counts there.
+        .{ .server = "shop", .documents = &shop, .query = "shop text", .found = &.{2} },
+        // Only its name: the server's tools, as a list.
+        .{ .server = "shop", .documents = &shop, .query = "shop", .found = &.{ 2, 0, 1 } },
+        .{ .server = "shop", .documents = &shop, .query = "mcp_shop_echo", .found = &.{2} },
+        // Every word of a longer name is the server's, and counts where a tool's name holds it.
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme billing invoice", .found = &.{0} },
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing report", .found = &.{1} },
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing", .found = &.{ 1, 0 } },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        const request: Request = .{ .query = &query, .kind = .mcp, .server = case.server, .limit = max_limit, .relevance_policy = .intent };
+        var page = try retrieve(alloc, request, .mcp, case.documents);
+        defer page.deinit(alloc);
+        var indexes: [shop.len]usize = undefined;
+        std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page)) catch |err| {
+            std.debug.print("server={s} query=\"{s}\"\n", .{ case.server, case.query });
+            return err;
+        };
+    }
+}
+
+test "rankAll lists a short list's matches by retrieve's rules, and none for an unrelated query" {
+    const alloc = std.testing.allocator;
+    const documents = [_]Document{
+        .{
+            .identities = .{ "install_skill", "" },
+            .stable_key = "install_skill",
+            .primary = .{ "install_skill", "", "", "" },
+            .secondary = .{ "Install a skill into fx's skill storage when the user asks.", "", "" },
+        },
+        .{
+            .identities = .{ "monitor", "" },
+            .stable_key = "monitor",
+            .primary = .{ "monitor", "", "", "" },
+            .secondary = .{ "Watch a background command and report each line it prints.", "", "" },
+        },
+    };
+    const Case = struct { query: []const u8, found: []const usize };
+    const cases = [_]Case{
+        .{ .query = "what is the weather", .found = &.{} },
+        .{ .query = "is it going to rain", .found = &.{} },
+        .{ .query = "install a skill", .found = &.{0} },
+        .{ .query = "storage", .found = &.{0} },
+        .{ .query = "monitor", .found = &.{1} },
+        .{ .query = "watch the background command", .found = &.{1} },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        const found = try rankAll(alloc, &query, .compatible, &documents);
+        defer alloc.free(found);
+        try std.testing.expectEqualSlices(usize, case.found, found);
+    }
+}
+
+test "a query of more words than a hit counter holds, each in a description, matches without overflow" {
+    const alloc = std.testing.allocator;
+    const words = 300;
+    var text_buffer: [words * "word000 ".len]u8 = undefined;
+    var text: std.Io.Writer = .fixed(&text_buffer);
+    for (0..words) |index| try text.print("word{d:0>3} ", .{index});
+    const query = try lexical_relevance.prepare(text.buffered());
+    try std.testing.expectEqual(@as(usize, words), query.token_count);
+    const documents = [_]Document{
+        .{
+            .identities = .{ "every-word", "" },
+            .stable_key = "skill:every-word",
+            .primary = .{ "every-word", "", "", "" },
+            .secondary = .{ text.buffered(), "", "" },
+        },
+        .{
+            .identities = .{ "other", "" },
+            .stable_key = "skill:other",
+            .primary = .{ "other", "", "", "" },
+            .secondary = .{ "Nothing alike.", "", "" },
+        },
+    };
+    var page = try retrieve(alloc, .{ .query = &query, .relevance_policy = .intent }, .skill, &documents);
+    defer page.deinit(alloc);
+    var indexes: [documents.len]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{0}, matchIndexes(&indexes, page));
 }
 
 test "inventory cursor partitions twenty eight tools without gaps" {

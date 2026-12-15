@@ -887,9 +887,9 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
     await active.sendKeys("Up");
-    await active.waitForPane((pane) => pane.includes("┃ zz-history"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
     await active.sendHexBytes(["0e"]);
-    await active.waitForPane((pane) => pane.includes("draft"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ draft");
     await active.sendKeys("C-u");
 
     await typeLiteral(active, "abcd");
@@ -931,7 +931,7 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
     await active.sendKeys("Up");
-    await active.waitForPane((pane) => pane.includes("┃ zz-history"), READY_TIMEOUT);
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
     await active.sendHexBytes(["17"]);
     await active.waitForCursor((position) => position.col === 2, READY_TIMEOUT);
 
