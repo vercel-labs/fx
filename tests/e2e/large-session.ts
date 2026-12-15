@@ -11,31 +11,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
+import { sealLogLine } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway } from "./tmux-helpers";
-
-const crcTable = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32c(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 /// fx writes a snapshot line once this much log follows the last one.
 const SNAPSHOT_DISTANCE_BYTES = 64 * 1024;
-
-function seal(line: object): string {
-  const head = JSON.stringify(line).slice(0, -1);
-  return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-}
 
 /// The text of turn `turn`'s prompt.
 export function largeSessionQuestion(turn: number): string {
@@ -104,7 +84,7 @@ export async function saveLargeSession(options: LargeSessionOptions): Promise<{ 
   let seq = 0;
   let bytes = 0;
   const push = (line: object) => {
-    const text = seal(line);
+    const text = sealLogLine(line);
     out.push(text);
     bytes += Buffer.byteLength(text);
   };

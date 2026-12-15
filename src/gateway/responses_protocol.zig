@@ -1218,16 +1218,11 @@ pub const Reducer = struct {
         defer secret.zeroAndFree(alloc, masked_code);
         const masked_message = try chat_completions_protocol.maskedForCut(alloc, message, self.secrets);
         defer secret.zeroAndFree(alloc, masked_message);
-        var bounded_code = types.ModelFailureDiagnostic.init(masked_code);
-        defer std.crypto.secureZero(u8, &bounded_code.bytes);
-        var bounded_message = types.ModelFailureDiagnostic.init(masked_message);
-        defer std.crypto.secureZero(u8, &bounded_message.bytes);
-        var buffer: [2 * types.ModelFailureDiagnostic.max_bytes + 2]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buffer);
-        const text = try std.mem.print(&buffer, "{s}: {s}", .{ bounded_code.view(), bounded_message.view() });
-        var detail = types.ModelFailureDiagnostic.init(text);
-        defer std.crypto.secureZero(u8, &detail.bytes);
-        self.provider_failure_detail = try alloc.dupe(u8, detail.view());
+        const text = try std.mem.concat(alloc, u8, &.{ masked_code, ": ", masked_message });
+        defer secret.zeroAndFree(alloc, text);
+        var cut_buf: [types.provider_failure_detail_max_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &cut_buf);
+        self.provider_failure_detail = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, text));
         self.provider_failure_cause = if (std.mem.eql(u8, code, "server_error"))
             null
         else if (std.mem.eql(u8, code, "rate_limit_exceeded"))
@@ -2081,7 +2076,7 @@ test "Responses terminal failure classification is conservative and diagnostics 
         if (std.mem.eql(u8, case[0], "rate_limit_exceeded")) {
             try std.testing.expectEqual(@as(?types.ProviderFailureCause, .rate_limited), completion.provider_failure_cause);
         }
-        try std.testing.expect(completion.provider_failure_detail.?.len <= types.ModelFailureDiagnostic.max_bytes);
+        try std.testing.expect(completion.provider_failure_detail.?.len <= types.provider_failure_detail_max_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(completion.provider_failure_detail.?));
         try std.testing.expect(std.mem.startsWith(u8, completion.provider_failure_detail.?, case[0]));
         try std.testing.expectEqualStrings("resp_failure", completion.generation_id.?);
@@ -2096,6 +2091,17 @@ test "Responses terminal failure classification is conservative and diagnostics 
     try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
     try std.testing.expectEqual(types.ProviderFailureCause.non_retryable, completion.provider_failure_cause.?);
     try std.testing.expect(completion.provider_failure_detail.?.len > 0);
+}
+
+test "a Responses refusal keeps the provider's whole message with its link" {
+    const message = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"cyber_policy\",\"message\":\"" ++ message ++ "\"}}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqual(types.ProviderFailureCause.non_retryable, completion.provider_failure_cause.?);
+    try std.testing.expectEqualStrings("cyber_policy: " ++ message, completion.provider_failure_detail.?);
 }
 
 test "Responses terminal metadata rejects contradictions before publishing final text" {
