@@ -5035,7 +5035,7 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "ab ");
-    for (0..8192) |_| try text.appendSlice(alloc, " \u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, " \u{301}");
     try text.append(alloc, 'z');
     for ([_]LastLine{ .closed, .open }) |last_line| {
         errdefer std.debug.print("{t} line\n", .{last_line});
@@ -5074,27 +5074,32 @@ test "a pending key stops the reply wrap in a long marker or escape that it step
             return self.pending;
         }
     };
-    // Each holds more bytes than the checkpoint's work between two polls.
+    // Each holds more bytes than the checkpoint's work between two polls,
+    // but fewer than two quotas of them.
+    const run_len = build_checkpoint.work_quota * 3 / 2;
     var marker: std.ArrayList(u8) = .empty;
     defer marker.deinit(alloc);
     try marker.appendSlice(alloc, "\x1b[2m[");
-    try marker.appendNTimes(alloc, '0', 6000);
+    try marker.appendNTimes(alloc, '0', run_len);
     try marker.appendSlice(alloc, "] \x1b[22mx");
     var link: std.ArrayList(u8) = .empty;
     defer link.deinit(alloc);
     try link.appendSlice(alloc, "\x1b]8;;https://e.x/");
-    try link.appendNTimes(alloc, 'a', 6000);
+    try link.appendNTimes(alloc, 'a', run_len);
     try link.appendSlice(alloc, "\x1b\\text\x1b]8;;\x1b\\");
-    // At 4 columns `ab` fills the row, so the space after it wraps.
+    // At 4 columns `ab` fills the row, so the space after it wraps. The
+    // rest-of-line scan there counts the escapes' bytes in one poll and
+    // leaves a quarter of a quota, less 4, so the escapes' ticks poll once
+    // more; a second count of their bytes would poll a third time.
     var escapes: std.ArrayList(u8) = .empty;
     defer escapes.deinit(alloc);
     try escapes.appendSlice(alloc, "ab ");
-    for (0..2000) |_| try escapes.appendSlice(alloc, "\x1b[1m");
+    for (0..build_checkpoint.work_quota * 7 / 16) |_| try escapes.appendSlice(alloc, "\x1b[1m");
     try escapes.append(alloc, 'z');
     var cut_short: std.ArrayList(u8) = .empty;
     defer cut_short.deinit(alloc);
     try cut_short.appendSlice(alloc, "ab \x1b]8;;https://e.x/");
-    try cut_short.appendNTimes(alloc, 'a', 6000);
+    try cut_short.appendNTimes(alloc, 'a', run_len);
     const Case = struct { text: []const u8, cols: u16 };
     const cases = [_]Case{
         .{ .text = marker.items, .cols = 4 },

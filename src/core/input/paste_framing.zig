@@ -74,6 +74,9 @@ pub const LateRest = struct {
     /// A quiet stall passed before the first byte of the event the decoder
     /// makes now: an Esc or a Ctrl+C in it is the person's.
     event_after_gap: bool = false,
+    /// A quiet stall passed before the last byte. When the decoder makes
+    /// that byte the first of an event of its own, the event takes it.
+    last_byte_after_gap: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
@@ -118,6 +121,15 @@ pub const LateRest = struct {
         return self.active() and self.until_end_marker;
     }
 
+    /// The drop ends only at its end marker's delivery, as a decision's
+    /// does: for a paste over a menu, where Enter acts as on a decision,
+    /// such as `/settings` setting the permission mode
+    /// (vercel-labs/fx#6281 review B3).
+    pub fn holdToEndMarker(self: *LateRest) void {
+        std.debug.assert(self.active());
+        self.until_end_marker = true;
+    }
+
     /// The paste's late end marker came. The drop goes on to the end of this
     /// delivery (`endsAtDelivery`).
     pub fn noteEndMarker(self: *LateRest) void {
@@ -158,7 +170,8 @@ pub const LateRest = struct {
     /// A byte came at `now_ms`, before the decoder makes it into an event.
     pub fn noteByte(self: *LateRest, now_ms: i64) void {
         if (!self.active()) return;
-        if (self.undecided_bytes == 0) self.event_after_gap = now_ms - self.last_byte_ms >= paste_stall_ms;
+        self.last_byte_after_gap = now_ms - self.last_byte_ms >= paste_stall_ms;
+        if (self.undecided_bytes == 0) self.event_after_gap = self.last_byte_after_gap;
         self.last_byte_ms = @max(self.last_byte_ms, now_ms);
         self.undecided_bytes +|= 1;
     }
@@ -180,6 +193,7 @@ pub const LateRest = struct {
     /// as an event of its own.
     pub fn keepEventBeforeLastByte(self: *LateRest) void {
         self.undecided_bytes = @min(self.undecided_bytes, 1);
+        self.event_after_gap = self.last_byte_after_gap;
     }
 
     /// The decoder dropped every byte since the last event but the last one
@@ -189,6 +203,19 @@ pub const LateRest = struct {
         const dropped = self.undecided_bytes -| 1;
         self.dropped_bytes +|= dropped;
         self.undecided_bytes -= dropped;
+        self.event_after_gap = self.last_byte_after_gap;
+    }
+
+    /// How long the decoder may wait for the rest of an unfinished
+    /// sequence before it ends it, when it waits `escape_timeout_ms`
+    /// otherwise. After the late end marker, in its delivery, a sequence
+    /// that `may_start_paste` may be the start marker of the paste's next
+    /// block, which a read cut: it waits a stall's time, as a paste that
+    /// did not stall waits for its next block (`State.continuationStalled`),
+    /// so the block never runs as keys.
+    pub fn sequenceTimeoutMs(self: *const LateRest, may_start_paste: bool, escape_timeout_ms: i64) i64 {
+        if (!self.endsAtDelivery() or !may_start_paste) return escape_timeout_ms;
+        return @max(escape_timeout_ms, paste_stall_ms);
     }
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
@@ -1587,6 +1614,50 @@ test "a late rest's next block takes every key until its own end marker or a can
         _ = late.end(.late_end_marker);
         try std.testing.expect(!late.inNextBlock());
     }
+}
+
+test "in a late rest's next block, an event whose first byte came right behind other bytes is no cancel, after a quiet gap too" {
+    var late: LateRest = .{};
+    late.begin(.decision_prompt, 0);
+    late.noteEndMarker();
+    try std.testing.expect(!late.noteStartMarker());
+    const gap = 10 + paste_stall_ms;
+    // After a gap, an unfinished sequence that a new Esc restarted: the new
+    // Esc came right behind it.
+    late.noteByte(gap);
+    late.noteByte(gap);
+    late.dropBeforeLastByte();
+    try std.testing.expect(!late.cancelActs());
+    late.dropEvent();
+    // After a gap, a bare Esc acts, and the byte it replays came right
+    // behind it.
+    late.noteByte(2 * gap);
+    late.noteByte(2 * gap);
+    try std.testing.expect(late.cancelActs());
+    late.keepEventBeforeLastByte();
+    try std.testing.expect(!late.cancelActs());
+    late.dropEvent();
+    // A restarting Esc that came after a gap of its own acts.
+    late.noteByte(3 * gap);
+    late.noteByte(4 * gap);
+    late.dropBeforeLastByte();
+    try std.testing.expect(late.cancelActs());
+    late.keepEvent();
+}
+
+test "after a late end marker, in its delivery, the cut start of a next block waits a stall's time, and nothing else waits longer" {
+    const escape_ms: i64 = 30;
+    var late: LateRest = .{};
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+    late.begin(.composer, 0);
+    // Before the end marker, a start marker starts a new paste.
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+    late.noteEndMarker();
+    try std.testing.expectEqual(paste_stall_ms, late.sequenceTimeoutMs(true, escape_ms));
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(false, escape_ms));
+    // Inside the next block, a start marker is pasted text.
+    try std.testing.expect(!late.noteStartMarker());
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
 }
 
 test "a decision's hold ends only at its end marker's delivery or a new paste" {

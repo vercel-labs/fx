@@ -7,7 +7,6 @@ const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
-const child_wait = @import("../shared/child_wait.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -65,7 +64,7 @@ fn runClipboardCopy(
         return error.CopyFailed;
     };
 
-    const term = child_wait.waitWithDeadline(&child, deadline) catch |err| {
+    const term = process_group.waitWithDeadline(&child, spawned.slot, deadline) catch |err| {
         debug_trace.logf("host", "clipboard copy wait failed err={s}", .{@errorName(err)});
         return error.CopyFailed;
     };
@@ -186,9 +185,7 @@ fn run_clipboard_process(
     defer process_group.killAndReap(&child, spawned.slot, "clipboard file copy");
     defer close_clipboard_process_streams(&child);
 
-    const term = try child_wait.waitWithDeadline(&child, deadline);
-    // Reaped, so its id is free: the listing ends before the output is read.
-    process_group.release(spawned.slot);
+    const term = try process_group.waitWithDeadline(&child, spawned.slot, deadline);
     const stderr = try collect_clipboard_process_output(alloc, &child, deadline);
     return .{
         .term = term,
@@ -327,7 +324,7 @@ fn run_clipboard_read(
         secret.zeroAndFree(alloc, output.text);
         alloc.free(output.stderr);
     }
-    const term = try child_wait.waitWithDeadline(&child, deadline);
+    const term = try process_group.waitWithDeadline(&child, spawned.slot, deadline);
     return .{ .term = term, .text = output.text, .stderr = output.stderr };
 }
 
@@ -717,6 +714,41 @@ test "each clipboard helper still lists a child that outlives its deadline when 
     try expectListedAtKill();
     try std.testing.expectError(error.Timeout, run_clipboard_read(alloc, sleeper, testReadDeadline(100), 1024));
     try expectListedAtKill();
+}
+
+/// What `process_group.test_before_reap` saw: whether it ran, and whether the
+/// process door still listed the child it was about to reap.
+var reap_seen: std.atomic.Value(bool) = .init(false);
+var listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordListedAtReap(pid: std.posix.pid_t) void {
+    listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    reap_seen.store(true, .seq_cst);
+}
+
+fn expectUnlistedAtReap() !void {
+    try std.testing.expect(reap_seen.load(.seq_cst));
+    try std.testing.expect(!listed_at_reap.load(.seq_cst));
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+}
+
+test "each clipboard helper ends the listing of a child that exited before it reaps the child" {
+    const alloc = std.testing.allocator;
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+    process_group.test_before_reap = recordListedAtReap;
+    defer process_group.test_before_reap = null;
+
+    try runClipboardCopy(&.{ "/bin/sh", "-c", "cat >/dev/null" }, testReadDeadline(5000), "text");
+    try expectUnlistedAtReap();
+    const copied = try run_clipboard_process(alloc, &.{ "/bin/sh", "-c", "exit 0" }, testReadDeadline(5000));
+    alloc.free(copied.stderr);
+    try expectUnlistedAtReap();
+    const read = try run_clipboard_read(alloc, &.{ "/bin/sh", "-c", "printf ok" }, testReadDeadline(5000), 1024);
+    alloc.free(read.text);
+    alloc.free(read.stderr);
+    try expectUnlistedAtReap();
 }
 
 test "the clipboard helpers hold at the process door once a close saved" {

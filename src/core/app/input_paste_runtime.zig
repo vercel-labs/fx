@@ -245,6 +245,34 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
         }
 
+        /// Whether a screen that shows a decision holds the keys: a key there
+        /// answers, approves, denies, or confirms something, so a paste never
+        /// does (`paste_framing.LateRest`). This is the one list
+        /// (vercel-labs/fx#6281 review B3):
+        /// - an approval prompt, for a command or a file (an amendment is
+        ///   free text);
+        /// - a question prompt on a choice (its free-text answer is text);
+        /// - `/fork`'s question whether the fork takes the subagents;
+        /// - the session picker's folder question and its busy row;
+        /// - a subagent's wait card, unless a sign-in code entry covers it;
+        /// - `/mcp`'s confirmation: approve, remove, or reject a server.
+        pub fn decisionShows(app: *App, agent: *AppAgent) bool {
+            // The open agent list covers the prompts of the agent it shows.
+            const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();
+            if (prompt_shows and agent.approval_prompt.isActive() and !agent.approval_prompt.isAmending()) return true;
+            if (forkMenuAsking(agent) or pickerRowAsks(agent)) return true;
+            const code_entry_covers = composer_menu.Menus(App).signInPlace(app, agent) != .hidden and authCodeEntryActive(app);
+            if (prompt_shows and waitCardActive(agent) and !code_entry_covers) return true;
+            return mcpConfirmationShows(app);
+        }
+
+        fn mcpConfirmationShows(app: *App) bool {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
+            if (comptime !@hasField(@TypeOf(app.mcp), "host_menu") or !@hasField(@FieldType(@TypeOf(app.mcp), "host_menu"), "screen")) return false;
+            return app.mcp.hostMenuActive() and app.mcp.host_menu.screen == .confirm;
+        }
+
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
@@ -320,19 +348,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // sign-in hide its picker, and the composer takes the paste
             // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
-            return if (prompt_shows and agent.question_prompt.isActive())
-                if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (prompt_shows and agent.approval_prompt.isAmending())
+            // Free text that a decision screen holds takes the paste as text.
+            return if (prompt_shows and agent.question_prompt.isActive() and agent.question_prompt.isFreeformSelected())
+                .question_freeform
+            else if (prompt_shows and !agent.question_prompt.isActive() and agent.approval_prompt.isAmending())
                 .approval_amendment
-            else if (prompt_shows and agent.approval_prompt.isActive())
-                .decision_prompt
-            else if (forkMenuAsking(agent) or pickerRowAsks(agent))
+            else if (decisionShows(app, agent))
                 .decision_prompt
             else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
-                // After the code entry: a subagent's card can be lent while it is open.
-            else if (prompt_shows and waitCardActive(agent))
-                .decision_prompt
             else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
                 // It draws in the composer's place, so the paste reaches

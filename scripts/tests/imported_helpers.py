@@ -12,7 +12,7 @@ import pathlib
 import re
 
 from scripts.tests.job_files import files_job_steps_name, files_python_file_imports
-from scripts.tests.workflow_text import top_level_span, trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import space_indent, top_level_span, trigger_blocks, workflow_jobs
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -38,7 +38,8 @@ def pull_request_paths(workflow: str) -> list[str]:
     """The `paths` of `workflow`'s `pull_request` trigger, in order. The
     trigger is read with trigger_blocks, and `paths:` must be its first line,
     as before. A comment after a header or an entry, or on a line of its own,
-    is not part of the list; an entry line of another form raises."""
+    is not part of the list; an entry line of another form, or a tab in a
+    line's indent, raises."""
     trigger = trigger_blocks((WORKFLOWS / workflow).read_text(encoding="utf-8")).get("pull_request")
     lines = [] if trigger is None else trigger.splitlines()
     if not lines or re.fullmatch(r"    paths:(?:[ \t]+(?:#.*)?)?", lines[0]) is None:
@@ -47,7 +48,7 @@ def pull_request_paths(workflow: str) -> list[str]:
     for line in lines[1:]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if len(line) - len(line.lstrip(" ")) <= 4:
+        if space_indent(line) <= 4:
             break
         entry = re.fullmatch(r"      - ([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", line)
         if entry is None:

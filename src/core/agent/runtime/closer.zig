@@ -531,7 +531,18 @@ pub fn installAll(finish: Finish) Installed {
 }
 
 /// Owns the read end of the wake pipe.
+/// Set only on the closer thread, where the host's `Finish` runs as plain
+/// code and not in a signal handler.
+threadlocal var on_closer_thread = false;
+
+/// Whether the caller runs on the closer thread, so a `Finish` may trace.
+/// Async-signal-safe: one thread-local load.
+pub fn onCloserThread() bool {
+    return on_closer_thread;
+}
+
 fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
+    on_closer_thread = true;
     defer _ = std.c.close(wake_read);
     if (!waitForWake(wake_read, null)) return;
     var claim = end_claim.load(.seq_cst);

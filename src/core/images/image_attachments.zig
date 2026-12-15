@@ -2632,20 +2632,9 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
     var child = spawned.child;
     // SIGKILLs and reaps the child on every exit that has not reaped it yet.
     defer process_group.killAndReap(&child, spawned.slot, "clipboard image read");
-    const pid = child.id orelse return error.ProcessNotFound;
     while (true) {
-        var status: c_int = 0;
-        const reaped = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        if (reaped == pid) {
-            // Reaped here, so the pid may be reused: kill must not touch it.
-            child.id = null;
-            const code: u32 = @bitCast(status);
-            return std.c.W.IFEXITED(code) and std.c.W.EXITSTATUS(code) == 0;
-        }
-        if (reaped == -1 and std.posix.errno(-1) != .INTR) {
-            child.id = null;
-            return error.ProcessNotFound;
-        }
+        const reaped = process_group.reapIfExited(&child, spawned.slot) catch return error.ProcessNotFound;
+        if (reaped) |term| return term == .exited and term.exited == 0;
         budget.check() catch |err| {
             debug_trace.logf("images", "event=clipboard_export_stopped reason={s}", .{@errorName(err)});
             return err;
@@ -5924,6 +5913,26 @@ test "a bounded child stopped early is still listed at the process door when it 
     try std.testing.expectError(error.Cancelled, runBoundedChild(&.{ "/bin/sh", "-c", "exec sleep 30" }, .{ .cancel_flag = &cancel }));
     try std.testing.expect(bounded_kill_seen.load(.seq_cst));
     try std.testing.expect(bounded_listed_at_kill.load(.seq_cst));
+}
+
+/// What `process_group.test_before_reap` saw: whether it ran, and whether the
+/// process door still listed the child it was about to reap.
+var bounded_reap_seen: std.atomic.Value(bool) = .init(false);
+var bounded_listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordBoundedListedAtReap(pid: std.posix.pid_t) void {
+    bounded_listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    bounded_reap_seen.store(true, .seq_cst);
+}
+
+test "a bounded child that exits loses its listing at the process door before it is reaped" {
+    bounded_reap_seen.store(false, .seq_cst);
+    bounded_listed_at_reap.store(true, .seq_cst);
+    process_group.test_before_reap = recordBoundedListedAtReap;
+    defer process_group.test_before_reap = null;
+    try std.testing.expect(try runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
+    try std.testing.expect(bounded_reap_seen.load(.seq_cst));
+    try std.testing.expect(!bounded_listed_at_reap.load(.seq_cst));
 }
 
 test "200 bounded children stopped early leave no process behind" {

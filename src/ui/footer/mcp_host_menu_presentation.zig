@@ -96,9 +96,9 @@ pub const Projection = struct {
         switch (p.state.screen) {
             .list => {
                 if (p.reloading) return true;
-                var buf: [256]menu.Row = undefined;
-                for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
-                    if (loads(r)) return true;
+                const kept = menu.listKeeps(p.rows, p.filter);
+                for (p.rows, 0..) |r, position| {
+                    if (kept.keeps(position) and loads(r)) return true;
                 }
                 return false;
             },
@@ -169,8 +169,9 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
-            var buf: [256]menu.Row = undefined;
-            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
+            const buf = try alloc.alloc(menu.Row, p.rows.len);
+            defer alloc.free(buf);
+            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, buf)), 1);
             break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
@@ -311,11 +312,13 @@ fn rowOfLine(v: menu.View, line: usize) ?usize {
     return if (line <= v.attention_len) line - 1 else line - 2;
 }
 
-/// What every row of a frame draws from, prepared once for the frame: a
-/// separate confirmation's lines, or a server screen with its waiting
-/// address wrapped. The list needs nothing.
+/// What every row of a frame draws from, prepared once for the frame: the
+/// list's servers after the filter, a separate confirmation's lines, or a
+/// server screen with its waiting address wrapped.
 const FrameText = union(enum) {
-    list,
+    /// Every server the filter keeps, the same list the keys move in
+    /// (`hostMenuKey`), so the row drawn selected is the one Enter opens.
+    list: menu.View,
     /// Null when the open server is gone.
     server: ?ServerScreen,
     confirm: []const ConfirmLine,
@@ -323,7 +326,7 @@ const FrameText = union(enum) {
     /// The text is in `arena`.
     fn prepare(arena: Allocator, p: Projection, width: u16) !FrameText {
         if (!hasTitleGap(p)) return .{ .confirm = try confirmLines(arena, p, width) };
-        if (p.state.screen == .list) return .list;
+        if (p.state.screen == .list) return .{ .list = menu.viewOf(&p.state, p.rows, p.filter, p.tools, try arena.alloc(menu.Row, p.rows.len)) };
         const r = p.openRow() orelse return .{ .server = null };
         return .{ .server = try p.screen(arena, r, width) };
     }
@@ -343,7 +346,7 @@ fn composeRowFrom(alloc: Allocator, arena: Allocator, p: Projection, text: Frame
     const shifted = if (index > 1) index - 1 else index;
     return switch (text) {
         .confirm => |lines| confirmRowFrom(alloc, arena, p, lines, index, width, row_count),
-        .list => if (index == 1) .empty else listRow(alloc, arena, p, shifted, width, row_count - 1),
+        .list => |view| if (index == 1) .empty else listRow(alloc, arena, p, view, shifted, width, row_count - 1),
         .server => |s| if (index == 1) .empty else serverRow(alloc, arena, p, s orelse return .empty, shifted, width, row_count - 1),
     };
 }
@@ -363,7 +366,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .list;
+    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .{ .list = .{ .rows = &.{} } };
     while (made < row_count) : (made += 1) rows[made] = try composeRowFrom(alloc, arena, p, text, made, width, row_count);
     return rows;
 }
@@ -383,9 +386,7 @@ fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
     return row;
 }
 
-fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
-    var buf: [256]menu.Row = undefined;
-    const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf);
+fn listRow(alloc: Allocator, arena: Allocator, p: Projection, view: menu.View, index: u16, width: u16, row_count: u16) !Row {
     const rows = view.rows;
     if (index == 0) return title(alloc, "MCP servers", width);
     const has_note = p.notes > 0;
@@ -913,8 +914,7 @@ pub fn hintVariants(p: Projection) []const []const u8 {
 
 /// The servers the list shows after the composer's filter.
 fn shownServerCount(p: Projection) usize {
-    var buf: [256]menu.Row = undefined;
-    return menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows.len;
+    return menu.listKeeps(p.rows, p.filter).count();
 }
 
 fn serverHints(p: Projection) []const []const u8 {
@@ -1068,6 +1068,62 @@ test "a long list scrolls to a selection below the servers that need attention" 
     try testing.expect(std.mem.find(u8, text, "  Needs attention\n") == null);
     const last = std.mem.trimEnd(u8, text, "\n");
     try testing.expect(std.mem.startsWith(u8, last[(std.mem.findScalarLast(u8, last, '\n') orelse 0) + 1 ..], "  srv07 "));
+}
+
+/// The server the list draws selected, as `composeRows` draws it.
+fn drawnSelection(p: Projection, width: u16) ![]const u8 {
+    const rows = try composeRows(testing.allocator, p, width, try menuRowCount(testing.allocator, p, width, max_inline_rows));
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    for (rows) |row| {
+        // A server's row opens with its style; the heading opens with its indent.
+        if (!std.mem.startsWith(u8, row.items, ui_render.selected_completion_style)) continue;
+        const text = try stripped(row.items);
+        const name = std.mem.trimStart(u8, text, " ");
+        for (p.rows) |r| {
+            if (std.mem.startsWith(u8, name, r.status.name) and (name.len == r.status.name.len or name[r.status.name.len] == ' ')) return r.status.name;
+        }
+    }
+    return error.NoSelectedRow;
+}
+
+test "past 256 servers, the row the list draws selected is the one Enter opens" {
+    // In config order s000 to s255, then aaa, which sorts first.
+    const count = 257;
+    const rows = try testing.allocator.alloc(menu.Row, count);
+    defer testing.allocator.free(rows);
+    const names = try testing.allocator.alloc([4]u8, count);
+    defer testing.allocator.free(names);
+    for (rows, names, 0..) |*r, *n, i| {
+        const name = if (i == count - 1) "aaa" else try std.mem.print(n, "s{d:0>3}", .{i});
+        r.* = .{ .status = testStatus(name, .waiting_for_approval) };
+    }
+    // The keys see every server, as `hostMenuKey` does.
+    const keys_buf = try testing.allocator.alloc(menu.Row, count);
+    defer testing.allocator.free(keys_buf);
+    var p: Projection = .{ .rows = rows };
+    for ([_]usize{ 0, 1, 255 }) |downs| {
+        menu.open(&p.state);
+        for (0..downs) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, rows, "", .loading, keys_buf), .down);
+        const drawn = try drawnSelection(p, 88);
+        var state = p.state;
+        const opened = switch (menu.press(&state, menu.viewOf(&state, rows, "", .loading, keys_buf), .enter)) {
+            .open => |name| name,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualStrings(opened, drawn);
+    }
+    // The list counts, shows, and blinks every server the filter keeps.
+    menu.open(&p.state);
+    p.filter = "aaa";
+    try testing.expectEqualStrings("aaa", try drawnSelection(p, 88));
+    try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
+    p.filter = "";
+    try testing.expect(!p.showsLoading());
+    rows[count - 1].status.state = .connecting;
+    try testing.expect(p.showsLoading());
 }
 
 test "an idle server's row and screen say its saved login, as fx mcp list does" {
