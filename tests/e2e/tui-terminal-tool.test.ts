@@ -2817,22 +2817,14 @@ describe("TUI bash ask", () => {
       await active.waitForPane((pane) => pane.includes("MCP server fixture requests confirmed"), TIMEOUT);
       writeFileSync(startAskFile, "1");
       await active.waitForPane(() => existsSync(askStartedFile), TIMEOUT);
-      await Bun.sleep(400);
+      // The ask's row shows once its request starts, while it waits behind the shown elicitation.
+      await active.waitForPane((pane) => pane.includes("Asking Waiting after Esc?"), TIMEOUT);
 
       await active.sendKeys("Escape");
 
-      let sawQueuedAskModal = false;
-      const deadline = Date.now() + 2500;
-      while (Date.now() < deadline) {
-        const pane = await active.capturePane();
-        if (pane.includes("1) GAMMA") || pane.includes("2) DELTA")) {
-          sawQueuedAskModal = true;
-          break;
-        }
-        await Bun.sleep(25);
-      }
-
-      expect(sawQueuedAskModal).toBe(false);
+      // The turn's cancelled line shows once the waiting ask has gone; a queued ask that
+      // showed its modal would hold the composer back until it ended.
+      await active.waitForPane((pane) => pane.includes("▪ Cancelled · What can fx do differently?"), TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       const finalPane = await active.capturePane();
       expect(finalPane).not.toContain("1) GAMMA");
