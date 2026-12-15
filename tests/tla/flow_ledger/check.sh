@@ -50,6 +50,8 @@ FlowLedger mutant-prepare-all FramePrepareBound
 FlowLedger design-keys -
 FlowLedger main-keys KeyWaitsForOneSlice
 FlowLedger mutant-slice-ignores-keys KeyWaitsForOneSlice
+FlowLedger keys-wait-one-slice KeyBeforeSlices
+FlowLedger mutant-key-frame-slices KeyBeforeSlices
 FlowLedger mutant-rewrite-drops-owed temporal
 FlowLedger mutant-rebase-drops-passed temporal
 FlowLedger design-busy -

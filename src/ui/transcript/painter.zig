@@ -22,6 +22,7 @@ const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 
@@ -2610,16 +2611,50 @@ fn prepareControlBoundary(
     cols: u16,
     raw_offset: usize,
 ) !PreparedControlBoundary {
+    return prepareControlBoundaryInterruptible(alloc, bytes, cols, raw_offset, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+fn prepareControlBoundaryInterruptible(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !PreparedControlBoundary {
     if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
     var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    try state.feed(bytes[0..raw_offset]);
+    try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
 
     return captureControlBoundary(alloc, &state);
+}
+
+/// The bytes a state grid reads between two polls for input.
+const state_feed_chunk_bytes: usize = 4096;
+
+/// Feeds `bytes` to a state grid, polling `checkpoint` for input after each
+/// chunk. The grid reads a sequence split between chunks as it reads one
+/// split between two terminal reads.
+fn feedStateInterruptible(
+    state: *vt_emulator.Grid,
+    bytes: []const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    if (checkpoint == null) return state.feed(bytes);
+    var start: usize = 0;
+    while (start < bytes.len) {
+        const end = @min(bytes.len, start + state_feed_chunk_bytes);
+        try state.feed(bytes[start..end]);
+        try build_checkpoint.consume(checkpoint, end - start);
+        start = end;
+    }
 }
 
 /// The emulator's presentation state after `bytes[0..raw_offset]`. When
@@ -2633,11 +2668,27 @@ pub fn controlBoundaryAt(
     raw_offset: usize,
     known: ?KnownControlBoundary,
 ) !PreparedControlBoundary {
+    return controlBoundaryAtInterruptible(alloc, bytes, cols, raw_offset, known, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// `controlBoundaryAt`, polling `checkpoint` for input while it feeds:
+/// `error.InputPending` when input waits.
+pub fn controlBoundaryAtInterruptible(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+    known: ?KnownControlBoundary,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !PreparedControlBoundary {
     const from = if (known) |value| if (value.offset <= raw_offset) value else null else null;
     var boundary = if (from) |value|
-        try advanceControlBoundary(alloc, bytes, cols, value, raw_offset)
+        try advanceControlBoundary(alloc, bytes, cols, value, raw_offset, checkpoint)
     else
-        try prepareControlBoundary(alloc, bytes, cols, raw_offset);
+        try prepareControlBoundaryInterruptible(alloc, bytes, cols, raw_offset, checkpoint);
     errdefer boundary.deinit(alloc);
     if (source_preparation.prefix_oracle and from != null) {
         try checkControlBoundaryAgainstFull(bytes, cols, raw_offset, &boundary);
@@ -2653,6 +2704,7 @@ fn advanceControlBoundary(
     cols: u16,
     known: KnownControlBoundary,
     raw_offset: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !PreparedControlBoundary {
     if (known.offset > raw_offset or raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
@@ -2663,7 +2715,7 @@ fn advanceControlBoundary(
         known.boundary.cursor_col,
         known.boundary.pending_wrap,
     );
-    try state.feed(bytes[known.offset..raw_offset]);
+    try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
@@ -5086,4 +5138,40 @@ test "the cursor owes the last row's line end only when that ended row is the ar
         }
     }
     try std.testing.expect(owed_cases > 100);
+}
+
+test "a control boundary feed stops at its next poll when input waits" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(_: *anyopaque) bool {
+            return true;
+        }
+        fn idle(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    for (0..1000) |_| try flow.appendSlice(alloc, "\x1b[1mrow text\x1b[0m that wraps past twenty columns\n");
+    try flow.appendSlice(alloc, "\x1b[3mstill italic");
+
+    var context: u8 = 0;
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const fed_before = vt_emulator.test_fed_bytes;
+    try std.testing.expectError(
+        error.InputPending,
+        controlBoundaryAtInterruptible(alloc, flow.items, 20, flow.items.len, null, &checkpoint),
+    );
+    try std.testing.expect(vt_emulator.test_fed_bytes - fed_before <= state_feed_chunk_bytes);
+
+    // With no input the feed reads the flow in chunks to the same state a
+    // single read gives.
+    var whole = try controlBoundaryAt(alloc, flow.items, 20, flow.items.len, null);
+    defer whole.deinit(alloc);
+    var quiet = build_checkpoint.BuildCheckpoint.init(&context, Probe.idle);
+    var polled = try controlBoundaryAtInterruptible(alloc, flow.items, 20, flow.items.len, null, &quiet);
+    defer polled.deinit(alloc);
+    try std.testing.expect(whole.resume_bytes.len > 0);
+    try std.testing.expectEqualStrings(whole.resume_bytes, polled.resume_bytes);
+    try std.testing.expectEqual(whole.cursor_col, polled.cursor_col);
 }
