@@ -70,6 +70,7 @@ pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
     first_call_tool_choice: types.ToolChoice = .auto,
+    respond_style_short: bool = false,
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
@@ -1505,6 +1506,14 @@ pub const WorkerRuntime = struct {
         self.exit_requested.store(true, .seq_cst);
         self.markExplicitCancellationLocked();
         self.requestStopLocked();
+    }
+
+    /// Whether this worker was asked to stop (`requestStop`,
+    /// `requestShutdown`): it takes no more work.
+    pub fn stopRequested(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_stop_requested;
     }
 
     /// Set once fx exits (`requestShutdown`). A turn whose request waits to
@@ -12259,6 +12268,7 @@ test "fromStartup takes each turn setting from the startup field of the same nam
         .max_tool_result_bytes = 4096,
         .auto_compact_percent = 60,
         .first_call_tool_choice = .none,
+        .respond_style_short = true,
         .fast_mode = true,
         .ultrafast_mode = true,
         .effort = types.ReasoningEffort.literal("high"),
@@ -12270,6 +12280,7 @@ test "fromStartup takes each turn setting from the startup field of the same nam
     try std.testing.expectEqual(@as(usize, 4096), settings.max_tool_result_bytes);
     try std.testing.expectEqual(@as(u8, 60), settings.auto_compact_percent);
     try std.testing.expectEqual(types.ToolChoice.none, settings.first_call_tool_choice);
+    try std.testing.expect(settings.respond_style_short);
     try std.testing.expect(settings.fast_mode and settings.ultrafast_mode and settings.provider_strict);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), settings.effort);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);

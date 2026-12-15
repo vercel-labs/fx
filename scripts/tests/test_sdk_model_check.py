@@ -44,7 +44,7 @@ class SdkModelCheckTests(unittest.TestCase):
 
     def test_every_libfx_driver_runs_in_a_part(self) -> None:
         drivers = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/tla/drivers").glob("drive*.mjs"))
-        drivers.append("tests/tla/drivers/sdk/ui-order.ts")
+        drivers += ["tests/tla/drivers/sdk/ui-order.ts", "tests/tla/drivers/sdk/id-retention.ts"]
         commands = [command for _, command in parts()]
         for driver in drivers:
             with self.subTest(driver):

@@ -9,6 +9,7 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const login_flow = @import("login_flow.zig");
+const login_plan = @import("plan.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
@@ -216,8 +217,10 @@ fn pollBrowserToken(
     deadline: std.Io.Clock.Timestamp,
 ) !oauth.PollResult {
     if (comptime host_target.is_wasm) return error.ChatGptOAuthUnavailable;
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
+    // A failed poll ends the sign-in, so its fixed port is free for the next one.
+    errdefer context.closeListener();
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const listener = if (context.listener) |*server| server else return error.ChatGptOAuthCallbackListenerFailed;
     var accepted = (try awaitBrowserCallback(
         alloc,
@@ -336,6 +339,8 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCom
 fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
     context.finishCallback(alloc, saved);
+    // The worker ended, also on a timeout or cancel no poll saw.
+    context.closeListener();
 }
 
 pub fn runLogin(
@@ -462,31 +467,24 @@ fn refreshSession(
     // The request has its whole budget from a fresh stamp, so another fx
     // waits for this one however slowly the issuer answers.
     mutation.restamp();
-    var token = requestRefreshToken(alloc, transport, body.written()) catch |err| switch (err) {
-        error.CredentialRefreshRejected,
-        error.InvalidChatGptOAuthResponse,
-        => {
-            debug_trace.logf("auth", "retiring terminal Codex session reason={s}", .{@errorName(err)});
-            try retireRefreshSession(mutation);
-            return error.CredentialRefreshRejected;
-        },
-        else => return err,
+    var token = requestRefreshToken(alloc, transport, body.written()) catch |err| {
+        _ = try settleFailedRefresh(alloc, mutation, session.*, refreshFailure(err), null);
+        return err;
     };
     defer token.deinit(alloc);
+    const openai_rotated = token.refresh_token != null;
 
     var replacement = refreshReplacement(alloc, &token, session.*) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        debug_trace.logf("auth", "retiring unusable Codex refresh reason={s}", .{@errorName(err)});
-        try retireRefreshSession(mutation);
-        if (err == error.ChatGptAccountChanged) return err;
-        return error.CredentialRefreshRejected;
+        _ = try settleFailedRefresh(alloc, mutation, session.*, refreshFailure(err), token.refresh_token);
+        return err;
     };
     errdefer replacement.deinit(alloc);
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "retiring Codex session after refresh save failed err={s}", .{@errorName(err)});
-        retireRefreshSession(mutation) catch |cleanup_err| {
-            debug_trace.logf("auth", "Codex session retirement failed err={s}", .{@errorName(cleanup_err)});
-        };
+        debug_trace.logf("auth", "Codex refresh save failed err={s}", .{@errorName(err)});
+        const rotated = if (openai_rotated) replacement.refresh_token else null;
+        const settled = try settleFailedRefresh(alloc, mutation, session.*, .save_failed, rotated);
+        // The kept login holds the rotated token, so a later refresh can use it.
+        if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
         return error.CredentialRefreshPersistenceUncertain;
     };
 
@@ -495,6 +493,48 @@ fn refreshSession(
     replacement.access_token = &.{};
     replacement.refresh_token = &.{};
     replacement.account_id = &.{};
+}
+
+/// The kind of failure `err` from a Codex refresh request or its reply's
+/// checks is, for `login_plan.afterFailedRefresh`.
+fn refreshFailure(err: anyerror) login_plan.RefreshFailure {
+    return switch (err) {
+        error.CredentialRefreshRejected => .issuer_refused,
+        error.ChatGptAccountChanged => .account_changed,
+        error.InvalidChatGptOAuthResponse,
+        error.InvalidChatGptAccessToken,
+        => .malformed_reply,
+        else => .temporary,
+    };
+}
+
+/// Carries out what `login_plan.afterFailedRefresh` says for the saved login
+/// `saved` after a refresh failed, and returns that plan. `rotated` is the
+/// refresh token OpenAI rotated that nothing has saved, if any.
+fn settleFailedRefresh(
+    alloc: Allocator,
+    mutation: *chatgpt_session.Mutation,
+    saved: chatgpt_session.Session,
+    failure: login_plan.RefreshFailure,
+    rotated: ?[]u8,
+) !login_plan.SavedLoginPlan {
+    const saved_login = login_plan.afterFailedRefresh(failure, rotated != null);
+    debug_trace.logf("auth", "Codex refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
+    switch (saved_login) {
+        .clear => try retireRefreshSession(mutation),
+        .keep => {},
+        // The new access token was not checked, or not saved, so the login
+        // keeps the old one and refreshes again when it is due.
+        .keep_with_rotated_token => {
+            var kept = saved;
+            kept.refresh_token = rotated.?;
+            mutation.save(alloc, kept) catch |err| {
+                debug_trace.logf("auth", "Codex rotated refresh token not saved err={s}", .{@errorName(err)});
+                return error.CredentialRefreshPersistenceUncertain;
+            };
+        },
+    }
+    return saved_login;
 }
 
 fn refreshReplacement(
@@ -507,19 +547,14 @@ fn refreshReplacement(
     if (!std.mem.eql(u8, account_id, current.account_id)) {
         return error.ChatGptAccountChanged;
     }
-    // Taking the rotated token out of the reply leaves the errdefer below its
-    // only owner, so a failed check frees it once.
+    const expires_at_ms = try refreshedExpiresAtMs(alloc, token.*);
+    // The reply keeps the rotated token until every check has passed, so a
+    // failed one leaves it there for the plan to save (`settleFailedRefresh`).
+    // Nothing after the take can fail.
     const refresh_token = if (token.refresh_token) |rotated| blk: {
         token.refresh_token = null;
         break :blk rotated;
     } else try alloc.dupe(u8, current.refresh_token);
-    errdefer secret.zeroAndFree(alloc, refresh_token);
-    const expires_at_ms = if (token.expires_in) |expires_in| blk: {
-        const duration_ms = std.math.mul(i64, expires_in, std.time.ms_per_s) catch
-            return error.InvalidChatGptOAuthResponse;
-        break :blk std.math.add(i64, io_mod.milliTimestamp(), duration_ms) catch
-            return error.InvalidChatGptOAuthResponse;
-    } else try accessTokenExpiresAtMs(alloc, token.access_token);
     const replacement = chatgpt_session.Session{
         .access_token = token.access_token,
         .refresh_token = refresh_token,
@@ -530,15 +565,40 @@ fn refreshReplacement(
     return replacement;
 }
 
+/// When a refreshed login expires: `expires_in` seconds from now, or the
+/// access token's `exp` claim when the reply gave no `expires_in`. Fails with
+/// `error.InvalidChatGptOAuthResponse` for a lifetime that is no integer, one
+/// of zero or less, or one that overflows an i64 in milliseconds from now.
+fn refreshedExpiresAtMs(alloc: Allocator, token: RefreshTokenResponse) !i64 {
+    const seconds = switch (token.expires_in) {
+        .absent => return accessTokenExpiresAtMs(alloc, token.access_token),
+        .not_integer => return error.InvalidChatGptOAuthResponse,
+        .seconds => |seconds| seconds,
+    };
+    if (seconds <= 0) return error.InvalidChatGptOAuthResponse;
+    const duration_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
+        return error.InvalidChatGptOAuthResponse;
+    return std.math.add(i64, io_mod.milliTimestamp(), duration_ms) catch
+        return error.InvalidChatGptOAuthResponse;
+}
+
 fn retireRefreshSession(mutation: *chatgpt_session.Mutation) !void {
     const outcome = mutation.delete() catch return error.CredentialRefreshPersistenceUncertain;
     if (outcome == .deleted_not_durable) return error.CredentialRefreshPersistenceUncertain;
 }
 
+/// The lifetime a Codex refresh reply gave, unchecked.
+const ReplyLifetime = union(enum) {
+    /// No `expires_in`: the access token's `exp` claim stands in for it.
+    absent,
+    seconds: i64,
+    not_integer,
+};
+
 const RefreshTokenResponse = struct {
     access_token: []u8,
     refresh_token: ?[]u8,
-    expires_in: ?i64,
+    expires_in: ReplyLifetime,
 
     fn deinit(self: *RefreshTokenResponse, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.access_token);
@@ -588,10 +648,12 @@ fn requestRefreshToken(
         break :blk try alloc.dupe(u8, value.string);
     } else null;
     errdefer if (refresh_token) |token| secret.zeroAndFree(alloc, token);
-    const expires_in = if (object.get("expires_in")) |value| blk: {
-        if (value != .integer or value.integer <= 0) return error.InvalidChatGptOAuthResponse;
-        break :blk value.integer;
-    } else null;
+    // refreshReplacement checks the lifetime, so a reply that rotated the
+    // refresh token reaches the plan whatever lifetime it gave.
+    const expires_in: ReplyLifetime = if (object.get("expires_in")) |value| switch (value) {
+        .integer => |seconds| .{ .seconds = seconds },
+        else => .not_integer,
+    } else .absent;
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
@@ -927,7 +989,7 @@ test "Codex refresh uses JSON and accepts omitted token rotation and lifetime" {
     try std.testing.expect(state.outlives_cancel);
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "\"grant_type\":\"refresh_token\"") != null);
     try std.testing.expect(response.refresh_token == null);
-    try std.testing.expect(response.expires_in == null);
+    try std.testing.expect(response.expires_in == .absent);
 }
 
 /// A token endpoint that refuses every refresh with `status` and `body`, and
@@ -996,8 +1058,16 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
     defer current.deinit(alloc);
 
     // A lifetime whose milliseconds overflow, one that overflows when added
-    // to now, and none at all, with and without a rotated refresh token.
-    const lifetimes = [_]?i64{ std.math.maxInt(i64), @divTrunc(std.math.maxInt(i64), std.time.ms_per_s), null };
+    // to now, zero, below zero, none at all, and one that is no integer, with
+    // and without a rotated refresh token.
+    const lifetimes = [_]ReplyLifetime{
+        .{ .seconds = std.math.maxInt(i64) },
+        .{ .seconds = @divTrunc(std.math.maxInt(i64), std.time.ms_per_s) },
+        .{ .seconds = 0 },
+        .{ .seconds = -1 },
+        .absent,
+        .not_integer,
+    };
     for (lifetimes) |expires_in| {
         for ([_]bool{ true, false }) |rotated| {
             var token = RefreshTokenResponse{
@@ -1008,6 +1078,8 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
             // refreshSession releases the reply the same way after a failure.
             defer token.deinit(alloc);
             try std.testing.expectError(error.InvalidChatGptOAuthResponse, refreshReplacement(alloc, &token, current));
+            // The rotated token stays in the reply for the plan to save.
+            try std.testing.expectEqual(rotated, token.refresh_token != null);
         }
     }
 
@@ -1015,13 +1087,213 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
     var token = RefreshTokenResponse{
         .access_token = try alloc.dupe(u8, access_token),
         .refresh_token = try alloc.dupe(u8, "rotated-refresh"),
-        .expires_in = 3600,
+        .expires_in = .{ .seconds = 3600 },
     };
     defer token.deinit(alloc);
     var replacement = try refreshReplacement(alloc, &token, current);
     defer replacement.deinit(alloc);
     try std.testing.expectEqualStrings("rotated-refresh", replacement.refresh_token);
     try std.testing.expect(token.refresh_token == null);
+}
+
+/// A Codex access token for `account`, with no `exp` claim, so a reply
+/// without `expires_in` leaves the refresh no lifetime.
+fn testAccessToken(comptime account: []const u8) []const u8 {
+    return comptime blk: {
+        const claims = "{\"" ++ jwt_auth_claim ++ "\":{\"chatgpt_account_id\":\"" ++ account ++ "\"}}";
+        const encoder = std.base64.url_safe_no_pad.Encoder;
+        var encoded: [encoder.calcSize(claims.len)]u8 = undefined;
+        _ = encoder.encode(&encoded, claims);
+        const payload = encoded;
+        break :blk "header." ++ payload ++ ".signature";
+    };
+}
+
+/// A HOME holding an expired Codex login, until `deinit`. `self` must stay in
+/// place while it is installed.
+const ExpiredCodexLogin = struct {
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    home: []u8,
+
+    const account = "acct_codex_kept";
+    const saved_access = testAccessToken(account);
+    const saved_refresh = "fxsentinel-c0d3-2-saved-refresh";
+    const fresh_access = testAccessToken(account);
+    const rotated_refresh = "fxsentinel-c0d3-4-rotated-refresh";
+
+    fn install(self: *ExpiredCodexLogin, alloc: Allocator) !void {
+        self.* = .{ .alloc = alloc, .tmp = std.testing.tmpDir(.{}), .env = .init(alloc), .home = &.{} };
+        errdefer self.tmp.cleanup();
+        errdefer self.env.deinit();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "");
+        errdefer alloc.free(self.home);
+        try self.env.put("HOME", self.home);
+        try self.env.put("FX_DISABLE_KEYCHAIN", "1");
+        io_mod.setEnvironMap(&self.env);
+        errdefer io_mod.resetEnvironForTest();
+        try chatgpt_session.saveNewSession(alloc, .{
+            .access_token = @constCast(saved_access),
+            .refresh_token = @constCast(saved_refresh),
+            .expires_at_ms = 0,
+            .account_id = @constCast(account),
+        });
+    }
+
+    /// The saved login, owned by the caller, or null when it was deleted.
+    fn saved(self: *const ExpiredCodexLogin) !?chatgpt_session.Session {
+        return chatgpt_session.load(self.alloc);
+    }
+
+    fn deinit(self: *ExpiredCodexLogin) void {
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+        self.alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+/// OpenAI's token endpoint for one Codex refresh, which answers `reply`.
+const FakeCodexIssuer = struct {
+    reply: []const u8,
+    token_calls: usize = 0,
+
+    const rotated_reply = "{\"access_token\":\"" ++ ExpiredCodexLogin.fresh_access ++ "\",\"refresh_token\":\"" ++ ExpiredCodexLogin.rotated_refresh ++ "\",\"expires_in\":3600}";
+
+    fn provider(self: *FakeCodexIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *FakeCodexIssuer = @ptrCast(@alignCast(raw.?));
+        if (request.method != .post_json) return error.UnexpectedOAuthRequest;
+        self.token_calls += 1;
+        return .{ .disposition = .accepted, .status = 200, .body = try alloc.dupe(u8, self.reply) };
+    }
+};
+
+/// Refreshes the expired Codex login through `issuer` and expects `want` back.
+fn expectCodexRefreshError(issuer: *FakeCodexIssuer, want: anyerror) !void {
+    if (loadAccess(std.testing.allocator, issuer.provider(), .if_needed)) |maybe_access| {
+        if (maybe_access) |access_value| {
+            var access = access_value;
+            access.deinit(std.testing.allocator);
+        }
+        return error.TestExpectedRefreshError;
+    } else |err| try std.testing.expectEqual(want, err);
+    try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+}
+
+test "a Codex refresh that rotates the token with an unusable lifetime keeps the login with the rotated token" {
+    const alloc = std.testing.allocator;
+    const rotated = "{\"access_token\":\"" ++ ExpiredCodexLogin.fresh_access ++ "\",\"refresh_token\":\"" ++ ExpiredCodexLogin.rotated_refresh ++ "\"";
+    // No lifetime and no exp claim, zero, below zero, one whose milliseconds
+    // overflow, null, and one that is no integer.
+    const replies = [_][]const u8{
+        rotated ++ "}",
+        rotated ++ ",\"expires_in\":0}",
+        rotated ++ ",\"expires_in\":-1}",
+        rotated ++ ",\"expires_in\":9223372036854775807}",
+        rotated ++ ",\"expires_in\":null}",
+        rotated ++ ",\"expires_in\":\"3600\"}",
+    };
+    for (replies) |reply| {
+        var login: ExpiredCodexLogin = undefined;
+        try login.install(alloc);
+        defer login.deinit();
+        var issuer: FakeCodexIssuer = .{ .reply = reply };
+
+        try expectCodexRefreshError(&issuer, error.InvalidChatGptOAuthResponse);
+        var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings(ExpiredCodexLogin.rotated_refresh, kept.refresh_token);
+        try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_access, kept.access_token);
+    }
+}
+
+test "a Codex refresh whose new access token names no account keeps the login with the rotated token" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredCodexLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var issuer: FakeCodexIssuer = .{ .reply = "{\"access_token\":\"not-a-jwt\",\"refresh_token\":\"" ++ ExpiredCodexLogin.rotated_refresh ++ "\",\"expires_in\":3600}" };
+
+    try expectCodexRefreshError(&issuer, error.InvalidChatGptAccessToken);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.rotated_refresh, kept.refresh_token);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_access, kept.access_token);
+}
+
+test "a Codex refresh reply without its token fields keeps the saved login as it was" {
+    const alloc = std.testing.allocator;
+    // JSON that is no token reply, as a captive portal or a proxy can answer.
+    const replies = [_][]const u8{
+        "{}",
+        "[]",
+        "{\"status\":\"ok\",\"portal\":\"https://login.example\"}",
+        "{\"refresh_token\":\"" ++ ExpiredCodexLogin.rotated_refresh ++ "\"}",
+    };
+    for (replies) |reply| {
+        var login: ExpiredCodexLogin = undefined;
+        try login.install(alloc);
+        defer login.deinit();
+        var issuer: FakeCodexIssuer = .{ .reply = reply };
+
+        try expectCodexRefreshError(&issuer, error.InvalidChatGptOAuthResponse);
+        var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_refresh, kept.refresh_token);
+        try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_access, kept.access_token);
+    }
+}
+
+test "a Codex refresh whose first save fails keeps the login with the rotated token" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredCodexLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var issuer: FakeCodexIssuer = .{ .reply = FakeCodexIssuer.rotated_reply };
+    chatgpt_session.Mutation.test_failing_saves = 1;
+    defer chatgpt_session.Mutation.test_failing_saves = 0;
+
+    // The kept login can refresh again, so fx says the refresh failed for now.
+    try expectCodexRefreshError(&issuer, error.CredentialRefreshNotSaved);
+    try std.testing.expectEqual(@as(usize, 0), chatgpt_session.Mutation.test_failing_saves);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.rotated_refresh, kept.refresh_token);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_access, kept.access_token);
+}
+
+test "a Codex refresh whose every save fails keeps the saved login as it was" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredCodexLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var issuer: FakeCodexIssuer = .{ .reply = FakeCodexIssuer.rotated_reply };
+    chatgpt_session.Mutation.test_failing_saves = 2;
+    defer chatgpt_session.Mutation.test_failing_saves = 0;
+
+    try expectCodexRefreshError(&issuer, error.CredentialRefreshPersistenceUncertain);
+    try std.testing.expectEqual(@as(usize, 0), chatgpt_session.Mutation.test_failing_saves);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_refresh, kept.refresh_token);
+    try std.testing.expectEqualStrings(ExpiredCodexLogin.saved_access, kept.access_token);
+}
+
+test "a Codex refresh whose new token names another account deletes the saved login" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredCodexLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    const other_account = comptime testAccessToken("acct_codex_other");
+    var issuer: FakeCodexIssuer = .{ .reply = "{\"access_token\":\"" ++ other_account ++ "\",\"refresh_token\":\"" ++ ExpiredCodexLogin.rotated_refresh ++ "\",\"expires_in\":3600}" };
+
+    try expectCodexRefreshError(&issuer, error.ChatGptAccountChanged);
+    try std.testing.expect((try login.saved()) == null);
 }
 
 fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
@@ -1078,7 +1350,12 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
     defer alloc.free(want);
     var current = try savedSession(alloc);
     defer current.deinit(alloc);
-    var replacement = refreshReplacement(alloc, &token, current) catch return;
+    const rotated = token.refresh_token != null;
+    var replacement = refreshReplacement(alloc, &token, current) catch {
+        // A failed check leaves the rotated token in the reply for the plan.
+        try std.testing.expectEqual(rotated, token.refresh_token != null);
+        return;
+    };
     defer replacement.deinit(alloc);
     try std.testing.expect(token.refresh_token == null);
     try std.testing.expectEqualStrings(want, replacement.refresh_token);
@@ -1229,54 +1506,84 @@ test "a Codex refresh reply or code exchange gives back no block that still hold
     }
 }
 
-test "a Codex sign-in stops listening for the browser once it accepts the callback, before the code exchange" {
-    const alloc = std.testing.allocator;
-    const Issuer = struct {
-        callback_port: u16,
-        exchanges: usize = 0,
-        callback_port_open: bool = true,
+/// The token endpoint for a Codex browser sign-in test: it notes whether the
+/// callback port still took connections while the code was exchanged.
+const TestCodexIssuer = struct {
+    callback_port: u16,
+    fail: bool = false,
+    exchanges: usize = 0,
+    callback_port_open: bool = true,
 
-        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.exchanges += 1;
-            const address = try std.Io.net.IpAddress.parse("127.0.0.1", self.callback_port);
-            if (address.connect(io_mod.getIo(), .{ .mode = .stream })) |stream| {
-                stream.close(io_mod.getIo());
-                self.callback_port_open = true;
-            } else |err| switch (err) {
-                error.ConnectionRefused => self.callback_port_open = false,
-                else => return err,
-            }
-            return .{
-                .disposition = .accepted,
-                .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
-            };
-        }
-    };
+    fn provider(self: *TestCodexIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
 
-    const listener = try bindBrowserCallback(true);
-    const redirect_uri = try alloc.dupe(u8, "http://localhost:1/auth/callback");
-    const code_verifier = try alloc.dupe(u8, "test-verifier");
-    const state = try alloc.dupe(u8, "test-state");
-    var context: BrowserLoginContext = .{
-        .listener = listener,
-        .redirect_uri = redirect_uri,
-        .code_verifier = code_verifier,
-        .state = state,
-    };
-    defer context.deinit(alloc);
-    const port = listener.socket.address.getPort();
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *TestCodexIssuer = @ptrCast(@alignCast(raw.?));
+        self.exchanges += 1;
+        self.callback_port_open = try testPortTakesConnections(self.callback_port);
+        if (self.fail) return error.TestCodeExchangeFailed;
+        return .{
+            .disposition = .accepted,
+            .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
+        };
+    }
+};
 
-    // The browser's request waits in the listener's queue until the poll accepts it.
+fn testPortTakesConnections(port: u16) !bool {
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
-    var browser = try address.connect(io_mod.getIo(), .{ .mode = .stream });
-    defer browser.close(io_mod.getIo());
-    var write_buffer: [256]u8 = undefined;
-    var writer = browser.writer(io_mod.getIo(), &write_buffer);
-    try writer.interface.writeAll("GET /auth/callback?code=test-code&state=test-state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    try writer.interface.flush();
+    const stream = address.connect(io_mod.getIo(), .{ .mode = .stream }) catch |err| switch (err) {
+        error.ConnectionRefused => return false,
+        else => return err,
+    };
+    stream.close(io_mod.getIo());
+    return true;
+}
 
-    var issuer: Issuer = .{ .callback_port = port };
+/// A sign-in's context that listens on a free port, with the state `test-state`.
+fn testCodexLoginContext(alloc: Allocator) !BrowserLoginContext {
+    var listener = try bindBrowserCallback(true);
+    errdefer listener.deinit(io_mod.getIo());
+    const redirect_uri = try alloc.dupe(u8, "http://localhost:1/auth/callback");
+    errdefer alloc.free(redirect_uri);
+    const code_verifier = try alloc.dupe(u8, "test-verifier");
+    errdefer alloc.free(code_verifier);
+    const state = try alloc.dupe(u8, "test-state");
+    return .{ .listener = listener, .redirect_uri = redirect_uri, .code_verifier = code_verifier, .state = state };
+}
+
+/// Sends the browser's GET to `target`. The request waits in the listener's
+/// queue until a poll accepts it.
+fn testBrowserGet(port: u16, target: []const u8) !std.Io.net.Stream {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var stream = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    errdefer stream.close(io_mod.getIo());
+    var buffer: [256]u8 = undefined;
+    var writer = stream.writer(io_mod.getIo(), &buffer);
+    try writer.interface.print("GET {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{target});
+    try writer.interface.flush();
+    return stream;
+}
+
+/// The page fx sent the browser, as much as fits in `out`, read once fx
+/// closed the connection. It gives up after 5 s without a byte, so a page
+/// that never comes fails the test instead of hanging it.
+fn testBrowserReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
+    var in: [512]u8 = undefined;
+    var reader = stream.reader(io_mod.getIo(), &in);
+    const got = reader.interface.readSliceShort(out) catch 0;
+    return out[0..got];
+}
+
+/// Polls the sign-in until it ends or 5 s pass.
+fn testPollCodexBrowser(
+    context: *BrowserLoginContext,
+    alloc: Allocator,
+    issuer: *TestCodexIssuer,
+    cancel_flag: *std.atomic.Value(bool),
+) !oauth.PollResult {
     var issuer_url_buffer = "http://127.0.0.1:1".*;
     var token_endpoint_buffer = "http://127.0.0.1:1/oauth/token".*;
     const metadata: oauth.Metadata = .{
@@ -1284,28 +1591,27 @@ test "a Codex sign-in stops listening for the browser once it accepts the callba
         .device_authorization_endpoint = &issuer_url_buffer,
         .token_endpoint = &token_endpoint_buffer,
     };
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
-        .raw = .fromSeconds(5),
-    });
-    var result: oauth.PollResult = .pending;
-    while (result == .pending) {
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) });
+    while (true) {
         if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
             return error.TimedOutWaitingForBrowserCallback;
         }
-        result = try pollBrowserToken(
-            &context,
-            alloc,
-            .{ .context = &issuer, .execute_fn = Issuer.execute },
-            metadata,
-            client_id,
-            "",
-            &cancel_flag,
-            deadline,
-        );
+        const result = try pollBrowserToken(context, alloc, issuer.provider(), metadata, client_id, "", cancel_flag, deadline);
+        if (result != .pending) return result;
     }
-    switch (result) {
+}
+
+test "a Codex sign-in stops listening for the browser once it accepts the callback, before the code exchange, and the browser still gets its page" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    switch (try testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag)) {
         .success => |token| {
             var owned = token;
             owned.deinit(alloc);
@@ -1314,4 +1620,123 @@ test "a Codex sign-in stops listening for the browser once it accepts the callba
     }
     try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
     try std.testing.expect(!issuer.callback_port_open);
+    try std.testing.expect(context.listener == null);
+
+    // The accepted connection outlives the listener: the saved sign-in's page reaches the browser.
+    context.finishCallback(alloc, true);
+    var page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(browser, &page), "HTTP/1.1 200 OK");
+}
+
+test "a Codex sign-in keeps listening after a request for another sign-in, and its own callback still signs in" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var stray = try testBrowserGet(port, "/auth/callback?code=stale-code&state=other-state");
+    defer stray.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var issuer_url_buffer = "http://127.0.0.1:1".*;
+    var token_endpoint_buffer = "http://127.0.0.1:1/oauth/token".*;
+    const metadata: oauth.Metadata = .{
+        .issuer = &issuer_url_buffer,
+        .device_authorization_endpoint = &issuer_url_buffer,
+        .token_endpoint = &token_endpoint_buffer,
+    };
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) });
+    const first = try pollBrowserToken(&context, alloc, issuer.provider(), metadata, client_id, "", &cancel_flag, deadline);
+    try std.testing.expect(first == .pending);
+    var stray_page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(stray, &stray_page), "HTTP/1.1 404");
+    try std.testing.expect(context.listener != null);
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+    switch (try testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag)) {
+        .success => |token| {
+            var owned = token;
+            owned.deinit(alloc);
+        },
+        else => return error.ExpectedTokens,
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(context.listener == null);
+}
+
+test "a Codex poll whose listener is already closed fails instead of waiting" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    context.closeListener();
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(
+        error.ChatGptOAuthCallbackListenerFailed,
+        testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag),
+    );
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+}
+
+test "a failed Codex code exchange still answers the browser with the failure page after the listener closed" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?code=test-code&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port, .fail = true };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.TestCodeExchangeFailed, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(!issuer.callback_port_open);
+    try std.testing.expect(context.pending_callback == null);
+    var page: [256]u8 = undefined;
+    try std.testing.expectStringStartsWith(testBrowserReply(browser, &page), "HTTP/1.1 400");
+}
+
+test "a Codex sign-in the browser refuses stops listening at once" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+    var browser = try testBrowserGet(port, "/auth/callback?error=access_denied&state=test-state");
+    defer browser.close(io_mod.getIo());
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.ChatGptAuthorizationFailed, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
+    try std.testing.expectEqual(@as(usize, 0), issuer.exchanges);
+}
+
+test "a cancelled Codex sign-in stops listening at once" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+
+    var issuer: TestCodexIssuer = .{ .callback_port = port };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, testPollCodexBrowser(&context, alloc, &issuer, &cancel_flag));
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
+}
+
+test "a Codex sign-in stops listening when it ends, however it ended" {
+    const alloc = std.testing.allocator;
+    var context = try testCodexLoginContext(alloc);
+    defer context.deinit(alloc);
+    const port = context.listener.?.socket.address.getPort();
+
+    // As the sign-in's worker does when it exits, also on a timeout no poll saw.
+    finishSignIn(&context, alloc, false);
+    try std.testing.expect(context.listener == null);
+    try std.testing.expect(!try testPortTakesConnections(port));
 }
