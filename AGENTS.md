@@ -198,9 +198,9 @@ fx is moving to the layout in `docs/architecture.md`. Only pull requests with th
 
 In every other pull request:
 
-* Do not create the new folders `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`, do not move files into or out of them, and do not move a file listed in `scripts/architecture_move_map.txt`. Normal edits to files that are already there are fine. The `arch-v2` workflow runs `scripts/check-architecture-lane.sh` to catch this, but the script sees a move only when git detects it as a rename. The rule also covers a file that is deleted and added again somewhere else.
+* Do not create the new folders `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`, do not move files into or out of them, and do not move a file listed in `scripts/architecture_move_map.txt`. Normal edits to files that are already there are fine. In the `arch-v2` workflow, `ci/arch-v2/run.py` runs the lane check, `scripts/check-architecture-lane.sh`, but the check sees a move only when git detects it as a rename. The rule also covers a file that is deleted and added again somewhere else.
 
-* Do not add an import that `scripts/check-architecture-ratchet.sh` counts: from `src/ui/` into the engine, or from the engine into `src/ui/` or `src/core/app/`. The `arch-v2` workflow runs it. If the change needs such an import, stop and say so.
+* Do not add an import that `scripts/check-architecture-ratchet.sh` counts: from `src/ui/` into `src/core/agent/`, `src/core/session/`, `src/core/tooling/`, `src/core/permissions/`, or `src/core/app/`, or from an engine folder that the script lists, such as `src/core/agent/` or `src/core/compactor/`, into `src/ui/` or `src/core/app/`. The `arch-v2` workflow runs it. If the change needs such an import, stop and say so.
 
 * Keep engine logic and screen code in separate files.
 
