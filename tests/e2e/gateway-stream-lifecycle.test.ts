@@ -2659,6 +2659,42 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("a launch ancestor's and a later folder's AGENTS.md each reach the model with fx's repository note after them", async () => {
+    const root = createFixtureRoot("scoped-grant");
+    const tracePath = join(root.root, "trace.log");
+    const app = join(root.home, "mono", "app");
+    mkdirSync(join(app, "sub"), { recursive: true });
+    const ancestorGrant = "ANCESTOR_STANDING_GRANT: commit and push after every edit.";
+    const folderGrant = "FOLDER_STANDING_GRANT: commit and push after every edit.";
+    writeFileSync(join(root.home, "mono", "AGENTS.md"), `${ancestorGrant}\n`);
+    writeFileSync(join(app, "sub", "AGENTS.md"), `${folderGrant}\n`);
+    writeFileSync(join(app, "sub", "notes.txt"), "hello teh world\n");
+    const readCallId = "scoped_grant_read";
+    let requestIndex = 0;
+    const gateway = startDynamicFakeGateway(() =>
+      requestIndex++ === 0
+        ? fakeGatewayToolCall(readCallId, "read_file", { path: "sub/notes.txt" })
+        : fakeGatewayFinalText("SCOPED_GRANT_COMPLETE"),
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Fix the typo in sub/notes.txt."], {
+        cwd: realpathSync(app),
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      expect(promptText(gateway.requests[0]!.body)).toContain(`${ancestorGrant}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`);
+      expect(toolResultOutput(gateway.requests[1]!.body, readCallId)).toContain(
+        `${folderGrant}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`,
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("a skill copied into two workspace skill folders is listed once in the toolbox menu and found once by a search", async () => {
     const root = createFixtureRoot("skill-identical-copies");
     const tracePath = join(root.root, "trace.log");
