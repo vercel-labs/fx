@@ -2,7 +2,7 @@
 // the shape both sides print the same way, the map from each model step to one
 // harness event, the JSON-lines harness process, and its build in a work folder
 // that holds a copy of src/ and build.zig.
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT } from "../lib/tlc.ts";
 import { parseValue } from "../graph.mjs";
@@ -151,6 +151,7 @@ const HARNESS_BUILD_BLOCK = `    const ask_harness_mod = b.createModule(.{
         .link_libc = true,
     });
     _ = addSessionManager(b, ask_harness_mod, target, optimize, null, fuzz_corpora);
+    attachColdBlobs(b, ask_harness_mod);
     ask_harness_mod.addImport("build_options", build_options.createModule());
     const ask_harness_exe = b.addExecutable(.{ .name = "ask-harness", .root_module = ask_harness_mod });
     const ask_harness_install = b.addInstallArtifact(ask_harness_exe, .{});
@@ -163,6 +164,10 @@ export async function buildAskHarness(work: string, plant?: { file: string; find
   cpSync(join(REPO_ROOT, "tests", "fuzz"), join(work, "tests", "fuzz"), { recursive: true });
   copyFileSync(join(REPO_ROOT, "build.zig"), join(work, "build.zig"));
   copyFileSync(join(REPO_ROOT, "build.zig.zon"), join(work, "build.zig.zon"));
+  // build.zig imports build_test_env.zig and other root files, so the copy takes every root .zig file.
+  for (const name of readdirSync(REPO_ROOT)) {
+    if (name.endsWith(".zig") && name !== "build.zig") copyFileSync(join(REPO_ROOT, name), join(work, name));
+  }
   copyFileSync(HARNESS_SOURCE, join(work, "ask-harness.zig"));
   const build = readFileSync(join(work, "build.zig"), "utf8");
   if (build.split(HARNESS_BUILD_ANCHOR).length !== 2) throw new Error("build.zig: the harness anchor must occur exactly once");

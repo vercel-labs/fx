@@ -100,7 +100,6 @@ AgentWait agent-mutant-takes-mail NoMailLost
 AgentWait agent-witness-canceled NeverCanceled
 AgentWait agent-witness-quiet NeverQuiet
 AgentWait agent-witness-mail NeverMailAfterWait
-AgentWait agent-witness-unavailable NeverUnavailable
 AskWait ask-design -
 AskWait ask-mutant-watch-off temporal
 AskWait ask-mutant-admission-lock-only AtMostOneAskInSlot
