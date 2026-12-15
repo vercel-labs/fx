@@ -895,6 +895,67 @@ elif cmd == "rename-profile":
         ]
         self.assertEqual(1, len(disabled_noout))
 
+    def test_early_fallback_and_failed_hot_inspection_try_fallback_and_warn(self) -> None:
+        # E2: if cold pre-minsize fails before base_info completes, apply_profile still
+        # recovers hot_no_outline through _inspect_hot_functions.
+        early_paths = PipelinePaths.create(self.root / "early-fb", selector="ui_activity")
+        early_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        early_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        early_paths.merged_profile.write_bytes(b"prof")
+        early_actions = self.root / "early-fb.log"
+        early_tc = self._fake_toolchain(actions=early_actions)
+        orig_inspect = pipeline._inspect_bitcode_functions
+        calls = [0]
+
+        def fail_first_inspect(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise PgsoError("transient base inspect failure")
+            return orig_inspect(*args, **kwargs)
+
+        buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(buf),
+            mock.patch.object(pipeline, "_inspect_bitcode_functions", side_effect=fail_first_inspect),
+        ):
+            apply_profile(
+                early_tc,
+                early_paths,
+                sha256_file(early_paths.bitcode),
+                production_flags=True,
+            )
+        self.assertEqual(2, calls[0])
+        early_noout = [line for line in early_actions.read_text().splitlines() if " no-outline " in line]
+        self.assertEqual(1, len(early_noout))
+        self.assertIn("cold pre-minsize fallback (ui_activity): transient base inspect failure", buf.getvalue())
+
+        # E3: when _inspect_hot_functions fails on the disabled path, it emits a warning instead of staying silent.
+        warn_paths = PipelinePaths.create(self.root / "warn-fb", selector="ui_activity")
+        warn_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        warn_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        warn_paths.merged_profile.write_bytes(b"prof")
+        warn_tc = self._fake_toolchain()
+        warn_buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(warn_buf),
+            mock.patch.object(
+                pipeline,
+                "_inspect_bitcode_functions",
+                side_effect=PgsoError("inspect tool missing"),
+            ),
+        ):
+            apply_profile(
+                warn_tc,
+                warn_paths,
+                sha256_file(warn_paths.bitcode),
+                production_flags=True,
+                enable_cold_pre_minsize=False,
+            )
+        self.assertIn(
+            "warning: hot no-outline inspection failed (ui_activity): inspect tool missing",
+            warn_buf.getvalue(),
+        )
+
     def test_profile_hot_inlined_callee_is_excluded_from_initial_cold_mark(self) -> None:
         from scripts.pgso import platforms
 

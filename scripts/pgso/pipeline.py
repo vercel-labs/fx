@@ -2307,7 +2307,7 @@ def _prepare_cold_pre_minsize_context(
     profile: pathlib.Path,
     protected: set[str],
     baseline_return_path_warnings: set[str],
-    fallback_hot: list[tuple[str, ...]] | None = None,
+    fallback_hot: list[tuple[str, ...] | None] | None = None,
 ) -> _ColdPreMinsizeContext:
     """Inspect baseline and post-prep IR, extract profile text, and seed `cold_mark`."""
     base_info = _inspect_bitcode_functions(
@@ -2745,7 +2745,7 @@ def _refine_cold_pre_minsize(
     shutil.rmtree(stage_dir, ignore_errors=True)
     make_folder(stage_dir, "cold pre-minsize staging folder")
     attempts_counter = [0]
-    fallback_hot: list[tuple[str, ...]] = [()]
+    fallback_hot: list[tuple[str, ...] | None] = [None]
     try:
         ctx = _prepare_cold_pre_minsize_context(
             toolchain,
@@ -2786,7 +2786,9 @@ def _refine_cold_pre_minsize(
         raise
     except PgsoError as error:
         _record_cold_pre_minsize_fallback(paths, str(error), attempts=attempts_counter[0])
-        return fallback_hot[0]
+        if fallback_hot[0] is not None:
+            return fallback_hot[0]
+        return _inspect_hot_functions(toolchain, paths)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -2803,8 +2805,10 @@ def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[
             "hot-no-outline-inspect.json",
         )
         result = tuple(sorted(info["hot"]))
-    except PgsoError:
+    except PgsoError as error:
         # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
+        one_line_reason = " ".join(str(error).split())
+        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
         try:
             remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
         except PgsoError:
