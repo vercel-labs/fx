@@ -34,7 +34,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
-  isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -54,8 +54,6 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
-/** The composer's row: the last row that starts like one, below sent prompts in the transcript. */
-const activeComposerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
 // How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
 const WAIT_GRACE_MS = 300;
@@ -2570,7 +2568,7 @@ async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): P
   await session!.waitForText("/provider codex", TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Switched to Codex subscription", TIMEOUT);
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
   const scrollback = await session!.captureFullScrollback();
@@ -2689,9 +2687,12 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await session!.pasteText("grok-code");
     await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
     expect(await session!.capturePane()).not.toContain("grok-code");
+    // The code field below the composer has a bar too, but it is not the
+    // composer, which stays empty until the switch puts the prompt back.
+    expect(lastComposerLine(await session!.capturePane())).toBe("┃");
     await session!.sendKeys("Enter");
     await session!.waitForText("Switched to Grok subscription", TIMEOUT);
-    await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+    await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("grok-code");
     expect(grok.tokenCalls()).toBe(1);
@@ -2760,7 +2761,7 @@ tmuxTest("out of credits after a /fork made inside a second instance offers a sw
   await session!.sendKeys("Up");
   await session!.sendKeys("Enter");
   const prompt = "Fork prompt two.";
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt) && !pane.includes("enter fork"), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}` && !pane.includes("enter fork"), TIMEOUT);
   await session!.sendKeys("Enter");
   await chooseSwitchProviderForCredits();
   await switchToCodexAndSendAgain(prompt, 4);

@@ -26,7 +26,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
   fakeGatewayFinalText,
@@ -36,6 +35,7 @@ import {
   fakeShellRun,
   heldFakeGatewayFinalText,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -3254,6 +3254,12 @@ function keepRunForOfflineCheck(fixture: Fixture, name: string, traces: string[]
 /// The line above the command that reopens a fork's source.
 const FORK_RESUME_LABEL = "Resume the original session with:";
 
+/// Whether the composer holds `prompt`. The sent prompts stay in the
+/// transcript with the composer's bar, so only the composer's own row counts.
+function composerHolds(pane: string, prompt: string) {
+  return lastComposerLine(pane) === `┃ ${prompt}`;
+}
+
 /// The pane once the fork notice has settled at its end: the label, the
 /// command alone on the next line, and a blank row above the composer, which
 /// holds `prompt`. A long replay draws in steps, so earlier frames can lack
@@ -3262,7 +3268,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
   return session.waitForPane((pane) => {
     const lines = pane.split("\n");
     const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerContains(pane, prompt);
+    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerHolds(pane, prompt);
   }, TIMEOUT);
 }
 
@@ -3510,11 +3516,12 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     await app.session.sendKeys("Up");
     await app.session.sendKeys("Up");
     expect((await forkMenuRows(app.session)).map((row) => row.selected)).toEqual([false, true, false]);
+    expect(composerHolds(await app.session.capturePane(), "Fork prompt two.")).toBe(false);
     await app.session.sendKeys("Enter");
 
     await waitForForkNotice(app.session, source, "Fork prompt two.");
     expectForkNoticeAfterReplay((await app.session.captureFullScrollback()).split("\n"), "FORK_ONE", "Fork source (fork)", source);
-    await app.session.waitForPane((pane) => composerContains(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
+    await app.session.waitForPane((pane) => composerHolds(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
     const ids = savedSessionIds(fixture.home);
     expect(ids.length).toBe(2);
     const fork = ids.find((id) => id !== source)!;
@@ -3910,13 +3917,14 @@ test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell co
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
     await selectForkPrompt(app.session, "Fork shell prompt two.");
+    expect(composerHolds(await app.session.capturePane(), "Fork shell prompt two.")).toBe(false);
     const started = Date.now();
     await app.session.sendKeys("Enter");
     try {
       await app.session.waitForPane((pane) => {
         const lines = pane.split("\n");
         const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerContains(pane, "Fork shell prompt two.");
+        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerHolds(pane, "Fork shell prompt two.");
       }, 10_000);
     } catch (error) {
       console.log(`<timeout> the fork did not switch within 10 s while the subagent waited on its shell; screen:\n${await app.session.capturePane()}`);
