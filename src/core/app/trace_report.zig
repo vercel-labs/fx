@@ -60,7 +60,8 @@
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
 //!   2 seconds. A crash report writes `memory` as {`status`: `unavailable`}
 //!   and runs no `ps`}; `worker` {`processing`, `queued`, `cancel_requested`,
-//!   `pending_permission` (masked)}, or {`status`: `unavailable`} while
+//!   `pending_permission` (masked), and `wait` {`name`, `started_at`}, what
+//!   the running turn waits for, when it waits}, or {`status`: `unavailable`} while
 //!   another thread held the worker lock; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
@@ -90,6 +91,14 @@
 //!   `detail`}, for the newest 3 failed `sign_in_event` records;
 //!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
 //!   while another thread held the worker lock.
+//! - `in_flight_calls`: `count`, the model requests and tool calls that have
+//!   started and not ended, at most 32, and `untracked`, the calls this
+//!   process could not list because 32 were open. Then an `in_flight` per
+//!   call: `kind` (`model_request` or `tool_call`), `name` (the model or the
+//!   tool), `call_id`, `source`, `turn_id`, `step_id`, `try`, `phase`
+//!   (`waiting_for_output` or `streaming` for a request, `running` for a
+//!   tool), `started_at`, `age_ms`, and when known `first_output_at`,
+//!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
