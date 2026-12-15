@@ -403,11 +403,20 @@ pub const DispatchContext = struct {
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
+/// It returns one answer for each question, owned by the allocator it is
+/// given, or null when the user dismissed the questions.
 pub const AskQuestionBatchFn = *const fn (
     ?*anyopaque,
     Allocator,
     []const core_types.QuestionBatchEntry,
 ) anyerror!?[][]u8;
+
+/// A host's own way to put ask_user_question's questions to the user, such
+/// as an ACP client's form.
+pub const QuestionAsker = struct {
+    ctx: *anyopaque,
+    ask: AskQuestionBatchFn,
+};
 
 /// Function pointer used to override permission decisions in tests and callers.
 pub const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;
@@ -692,12 +701,21 @@ pub fn failureWithScalar(
     return .{ .failure = pair.model };
 }
 
+/// The tools a caller was offered in its request, by name: the built-in tools
+/// fx sent and the MCP and host tools it advertised. Borrowed names.
+pub const OfferedTools = struct {
+    builtin: []const []const u8 = &.{},
+    dynamic: []const []const u8 = &.{},
+};
+
 /// Formats the model-facing and plain display text for an unsupported tool
-/// call. Only a call to `bash` when no `bash` tool is registered and a visible
-/// shell tool exists adds a hint naming that shell tool.
+/// call. A call to `bash` when no `bash` tool is registered and a visible
+/// shell tool exists adds a hint naming that shell tool. Otherwise the one
+/// offered tool closest to the name, if any, is suggested; fx never runs it.
 pub fn unsupportedToolOutputTexts(
     alloc: Allocator,
     registry: Registry,
+    offered: OfferedTools,
     name: []const u8,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     const shell_name = if (std.mem.eql(u8, name, "bash") and registry.lookup("bash") == null)
@@ -711,17 +729,102 @@ pub fn unsupportedToolOutputTexts(
             .{model_context_encoding.scalar(hint)},
         );
     }
-    const texts = try model_context_encoding.formatModelAndDisplay(
-        alloc,
-        "Unsupported tool: {f}",
-        .{model_context_encoding.scalar(name)},
-    );
+    const texts = if (closestOfferedTool(offered, name)) |suggestion|
+        try model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "Unsupported tool: {f}. Did you mean {f}?",
+            .{ model_context_encoding.scalar(name), model_context_encoding.scalar(suggestion) },
+        )
+    else
+        try model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "Unsupported tool: {f}",
+            .{model_context_encoding.scalar(name)},
+        );
     // A person reads an MCP tool in words, never its alias.
     if (!core_types.isMcpToolName(name)) return texts;
     errdefer texts.deinit(alloc);
     const shown = try mcp_tool_words.missingText(alloc, name, null);
     if (texts.display) |old| alloc.free(old);
     return .{ .model = texts.model, .display = shown };
+}
+
+/// The longest name `closestOfferedTool` compares, in bytes; a longer one
+/// gets no suggestion.
+const max_suggested_name_bytes = 128;
+
+/// The one offered tool closest to `name`, a name fx does not know, so the
+/// model can fix its call without another guess. Null when no offered tool
+/// is close, or when two are equally close.
+fn closestOfferedTool(offered: OfferedTools, name: []const u8) ?[]const u8 {
+    if (name.len == 0 or name.len > max_suggested_name_bytes) return null;
+    var best: ?[]const u8 = null;
+    var best_score: usize = std.math.maxInt(usize);
+    var tied = false;
+    for ([_][]const []const u8{ offered.builtin, offered.dynamic }) |names| {
+        for (names) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) continue;
+            const score = nameDistance(name, candidate) orelse continue;
+            if (score < best_score) {
+                best = candidate;
+                best_score = score;
+                tied = false;
+            } else if (score == best_score and !std.mem.eql(u8, candidate, best.?)) {
+                tied = true;
+            }
+        }
+    }
+    return if (tied) null else best;
+}
+
+/// How far `candidate` is from `name`, ignoring case and reading `-` as
+/// `_`: the edits between them (insert, delete, change, or swap two
+/// neighbors) when few enough for the name's length, or else 10 when the
+/// shorter is the longer's start up to an `_`, so `grep` finds `grep_files`,
+/// a near spelling wins, and two such starts tie. Null when neither.
+fn nameDistance(name: []const u8, candidate: []const u8) ?usize {
+    if (candidate.len == 0 or candidate.len > max_suggested_name_bytes) return null;
+    const limit: usize = if (name.len <= 4) 1 else if (name.len <= 12) 2 else 3;
+    if (editDistanceWithin(name, candidate, limit)) |edits| return edits;
+    const shorter, const longer = if (name.len < candidate.len) .{ name, candidate } else .{ candidate, name };
+    if (shorter.len < 3 or shorter.len == longer.len or longer[shorter.len] != '_') return null;
+    for (shorter, longer[0..shorter.len]) |a, b| {
+        if (nameByte(a) != nameByte(b)) return null;
+    }
+    return 10;
+}
+
+fn nameByte(byte: u8) u8 {
+    return if (byte == '-') '_' else std.ascii.toLower(byte);
+}
+
+/// The optimal string alignment distance between `a` and `b`, read with
+/// `nameByte`, or null when it is more than `limit`. Both are at most
+/// `max_suggested_name_bytes` long.
+fn editDistanceWithin(a: []const u8, b: []const u8, limit: usize) ?usize {
+    if (@max(a.len, b.len) - @min(a.len, b.len) > limit) return null;
+    // Row i of the table is rows[i % 3]; a swap reads row i - 2.
+    var rows: [3][max_suggested_name_bytes + 1]usize = undefined;
+    for (0..b.len + 1) |j| rows[0][j] = j;
+    for (1..a.len + 1) |i| {
+        const before = &rows[(i + 1) % 3];
+        const previous = &rows[(i + 2) % 3];
+        const current = &rows[i % 3];
+        current[0] = i;
+        var row_min = current[0];
+        for (1..b.len + 1) |j| {
+            const cost: usize = if (nameByte(a[i - 1]) == nameByte(b[j - 1])) 0 else 1;
+            var value = @min(@min(previous[j] + 1, current[j - 1] + 1), previous[j - 1] + cost);
+            if (i > 1 and j > 1 and nameByte(a[i - 1]) == nameByte(b[j - 2]) and nameByte(a[i - 2]) == nameByte(b[j - 1])) {
+                value = @min(value, before[j - 2] + 1);
+            }
+            current[j] = value;
+            row_min = @min(row_min, value);
+        }
+        if (row_min > limit) return null;
+    }
+    const distance = rows[a.len % 3][b.len];
+    return if (distance <= limit) distance else null;
 }
 
 pub const ProgressLabelKind = enum {
@@ -1986,24 +2089,81 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     const with_bash = Registry{ .tools = &.{ shell_tool, bash_tool } };
     const without_shell = Registry{ .tools = &.{ mock_tool, hidden_shell } };
 
-    const hinted = (try unsupportedToolOutputTexts(arena, with_shell, "bash")).model;
+    const hinted = (try unsupportedToolOutputTexts(arena, with_shell, .{}, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash. Use shell instead.", hinted);
 
-    const renamed = (try unsupportedToolOutputTexts(arena, with_renamed_shell, "bash")).model;
+    const renamed = (try unsupportedToolOutputTexts(arena, with_renamed_shell, .{}, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash. Use terminal instead.", renamed);
 
-    const placeholder = (try unsupportedToolOutputTexts(arena, with_shell, "bash_placeholder")).model;
+    const placeholder = (try unsupportedToolOutputTexts(arena, with_shell, .{}, "bash_placeholder")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash_placeholder", placeholder);
 
-    const has_bash = (try unsupportedToolOutputTexts(arena, with_bash, "bash")).model;
+    const has_bash = (try unsupportedToolOutputTexts(arena, with_bash, .{}, "bash")).model;
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
-    const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
+    const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, .{}, "bash")).model;
     // An MCP tool fx doesn't know: the model hears its alias, the person reads it in words.
-    const mcp = try unsupportedToolOutputTexts(arena, without_shell, "mcp_fixture_nosuch");
+    const mcp = try unsupportedToolOutputTexts(arena, without_shell, .{}, "mcp_fixture_nosuch");
     try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
     try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
+}
+
+test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
+    const offered: OfferedTools = .{
+        .builtin = &.{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "shell", "read_tool_result", "web_fetch", "web_search", "toolbox" },
+        .dynamic = &.{ "mcp__tracker__create_issue", "mcp__tracker__close_issue" },
+    };
+    const cases = [_]struct { name: []const u8, suggestion: ?[]const u8 }{
+        .{ .name = "read_files", .suggestion = "read_file" },
+        .{ .name = "Read_File", .suggestion = "read_file" },
+        .{ .name = "readfile", .suggestion = "read_file" },
+        .{ .name = "raed_file", .suggestion = "read_file" },
+        .{ .name = "edit-file", .suggestion = "edit_file" },
+        .{ .name = "shel", .suggestion = "shell" },
+        .{ .name = "grep", .suggestion = "grep_files" },
+        .{ .name = "glob", .suggestion = "glob_files" },
+        // The start of two tools, such as read_file and read_tool_result.
+        .{ .name = "read", .suggestion = null },
+        .{ .name = "mcp__tracker__creat_issue", .suggestion = "mcp__tracker__create_issue" },
+        // Two equally close tools, or none close: no guess.
+        .{ .name = "web", .suggestion = null },
+        .{ .name = "web_fetchs_search", .suggestion = null },
+        .{ .name = "summon_wizard", .suggestion = null },
+        .{ .name = "mcp__tracker__issue", .suggestion = null },
+        .{ .name = "", .suggestion = null },
+        .{ .name = "re", .suggestion = null },
+    };
+    for (cases) |case| {
+        const got = closestOfferedTool(offered, case.name);
+        if (case.suggestion) |wanted| {
+            try std.testing.expectEqualStrings(wanted, got orelse return error.TestExpectedSuggestion);
+        } else try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
+    // Only an offered tool is named, and never the name itself.
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(offered, "visoin"));
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{ "read_file", "bend_file" } }, "bead_file"));
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{"shell"} }, "shell"));
+    const long = text_utils.repeat("r", max_suggested_name_bytes + 1);
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long[0..max_suggested_name_bytes]} }, long));
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long} }, long[0..max_suggested_name_bytes]));
+}
+
+test "FXC-4153: an unknown tool's text names the closest offered tool, encoded for the model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const offered: OfferedTools = .{ .builtin = &.{ "read_file", "shell" } };
+
+    const typo = try unsupportedToolOutputTexts(arena, .{}, offered, "read_files");
+    try std.testing.expectEqualStrings("Unsupported tool: read_files. Did you mean read_file?", typo.model);
+    // Nothing offered, nothing named: the text stays as it was.
+    const plain = try unsupportedToolOutputTexts(arena, .{}, .{}, "read_files");
+    try std.testing.expectEqualStrings("Unsupported tool: read_files", plain.model);
+    // A name with control bytes stays visible text in both names.
+    const odd = try unsupportedToolOutputTexts(arena, .{}, .{ .builtin = &.{"rea\"d_file"} }, "rea\"d_files");
+    try std.testing.expectEqualStrings("Unsupported tool: rea&quot;d_files. Did you mean rea&quot;d_file?", odd.model);
+    try std.testing.expectEqualStrings("Unsupported tool: rea\"d_files. Did you mean rea\"d_file?", odd.display.?);
 }
 
 test "dispatchToolCall and dispatchAuthorizedToolCall encode control bytes in unknown tool names" {

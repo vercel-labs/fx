@@ -549,6 +549,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
+                .push_turn_failure_notice = agentPushTurnFailureNotice,
+                .turn_failure_told = if (comptime agents.hasAgentField(App, "turn_failure_told")) &agent.turn_failure_told else null,
                 .push_hook_notice = agentPushHookNotice,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
@@ -1658,6 +1660,19 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "",
                 .tone = .neutral,
+                .body = text,
+            });
+        }
+
+        /// The text that ends a turn on an error is the turn's closing error
+        /// line, so the worker adds no "Request failed" line after it
+        /// (`AgentRuntimeDeps.turn_failure_told`).
+        fn agentPushTurnFailureNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "",
+                .tone = .@"error",
                 .body = text,
             });
         }

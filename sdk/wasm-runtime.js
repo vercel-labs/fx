@@ -35,6 +35,13 @@ function validWorkspacePath(path) {
   return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
 }
 
+// A custom reader may lack a cancel.
+async function cancelReader(reader) {
+  try {
+    await reader?.cancel();
+  } catch {}
+}
+
 function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
@@ -359,6 +366,7 @@ function createRuntime(options) {
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      if (controller.signal.aborted) return void cancelResponseBody(response);
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -443,6 +451,14 @@ function createRuntime(options) {
       const result = consume();
       return result === null ? -3 : yieldAfterReadyResult(result);
     });
+  }
+
+  // A fetch that ignores the abort keeps its body open.
+  function streamClose(handle) {
+    const state = streams.get(handle);
+    streams.delete(handle);
+    state?.controller.abort(abortReason);
+    void cancelReader(state?.reader);
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
@@ -1006,7 +1022,7 @@ function createRuntime(options) {
     fx_http_stream_open: streamOpen,
     fx_http_stream_status: new WebAssembly.Suspending(streamStatus),
     fx_http_stream_next: new WebAssembly.Suspending(streamNext),
-    fx_http_stream_close(handle) { const state = streams.get(handle); state?.controller.abort(abortReason); streams.delete(handle); },
+    fx_http_stream_close: streamClose,
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
