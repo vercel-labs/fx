@@ -571,12 +571,17 @@ describe("tool call counts of a run", () => {
         { role: "assistant", content: [{ type: "tool-call", toolCallId: "w", toolName: "shell", input: { action: "run", command: "ls" } }] },
         { role: "tool", content: [{ type: "tool-result", toolCallId: "w", output: { type: "text", value: "README.md" } }] },
       ],
-      [{ id: "k", name: "read_file", inputRaw: '{"path":"a"}', providerExecuted: false }],
+      [
+        { id: "k", name: "read_file", inputRaw: '{"path":"a"}', providerExecuted: false },
+        { id: "cut", name: "read_file", inputRaw: '{"path":', providerExecuted: false },
+      ],
     );
-    const calls = runToolCalls([first, root], root, []);
+    // fx reports the cut-off call with null arguments; it ran nothing, so nothing was repaired.
+    const calls = runToolCalls([first, root], root, [{ name: "read_file", status: "error", callId: "cut", arguments: null, resultText: "Tool arguments ended before the JSON was complete" }]);
     expect(calls.map((c) => [c.id, c.error, c.resultType, c.repaired])).toEqual([
       ["w", false, "text", true],
       ["k", false, null, false],
+      ["cut", true, "error-text", false],
     ]);
     expect(modelInput(calls[0])).toEqual({ request: { command: "ls" } });
     expect(calls[1].input).toEqual({ path: "a" });

@@ -816,20 +816,25 @@ export function runToolCalls(requests: RecordedRequest[], root: RecordedRequest 
   for (const call of calls) {
     const streamed = streamedById.get(call.id);
     call.modelInputRaw = streamed?.inputRaw ?? null;
-    call.repaired = streamed !== undefined && canonicalJson(streamed.inputRaw) !== canonicalJson(call.inputRaw);
+    // fx stores a stand-in for arguments that are not a JSON object and runs
+    // nothing, so only an object it changed counts as repaired.
+    call.repaired = streamed !== undefined && jsonObject(streamed.inputRaw) !== null && canonicalJson(streamed.inputRaw) !== canonicalJson(call.inputRaw);
   }
   return calls;
 }
 
-/** The arguments the model wrote, when a recorded response had them, or else the ones fx ran. */
-export function modelInput(call: ToolCallRecord): Record<string, unknown> | null {
-  if (call.modelInputRaw == null) return call.input;
+function jsonObject(raw: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(call.modelInputRaw);
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/** The arguments the model wrote, when a recorded response had them, or else the ones fx ran. */
+export function modelInput(call: ToolCallRecord): Record<string, unknown> | null {
+  return call.modelInputRaw == null ? call.input : jsonObject(call.modelInputRaw);
 }
 
 function partText(output: unknown): string {
