@@ -232,7 +232,7 @@ async function waitUntilGone(pids: number[], timeoutMs: number): Promise<number>
 /** Pids of the direct children of `pid`; none when it has no children. */
 function childPidsOf(pid: number): number[] {
   try {
-    return execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" })
+    return execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim()
       .split(/\s+/)
       .filter(Boolean)
