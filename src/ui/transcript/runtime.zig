@@ -1355,6 +1355,20 @@ fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print("{s}\n", .{text});
 }
 
+/// Ensures a progress line carries a canonical status marker (`●`) so
+/// compact projection (`entryStatus`) reads plain progress text before
+/// paint, including `fx ask`'s `Running ...` lines.
+fn lifecycleProgressLine(alloc: Allocator, text: []const u8) ![]u8 {
+    const prefix_end = leadingSgrPrefixEnd(text);
+    for ([_][]const u8{ "●", "▪", "■", "⊘", "↻" }) |marker| {
+        if (std.mem.startsWith(u8, text[prefix_end..], marker)) return lifecycleLine(alloc, text);
+    }
+    const body = std.mem.trimStart(u8, text[prefix_end..], " ");
+    const line = try alloc.print("{s}● {s}", .{ text[0..prefix_end], body });
+    defer alloc.free(line);
+    return lifecycleLine(alloc, line);
+}
+
 const LifecycleMarker = struct {
     style: []const u8,
     glyph: []const u8,
@@ -7510,6 +7524,20 @@ pub const TranscriptRuntime = struct {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
     }
 
+    /// Keep the streamed label until the first execution update replaces it.
+    fn nextLifecycleStartLine(
+        self: *const TranscriptRuntime,
+        alloc: Allocator,
+        record: activity_runtime.ToolPresentationRecord,
+        name: []const u8,
+        mcp_tool: ?types.McpToolName,
+    ) ![]u8 {
+        if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
+            return self.shownToolLine(alloc, record.entry_id);
+        }
+        return lifecycleStartLine(alloc, name, mcp_tool);
+    }
+
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -7562,7 +7590,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
-            const line = try lifecycleStartLine(alloc, name, mcp_tool);
+            const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7666,7 +7694,7 @@ pub const TranscriptRuntime = struct {
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
                 } else {
-                    const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+                    const line = try self.nextLifecycleStartLine(alloc, alias_record, tool_name, mcp_tool);
                     defer alloc.free(line);
                     if (!try self.replacePinnedLifecycleStatus(
                         alloc,
@@ -7711,7 +7739,7 @@ pub const TranscriptRuntime = struct {
             detail_start.command_placement = command_placement;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
-            const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+            const line = try self.nextLifecycleStartLine(alloc, record.*, tool_name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7783,7 +7811,7 @@ pub const TranscriptRuntime = struct {
             traceLateLifecycleEvent(id, "progress");
             return null;
         }
-        const line = try lifecycleLine(alloc, text);
+        const line = try lifecycleProgressLine(alloc, text);
         defer alloc.free(line);
         if (!try self.replacePinnedLifecycleStatus(
             alloc,
@@ -14240,6 +14268,16 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
+        for (rows) |row| {
+            if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
+            const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
+            if (detail.origin != .live or detail.compact_row_shown) continue;
+            detail.compact_row_shown = true;
+            derived.noteEntryId(&self.notebook, detail.entry_id);
+        }
+    }
+
     fn recordRenderCommit(
         self: *const TranscriptRuntime,
         before: TranscriptCommitDiagnostic,
@@ -14309,6 +14347,9 @@ pub const TranscriptRuntime = struct {
         self.publication_projection_invalid = !result.is_committed() and transition.retention_identity.publication_entries.len > 0;
         std.debug.assert(transition.target_flow_owner != .borrowed);
         if (commit.stable) {
+            if (transition.body_disposition == .paint and !self.fullTranscriptActive()) {
+                self.commitCompactToolRows(transition.row_provenance);
+            }
             var previous_cache: std.ArrayList(u8) = .empty;
             if (!transition.target_cache_unchanged) {
                 previous_cache = self.notebook.transcript;
