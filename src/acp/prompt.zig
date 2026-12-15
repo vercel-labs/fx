@@ -5313,6 +5313,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A card gets one final update. A call named like a provider search is
@@ -5335,6 +5336,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const acp_id = try pendingToolCallId(ctx, arena, call);

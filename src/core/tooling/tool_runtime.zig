@@ -583,6 +583,8 @@ pub fn executeToolCallAuthorized(
             .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+            .turn_id = request.trace_turn_id,
+            .step_id = request.trace_step_id,
             .call_id = request.call.id,
             .dir = call_dir,
             // The tool returned no result, so nothing shows that a command
@@ -600,6 +602,8 @@ pub fn executeToolCallAuthorized(
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+        .turn_id = request.trace_turn_id,
+        .step_id = request.trace_step_id,
         .call_id = request.call.id,
         .dir = call_dir,
         // Only a command that ran leaves a command result, which makes the call

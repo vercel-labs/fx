@@ -3800,6 +3800,7 @@ fn finishCliPermissionOutcome(
         "Permission required",
         null,
         null,
+        .{},
     );
     return failPermissionOutcome(error.NonInteractivePermissionRequired);
 }
@@ -4166,6 +4167,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
@@ -4190,6 +4192,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
