@@ -1307,7 +1307,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
                 return;
             }
-            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
+            try app.hook_job.start(std.heap.c_allocator, io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1367,7 +1367,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, hooksEnabled(app));
             app.shell.render_requests.request(.footer);
         }
 
@@ -3192,7 +3192,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     var app = HookJobFakeApp{ .alloc = alloc };
     defer app.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try app.hook_job.start(home, home, true, &test_words);
+    try app.hook_job.start(alloc, home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.

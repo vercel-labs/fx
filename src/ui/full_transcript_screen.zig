@@ -7016,12 +7016,49 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
         }};
         var probe = PendingInputProbe{};
         var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
-        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
-        if (result) |projection| {
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// FXC-4617: a notice's passes that write its links as text and make it
+// terminal-safe, and the pass that takes the styles out of a turn's totals,
+// read their text with no checkpoint. Only the gray rows after them counted,
+// so text that draws no row, such as trailing line breaks or styles alone,
+// kept a pending key waiting (R2.1).
+test "a pending key stops the Ctrl+O build while it reads a notice's text or a turn's totals" {
+    const alloc = std.testing.allocator;
+    // More bytes than the checkpoint's work between two polls, none of
+    // which draws a row.
+    const breaks = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
+    defer alloc.free(breaks);
+    @memset(breaks, '\n');
+    var styles_only: std.ArrayList(u8) = .empty;
+    defer styles_only.deinit(alloc);
+    for (0..build_checkpoint.work_quota) |_| try styles_only.appendSlice(alloc, "\x1b[0m");
+    const Case = enum { notice_body, notice_detail, turn_totals };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        const entries = [_]transcript_blocks.TranscriptEntry{switch (case) {
+            .notice_body => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = breaks, .visibility = .compact_and_full } },
+            .notice_detail => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = "", .detail = breaks, .visibility = .compact_and_full } },
+            .turn_totals => .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = styles_only.items, .class = .turn_summary } },
+        }};
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const stopped: anyerror!void = if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, test_plain_styles, 80, null, null, &checkpoint)) |projection| blk: {
+            var owned = projection;
+            owned.deinit(alloc);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
@@ -9265,23 +9302,23 @@ const ProjectionComposeContext = struct {
         // The topic is notice text too, so it goes through the same
         // conversion as the body and the detail.
         const shows_topic = notice.topic.len > 0 and !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic);
-        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "");
+        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "", self.checkpoint);
         defer self.alloc.free(topic);
-        const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body);
+        const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body, self.checkpoint);
         defer self.alloc.free(body);
-        const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail);
+        const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail, self.checkpoint);
         defer self.alloc.free(detail);
         var safe: std.Io.Writer.Allocating = .init(self.alloc);
         defer safe.deinit();
         var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
         if (shows_topic) {
-            try encoder.append(&safe.writer, topic);
+            try self.appendTerminalSafe(&encoder, &safe.writer, topic);
             try encoder.append(&safe.writer, ": ");
         }
-        try encoder.append(&safe.writer, body);
+        try self.appendTerminalSafe(&encoder, &safe.writer, body);
         if (detail.len > 0) {
             try encoder.append(&safe.writer, "\n");
-            try encoder.append(&safe.writer, detail);
+            try self.appendTerminalSafe(&encoder, &safe.writer, detail);
         }
         try encoder.finish(&safe.writer);
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, safe.written(), "\n"), '\n');
@@ -9306,6 +9343,25 @@ const ProjectionComposeContext = struct {
         return false;
     }
 
+    /// Writes `text` through `encoder` one quota of work at a time, each
+    /// piece counted for the checkpoint, so a pending key stops a long
+    /// notice; the encoder carries a character that a piece splits over to
+    /// the next piece (R2.1, FXC-4617).
+    fn appendTerminalSafe(
+        self: *ProjectionComposeContext,
+        encoder: *TerminalSafeIndentedWriter,
+        writer: *std.Io.Writer,
+        text: []const u8,
+    ) !void {
+        var start: usize = 0;
+        while (start < text.len) {
+            const end = @min(text.len, start + build_checkpoint.work_quota);
+            try build_checkpoint.consume(self.checkpoint, end - start);
+            try encoder.append(writer, text[start..end]);
+            start = end;
+        }
+    }
+
     /// A turn's totals: `Turn · 10:44:51 · 2m 44s (↑33.5k ↓1.2k)`, with the
     /// time the turn ended.
     fn appendTurnTotals(
@@ -9317,7 +9373,7 @@ const ProjectionComposeContext = struct {
         // The summary's own padding sits inside its styling.
         var summary: std.Io.Writer.Allocating = .init(self.alloc);
         defer summary.deinit();
-        try writeWithoutSgr(&summary.writer, raw.bytes);
+        try writeWithoutSgr(&summary.writer, raw.bytes, self.checkpoint);
         var line: std.Io.Writer.Allocating = .init(self.alloc);
         defer line.deinit();
         try line.writer.writeAll("  Turn · ");
@@ -9467,17 +9523,21 @@ const ProjectionComposeContext = struct {
 };
 
 /// `bytes` with its SGR escapes left out.
-fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8) !void {
+/// Counts the bytes each step reads as work for `checkpoint` (R2.1,
+/// FXC-4617).
+fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var index: usize = 0;
     while (index < bytes.len) {
+        const step_start = index;
         if (bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '[') {
             var end = index + 2;
             while (end < bytes.len and !std.ascii.isAlphabetic(bytes[end])) end += 1;
             index = @min(end + 1, bytes.len);
-            continue;
+        } else {
+            try writer.writeByte(bytes[index]);
+            index += 1;
         }
-        try writer.writeByte(bytes[index]);
-        index += 1;
+        try build_checkpoint.consume(checkpoint, index - step_start);
     }
 }
 

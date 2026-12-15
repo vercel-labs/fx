@@ -2949,6 +2949,68 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// A reply whose only tool call the provider ran, a web search, ends the turn, so the user's Stop hook judges it. The
+// person steers while that hook runs: no tool of fx's runs, so the steer stops the hook and joins the turn, as after
+// a plain reply, instead of running as a turn of its own (FXC-4720).
+test.skipIf(!tmuxAvailable())(
+  "steering during a Stop hook after a reply with a provider-run search stops the hook and joins the turn",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "stop-steer.pid");
+    const fifo = join(fixture.workspace, "stop-steer.fifo");
+    const onceFile = join(fixture.workspace, "stop-steer.once");
+    const tracePath = join(fixture.root, "trace.log");
+    makeFifo(fifo);
+    writeProjectHooks(fixture, {
+      hooks: { Stop: [{ hooks: [{ type: "command", id: "stop-steer", command: STEP1_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "stop-steer");
+    const turnBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Stop steer title");
+      turnBodies.push(raw);
+      if (turnBodies.length > 1) return fakeGatewayFinalText("STEERED_AFTER_STOP_DONE");
+      return fakeGatewaySse([
+        { type: "tool-input-start", id: "provider_search", toolName: "exa_search" },
+        { type: "tool-call", toolCallId: "provider_search", toolName: "exa_search", input: { query: "STOP_STEER_QUERY" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "provider_search", toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } },
+        { type: "text-delta", id: "answer", delta: "SEARCHED_ANSWER" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {
+      REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker",
+    });
+    let hookPid: number | undefined;
+    try {
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("Search the web.");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+      expect(turnBodies).toHaveLength(1);
+
+      await session.sendText("STEER_DURING_STOP_HOOK");
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+      await session.waitForReplyAndTurnEnd("STEERED_AFTER_STOP_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(turnBodies).toHaveLength(2);
+      expect(turnBodies[1]).toContain("SEARCHED_ANSWER");
+      expect(turnBodies[1]).toContain("<user_steering>");
+      expect(turnBodies[1]).toContain("STEER_DURING_STOP_HOOK");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Cancelled");
+      // fx stopped the hook to let the steer in; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
+      expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 // The steer must not spend the step budget: the step's request is rebuilt with the steer and answered.
 test.skipIf(!tmuxAvailable())(
   "steering during PreCompact at FX_MAX_AGENT_STEPS=1 still answers",
