@@ -42,6 +42,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  droppedPath,
   shellQuote,
   answeredToolRun,
   ProcessToolFailed,
@@ -5320,12 +5321,6 @@ test("fx ask saves an image as its session's blob, names it to the model, and re
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 2);
-
-/// `path` as a terminal pastes a dropped file, with a backslash before each
-/// space, quote, and backslash, so fx reads it as one word.
-function droppedPath(path: string): string {
-  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
-}
 
 test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its session's blob and named to the model (D89)", async () => {
   const fixture = createFixture("fx-v2-app-image-");

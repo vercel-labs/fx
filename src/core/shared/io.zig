@@ -2337,6 +2337,18 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
+/// Drops the input that waits on the terminal `fd`, unread, and returns
+/// whether the terminal took the drop. Only fx ask's exit uses it, for the
+/// rest of a paste that must not reach the shell (vercel-labs/fx/188).
+/// Async-signal-safe: one ioctl or tcflush(3).
+pub fn dropQueuedInput(fd: std.posix.fd_t) bool {
+    while (true) switch (dropUnreadInputErrno(fd)) {
+        .SUCCESS => return true,
+        .INTR => continue,
+        else => return false,
+    };
+}
+
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
     if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
     return std.posix.errno(tcflush(fd, tciflush));

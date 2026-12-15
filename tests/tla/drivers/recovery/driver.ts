@@ -35,7 +35,7 @@ type Op = Record<string, unknown> & { continues?: boolean; crashes?: number };
 type Result = {
   plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
   state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
-  disk: { ph: string; clean: boolean; deaths: number; need: string | null } | null;
+  disk: { ph: string; clean: boolean; deaths: number; need: string | null; cause: string | null } | null;
   error: string | null;
 };
 type Step = { label: string; from: string; to: string; ops: Op[] };
@@ -300,6 +300,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       // The saved record, after every step that reaches the lab.
       expect("record says a send is in flight", t.savedInflight, last.disk?.ph === "sending");
       expect("record marks a clean exit", t.savedClean, last.disk?.clean ?? false);
+      // A relaunch sends by itself only a question that waits on a send fx
+      // could not make, so the record names that wait and no earlier one
+      // (NotSentResendsOnRelaunch).
+      if (t.alive && t.phase === "need_user") {
+        expect("record waits on a send fx could not make", t.notSent, last.disk?.cause === "not_sent");
+      }
 
       // A failure never resends at once (NoHotRetry); time, a relaunch, or
       // the user comes first. Every step that sends in the model sends here.
@@ -474,6 +480,11 @@ if (options.selfCheck) {
       name: "drops a model picked during a sign-in resend when that resend fails",
       target: "    if (polled and answer == .model_picked) return answerPolledPick(state, failure, now_ms);\n",
       planted: "",
+    },
+    {
+      name: "keeps the cause of a send fx could not make on a later question, as fx did",
+      target: "    noteCause(state, .sign_in, null);\n    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
+      planted: "    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
     },
   ];
   let mutantsCaught = true;
