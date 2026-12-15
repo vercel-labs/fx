@@ -32,7 +32,7 @@ src/
 ├── frontend/
 │   ├── tui/        imports protocol only
 │   └── ask/        fx ask
-├── bindings/       imports libfx, protocol and protocol/libfx
+├── bindings/       imports libfx, protocol and protocol/libfx; the fx-term.wasm entry also imports host and frontend/tui
 │   ├── napi/       libfx.node
 │   └── wasm/       fx-core.wasm, fx-term.wasm
 └── main.zig        starts the host and the TUI
@@ -48,7 +48,7 @@ Only `src/protocol/spec/` exists today. The other target folders do not exist ye
 3. `protocol/libfx/` imports only `libfx/` and `protocol/`. The host and the bindings both use it, so the SDK speaks ACP plus the fx extensions.
 4. `host/` imports `libfx/`, `protocol/` and `protocol/libfx/`, never the TUI.
 5. `frontend/tui/` imports only `protocol/`.
-6. `libfx.node` and `fx-core.wasm` are built from `libfx/`, `protocol/` and `protocol/libfx/`, with no host, TUI or tool code. `fx-term.wasm` is the terminal app, so it keeps the host and the TUI.
+6. `bindings/` imports `libfx/`, `protocol/` and `protocol/libfx/`, so `libfx.node` and `fx-core.wasm` hold no host, TUI or tool code. The `fx-term.wasm` entry is the one exception: it is the terminal app, so it also imports `host/` and `frontend/tui/`, as `main.zig` does.
 
 When a part becomes its own module, a wrong import fails the build.
 
@@ -79,4 +79,4 @@ A path that is not in the table stays where it is until a later change decides i
 
 - `ci/arch-v2/run.py` runs `scripts/check-architecture-lane.sh` on every pull request without the `architecture` label. The check fails when the pull request creates `src/host/`, `src/libfx/`, `src/frontend/`, `src/bindings/`, or a folder inside them, renames a file into or out of them, or renames a file on the move map. It sees a move only when git finds the rename, so it does not count a file that is deleted and added again with changes as a move. Edits, and new files in folders that already exist, pass.
 - `scripts/check-architecture-ratchet.sh` counts the imports that point the wrong way, from the TUI to the engine and from the engine to the TUI and `src/core/app/`, and fails when a file's count goes up. Its baseline is `scripts/architecture_ratchet_baseline.json`.
-- Code changes in place first, with the same behavior. A part moves only after nothing imports it the wrong way, and the move is a pure move made by `scripts/arch-move.py`, which also rewrites every path that names a moved file.
+- No script checks the order of the work; it is the plan's rule. Code changes in place first, with the same behavior. A part moves only after nothing imports it the wrong way, and the move is a pure move made by `scripts/arch-move.py`. The script rewrites the paths that name a moved file, except in the files it keeps as written, such as `CHANGELOG.md` and the E2E tests and TLA+ models that the arch-v2 rules freeze; it lists those for a person to check.
