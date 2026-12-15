@@ -1520,7 +1520,7 @@ test "--tool-placement help says always and on_demand, not the older words" {
 }
 
 test "fx tool help matches tool_bridge.supported" {
-    const spec = for (top_level_specs) |entry| {
+    const spec = for (top_level_specs_src) |entry| {
         if (entry.kind == .tool) break entry;
     } else unreachable;
     if (tool_bridge.supported) {
@@ -1535,11 +1535,11 @@ test "fx tool help matches tool_bridge.supported" {
 }
 
 test "fx tool help group line shows the same usage as the tool spec" {
-    const spec = for (top_level_specs) |entry| {
+    const spec = for (top_level_specs_src) |entry| {
         if (entry.kind == .tool) break entry;
     } else unreachable;
     var group_usage: ?[]const u8 = null;
-    for (top_level_help_groups) |group| {
+    for (top_level_help_groups_src) |group| {
         for (group.entries) |entry| {
             if (entry.kind == .tool) group_usage = entry.usage;
         }

@@ -5,6 +5,7 @@ const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
+const skill_runtime = @import("../skills/skill_runtime.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const subagent_impl = @import("../../tools/agent/subagent.zig");
 const builtin = @import("builtin");
@@ -70,7 +71,6 @@ const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
-const mcp_call_capability = tool_bridge.capability;
 const bash_tool_requests = @import("bash_tool_requests.zig");
 const file_mutation = @import("file_mutation.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
@@ -1180,6 +1180,7 @@ fn authorizeBridgeBashTool(
     const checked_ctx = switch (try checkNestedCall(ctx, arena, call, null)) {
         .allow => |allowed_ctx| allowed_ctx,
         .deny => |why| return .{ .deny = why },
+        .needs_person => |why| return if (state.prompt_later) .needs_turn else .{ .deny = why },
     };
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
@@ -1581,7 +1582,7 @@ fn runBridgeBashToolCall(
     };
     if (row) |value| value.finishAction(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1723,7 +1724,7 @@ fn runBridgeSkillOpen(
         catalog,
         if (by_location) null else req.name,
         resolved_location,
-        ctx.max_tool_result_bytes,
+        ctx.agent_settings.max_tool_result_bytes,
     );
     switch (preparation) {
         .failure => |failed| return .{ .status = .tool_error, .bytes = failed.model_output },
@@ -2219,6 +2220,8 @@ const BridgeCallRow = struct {
             .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
             .shell_call_id = parent.call_id,
             .tool = tool,
+            .name = null,
+            .words = "",
             .action = action,
         };
         row.begin(ctx, arena, arguments_json) catch |err| {
@@ -6066,7 +6069,6 @@ const TestRuntime = struct {
             .tool_registry = self.tool_registry,
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.subagent_caller_id,
-            .lifecycle_scope = .{ .kind = .interactive, .workspace_root = "", .session_id = self.session_id },
             .user_turn_id = self.user_turn_id,
             .worker = &self.worker,
             .permission_prompter = if (self.interactive)
@@ -6078,7 +6080,7 @@ const TestRuntime = struct {
             .session_allocator = self.session_allocator,
             .skills_dir = self.skills_dir,
             .skill_locations = self.skill_locations,
-            .lifecycle_scope = .{ .kind = self.lifecycle_scope_kind, .workspace_root = self.workspace_root },
+            .lifecycle_scope = .{ .kind = self.lifecycle_scope_kind, .workspace_root = self.workspace_root, .session_id = self.session_id },
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

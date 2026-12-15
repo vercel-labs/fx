@@ -29,7 +29,6 @@ const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const mcp_call = @import("core.zig");
-const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const child_env = @import("../child_env/child_env.zig");
@@ -144,7 +143,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
-            .call, .edit, .write, .list, .search, .help => null,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .list, .search, .help => null,
         };
     }
 
@@ -183,7 +182,6 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedRequest,
     };
-    if (json_depth.exceedsDepth(line, max_line_depth)) return error.MalformedRequest;
     if (value != .object) return error.MalformedRequest;
     const object = value.object;
     const version = object.get("v") orelse return error.MalformedRequest;
@@ -273,12 +271,6 @@ fn parseEditBlocks(arena: Allocator, object: std.json.ObjectMap) RequestError![]
         block.* = .{ .search = search, .replace = try stringField(item.object, "replace") };
     }
     return blocks;
-}
-
-fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]const u8 {
-    const text = try stringField(object, key);
-    if (text.len == 0) return error.MalformedRequest;
-    return text;
 }
 
 /// Writes one request line. A call's `arguments_json` must be a JSON object.
