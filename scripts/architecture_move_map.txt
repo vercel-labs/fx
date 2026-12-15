@@ -1,0 +1,47 @@
+# The move map: today's paths that the fx-architect v2 work moves to its new
+# folders (src/libfx/, src/host/, src/protocol/, src/frontend/, src/bindings/).
+# Only a pull request with the `architecture` label may move a file on it;
+# scripts/check-architecture-lane.sh enforces this. One path per line, from the
+# repository root; a folder ends with `/` and holds every file under it.
+
+# To src/libfx/.
+src/core/agent/
+src/core/session/
+src/core/compactor/
+src/core/subagent/
+src/core/skills/
+src/core/mcp/
+# The tool runner to src/libfx/; tool admission and the auto reviewer to src/host/.
+src/core/tooling/
+src/core/permissions/
+src/builtins/gateway/permission_reviewer.zig
+# The log format to src/libfx/session/, its storage to src/host/.
+src/core/session_manager/
+# The protocol to src/libfx/mcp/, the I/O to src/host/power/.
+src/mcp/
+# To src/host/tools/.
+src/tools/
+src/builtins/tools.zig
+# To src/host/.
+src/core/config/
+src/core/auth/
+src/core/hosts/
+src/core/workspace/
+src/core/execution/
+src/core/shell_command/
+src/core/terminal/
+# The formats to src/libfx/model/, HTTP to src/host/power/.
+src/gateway/
+# The messages to src/protocol/, serving to src/host/serve/.
+src/acp/
+# To src/frontend/tui/.
+src/ui/
+# Running agents to src/host/, the screen to src/frontend/tui/.
+src/core/app/
+src/core/agents/
+# fx ask to src/frontend/ask/, the other commands to src/host/.
+src/core/cli/
+# To src/bindings/.
+src/napi_core_main.zig
+src/wasm_core_main.zig
+src/wasm_term_main.zig
