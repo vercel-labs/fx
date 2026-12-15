@@ -1078,7 +1078,8 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
-    const chat = screenChat(app, agent);
+    const scope = screenScope(app, agent);
+    const chat = scope.chat;
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
@@ -1098,14 +1099,15 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
+    try writeCoverage(r, scope.restored);
     try writeCompaction(r, chat);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
     try writeSubagents(r, app, if (fatal == null) .read_when_free else .skip, chat);
-    try writeNetwork(r, chat);
+    try writeNetwork(r, chat, scope.restored != null);
     try writeModelCatalog(r, app);
     try writeSignIn(r);
-    try writeToolCalls(r, history, shell_view, chat);
+    try writeToolCalls(r, history, shell_view, chat, scope.restored != null);
     try writePermissions(r, permission_grants);
     try writeAutoReviews(r, chat);
     holes.add(.git);
@@ -1146,11 +1148,35 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     return taken;
 }
 
-/// The chat a trace of `agent`, the agent on screen, covers: its instance's
-/// (`agents.traceChatOf`), or 0 for an app whose agents keep no chat.
-fn screenChat(app: anytype, agent: anytype) u64 {
-    if (comptime !agents.hasAgentField(@TypeOf(app.*), "trace_chat")) return 0;
-    return agents.traceChatOf(agent, &app.main_agent);
+/// What a trace covers: one chat's records, all of them from this process.
+const Scope = struct {
+    /// The chat, or 0 for the whole process.
+    chat: u64 = 0,
+    /// What the chat's session held before this process resumed it, which
+    /// no record covers; null for a session that started here.
+    restored: ?agents.TraceRestored = null,
+};
+
+/// The scope of a trace of `agent`, the agent on screen: the chat of its
+/// instance (`agents.traceInstanceOf`), or the whole process for an app whose
+/// agents keep no chat.
+fn screenScope(app: anytype, agent: anytype) Scope {
+    if (comptime !agents.hasAgentField(@TypeOf(app.*), "trace_chat")) return .{};
+    const instance = agents.traceInstanceOf(agent, &app.main_agent);
+    return .{ .chat = instance.traceChat(), .restored = instance.trace_restored };
+}
+
+/// The `coverage` record: the chat sections hold only this process's work,
+/// and their turn and step ids count from 1 in each process. For a resumed
+/// session it says what the session held before, so a trace with no calls
+/// is not read as a session that did no work.
+fn writeCoverage(r: *Records, restored: ?agents.TraceRestored) !void {
+    try r.writeRecord("coverage", .{
+        .covers = textVal("this_process"),
+        .turn_ids = textVal("this_process"),
+        .restored_turns = optU64(if (restored) |value| @as(u64, value.turns) else null),
+        .restored_saved_at = optTimeMs(if (restored) |value| value.saved_at_ms else null),
+    });
 }
 
 /// Whether a record of `record_chat` belongs in a trace of `chat`. A trace of
@@ -2410,7 +2436,7 @@ fn recoveredOnTry(failed: *const diagnostics.NetworkCall, window: []const diagno
 /// The chat's totals, its per-turn rollup, and whether the bounded ring
 /// still holds every call of it, so a trace is never read as the whole
 /// session when the ring has dropped older calls.
-noinline fn writeNetwork(r: *Records, chat: u64) !void {
+noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
     const window = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
     const calls = ofChat(diagnostics.NetworkCall, window[0..diagnostics.snapshotNetworkCalls(window)], chat);
     const count = calls.len;
@@ -2434,7 +2460,9 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
     const lifetime: ?diagnostics.NetworkLifetimeStats = if (chat == 0) diagnostics.networkLifetimeStats() else diagnostics.chatNetworkLifetimeStats(chat);
     var rollup_buf: [diagnostics.network_turn_rollup_capacity]diagnostics.NetworkTurnRollup = undefined;
     const rollups = ofChat(diagnostics.NetworkTurnRollup, rollup_buf[0..diagnostics.snapshotNetworkTurnRollups(&rollup_buf)], chat);
-    const complete = if (lifetime) |totals| totals.total_calls <= count else false;
+    // A resumed session's earlier calls ran in another process, so the
+    // window never holds all of the session's calls.
+    const complete = !restored_history and if (lifetime) |totals| totals.total_calls <= count else false;
 
     try r.begin("network");
     try r.writeFields(.{
@@ -2457,6 +2485,7 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
     }
     try r.writeFields(.{
         .complete = complete,
+        .restored_history = restored_history,
         .oldest_retained_at = optTimeMs(if (!complete and count > 0) calls[0].started_at_ms else null),
         .turns_retained = rollups.len,
         .turns_evicted = optU64(if (lifetime) |totals| totals.evicted_turns else null),
@@ -2797,6 +2826,7 @@ noinline fn writeToolCalls(
     history: []const types.HistoryTurn,
     shell_view: ?*const shell_snapshot.TraceView,
     chat: u64,
+    restored_history: bool,
 ) !void {
     const window = try r.arena.alloc(diagnostics.ToolCallMetric, diagnostics.tool_call_ring_capacity);
     const calls = ofChat(diagnostics.ToolCallMetric, window[0..diagnostics.snapshotToolCalls(window)], chat);
@@ -2829,7 +2859,9 @@ noinline fn writeToolCalls(
         try writeChatTotalsUnavailable(r, "session");
     }
     try r.writeFields(.{
-        .complete = if (lifetime) |totals| totals.total_calls <= count else false,
+        // A resumed session's earlier calls ran in another process.
+        .complete = !restored_history and if (lifetime) |totals| totals.total_calls <= count else false,
+        .restored_history = restored_history,
         .web_search_retained = provider_count,
         .failed_retained = failed.len,
         .failed_complete = if (lifetime) |totals| totals.failureCount() <= failed.len else false,
@@ -7171,7 +7203,7 @@ test "trace tool calls name why an MCP server refused the parameters" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7224,7 +7256,7 @@ test "trace tool calls keep outcomes and mask obvious secrets" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7289,7 +7321,7 @@ test "trace successful tool calls keep only a short result preview" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const record = try trace.nth("tool_call", 0);
@@ -7336,7 +7368,7 @@ test "trace tool payloads mask a secret that a line break splits" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "LIVEQ");
@@ -7365,7 +7397,7 @@ test "trace tool payloads cut at the ring's bound keep whole characters" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -7396,7 +7428,7 @@ test "trace web_fetch calls carry no URL or result" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const record = try trace.one("tool_call");
@@ -7448,7 +7480,7 @@ test "trace web search calls hide provider names and payloads" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &history, null, 0);
+    try writeToolCalls(&w.records, &history, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const summary = try trace.one("tool_calls");
@@ -7537,7 +7569,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7604,7 +7636,7 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeOsErrorProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7646,7 +7678,7 @@ test "trace network calls name their provider and keep the gateway kind" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7680,7 +7712,7 @@ test "trace network keeps a failed call after later calls fill the window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7850,7 +7882,7 @@ test "trace failures count the session's failures past what is kept" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeCompaction(&w.records, 0);
     try writeModelCatalog(&w.records, &stub);
     var trace = try w.trace();
@@ -7888,7 +7920,7 @@ test "trace says when no failure was kept" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeCompaction(&w.records, 0);
     try writeModelCatalog(&w.records, &stub);
     try writeNetworkProblems(&w.records, 0);
@@ -7929,8 +7961,8 @@ test "a trace of one chat lists and counts only that chat's records and those th
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, mine);
-    try writeToolCalls(&w.records, &.{}, null, mine);
+    try writeNetwork(&w.records, mine, false);
+    try writeToolCalls(&w.records, &.{}, null, mine, false);
     try writeCompaction(&w.records, mine);
     try writeAutoReviews(&w.records, mine);
     try writeSubagents(&w.records, &struct {}{}, .read_when_free, mine);
@@ -7963,7 +7995,7 @@ test "a trace of one chat lists and counts only that chat's records and those th
     // The other chat's trace has its own failures and totals.
     const theirs = try TestWriter.create();
     defer theirs.destroy();
-    try writeNetwork(&theirs.records, other);
+    try writeNetwork(&theirs.records, other, false);
     try writeToolProblems(&theirs.records, other);
     var their_trace = try theirs.trace();
     defer their_trace.deinit();
@@ -7986,7 +8018,7 @@ test "a reply cut off with status 200 is a failed try, and names the later try t
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
@@ -8017,6 +8049,41 @@ test "a reply cut off with status 200 is a failed try, and names the later try t
     try std.testing.expectEqual(@as(i64, 2), try testInt(problem_cut, "recovered_on_try"));
 }
 
+test "a resumed session's trace says its records begin in this process and never claims complete coverage" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const w = try TestWriter.create();
+    defer w.destroy();
+    // No call ran yet in this process, though the session saved six turns.
+    try writeCoverage(&w.records, .{ .turns = 6, .saved_at_ms = 1_700_000_000_000 });
+    try writeNetwork(&w.records, 0, true);
+    try writeToolCalls(&w.records, &.{}, null, 0, true);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const coverage = try trace.one("coverage");
+    try std.testing.expectEqualStrings("this_process", try testString(coverage, "covers"));
+    try std.testing.expectEqualStrings("this_process", try testString(coverage, "turn_ids"));
+    try std.testing.expectEqual(@as(i64, 6), try testInt(coverage, "restored_turns"));
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), try testInt(coverage, "restored_saved_at_ms"));
+    for ([_][]const u8{ "network", "tool_calls" }) |section| {
+        const summary = try trace.one(section);
+        try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "retained"));
+        try std.testing.expect(!try testBool(summary, "complete"));
+        try std.testing.expect(try testBool(summary, "restored_history"));
+    }
+
+    // A session that started here says nothing was restored.
+    const fresh = try TestWriter.create();
+    defer fresh.destroy();
+    try writeCoverage(&fresh.records, null);
+    try writeNetwork(&fresh.records, 0, false);
+    var fresh_trace = try fresh.trace();
+    defer fresh_trace.deinit();
+    try std.testing.expect((try fresh_trace.one("coverage")).get("restored_turns") == null);
+    try std.testing.expect(try testBool(try fresh_trace.one("network"), "complete"));
+    try std.testing.expect(!try testBool(try fresh_trace.one("network"), "restored_history"));
+}
+
 test "a chat that keeps no totals says so and never claims complete coverage" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8027,8 +8094,8 @@ test "a chat that keeps no totals says so and never claims complete coverage" {
     diagnostics.recordToolCallResult(.{ .name = "read_file", .arguments_json = "{}", .model_output = "ok", .outcome = .succeeded, .started_at_ms = 1_000, .chat = unopened });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, unopened);
-    try writeToolCalls(&w.records, &.{}, null, unopened);
+    try writeNetwork(&w.records, unopened, false);
+    try writeToolCalls(&w.records, &.{}, null, unopened, false);
     var trace = try w.trace();
     defer trace.deinit();
     for ([_][]const u8{ "network", "tool_calls" }) |section| {
@@ -8058,7 +8125,7 @@ test "trace network section reports session totals and window coverage" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const total = diagnostics.network_ring_capacity + 2;
@@ -8087,7 +8154,7 @@ test "trace network section states complete coverage when nothing was evicted" {
     defer diagnostics.resetForTest();
     const empty = try TestWriter.create();
     defer empty.destroy();
-    try writeNetwork(&empty.records, 0);
+    try writeNetwork(&empty.records, 0, false);
     var empty_trace = try empty.trace();
     defer empty_trace.deinit();
     const none = try empty_trace.one("network");
@@ -8099,7 +8166,7 @@ test "trace network section states complete coverage when nothing was evicted" {
     diagnostics.recordNetworkCall(.{ .started_at_ms = 5_000, .duration_ms = 10, .status = 200, .turn_id = 3 });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const summary = try trace.one("network");
@@ -8132,7 +8199,7 @@ test "trace tool section reports session totals and window coverage" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const total = diagnostics.tool_call_ring_capacity + 2;
@@ -8156,7 +8223,7 @@ test "trace tool section reports session totals and window coverage" {
     diagnostics.recordToolCall(ok_call);
     const fresh = try TestWriter.create();
     defer fresh.destroy();
-    try writeToolCalls(&fresh.records, &.{}, null, 0);
+    try writeToolCalls(&fresh.records, &.{}, null, 0, false);
     var fresh_trace = try fresh.trace();
     defer fresh_trace.deinit();
     try std.testing.expect(try testBool(try fresh_trace.one("tool_calls"), "complete"));
@@ -8236,7 +8303,7 @@ test "trace keeps a failed call whole in its own record after the window moves o
     const view = traceTestShellView("ready");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, &view, 0);
+    try writeToolCalls(&w.records, &.{}, &view, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -8291,7 +8358,7 @@ test "trace marks a window call whose failure is kept" {
     recordTraceTestCall("read_file", .succeeded, "call_ok", "{}", "ok");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8336,7 +8403,7 @@ test "trace names redefined commands only for a failed call recorded as reading 
     const view = traceTestShellView("ready");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, &view, 0);
+    try writeToolCalls(&w.records, &.{}, &view, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8498,7 +8565,7 @@ test "trace failed calls and in-flight arguments mask a secret that a line break
     } }};
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeInterruptedTurn(&w.records, &history);
     var trace = try w.trace();
     defer trace.deinit();
@@ -9595,9 +9662,9 @@ test "trace stays well formed with every ring full and a long transcript" {
     try writeHeader(&w.records, "stress", started);
     try writeProblems(&w.records, &app, null, 0);
     try writeCompaction(&w.records, 0);
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeModelCatalog(&w.records, &struct {}{});
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeRendererEvents(&w.records);
     var command_lines: CommandLines = .empty;
     var secrets: text_utils.SecretValues = .{};
