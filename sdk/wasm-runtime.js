@@ -35,6 +35,14 @@ function validWorkspacePath(path) {
   return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
 }
 
+// A reader from a custom fetch may refuse the cancel, and the stream is gone
+// either way, so its failure is dropped, as `cancelResponseBody` drops one.
+async function cancelReader(reader) {
+  try {
+    await reader.cancel();
+  } catch {}
+}
+
 function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
@@ -359,6 +367,12 @@ function createRuntime(options) {
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      // A fetch that ignores the signal can answer after a cancel or a close,
+      // and no read will ever take its body.
+      if (controller.signal.aborted) {
+        void cancelResponseBody(response);
+        return;
+      }
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -443,6 +457,17 @@ function createRuntime(options) {
       const result = consume();
       return result === null ? -3 : yieldAfterReadyResult(result);
     });
+  }
+
+  // The core closes a stream it stopped reading, so the host cancels its
+  // reader, as the native host does (`sdk/node.js` `pumpFetch`): a fetch
+  // that ignores the abort would otherwise keep the body open.
+  function streamClose(handle) {
+    const state = streams.get(handle);
+    if (!state) return;
+    streams.delete(handle);
+    state.controller.abort(abortReason);
+    if (state.reader) void cancelReader(state.reader);
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
@@ -1006,7 +1031,7 @@ function createRuntime(options) {
     fx_http_stream_open: streamOpen,
     fx_http_stream_status: new WebAssembly.Suspending(streamStatus),
     fx_http_stream_next: new WebAssembly.Suspending(streamNext),
-    fx_http_stream_close(handle) { const state = streams.get(handle); state?.controller.abort(abortReason); streams.delete(handle); },
+    fx_http_stream_close: streamClose,
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
