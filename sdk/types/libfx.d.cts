@@ -1013,10 +1013,14 @@ export interface FxSession {
   /**
    * Steers the running turn the way the fx CLI does: it cuts a streaming reply short, waits for a running tool, and
    * joins a turn waiting to start. When no turn runs or waits, it starts one. A steer with images or resources cannot
-   * join a turn: the running one ends at its next safe point and the steer runs next.
+   * join a turn: the running one ends at its next safe point and the steer runs next. A steer is guidance for the
+   * model, whatever it says: one such as "stop it" does not cancel the turn.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
+  /**
+   * Cancels the turn that runs when the cancel is stored, and only that turn: a prompt waiting behind it still runs
+   * next, once. A prompt's `signal` cancels that prompt whether it runs or waits.
+   */
   cancel(): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;

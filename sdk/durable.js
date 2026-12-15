@@ -3474,7 +3474,11 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           await send({ type: "steer", messageId, input: named });
           return { messageId };
         },
-        /** Cancels the running turn; dropping a turn's view does not. */
+        /**
+         * Cancels the turn running when the cancel is stored, and only it: a
+         * prompt waiting behind it still runs. Dropping a turn's view cancels
+         * nothing, and a steer that says to stop is guidance, not a cancel.
+         */
         async cancel() {
           await send({ type: "cancel", messageId: newId("cnl") });
         },
