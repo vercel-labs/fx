@@ -6276,6 +6276,32 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
+test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_REPLY"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_LIMIT" },
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    // No step is left for the steering, so it stays queued for the next
+    // turn; taken here, the ending turn would drop it.
+    try std.testing.expectEqual(@as(usize, 0), hooks.immediate_steering_take_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
 /// A host's instrumentation that sets the cancel as the first step starts,
 /// as steering sent just then does.
 const CancelAtFirstStep = struct {
@@ -10676,11 +10702,75 @@ fn expectSignedReplyText(gateway: *FakeGateway, body_index: usize, signed_text: 
     try std.testing.expectEqualStrings(reply, joined.items);
 }
 
+/// An OpenAI compaction block: a whole provider item with no text of its own,
+/// so it goes back with its reply whatever the reply's text is.
+const compaction_block_part = "{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_keep\",\"encryptedContent\":\"sealed\"}}}";
+
+/// The last assistant message with text in request `body_index`, the reply's,
+/// holds the reply's compaction block. A tool step's message can hold it too,
+/// so the whole body holding it shows nothing.
+fn expectReplyMessageKeepsCompactionBlock(gateway: *FakeGateway, body_index: usize) !void {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[body_index], .{});
+    defer parsed.deinit();
+    var saw_reply = false;
+    var reply_parts: []const std.json.Value = &.{};
+    for (parsed.value.object.get("prompt").?.array.items) |message| {
+        if (!std.mem.eql(u8, message.object.get("role").?.string, "assistant")) continue;
+        const content = message.object.get("content").?;
+        if (content == .string) {
+            if (content.string.len > 0) {
+                saw_reply = true;
+                reply_parts = &.{};
+            }
+            continue;
+        }
+        for (content.array.items) |part| {
+            if (!std.mem.eql(u8, part.object.get("type").?.string, "text")) continue;
+            saw_reply = true;
+            reply_parts = content.array.items;
+            break;
+        }
+    }
+    try std.testing.expect(saw_reply);
+    for (reply_parts) |part| {
+        if (!std.mem.eql(u8, part.object.get("type").?.string, "custom")) continue;
+        const item = part.object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?;
+        if (std.mem.eql(u8, item.string, "cmp_keep")) return;
+    }
+    return error.TestExpectedCompactionBlock;
+}
+
+/// Request `body_index` sends the reply with the provider's signature on no
+/// other text, and with the reply's compaction block.
+fn expectReplyKeepsItsReplay(gateway: *FakeGateway, body_index: usize, signed_text: []const u8, reply: []const u8) !void {
+    try expectSignedReplyText(gateway, body_index, signed_text, reply);
+    try expectReplyMessageKeepsCompactionBlock(gateway, body_index);
+}
+
+/// A one-thread host's pulse, such as the browser terminal's, that reads the
+/// cancel steering brings at pulse `at` after the turn's first request is
+/// out. The step pulses once before each call, a provider-run one too, and
+/// once at its end.
+const CancelAtPulseAfterFirstRequest = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    gateway: *const FakeGateway,
+    at: usize,
+    pulses: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelAtPulseAfterFirstRequest = @ptrCast(@alignCast(raw));
+        if (self.gateway.request_bodies.items.len == 0) return;
+        self.pulses += 1;
+        if (self.pulses == self.at) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
 test "a paragraph break after a tool with no row never moves the provider's signature onto other text" {
     const alloc = std.testing.allocator;
     // Two text parts with no item id, as Gemini sends them: the second is
     // signed. The provider's content has no break between them.
-    const state = "[{\"type\":\"text\",\"offset\":0,\"length\":15},{\"type\":\"text\",\"offset\":15,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]";
+    const state = "[" ++ compaction_block_part ++ ",{\"type\":\"text\",\"offset\":0,\"length\":15},{\"type\":\"text\",\"offset\":15,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]";
     const reply = "Let me compute.\n\nThe answer is 2.";
     const calls = [_]ToolCall{.{
         .id = "provider_tool_1",
@@ -10716,7 +10806,54 @@ test "a paragraph break after a tool with no row never moves the provider's sign
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-        try expectSignedReplyText(&gateway, 1, "The answer is 2.", reply);
+        try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", reply);
+    }
+
+    // Steering that cancelled the turn, which only the pulse reads after the
+    // step, joins after the reply and sends it in the next request.
+    {
+        const completions = [_]FakeCompletion{ first, follow_up };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const steering = [_][]const u8{"a new model?"};
+        hooks.immediate_steering_messages = &steering;
+        hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        // The pulse at the step's end, after the one before the provider-run call.
+        var pulse: CancelAtPulseAfterFirstRequest = .{ .cancel_flag = &fixture.cancel_flag, .gateway = &gateway, .at = 2 };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancelAtPulseAfterFirstRequest.run };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.immediate_steering_take_count);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, "a new model?");
+        try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", reply);
+    }
+
+    // A Stop hook that asks for more keeps the reply in the turn, and the
+    // next request sends it.
+    {
+        const completions = [_]FakeCompletion{ first, follow_up };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = test_support.StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify the answer" } };
+        defer handler.deinit();
+        const view = try test_support.registerStopTestHandler(&lifecycle_runtime, &handler);
+
+        try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), test_support.testLifecycleContext(view, alloc, fixture.workspace_root));
+
+        try std.testing.expectEqual(@as(usize, 1), handler.calls);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, "verify the answer");
+        try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", reply);
     }
 
     // The saved turn sends the reply in the next turn's request.
@@ -10741,7 +10878,7 @@ test "a paragraph break after a tool with no row never moves the provider's sign
         next_job.history = hooks.history_turns.items;
 
         try runFakePrompt(&next_gateway, &next_hooks, next_fixture.config(), next_job);
-        try expectSignedReplyText(&next_gateway, 0, "The answer is 2.", reply);
+        try expectReplyKeepsItsReplay(&next_gateway, 0, "The answer is 2.", reply);
     }
 }
 
@@ -10777,6 +10914,196 @@ test "a reply after a provider-run tool keeps its provider replay when only the 
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     const replay = hooks.history_turns.items[0].assistant.provider_replay orelse return error.TestExpectedProviderReplay;
     try std.testing.expect(std.mem.find(u8, replay.parts_json, "sig_abc") != null);
+}
+
+/// A reply the provider ended whose turn text is not its content: a tool with
+/// no row that left no call put a paragraph break into the text, or cut
+/// replies began the answer it ends.
+const NoCallReplyCase = struct {
+    name: []const u8,
+    replies: []const FakeCompletion,
+    /// The steering check that takes the steering, the one as the last
+    /// reply ends.
+    steering_take_at: usize,
+    reply: []const u8,
+};
+
+test "a reply that runs no tool call never moves the provider's signature onto other text when its text is not the provider's content" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{ .id = "provider_tool_1", .name = "code_execution", .arguments_json = "{}", .provenance = .provider_executed }};
+    const cases = [_]NoCallReplyCase{
+        .{
+            .name = "a tool with no row that left no call",
+            .replies = &.{.{
+                .chunks = &.{"Let me compute."},
+                .streamed_tool_starts = &calls,
+                .chunks_after_tool_starts = &.{"The answer is 2."},
+                .content = "Let me compute.The answer is 2.",
+                .finish_reason = .stop,
+                .provider_state_json = "[" ++ compaction_block_part ++ ",{\"type\":\"text\",\"offset\":0,\"length\":15},{\"type\":\"text\",\"offset\":15,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]",
+            }},
+            .steering_take_at = 2,
+            .reply = "Let me compute.\n\nThe answer is 2.",
+        },
+        .{
+            .name = "an answer that a cut reply began",
+            .replies = &.{
+                .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length },
+                .{
+                    .chunks = &.{"The answer is 2."},
+                    .content = "The answer is 2.",
+                    .finish_reason = .stop,
+                    .provider_state_json = "[" ++ compaction_block_part ++ ",{\"type\":\"text\",\"offset\":0,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]",
+                },
+            },
+            .steering_take_at = 3,
+            .reply = "The first halfThe answer is 2.",
+        },
+    };
+    const follow_up: FakeCompletion = .{ .chunks = &.{"Here is the follow-up answer, 3."}, .content = "Here is the follow-up answer, 3." };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const last = case.replies.len;
+
+        // Steering that continues the turn sends the reply in the next request.
+        {
+            const completions = try std.mem.concat(alloc, FakeCompletion, &.{ case.replies, &.{follow_up} });
+            defer alloc.free(completions);
+            var gateway = FakeGateway.init(alloc, completions);
+            defer gateway.deinit();
+            const steering = [_][]const u8{"a new model?"};
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            hooks.steering_messages = &steering;
+            hooks.steering_take_at = case.steering_take_at;
+            defer hooks.deinit();
+            var fixture = PromptFixture{};
+
+            try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+            try std.testing.expectEqual(last + 1, gateway.request_bodies.items.len);
+            try expectBodyContains(&gateway, last, "a new model?");
+            try expectReplyKeepsItsReplay(&gateway, last, "The answer is 2.", case.reply);
+        }
+
+        // The saved turn sends the reply in the next turn's request.
+        {
+            var gateway = FakeGateway.init(alloc, case.replies);
+            defer gateway.deinit();
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            var fixture = PromptFixture{};
+
+            try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+            try std.testing.expectEqualStrings(case.reply, hooks.finish_assistant_text.?);
+
+            const next_completions = [_]FakeCompletion{follow_up};
+            var next_gateway = FakeGateway.init(alloc, &next_completions);
+            defer next_gateway.deinit();
+            var next_hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer next_hooks.deinit();
+            var next_fixture = PromptFixture{};
+            var next_job = next_fixture.job();
+            next_job.history = hooks.history_turns.items;
+
+            try runFakePrompt(&next_gateway, &next_hooks, next_fixture.config(), next_job);
+            try expectReplyKeepsItsReplay(&next_gateway, 0, "The answer is 2.", case.reply);
+        }
+    }
+}
+
+test "a cut reply that fx asks the model to go on from never moves the provider's signature onto other text" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{ .id = "provider_tool_1", .name = "code_execution", .arguments_json = "{}", .provenance = .provider_executed }};
+    // The tool with no row puts a paragraph break into the streamed text,
+    // which the provider's content lacks.
+    const completions = [_]FakeCompletion{
+        .{
+            .chunks = &.{"Let me compute."},
+            .streamed_tool_starts = &calls,
+            .chunks_after_tool_starts = &.{"The answer is 2."},
+            .content = "Let me compute.The answer is 2.",
+            .finish_reason = .length,
+            .provider_state_json = "[" ++ compaction_block_part ++ ",{\"type\":\"text\",\"offset\":0,\"length\":15},{\"type\":\"text\",\"offset\":15,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]",
+        },
+        .{ .chunks = &.{"Here is the rest."}, .content = "Here is the rest." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", "Let me compute.\n\nThe answer is 2.");
+}
+
+test "steering after a cut reply that ends the turn never sends the provider's signature or calls with other text" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{
+        .id = "provider_tool_1",
+        .name = "code_execution",
+        .arguments_json = "{}",
+        .provider_result = "{\"result\":\"2\"}",
+        .provenance = .provider_executed,
+    }};
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, steering_take_at: usize };
+    const cases = [_]Case{
+        .{
+            .name = "the third cut reply in a row, which ends an answer the others began",
+            .replies = &.{
+                .{ .chunks = &.{"One. "}, .content = "One. ", .finish_reason = .length },
+                .{ .chunks = &.{"Two. "}, .content = "Two. ", .finish_reason = .length },
+                .{
+                    .chunks = &.{"The answer is 2."},
+                    .content = "The answer is 2.",
+                    .finish_reason = .length,
+                    .provider_state_json = "[" ++ compaction_block_part ++ ",{\"type\":\"text\",\"offset\":0,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]",
+                },
+            },
+            .steering_take_at = 4,
+        },
+        .{
+            .name = "a cut reply after a provider-run tool",
+            .replies = &.{.{
+                .chunks = &.{"The answer is 2."},
+                .streamed_tool_starts = &calls,
+                .streamed_provider_results = &calls,
+                .content = "The answer is 2.",
+                .tool_calls = &calls,
+                .finish_reason = .length,
+                .provider_state_json = "[" ++ compaction_block_part ++ ",{\"type\":\"tool-call\",\"toolCallId\":\"provider_tool_1\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_call\"}}},{\"type\":\"text\",\"offset\":0,\"length\":16,\"providerOptions\":{\"google\":{\"thoughtSignature\":\"sig_abc\"}}}]",
+            }},
+            .steering_take_at = 2,
+        },
+    };
+    const follow_up: FakeCompletion = .{ .chunks = &.{"Here is the follow-up answer, 3."}, .content = "Here is the follow-up answer, 3." };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const last = case.replies.len;
+        const completions = try std.mem.concat(alloc, FakeCompletion, &.{ case.replies, &.{follow_up} });
+        defer alloc.free(completions);
+        var gateway = FakeGateway.init(alloc, completions);
+        defer gateway.deinit();
+        const steering = [_][]const u8{"a new model?"};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.steering_messages = &steering;
+        hooks.steering_take_at = case.steering_take_at;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        // The reply's text gains the notice that says why the turn stopped,
+        // so no text part of the provider's goes with it, and no part of a
+        // call the turn does not send.
+        try std.testing.expectEqual(last + 1, gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, last, "a new model?");
+        try expectReplyMessageKeepsCompactionBlock(&gateway, last);
+        try expectBodyNotContains(&gateway, last, "sig_abc");
+        try expectBodyNotContains(&gateway, last, "sig_call");
+    }
 }
 
 test "processQueuedPrompt ends a failed turn with an answer break after its text" {

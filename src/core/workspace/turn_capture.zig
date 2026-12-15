@@ -719,6 +719,7 @@ pub const TestHold = struct {
         if (ForkCopy.test_hold.load(.acquire) != null) return error.TestHoldStillHeld;
         self.reports = input_loop_guard.reportCountForTest();
         ForkCopy.test_hold.store(&self.event, .release);
+        errdefer ForkCopy.test_hold.store(null, .release);
         self.watcher = try io_mod.getIo().concurrent(watch, .{self});
     }
 
@@ -728,13 +729,13 @@ pub const TestHold = struct {
         self.event.set(io_mod.getIo());
     }
 
-    /// Lets every held copy go. Call it off the input loop; a second call
-    /// does nothing.
+    /// Lets every held copy go. Call it off the input loop; a second call,
+    /// or a call on a hold whose `begin` failed, does nothing.
     pub fn release(self: *TestHold) void {
         self.stop.store(true, .release);
         if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
         self.watcher = null;
-        ForkCopy.test_hold.store(null, .release);
+        _ = ForkCopy.test_hold.cmpxchgStrong(&self.event, null, .release, .monotonic);
     }
 };
 
@@ -2107,6 +2108,35 @@ test "a test hold begun while another still holds fails, so a test that left its
     defer first.release();
     var second: TestHold = .{};
     try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+}
+
+test "releasing a test hold whose begin failed keeps the hold that still holds" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: TestHold = .{};
+    try first.begin();
+    defer first.release();
+    var second: TestHold = .{};
+    try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+    second.release();
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == &first.event);
+}
+
+test "a test hold whose watcher cannot start leaves no hold behind" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const NoConcurrency = struct {
+        var vtable: std.Io.VTable = undefined;
+    };
+    const base = io_mod.getIo();
+    NoConcurrency.vtable = base.vtable.*;
+    NoConcurrency.vtable.concurrent = std.Io.failingConcurrent;
+    const previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &NoConcurrency.vtable });
+    var hold: TestHold = .{};
+    const began = hold.begin();
+    io_mod.restoreIoForTest(previous);
+    // A hold left behind would hold every later test's fork copies.
+    defer ForkCopy.test_hold.store(null, .release);
+    try std.testing.expectError(error.ConcurrencyUnavailable, began);
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == null);
 }
 
 test "the process's end awaits every fork copy an owner left" {

@@ -235,10 +235,11 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture" };
+const experimental_children = [_][]const u8{ "hooks", "monitor", "respond_style_short", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
+    "Ask for shorter replies by adding \"respond simply\" to each request sent to the model",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };

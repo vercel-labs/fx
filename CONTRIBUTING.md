@@ -114,7 +114,7 @@ fx prints into your terminal's scrollback instead of taking over the screen, so 
    ./zig-out/bin/fx replay /tmp/bug.fxtape --golden /tmp/bug.txt
    ```
 
-   `--golden` writes the final screen to a file that you can check in as the expected result.
+   `--golden` writes the final screen to a file that you can check in as the expected result. `--cells` prints the final screen as JSON, with each row's styled runs, the cursor, and the terminal modes.
 
 When a tmux test or a tape exposes a bug, reproduce it as a Zig unit test before you fix it, so the fix lands with its regression test.
 
@@ -307,6 +307,7 @@ Other runs start only on request:
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
 | Live ACP suite | `gh workflow run ci.yml --ref your-branch -f acp_live=true` |
 | Long-turn memory benchmark | `gh workflow run bench.yml --ref your-branch -f long_turn_memory=true` |
+| Agent capacity benchmark | `gh workflow run bench.yml --ref your-branch -f agent_capacity=true` |
 | libfx runtime benchmark | `gh workflow run bench.yml --ref your-branch -f libfx_runtime=true` |
 | Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
 | Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |

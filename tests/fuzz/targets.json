@@ -206,6 +206,7 @@
     {"name": "hook_log_line", "module": "fx", "test": "a run-log line is read as one run, or skipped, for fuzzed bytes", "iterations": 900000},
     {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
     {"name": "shortcut_map", "module": "fx", "test": "shortcut map parses or is refused on fuzzed bytes", "iterations": 400000},
+    {"name": "fast_talker", "module": "fx", "test": "the fast_talker map keeps its laws on fuzzed bytes", "iterations": 400000},
     {"name": "rex_rule_line", "module": "fx", "test": "rex_rule line edits round-trip", "iterations": 300000},
     {"name": "rex_rule_records", "module": "fx", "test": "rex_rule records decoder never fails", "iterations": 25000},
     {"name": "command_environment_evidence", "module": "fx", "test": "command environment evidence keeps its lines on fuzzed shells", "iterations": 30000},

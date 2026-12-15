@@ -5623,7 +5623,7 @@ describe("cli: status", () => {
           [
             ["config", "set", "experimental", "true"],
             buildChannel === "dev"
-              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution\n"
+              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n"
               : "fx config: unknown setting experimental\nusage: fx config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]\n",
           ],
           [
@@ -15937,9 +15937,9 @@ describe("fx login Token Pass status", () => {
           .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
           .join("\n");
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${expectedBuild().version}\nfx_channel: ${buildChannel}\nworkspace_root: `);
-        expect(system).toContain("marked `(dev channel only, ships in v...)`");
-        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
-        expect(system).toContain("`fx upgrade --channel dev`");
+        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
+        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
+        expect(system).toContain("or waiting for release instead of trying it.");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

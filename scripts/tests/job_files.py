@@ -19,12 +19,16 @@ from scripts.tests.git_env import run_git
 
 # A path a step or a shell script names: from the repository root, or from the
 # script's folder with ./ or ../. It may be a file, a folder, or a glob.
-PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:scripts|sdk|tests)/)[\w./*-]*[\w*])""")
+PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:benchmarks|scripts|sdk|tests)/)[\w./*-]*[\w*])""")
 # A file name with no folder, which a step with a working-directory names.
 BARE_FILE = re.compile(r"""(?:^|[\s"'])([\w-]+\.(?:ts|mjs|js|sh|py))\b""")
 # A script beside the one that runs or sources it: "$(dirname "$0")/x.sh" or
 # "${script%/*}/x.sh".
 SCRIPT_BESIDE = re.compile(r"""(?:\$\(dirname\b[^)]*\)|\$\{\w+(?:\[\w+\])?%/\*\})/([\w.-]+\.sh)""")
+# A script's move to a folder from its own: CDPATH='' cd -- "$(dirname -- "$0")/..".
+# Only a cd that starts a line moves the script; one in $(...) does not.
+SCRIPT_CD = re.compile(
+    r"""(?m)^[ \t]*(?:CDPATH=\S*[ \t]+)?cd[ \t]+(?:--[ \t]+)?"\$\(dirname[ \t]+(?:--[ \t]+)?"\$0"\)((?:/[\w.-]+)*)"[ \t]*(?:\|\|.*)?$""")
 # A package.json script, run with bun or npm, maybe from another folder.
 PACKAGE_RUN = re.compile(r"""\b(?:bun|npm)\s+run\s+(?:--prefix\s+([\w./-]+)\s+)?([\w:-]+)""")
 PYTHON_MODULE_RUN = re.compile(r"""\bpython3?\s+-m\s+(scripts(?:\.\w+)+)""")
@@ -32,7 +36,7 @@ PYTHON_MODULE_RUN = re.compile(r"""\bpython3?\s+-m\s+(scripts(?:\.\w+)+)""")
 UNITTEST_RUN = re.compile(r"""\bpython3?\s+-m\s+unittest((?:[ \t]+[\w.-]+)+)""")
 DOTTED_MODULE = re.compile(r"""\w+(?:\.\w+)+""")
 WORKING_DIRECTORY = re.compile(r"""(?m)^\s*working-directory:\s*["']?([^"'\s]+)["']?\s*$""")
-STEPS_KEY = re.compile(r"""(?m)^\s*steps:\s*$""")
+STEPS_KEY = re.compile(r"""(?m)^\s*steps:(?:[ \t]+#.*)?\s*$""")
 # The first item under `steps:`, whose indent every step's item shares; a
 # line in a step's run block sits deeper, even when it starts with "- ".
 FIRST_STEP = re.compile(r"""(?m)^( *)- """)
@@ -46,7 +50,11 @@ IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
 LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 # Scripts that decide which checks run. They name paths as data in their
 # rules, so only the programs they start count as files they load.
-DECISION_SCRIPTS = frozenset({"scripts/detect-ci-need.sh", "scripts/detect-macos-need.sh"})
+DECISION_SCRIPTS = frozenset({
+    "scripts/detect-ci-need.sh",
+    "scripts/detect-macos-need.sh",
+    "scripts/detect-session-compat-need.sh",
+})
 
 
 @functools.cache
@@ -135,24 +143,39 @@ def files_shell_text_names(
     the folder it runs in, which is the repository root unless given, or
     from `folder` with ./ or ../, what it starts (`files_shell_text_starts`),
     and the `package.json` scripts it starts with `bun run` or `npm run`,
-    from `folder` or the folder `--prefix` names there. A package script runs
-    in its package's folder. `started` holds the scripts already read, so
-    scripts that start each other are read once."""
+    from `folder` or the folder `--prefix` names there, when that folder is
+    inside the repository. A package script runs in its package's folder.
+    `started` holds the scripts already read, by resolved folder, so scripts
+    that start each other are read once."""
     named = files_shell_text_starts(root, folder, text)
     for token in PATH_TOKEN.findall(text):
         base = folder if token.startswith(".") else cwd or root
         named |= files_a_path_names(root, base, token)
     started = set() if started is None else started
     for prefix, name in PACKAGE_RUN.findall(text):
-        package_folder = folder / prefix if prefix else folder
+        package_folder = (folder / prefix).resolve()
         package = package_folder / "package.json"
-        if not package.is_file() or (package_folder, name) in started:
+        if repository_path(root, package_folder) is None or not package.is_file():
+            continue
+        if (package_folder, name) in started:
             continue
         scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
         if name in scripts:
             started.add((package_folder, name))
             named |= files_shell_text_names(root, package_folder, scripts[name], started, cwd=package_folder)
     return named
+
+
+def files_shell_script_names(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
+    """The files that the shell script `text` in `folder` names
+    (`files_shell_text_names`). After the script moves with
+    cd "$(dirname "$0")/<path>", the rest of it is read from that folder."""
+    move = SCRIPT_CD.search(text)
+    if move is None:
+        return files_shell_text_names(root, folder, text)
+    moved = folder.joinpath(*move.group(1).split("/"))
+    return files_shell_text_names(root, folder, text[: move.start()]) | files_shell_text_names(
+        root, moved, text[move.end():])
 
 
 def files_python_file_imports(root: pathlib.Path, path: str) -> set[str]:
@@ -187,7 +210,7 @@ def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
     """The files of the repository at `root` that `path` loads itself: a TS
     or JS file's relative imports and the tests/e2e/ helpers it loads by name,
     a Python file's imports, and what a shell script names
-    (`files_shell_text_names`), or only what it starts when it is one of
+    (`files_shell_script_names`), or only what it starts when it is one of
     DECISION_SCRIPTS. Comment lines are left out."""
     source = root / path
     if path.endswith(".py"):
@@ -209,7 +232,7 @@ def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
     if path in DECISION_SCRIPTS:
         loaded |= files_shell_text_starts(root, source.parent, text)
     elif path.endswith(".sh"):
-        loaded |= files_shell_text_names(root, source.parent, text)
+        loaded |= files_shell_script_names(root, source.parent, text)
     return loaded
 
 

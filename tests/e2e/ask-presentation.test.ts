@@ -130,6 +130,58 @@ function gatewayEnv(
   };
 }
 
+test("[dev-experiment:respond_style_short] short response style keeps earlier prompts stable without changing saved text", async () => {
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"));
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  writeFileSync(join(workspace, "note.txt"), "note");
+  const gateway = startFakeGateway([
+    fakeGatewayToolCall("read-note", "read_file", { path: "note.txt" }),
+    fakeGatewayFinalText("First answer."),
+    fakeGatewayFinalText("Second answer."),
+    fakeGatewayFinalText("Third answer."),
+    fakeGatewayFinalText("Fourth answer."),
+    fakeGatewayFinalText("Fifth answer."),
+  ]);
+  gateways.push(gateway);
+  const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
+  const key = "experimental.respond_style_short";
+  const ask = async (...args: string[]) => {
+    const result = await runFx(["ask", "--json", ...args], options);
+    expect(result.code, result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+  const prompt = "Read note.txt";
+  const first = await ask("--config", `${key}=true`, prompt);
+  expect(first.session_id).toBeTruthy();
+  const saved = await runFx(["session", first.session_id, "--json"], options);
+  expect(saved.code).toBe(0);
+  expect(JSON.parse(saved.stdout).history[0].user.text).toBe(prompt);
+  await ask("--resume", first.session_id, "--config", `${key}=true`, "Follow up");
+  await ask("--resume", first.session_id, "Next question");
+  const set = await runFx(["config", "set", key, "true"], options);
+  expect(set.code, set.stderr).toBe(0);
+  await ask("--no-save", "Summarize");
+  await ask("--no-save", "--config", `${key}=false`, "Compare");
+  expect(gateway.requests).toHaveLength(6);
+  const prompts = gateway.requests.map(({ body }) => JSON.parse(body).prompt);
+  const base = readFileSync(join(import.meta.dir, "../../src/builtins/system_prompt.md"), "utf8");
+  for (const messages of prompts) expect(messages[0].content).toBe(base);
+  const users = prompts.map(messages => messages.filter((m: { role: string }) => m.role === "user")
+    .map((m: { content: { text: string }[] }) => m.content[0]!.text));
+  expect(users).toEqual([
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [prompt, "Follow up", "Next question"],
+    ["Summarize\n\nrespond simply"],
+    ["Compare"],
+  ]);
+  const get = await runFx(["config", "get", key], options);
+  expect(get.code).toBe(0);
+  expect(get.stdout.trim()).toBe("true");
+}, TIMEOUT);
+
 function terminalCommand(args: string[], stdinFrom?: string): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
   const redirect = stdinFrom === undefined ? "" : ` < ${shellQuote(stdinFrom)}`;
@@ -1248,13 +1300,13 @@ describe("fx ask presentation", () => {
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
     expect(firstPrompt).toContain(
-      "Before the first tool call in a tool-driven task, always send one brief user-visible update",
+      "Before the first tool call, state the goal and next step in one short update.",
     );
-    expect(firstPrompt).toContain("Never start the first tool silently.");
+    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
     expect(firstPrompt).toContain(
-      "If another tool call will follow, always first tell the user what failed",
+      "explain what failed and what's next before another call. Retry only with new evidence.",
     );
-    expect(firstPrompt).toContain("Do not narrate each routine tool call.");
+    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
@@ -3667,10 +3719,16 @@ describe("fx ask presentation", () => {
       expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
 
       // The restore sequence comes after the last autowrap change, and it turns autowrap on.
+      // The capture can start after fx's last autowrap change before the Ctrl-C.
       const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
       const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
-      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
+      expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
+      // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
+      // for its cursor first (R2.5).
+      const ctrlC = output.indexOf("^C");
+      expect(ctrlC).toBeGreaterThanOrEqual(0);
+      expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
     },
     MCP_TIMEOUT,
   );
@@ -4000,6 +4058,56 @@ describe("fx ask web_fetch URLs", () => {
         expect(end, call.id).toBeDefined();
         // The error is free text too, so one whose URL names a secret word, such as `token=`, is cut.
         if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(namesSecret(call.shown) ? SECRET_CUT_MARKER : call.shown);
+      }
+    }
+  }, TIMEOUT * 2);
+
+  // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
+  // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
+  // toolbox keeps, and a run of toolbox that carries the fetch.
+  const httpUrl = "http://alice:hunter2@example.com/a";
+  const toolboxRuns = [
+    { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+    { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+    { id: "run_nested_url", input: { run: "web_fetch", extra: { url: httpUrl } } },
+    { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+    { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    { id: "run_nested_refused", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } }, note: 1 } },
+  ];
+
+  test("fx ask --json and --stream-events name no credential of a toolbox run of web_fetch, carried or refused", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...toolboxRuns.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FXC4706_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      for (const secret of ["hunter2", "alice:"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of toolboxRuns) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          expect(JSON.stringify(record?.arguments), call.id).toContain("http://[redacted]@example.com/a");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of toolboxRuns) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start, call.id).toBeDefined();
       }
     }
   }, TIMEOUT * 2);

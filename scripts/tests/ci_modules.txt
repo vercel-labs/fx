@@ -2,6 +2,7 @@ scripts.tests.test_arch_move
 scripts.tests.test_build_fuzz_extra_input
 scripts.tests.test_cdn_backfill
 scripts.tests.test_check_alloc_literals
+scripts.tests.test_check_architecture_lane
 scripts.tests.test_check_architecture_ratchet
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape

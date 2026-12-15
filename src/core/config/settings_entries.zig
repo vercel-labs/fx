@@ -149,6 +149,8 @@ fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.jso
             .profile => if (origin == .project) continue,
             .project_safe => {},
         }
+        // fx reads such a key only from the profile's top level.
+        if (origin == .workspace and key.top_level_only) continue;
         // Workspace overrides are shown as their own origin.
         if (std.mem.eql(u8, name, "workspaces")) continue;
         if (key.renamedTo()) |current| {
@@ -300,6 +302,30 @@ test "scopes pick the profile's own settings or this workspace's override" {
     var none = try collect(alloc, .{ .workspace_root = "/w" }, .all);
     defer none.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "a workspace override never shows a key that only the top level sets" {
+    const alloc = std.testing.allocator;
+    var profile = try parseForTest(
+        \\{"fast_talker":{"codex":{"model":"top/model"}},
+        \\ "workspaces":{"/w":{"fast_talker":{"codex":{"model":"ignored/model"}},
+        \\ "gateway_endpoint":{"base_url":"http://127.0.0.1:1"},"providers":{"local":{}},
+        \\ "shortcuts":{"alt+m":"/fast"},"effort":"high"}}}
+    );
+    defer profile.deinit();
+    const files: Files = .{ .profile = profile.value, .workspace_root = "/w" };
+
+    var workspace = try collect(alloc, files, .workspace);
+    defer workspace.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), workspace.items.len);
+    try std.testing.expectEqualStrings("effort", workspace.items[0].key);
+
+    var all = try collect(alloc, files, .all);
+    defer all.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), all.items.len);
+    try std.testing.expectEqualStrings("fast_talker.codex.model", all.items[0].key);
+    try std.testing.expectEqualStrings("top/model", all.items[0].value.string);
+    try std.testing.expectEqual(Origin.global, all.items[0].origin);
 }
 
 test "lookup keeps the entry fx uses for each key under the name" {

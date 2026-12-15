@@ -6,6 +6,7 @@ const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 const frame_cell_match = @import("frame_cell_match.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
@@ -93,6 +94,9 @@ pub const FrameReset = enum {
 
 pub const FrameCommitInput = struct {
     previous: *vt_emulator.Grid,
+    /// Polled for input right before the frame is written: a frame that a
+    /// key interrupts there has written nothing (`error.InputPending`).
+    checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
     surface: *const frame_surface.FrameSurface,
     repaint_window: paint_plan.FrameRepaintWindow,
     synchronized_update: bool,
@@ -631,6 +635,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         movement.scroll_rows,
     );
 
+    try build_checkpoint.poll(input.checkpoint);
     const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
     const frame_owed_tail = switch (sink_result) {
         .complete => false,
@@ -965,6 +970,36 @@ test "frames give the terminal a theme's foreground only when it has another" {
     writer = .fixed(&buf);
     try writeThemeForeground(&writer, null, moon);
     try std.testing.expectEqualStrings(ui_terminal.foreground_reset_sequence, writer.buffered());
+}
+
+test "a key that waits stops a frame before its write, which leaves the terminal and shadow as they were" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("new");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var context: u8 = 0;
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+
+    try std.testing.expectError(
+        error.InputPending,
+        flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .checkpoint = &checkpoint }),
+    );
+    try std.testing.expectEqual(@as(usize, 0), sink.write_calls);
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+    try std.testing.expectEqual(@as(u21, ' '), shadow.cells[0].codepoint);
+
+    // With no key waiting the same frame is written.
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(sink.bytes.items.len > 0);
 }
 
 test "a theme's foreground is sent until a whole frame commits it, never without colors, and again after RIS" {
@@ -2575,6 +2610,7 @@ const TestFrameCommitOptions = struct {
     paste_events_enabled: bool = true,
     screen_colors: ?ScreenColors = null,
     keep_terminal_background: bool = false,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
 };
 
 fn flush_test_frame(
@@ -2590,6 +2626,7 @@ fn flush_test_frame(
 
     return flushFrame(.{
         .previous = authoritative,
+        .checkpoint = options.checkpoint,
         .surface = &surface,
         .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(
             surface.plan,
@@ -4700,6 +4737,7 @@ test "frame scroll attribution rejects repaint tail scroll rows" {
 test "terminal movement materializes appended document rows before alignment scroll" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
+    try previous.feed("\x1b[?7l\x1b[2;3H");
 
     var movement = try prepareTerminalMovement(
         std.testing.allocator,
@@ -4711,8 +4749,9 @@ test "terminal movement materializes appended document rows before alignment scr
     );
     defer movement.deinit(std.testing.allocator);
 
-    var terminal = try previous.clone(std.testing.allocator);
+    var terminal = try previous.duplicate(std.testing.allocator);
     defer terminal.deinit();
+    try expectSameFrameStart(previous, terminal);
     var stats: vt_emulator.FeedStats = .{};
     try terminal.feedWithStats(movement.bytes, &stats);
     try std.testing.expectEqual(@as(u16, 3), stats.scroll_rows);

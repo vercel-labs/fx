@@ -896,11 +896,8 @@ fn expectSplitCharacterSurvivesDrains(case: SplitCharacterCase) !void {
 
     // Where the character starts on the wire, from a frame nothing cuts.
     const lead = blk: {
-        var dry_previous = try previous.clone(alloc);
+        var dry_previous = try previous.duplicate(alloc);
         defer dry_previous.deinit();
-        dry_previous.pending_wrap = previous.pending_wrap;
-        dry_previous.cursor_row = previous.cursor_row;
-        dry_previous.cursor_col = previous.cursor_col;
         var dry_file = try tmp.dir.createFile(std.testing.io, "dry.log", .{ .read = true });
         defer dry_file.close(io_mod.getIo());
         var dry = BusyShell{ .stdout_file = dry_file };
@@ -984,6 +981,17 @@ test "a 3-byte combining mark a cut splits at the pending wrap survives a second
         .start_pending_wrap = true,
         .scroll_rows = 3,
         .codepoint = '8',
+        .drains = &.{1},
+    });
+}
+
+test "a character a cut splits survives on a terminal with autowrap off" {
+    try expectSplitCharacterSurvivesDrains(.{
+        .seed = "\x1b[?7lA\r\nB\r\nC\r\n1234",
+        .append = "\xe7\x95\x8c\r\nY\r\n",
+        .start_col = 5,
+        .scroll_rows = 2,
+        .codepoint = 0x754c,
         .drains = &.{1},
     });
 }
