@@ -3559,9 +3559,22 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
+      // The status line names the cause, and the transcript keeps the folder and the fix.
+      const fix = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+      const compact = (text: string) => text.replace(/\s+/g, "");
       await runFailingTrace(activeSession, TIMEOUT);
-      expect(await activeSession.captureFullScrollback()).toContain("Could not create trace.");
+      let scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp folder does not exist.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: the folder does not exist. ${fix}`));
       expect(existsSync(tmpDir)).toBe(false);
+
+      // A file where the folder should be is named as such.
+      writeFileSync(tmpDir, "not a folder");
+      await runFailingTrace(activeSession, TIMEOUT);
+      scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp path is not a folder.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: it is not a folder. ${fix}`));
+      rmSync(tmpDir);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
@@ -3587,7 +3600,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(

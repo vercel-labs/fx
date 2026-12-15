@@ -3974,9 +3974,33 @@ const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 /// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
 /// publishes it with `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    return writeTraceIn(alloc, std.mem.trimEnd(u8, tmp_dir, "/"), contents);
+    return writeTraceIn(alloc, traceFolder(), contents);
 }
+
+/// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
+pub fn traceFolder() []const u8 {
+    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
+    return std.mem.trimEnd(u8, tmp_dir, "/");
+}
+
+/// Why a trace could not be written, as `/trace` names it.
+pub const WriteFailure = enum {
+    missing_folder,
+    not_folder,
+    no_permission,
+    disk_full,
+    other,
+
+    pub fn of(err: anyerror) WriteFailure {
+        return switch (err) {
+            error.FileNotFound => .missing_folder,
+            error.NotDir => .not_folder,
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .no_permission,
+            error.NoSpaceLeft, error.DiskQuota => .disk_full,
+            else => .other,
+        };
+    }
+};
 
 /// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
 /// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
@@ -9118,6 +9142,35 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
 
 test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_review_records, trace_review_records_buffer_bytes);
+}
+
+test "a trace write names a missing temp folder and a file in its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    (try tmp.dir.createFile(io_mod.getIo(), "a-file", .{})).close(io_mod.getIo());
+    const file = try alloc.print("{s}/a-file", .{dir});
+    defer alloc.free(file);
+
+    const cases = [_]struct { folder: []const u8, reason: WriteFailure }{
+        .{ .folder = missing, .reason = .missing_folder },
+        .{ .folder = file, .reason = .not_folder },
+    };
+    for (cases) |case| {
+        if (writeTraceIn(alloc, case.folder, "{}\n")) |written| {
+            var owned = written;
+            discardTrace(&owned);
+            owned.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(case.reason, WriteFailure.of(err));
+    }
+    try std.testing.expectEqual(WriteFailure.no_permission, WriteFailure.of(error.AccessDenied));
+    try std.testing.expectEqual(WriteFailure.disk_full, WriteFailure.of(error.NoSpaceLeft));
+    try std.testing.expectEqual(WriteFailure.other, WriteFailure.of(error.InputOutput));
 }
 
 test "trace log tail leaves out a line its read starts inside" {

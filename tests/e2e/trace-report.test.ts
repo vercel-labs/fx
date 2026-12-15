@@ -15,7 +15,11 @@ const COPY_FAILED = (_path: string) => `Clipboard copy failed. Trace saved. ${RE
 const SAVED = (_path: string) => `Trace saved. ${REDACT}`;
 // The transcript line that names a saved trace's path. It stays, and ends no job.
 const PATH_LINE = (path: string) => `Trace saved at ${path}.`;
-const UNAVAILABLE = "Could not create trace.";
+const UNAVAILABLE = "Could not create trace: the temp folder does not exist.";
+const UNAVAILABLE_OTHER = "Could not create trace (error: InputOutput).";
+// The transcript line that names the folder and the fix of a trace that could not be written. It stays, and ends
+// no job.
+const FAILURE_LINE = "Could not create trace in /tmp/missing: the folder does not exist. Set TMPDIR to a folder that you can write to, then run /trace again.";
 const BUILD_FAILED = "Failed to build trace.";
 // fx's answer to a `/trace` sent while another runs. It ends no job.
 const STILL_RUNNING = "/trace is still running. Wait for it to finish.";
@@ -139,6 +143,7 @@ describe("traceEndNoticeCount", () => {
     ["copy failed", COPY_FAILED("/tmp/fx-trace-a.jsonl")],
     ["saved", SAVED("/tmp/fx-trace-a.jsonl")],
     ["unavailable", UNAVAILABLE],
+    ["unavailable for another error", UNAVAILABLE_OTHER],
     ["build failed", BUILD_FAILED],
   ];
 
@@ -156,13 +161,18 @@ describe("traceEndNoticeCount", () => {
 
   test("counts every ended job in a scrollback, and nothing in an empty one", () => {
     expect(traceEndNoticeCount("")).toBe(0);
-    expect(traceEndNoticeCount(shapes.map(([, notice]) => notice).join("\n"))).toBe(5);
-    expect(traceEndNoticeCount(shapes.map(([, notice]) => wrapped(notice, 8)).join("\n"))).toBe(5);
+    expect(traceEndNoticeCount(shapes.map(([, notice]) => notice).join("\n"))).toBe(shapes.length);
+    expect(traceEndNoticeCount(shapes.map(([, notice]) => wrapped(notice, 8)).join("\n"))).toBe(shapes.length);
   });
 
   test("does not count the transcript line that names a saved trace's path", () => {
     expect(traceEndNoticeCount(PATH_LINE("/tmp/fx-trace-a.jsonl"))).toBe(0);
     expect(traceEndNoticeCount(wrapped(PATH_LINE("/tmp/fx-trace-a.jsonl"), 8))).toBe(0);
+  });
+
+  test("does not count the transcript line that names the folder of a trace it could not write", () => {
+    expect(traceEndNoticeCount(FAILURE_LINE)).toBe(0);
+    expect(traceEndNoticeCount(wrapped(FAILURE_LINE, 8))).toBe(0);
   });
 
   test("does not count the notice that a /trace is still running", () => {
@@ -206,7 +216,7 @@ function screen(transcript: string[], status = ""): string {
 }
 
 describe("an answer that quotes a /trace note", () => {
-  const answer = "  The tool said: Could not create trace. Trace saved. Review and redact it before sharing.";
+  const answer = "  The tool said: Could not create trace: the temp folder does not exist. Trace saved. Review and redact it before sharing.";
 
   test("does not hold runTrace back, which returns on the line that names the new trace", async () => {
     const dir = traceFolder();
@@ -249,7 +259,7 @@ describe("runFailingTrace", () => {
     expect(session.sent).toEqual(["/trace"]);
   });
 
-  test("returns on a wrapped Could not create trace.", async () => {
+  test("returns on a wrapped Could not create trace: note", async () => {
     const session = new FakeTraceSession("");
     const run = runFailingTrace(session, 5_000);
     expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
