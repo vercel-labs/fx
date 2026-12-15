@@ -554,7 +554,8 @@ pub const Agent = struct {
         self.request_token_calibration = null;
         self.request_byte_limit = null;
         self.image_refusals = .{};
-        // Its first turn takes the rules as they are now.
+        // The rules belonged to the history replaced here; the next request
+        // restores the ones `history` saved, or gathers them (D93).
         self.sent_rules.clear(alloc);
         // The replaced conversation's last request measured this; the next
         // request of `history` measures its own.
@@ -972,6 +973,14 @@ test "a resumed Agent sends the rules its newest turn saved since the newest com
     try agent.restoreSentRules(alloc, &history, .{ .sent_rules = later }, "/w");
     try std.testing.expectEqualStrings("rules of the attempt", agent.sent_rules.instructions.?);
     try std.testing.expectEqual(@as(usize, 0), agent.sent_rules.copies.items.len);
+
+    // `/resume` into another session sends that session's rules, never the
+    // ones this conversation held.
+    const other: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules of the other session"), .copies = &.{}, .compaction_count = 0 };
+    const other_history = [_]types.HistoryTurn{menuTurn(.{ .sent_rules = other })};
+    try agent.restoreHistory(alloc, &other_history);
+    try agent.restoreSentRules(alloc, agent.history.items, null, "/w");
+    try std.testing.expectEqualStrings("rules of the other session", agent.sent_rules.instructions.?);
 }
 
 test "a resumed Agent gathers the rules again after a compaction or in another workspace" {
