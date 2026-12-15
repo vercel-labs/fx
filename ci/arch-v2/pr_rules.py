@@ -168,8 +168,9 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     -z`, which never quotes a name; the lines come from the patch, which lists
     the files in the same order. git lists a type change, such as a file that
     became a symlink, once by name but writes it as two patches, the old file
-    deleted and the new one added, so it takes both."""
-    common = ["--no-color", "--no-ext-diff", "-M", f"{base}...{head}"]
+    deleted and the new one added, so it takes both. `-l0` lifts the limit on
+    rename detection, so a large move is still a move."""
+    common = ["--no-color", "--no-ext-diff", "-M", "-l0", "--end-of-options", f"{base}...{head}"]
     names = git(repo, "diff", "--name-status", "-z", *common)
     patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
     entries = parse_name_status(names)
