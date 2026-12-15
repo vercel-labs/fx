@@ -354,7 +354,8 @@ describe("provider compaction", () => {
   for (const family of Object.values(FAMILIES)) {
     test(`a ${family.name} block counts the turns it keeps, so an open ACP session whose request after it failed takes no calibration from a kept turn an older fx saved`, async () => {
       let refuseTurn7 = false;
-      const refusing = (request: { body: Body }) => (refuseTurn7 && lastUserText(request.body).includes("TURN 7") ? { kind: "refused" as const } : step(request));
+      // A 403: fx heals a refused block only after a 400, so the block stays.
+      const refusing = (request: { body: Body }) => (refuseTurn7 && lastUserText(request.body).includes("TURN 7") ? { kind: "forbidden" as const } : step(request));
       await withSession(family.model, { step: refusing }, async (session, { observed, counts, edits }) => {
         const { root, home, cwd, env, sessionId, before } = session;
         saveAsOlderFx(home, sessionId);
@@ -477,6 +478,146 @@ describe("provider compaction", () => {
       });
     }, 240_000);
   });
+
+  // A provider can refuse a block it wrote at any later request, for example
+  // with Anthropic's `compaction_signature_invalid`. fx heals the session by
+  // itself (FXC-4525): its own summary takes the place of everything before
+  // the running turn, once for the request, it is saved, and the request goes
+  // again on the same model. No notice and no question; the trace says why
+  // (`tests/tla/compaction/RefusedBlock.tla` HealsBlock, NeverSendsHandled).
+  const blockKeysIn = (body: Body) => conversationOf(body).map(blockKeyOf).filter((key) => key !== null);
+  for (const family of Object.values(FAMILIES)) {
+    test(`a ${family.name} block the provider refuses later heals by itself on its own model, after a restart and a switch back`, async () => {
+      const bad = new Set<string>();
+      const other = family.name === "anthropic" ? FAMILIES.openai : FAMILIES.anthropic;
+      await withSession(family.model, {
+        models: [family.model, other.model].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 })) as any,
+        refusesBlock: (key) => bad.has(key),
+      }, async (session, { observed, counts, edits }) => {
+        const { root, home, cwd, env, sessionId, before } = session;
+        const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+        expect(seventh.code).toBe(0);
+        const block = observed.slice(before).find((request) => request.block)!.block!;
+        bad.add(block);
+        const fxBefore = counts.fx;
+        const healedFrom = observed.length;
+        const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+        expect(eighth.code).toBe(0);
+        const turn8 = observed.slice(healedFrom).filter((request) => request.kind === "agent");
+        expect(turn8.map((request) => request.refused ?? null)).toEqual([block, null]);
+        expect(blockKeysIn(turn8[1]!.body)).toEqual([]);
+        expect(isFxSummary(conversationOf(turn8[1]!.body)[0]!)).toBe(true);
+        expect(counts.fx).toBeGreaterThan(fxBefore);
+        expect(eighth.stderr).not.toContain("[notice]");
+        expect(trace(root)).toContain("event=refused_block_healed");
+        expect(existsSync(compactionRecordPath(home, sessionId, "compacted-M1.txt") ?? "")).toBe(true);
+        const later = observed.length;
+        for (const [label, model, prompt] of [["t9", family.model, "TURN 9 Thanks."], ["t10", other.model, "TURN 10 Thanks."], ["t11", family.model, "TURN 11 Thanks."]] as const) {
+          const next = await ask({ ...env, FX_MODEL: model }, cwd, root, label, ["--resume", sessionId], prompt);
+          expect(next.code).toBe(0);
+        }
+        const afterHeal = observed.slice(later).filter((request) => request.kind === "agent");
+        expect(afterHeal.map((request) => [request.model, request.refused ?? null, blockKeysIn(request.body).length])).toEqual([
+          [family.model, null, 0], [other.model, null, 0], [family.model, null, 0],
+        ]);
+        expect(edits).toEqual([]);
+      });
+    }, 240_000);
+  }
+
+  test("fx killed while it writes the summary that heals a refused block heals it again on the next run", async () => {
+    const family = FAMILIES.anthropic;
+    const bad = new Set<string>();
+    let holding = false;
+    let child: ReturnType<typeof Bun.spawn> | null = null;
+    await withSession(family.model, {
+      refusesBlock: (key) => bad.has(key),
+      summary: () => (holding ? "hold" : "answer"),
+      onHold: () => child?.kill("SIGKILL"),
+    }, async (session, { observed, edits }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.")).code).toBe(0);
+      const block = observed.slice(before).find((request) => request.block)!.block!;
+      bad.add(block);
+      holding = true;
+      const killed = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.", (spawned) => { child = spawned; });
+      expect(killed.code).not.toBe(0);
+      holding = false;
+      const from = observed.length;
+      const ninth = await ask(env, cwd, root, "t9", ["--resume", sessionId], "TURN 9 Continue.");
+      expect(ninth.code).toBe(0);
+      const turn9 = observed.slice(from).filter((request) => request.kind === "agent");
+      expect(turn9.map((request) => request.refused ?? null)).toEqual([block, null]);
+      expect(blockKeysIn(turn9[1]!.body)).toEqual([]);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test("a block refused after a tool call heals with the call's result kept, and the tool does not run again", async () => {
+    const family = FAMILIES.openai;
+    const bad = new Set<string>();
+    let block = "";
+    // The model answers once it reads its call's result: raw after the call,
+    // or in fx's summary, which holds the turn's work after the healing.
+    const toolTurn = (request: { body: Body }) => {
+      if (!lastUserText(request.body).includes("TURN 8")) return step(request);
+      const healed = JSON.stringify(request.body.prompt).includes("<compacted_conversation>");
+      if (!healed && request.body.prompt.at(-1)?.role !== "tool") {
+        // The block goes bad while the tool runs: the next request is refused.
+        bad.add(block);
+        return { kind: "tool" as const };
+      }
+      return { kind: "final" as const, text: "Turn 8 done." };
+    };
+    await withSession(family.model, { step: toolTurn, refusesBlock: (key) => bad.has(key) }, async (session, { observed, edits }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.")).code).toBe(0);
+      block = observed.slice(before).find((request) => request.block)!.block!;
+      const from = observed.length;
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+      expect(eighth.code).toBe(0);
+      expect(eighth.json.tool_calls.length).toBe(1);
+      expect(eighth.json.final_output).toContain("Turn 8 done.");
+      const turn8 = observed.slice(from).filter((request) => request.kind === "agent");
+      expect(turn8.map((request) => request.refused ?? null)).toEqual([null, block, null]);
+      expect(blockKeysIn(turn8[2]!.body)).toEqual([]);
+      // The call's result reaches fx's summary, which the resend carries.
+      const notes = observed.slice(from).filter((request) => request.kind === "fx_summary").map((request) => JSON.stringify(request.body.prompt));
+      expect(notes.some((prompt) => prompt.includes("echo ok"))).toBe(true);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test("a refusal that is not about the block heals once and then ends the turn as before, with no loop", async () => {
+    const family = FAMILIES.anthropic;
+    const refusing = (request: { body: Body }) => (lastUserText(request.body).includes("TURN 8") ? { kind: "refused" as const } : step(request));
+    await withSession(family.model, { step: refusing }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId } = session;
+      expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.")).code).toBe(0);
+      const from = observed.length;
+      const fxBefore = counts.fx;
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Continue.");
+      expect(eighth.code).toBe(1);
+      const turn8 = observed.slice(from).filter((request) => request.kind === "agent");
+      expect(turn8.length).toBe(2);
+      expect(blockKeysIn(turn8[0]!.body).length).toBe(1);
+      expect(blockKeysIn(turn8[1]!.body)).toEqual([]);
+      expect(counts.fx).toBeGreaterThan(fxBefore);
+    });
+  }, 240_000);
+
+  test("a refused request that carries no block is not healed", async () => {
+    const refusing = (request: { body: Body }) => (lastUserText(request.body).includes("TURN 7") ? { kind: "refused" as const } : step(request));
+    await withSession(FAMILIES.anthropic.model, { step: refusing }, async (session, { observed, counts }) => {
+      const { root, cwd, env, sessionId } = session;
+      const from = observed.length;
+      const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+      expect(seventh.code).toBe(1);
+      expect(observed.slice(from).filter((request) => request.kind === "agent").length).toBe(1);
+      expect(counts.fx).toBe(0);
+      expect(trace(root)).not.toContain("event=refused_block_healed");
+    });
+  }, 240_000);
 
   // After a provider's block, GPT-6 runs at the request's own effort plus
   // the updates sent after the block, not at the effort the replaced turns

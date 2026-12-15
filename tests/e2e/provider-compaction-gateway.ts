@@ -142,10 +142,11 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
 
 /** A reply: a shell call that echoes, or the turn's final answer. `hold`
  * never answers; `overflow` refuses the request for its size; `refused`
- * refuses it with a 400 that fx does not send again; `length` spends its
+ * refuses it with a 400 that fx does not send again; `forbidden` refuses it
+ * with a 403, which fx neither sends again nor heals; `length` spends its
  * output limit reasoning, with nothing to run or show, and reports
  * `inputTokens` as the request's size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "forbidden" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -186,6 +187,8 @@ export type Observed = {
   body: Body;
   /** For a compaction answered with a block, its key. */
   block?: string;
+  /** For a request refused for a block that went bad, its key. */
+  refused?: string;
   /** Signatures the reply carried. */
   signatures: string[];
 };
@@ -202,7 +205,28 @@ export type ProviderGatewayOptions = {
    * unset. A test that makes a log as an older fx saved it turns the checks
    * off while it does: replies are still signed and recorded. */
   checksSignatures?: () => boolean;
+  /** Whether the provider now refuses the block with this key, a block it
+   * wrote that went bad. A request that carries it gets
+   * `blockRefusal(family)`. Unset, no block goes bad. */
+  refusesBlock?: (key: string) => boolean;
+  /** Called for each request fx sends to write its own summary; `hold`
+   * never answers it and calls `onHold`. */
+  summary?: (request: Observed) => "answer" | "hold";
 };
+
+/** The 400 a provider returns for a block of its own that it no longer
+ * reads, wrapped as AI Gateway wraps a provider's error. Anthropic names the
+ * case (`compaction_signature_invalid`); fx heals on any such refusal of a
+ * request that carries a block, so the OpenAI case uses a plain message. */
+export function blockRefusal(family: FamilyName): Response {
+  const message = family === "anthropic"
+    ? "messages.0.content.0: The `compaction` block's `signature` does not verify."
+    : "Item 'cmp_1' of type 'compaction' could not be verified.";
+  const type = "AI_APICallError";
+  const param: Record<string, unknown> = { error: message, statusCode: 400, name: type, message, isRetryable: false, type };
+  if (family === "anthropic") param.details = { error_code: "compaction_signature_invalid" };
+  return Response.json({ error: { message, type, param } }, { status: 400 });
+}
 
 export function startProviderGateway(options: ProviderGatewayOptions) {
   const origins = new Map<string, { family: FamilyName; prompt: unknown[]; tools: unknown }>();
@@ -239,6 +263,10 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     observed.push(request);
     for (const [index, message] of binds && (options.checksSignatures?.() ?? true) ? body.prompt.entries() : []) {
       const key = blockKeyOf(message);
+      if (key !== null && blocks.get(key)?.family === family.name && options.refusesBlock?.(key)) {
+        request.refused = key;
+        return blockRefusal(family.name);
+      }
       if (key !== null && blocks.get(key)?.family !== family.name) {
         edits.push(`request ${request.index}: block ${key} sent to ${model} at prompt.${index}`);
         return reject(`messages.${index}: a compaction block this model did not write.`);
@@ -307,6 +335,10 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (kind === "fx_summary") {
       counts.fx += 1;
+      if (options.summary?.(request) === "hold") {
+        options.onHold?.(request);
+        return new Promise<Response>(() => {});
+      }
       return fakeGatewayFinalText("Turn 1\nIn between: none");
     }
     const answer = options.step(request);
@@ -316,6 +348,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (answer.kind === "refuses_updates") return updateRefusal(model);
     if (answer.kind === "refused") return reject("The request was refused.");
+    if (answer.kind === "forbidden") return Response.json({ error: { type: "permission_error", message: "The request is not allowed." } }, { status: 403 });
     if (answer.kind === "overflow") return contextOverflow();
     if (answer.kind === "length") {
       return fakeGatewaySse([

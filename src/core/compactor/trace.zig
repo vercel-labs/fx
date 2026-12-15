@@ -71,6 +71,9 @@ pub const Kind = enum {
     overflow_recovery_incomplete,
     provider_overflow_recovery,
     provider_block_failed,
+    refused_block_recovery,
+    refused_block_healed,
+    refused_block_unhealed,
 };
 
 pub const Event = struct {

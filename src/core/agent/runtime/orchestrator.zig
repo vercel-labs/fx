@@ -8002,6 +8002,67 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         agent_stream_provider.isContextOverflow(failure);
 }
 
+/// What decides whether a refused request heals the compaction block it
+/// carried.
+const RefusedBlockRecovery = struct {
+    /// The refused request carried a compaction block its own model wrote.
+    sends_block: bool,
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    /// The step has not healed a refused block yet.
+    recovery_available: bool = true,
+    cancelled: bool = false,
+};
+
+/// A provider can refuse a compaction block it wrote at any later request,
+/// such as Anthropic's `compaction_signature_invalid`, and every request after
+/// it would send the same block. So any refusal of a request that carries one
+/// heals once, whatever the provider's words: fx's own summary takes the place
+/// of everything before the running turn, and the request goes again. Another
+/// refusal then fails the step as before (`tests/tla/compaction/RefusedBlock.tla`
+/// HealsBlock, BoundedRecovery, design a).
+fn shouldHealRefusedBlock(failure: agent_stream_provider.Failure, recovery: RefusedBlockRecovery) bool {
+    return !recovery.cancelled and
+        recovery.recovery_available and
+        recovery.replay_safe and
+        recovery.sends_block and
+        failure.kind == .invalid_request;
+}
+
+/// The request carries a compaction block of `writer`'s: only a checkpoint's
+/// block message has a text fallback, and it keeps its replay only for the
+/// model that wrote it (`types.projectProviderReplay`).
+fn sendsCompactionBlock(messages: []const ChatMessage, writer: model_provider.ProviderSelection) bool {
+    for (messages) |message| {
+        const replay = message.provider_replay orelse continue;
+        if (message.replay_fallback != null and replay.matches(writer)) return true;
+    }
+    return false;
+}
+
+test "a refused request heals its block once, only when it carries one and reached no model" {
+    const refused: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("compaction_signature_invalid") };
+    const words_unknown: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("Item could not be verified.") };
+    const cases = [_]struct { failure: agent_stream_provider.Failure, recovery: RefusedBlockRecovery, expected: bool }{
+        .{ .failure = refused, .recovery = .{ .sends_block = true }, .expected = true },
+        .{ .failure = words_unknown, .recovery = .{ .sends_block = true }, .expected = true },
+        .{ .failure = refused, .recovery = .{ .sends_block = false }, .expected = false },
+        .{ .failure = refused, .recovery = .{ .sends_block = true, .recovery_available = false }, .expected = false },
+        .{ .failure = refused, .recovery = .{ .sends_block = true, .replay_safe = false }, .expected = false },
+        .{ .failure = refused, .recovery = .{ .sends_block = true, .cancelled = true }, .expected = false },
+        .{ .failure = .{ .kind = .rate_limited }, .recovery = .{ .sends_block = true }, .expected = false },
+        .{ .failure = .{ .kind = .unauthorized }, .recovery = .{ .sends_block = true }, .expected = false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, shouldHealRefusedBlock(case.failure, case.recovery));
+
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const block = ChatMessage{ .role = .assistant, .content = "summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's text", .context_origin = .handoff };
+    const signed_reply = ChatMessage{ .role = .assistant, .content = "reply", .provider_replay = .{ .source = writer, .parts_json = "[]" } };
+    try std.testing.expect(sendsCompactionBlock(&.{ block, signed_reply }, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{signed_reply}, writer));
+    try std.testing.expect(!sendsCompactionBlock(&.{block}, .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }));
+}
+
 fn containsRoute(routes: []const []const u8, route: []const u8) bool {
     for (routes) |sent| if (std.mem.eql(u8, sent, route)) return true;
     return false;
@@ -11339,8 +11400,9 @@ fn compactWithProgress(
 
 /// What the person reads when the provider writes no compaction block for
 /// this compaction: fx's own summary of every turn follows, which takes
-/// longer than the block.
-fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
+/// longer than the block. Null when fx heals a block the provider refused:
+/// the person sees only the compaction row, and the trace says why.
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) ?[]const u8 {
     const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
     const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
@@ -11354,6 +11416,7 @@ fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
         },
         .overflow_recovery => too_long,
         .no_request => "The provider compacts only right before a request, " ++ after,
+        .refused_block => null,
     };
 }
 
@@ -11373,7 +11436,8 @@ const CompactionProgress = struct {
 
     fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+        const notice = ownSummaryNotice(reason) orelse return;
+        self.deps.pushWarningNotice(notice) catch |err| {
             debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
@@ -12640,6 +12704,9 @@ fn processQueuedPromptLoop(
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
+        // A provider refused the step's request for the compaction block it
+        // carried; fx's own summary takes the block's place once.
+        var refused_block_recovery: ContextOverflowRecoveryState = .ready;
         var request_size_retries: usize = 0;
         // The route and images of the last request refused for its size.
         var request_images_last_refused: ?SizeRefusal = null;
@@ -12759,7 +12826,7 @@ fn processQueuedPromptLoop(
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
-            const just_rebuilt_request = skip_next_preflight_refresh and active_compaction_handoff != null and context_overflow_recovery != .pending;
+            const just_rebuilt_request = skip_next_preflight_refresh and active_compaction_handoff != null and context_overflow_recovery != .pending and refused_block_recovery != .pending;
             if (skip_next_preflight_refresh and !credential_reload_pending) {
                 skip_next_preflight_refresh = false;
             } else {
@@ -13141,6 +13208,7 @@ fn processQueuedPromptLoop(
                 request_cost_for_attempt = request_cost;
                 const has_new_compactable_context = !just_rebuilt_request;
                 const overflow_pending = context_overflow_recovery == .pending;
+                const heal_pending = refused_block_recovery == .pending;
                 // The same request without the conversation, measured the same
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
@@ -13159,7 +13227,7 @@ fn processQueuedPromptLoop(
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
+                const wants_compaction = has_new_compactable_context and (overflow_pending or heal_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,
@@ -13234,9 +13302,10 @@ fn processQueuedPromptLoop(
                         .capabilities_fn = deps.available_model_capabilities,
                         // The request just built starts like the one sent
                         // before it, so the provider has most of it cached.
-                        // After an overflow it no longer fits, and before a
-                        // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                        // After an overflow it no longer fits, before a refold
+                        // it holds the reasoning the provider refuses, and after
+                        // a refused block it holds that block.
+                        .conversation = if (overflow_pending or heal_pending or refold_kept != null) null else compaction_request: {
                             var anchored = request_data;
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
@@ -13292,6 +13361,7 @@ fn processQueuedPromptLoop(
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
+                            .heals_refused_block = heal_pending,
                         },
                     });
                     // The turn's duration leaves out the compaction, as its
@@ -13381,6 +13451,10 @@ fn processQueuedPromptLoop(
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
                         };
+                        if (heal_pending) {
+                            refused_block_recovery = .used;
+                            compactor.traceEvent(step_ctx, .refused_block_healed, "model={s} summary_bytes={d}", .{ gateway_model, outcome.model_text.len });
+                        }
                         if (overflow_pending) {
                             context_overflow_recovery = .used;
                             // The shorter history can fit more images than the
@@ -13428,6 +13502,13 @@ fn processQueuedPromptLoop(
                         continue;
                     }
                 }
+            }
+            if (refused_block_recovery == .pending) {
+                // No summary took the block's place, such as one a hook
+                // blocked: the request goes once more as it was, and a
+                // refusal then fails the step as before.
+                compactor.traceFailure(step_ctx, .refused_block_unhealed, "model={s}", .{gateway_model});
+                refused_block_recovery = .used;
             }
             if (context_overflow_recovery == .pending) {
                 compactor.traceFailure(step_ctx, .overflow_recovery_incomplete, "estimated_tokens={d}", .{if (request_cost_for_attempt) |cost| cost.estimated_input_tokens else 0});
@@ -14075,6 +14156,21 @@ fn processQueuedPromptLoop(
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     context_overflow_recovery = .pending;
+                    reset_stream_for_next_attempt = true;
+                    skip_next_preflight_refresh = true;
+                    continue;
+                }
+                if (shouldHealRefusedBlock(failure, .{
+                    .sends_block = sendsCompactionBlock(request_data.messages, .{ .provider = job.provider, .model = gateway_model }),
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .recovery_available = refused_block_recovery == .ready,
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
+                    compactor.traceEvent(step_ctx, .refused_block_recovery, "model={s} kind={s}", .{ gateway_model, @tagName(failure.kind) });
+                    _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    refused_block_recovery = .pending;
                     reset_stream_for_next_attempt = true;
                     skip_next_preflight_refresh = true;
                     continue;
