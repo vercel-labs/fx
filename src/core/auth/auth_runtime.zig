@@ -2186,6 +2186,46 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     try std.testing.expect(!task.done.load(.acquire));
 }
 
+test "provider preparation cleanup after exit leaves a preparation the runtime still holds to its deinit, which frees it once" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Runs on through its cancel, so the runtime keeps it as cancelled.
+    var cancelled_catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    var running_catalog: PreparationTestCatalog = .{};
+    // Released before a failed check waits for the tasks.
+    defer cancelled_catalog.release.store(true, .release);
+    defer running_catalog.release.store(true, .release);
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = cancelled_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    try waitForPreparationTest(&cancelled_catalog.entered);
+    const cancelled = runtime.provider_preparation.?;
+    try std.testing.expect(runtime.cancelProviderPreparation());
+    try std.testing.expect(runtime.takeCancelledProviderPreparation());
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = running_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    const running = runtime.provider_preparation.?;
+    // Both end first, and the cleanup must still leave them to the deinit.
+    cancelled_catalog.release.store(true, .release);
+    running_catalog.release.store(true, .release);
+    try waitForPreparationTest(&cancelled.done);
+    try waitForPreparationTest(&running.done);
+
+    finishPreparationLeftForExit(&runtime, cancelled);
+    finishPreparationLeftForExit(&runtime, running);
+    try std.testing.expectEqual(@as(usize, 1), runtime.cancelled_provider_preparations.items.len);
+    try std.testing.expect(runtime.cancelled_provider_preparations.items[0] == cancelled);
+    try std.testing.expect(runtime.provider_preparation == running);
+}
+
 test "provider preparation retains cancellation when a result wins the transport race" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -8568,6 +8608,10 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     try home.store("stale-token", "team-id", 1);
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+    // Frees the refresh when a check fails before the shutdown below.
+    defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
@@ -8582,9 +8626,25 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     // A full shutdown waits for it, and the new login is saved.
     transport.release.store(true, .seq_cst);
     runtime.deinit(alloc);
+    // Leaves the deferred deinit nothing to free.
+    runtime = .{};
     var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-token", stored.token);
+}
+
+/// Frees a refresh that `leavePromptRefreshesForExit` left running, once it
+/// ends; the caller releases its transport first. A refresh the runtime still
+/// holds, as when the exit kept it, is left for the runtime's deinit, so it
+/// is freed once.
+fn finishPromptRefreshLeftForExit(runtime: *const Runtime, task: *PromptCredentialRefreshTask) void {
+    if (runtime.prompt_credential_refresh_task == task) return;
+    for (runtime.abandoned_prompt_refreshes.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.poll()) std.Thread.yield() catch {};
+    task.deinit();
 }
 
 test "process exit leaves a prompt's credential refresh running instead of waiting for it" {
@@ -8597,19 +8657,22 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
     defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     runtime.cancelPromptCredentialRefresh();
     const task = runtime.abandoned_prompt_refreshes.items[0];
 
     runtime.leavePromptRefreshesForExit();
+    // The process would end here; the test lets the refresh finish and frees
+    // it, also when a check below fails.
+    defer {
+        transport.release.store(true, .seq_cst);
+        finishPromptRefreshLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.abandoned_prompt_refreshes.items.len);
     try std.testing.expect(!task.poll());
-
-    // The process would end here; the test lets the refresh finish and frees it.
-    transport.release.store(true, .seq_cst);
-    while (!task.poll()) std.Thread.yield() catch {};
-    task.deinit();
 }
 
 /// Holds a task's worker until the input loop guard reports a wait after

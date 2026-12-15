@@ -3010,6 +3010,9 @@ pub fn Runtime(comptime App: type) type {
                 // write a large session's history again.
                 for (task.notices.items) |text| try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = text });
                 task.clearNotices();
+                // A host without `replay` hears of the cut from its own
+                // replay of the session (`replayResumedHistoryToSink`).
+                if (task.cycle_cut) try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.notice_written = true;
             }
             const turns = task.cycle.items;
@@ -6709,8 +6712,12 @@ pub fn Runtime(comptime App: type) type {
                 try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(end)));
             }
             const start = cache.starts.items[back - 1];
+            // Where the newer cycle starts, which ends this one. After an
+            // empty cycle was skipped, it ends past that cycle's line, which
+            // ends no turn.
+            const end = if (back == 1) cache.held_start else cache.starts.items[back - 2];
             const reader = try v2.cycleReader(std.heap.c_allocator);
-            try read.start(reader, .{ .back = back, .start = start, .generation = generation });
+            try read.start(reader, .{ .back = back, .start = start, .end = end, .generation = generation });
             debug_trace.logf("full_transcript_cache", "archive_read_started back={d} generation={d} find_us={d}", .{
                 back,
                 generation,
@@ -6725,6 +6732,8 @@ pub fn Runtime(comptime App: type) type {
             projection: resume_projection.ResumeProjection,
             labels: HistoricalSessionLabels,
             has_prior_turns: bool = false,
+            /// The page said that its cycle was cut, before its turns.
+            cut_noted: bool = false,
             /// The next turn to replay.
             next: usize = 0,
             replay_ns: i128 = 0,
@@ -6805,6 +6814,10 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
+            if (task.cut and !replay.cut_noted) {
+                try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
+                replay.cut_noted = true;
+            }
             while (replay.next < task.turns.items.len) {
                 try replayHistoryToSinkIncremental(app, agent, &sink, task.turns.items[replay.next..][0..1], &replay.has_prior_turns, &replay.labels);
                 replay.next += 1;
@@ -13923,6 +13936,82 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(!picker.active);
+}
+
+test "a picked session too large to read whole says so once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    var prompts = std.heap.ArenaAllocator.init(alloc);
+    defer prompts.deinit();
+    var history: [40]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, index| turn.* = .{ .assistant = .{
+        .user = .{ .text = try prompts.allocator().print("prompt {d}", .{index}) },
+        .assistant = @constCast("answer"),
+    } };
+    const saved_session_id = try writeSessionFixture(&app, &history);
+    defer alloc.free(saved_session_id);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    session_adapter.test_max_open_cycle_bytes = 4096;
+    defer session_adapter.test_max_open_cycle_bytes = null;
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
+    var cut_notices: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, session_adapter.open_cut_notice) != null) cut_notices += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), cut_notices);
+}
+
+test "an open that cut its cycle leaves Ctrl+O no older cycle to read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const v2 = app.agent().session_persistence.v2.?;
+    const language = session_runtime.ConversationLanguage.literal("en");
+    try v2.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("before") }, .assistant = @constCast("answer") } }, language);
+    try v2.commitCompaction(.{ .summary = @constCast("turn before"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    try v2.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("after") }, .assistant = @constCast("answer") } }, language);
+
+    // A whole cycle on the screen: Ctrl+O reads the one before it.
+    Runtime(TestApp).setResumedArchiveBoundary(app.agent(), .{});
+    try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary != null);
+    // A cut one: the turns before the cut stay in the log, out of reach.
+    Runtime(TestApp).setResumedArchiveBoundary(app.agent(), .{ .cut = true });
+    try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary == null);
 }
 
 test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
