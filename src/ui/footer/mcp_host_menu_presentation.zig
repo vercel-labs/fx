@@ -929,12 +929,20 @@ fn asksInPlace(p: Projection) bool {
 pub fn hintVariants(p: Projection) []const []const u8 {
     return switch (p.state.screen) {
         .list => if (shownServerCount(p) == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
-        // A question asked in place leaves the server's hint line as it was;
-        // the row shows its answers.
-        .confirm => if (asksInPlace(p)) serverHints(p) else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
+        .confirm => if (asksInPlace(p)) &in_place_question_hints else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
         .server => serverHints(p),
     };
 }
+
+/// The hint line while Remove or Reject asks on its row: ← and → choose yes
+/// or no, Enter confirms the answer chosen, and Esc cancels. ↑ and ↓ do
+/// nothing there (`menu.press`), so the line never offers them.
+const in_place_question_hints = [_][]const u8{
+    "←→ choose     enter confirm     esc cancel",
+    "←→ choose  enter confirm  esc cancel",
+    "←→ choose  enter  esc",
+    "←→ enter esc",
+};
 
 /// The servers the list shows after the composer's filter.
 fn shownServerCount(p: Projection) usize {
@@ -1925,13 +1933,13 @@ test "Remove asks on its own row, at the same size" {
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Screen.confirm, p.state.screen);
     try testing.expectEqual(server_rows, try menuRowCount(testing.allocator, p, 88, 40));
-    // The question takes Remove's row with its answers; the hint line stays
-    // the server screen's.
+    // The question takes Remove's row with its answers; the hint line says
+    // the question's keys.
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "  Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
     try testing.expect(std.mem.find(u8, text, "  Log out       /mcp logout github\n") != null);
-    try testing.expectEqualStrings("↑↓ navigate     enter run     esc back", hintVariants(p)[0]);
+    try testing.expectEqualStrings("←→ choose     enter confirm     esc cancel", hintVariants(p)[0]);
     var asked = try composeRow(testing.allocator, p, 7, 88, try menuRowCount(testing.allocator, p, 88, 40));
     defer asked.deinit(testing.allocator);
     const answers = try testing.allocator.print("{s}yes{s}  {s}no{s}", .{ ui_render.selected_completion_style, ui_render.reset_style, ui_render.dim_style, ui_render.reset_style });
@@ -1948,6 +1956,61 @@ test "Remove asks on its own row, at the same size" {
     defer row.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, row.items, "Remove x") != null);
     try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+}
+
+test "Remove and Reject asked on their row say their keys at every width: left and right choose, Enter confirms, Esc cancels" {
+    const input_presentation = @import("input_presentation.zig");
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const remove_rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    const reject_rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js" }};
+    // Log out, Remove; and Approve, Reject, Remove.
+    const cases = [_]struct { rows: *const [1]menu.Row, choice: usize, asked: menu.Choice }{
+        .{ .rows = &remove_rows, .choice = 1, .asked = .remove },
+        .{ .rows = &reject_rows, .choice = 1, .asked = .reject },
+    };
+    for (cases) |case| {
+        var p = testConfirm(case.rows, case.choice);
+        const view: menu.View = .{ .rows = case.rows, .open = case.rows[0], .layout = p.layout(case.rows[0]) };
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        try testing.expectEqual(case.asked, p.state.confirm.?);
+        // Yes is chosen first.
+        try testing.expect(!p.state.answer_no);
+        for ([_]u16{ 100, 41, 40, 30, 21, 20, 12 }) |width| {
+            var hint = try input_presentation.composeVariantHintRow(testing.allocator, width, false, hintVariants(p));
+            defer hint.deinit(testing.allocator);
+            const text = try stripped(hint.items);
+            try testing.expect(display_width.visibleWidth(text) <= width);
+            try testing.expect(std.mem.startsWith(u8, text, "←→ "));
+            try testing.expect(std.mem.find(u8, text, "enter") != null);
+            try testing.expect(std.mem.find(u8, text, "esc") != null);
+            try testing.expect(std.mem.find(u8, text, "↑↓") == null);
+            const drawn = try render(p, width);
+            defer testing.allocator.free(drawn);
+            try testing.expect(std.mem.find(u8, drawn, "   yes  no\n") != null);
+        }
+        try testing.expectEqualStrings("←→ choose     enter confirm     esc cancel", hintVariants(p)[0]);
+        // Up and Down leave the answer; → chooses no, and Enter on no runs nothing.
+        _ = menu.press(&p.state, view, .up);
+        _ = menu.press(&p.state, view, .down);
+        try testing.expect(!p.state.answer_no);
+        _ = menu.press(&p.state, view, .right);
+        try testing.expect(p.state.answer_no);
+        try testing.expectEqual(menu.Effect.none, menu.press(&p.state, view, .enter));
+        try testing.expectEqual(menu.Screen.server, p.state.screen);
+        // Asked again it starts on yes; Esc cancels, and yes with Enter runs it.
+        _ = menu.press(&p.state, view, .enter);
+        try testing.expect(!p.state.answer_no);
+        try testing.expectEqual(menu.Effect.none, menu.press(&p.state, view, .escape));
+        try testing.expectEqual(menu.Screen.server, p.state.screen);
+        _ = menu.press(&p.state, view, .enter);
+        _ = menu.press(&p.state, view, .right);
+        _ = menu.press(&p.state, view, .left);
+        try testing.expectEqual(case.asked, menu.press(&p.state, view, .enter).run.choice);
+    }
 }
 
 test "a sign-in that waits links its address in one line, like the transcript" {
