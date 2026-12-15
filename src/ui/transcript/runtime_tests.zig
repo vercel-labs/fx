@@ -8644,27 +8644,28 @@ test "recorded user prompt card admission is atomic across allocation failures" 
     );
 }
 
-test "tailAssistantSegments returns trailing assistant or null" {
+test "appendTailReplyText adds to the trailing reply only" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
     defer runtime.deinit(alloc);
 
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
 
     const bytes = try alloc.dupe(u8, "banner");
     _ = try runtime.appendRawBytesEntry(alloc, bytes);
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
 
     const assistant_id = try runtime.appendAssistantTurnEntry(alloc);
     const segs = runtime.lookupAssistantSegments(assistant_id) orelse unreachable;
     try segs.text.appendSlice(alloc, "tok1");
-    const tail = runtime.tailAssistantSegments();
-    try std.testing.expect(tail != null);
-    try std.testing.expectEqualStrings("tok1", tail.?.text.items);
+    try std.testing.expectEqual(@as(?u32, assistant_id), try transcript_store.appendTailReplyText(&runtime, alloc, "tok2"));
+    try std.testing.expectEqualStrings("tok1tok2", segs.text.items);
 
     const trailing = try alloc.dupe(u8, "later");
     _ = try runtime.appendRawBytesEntry(alloc, trailing);
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
+    const reply = runtime.lookupAssistantSegments(assistant_id) orelse unreachable;
+    try std.testing.expectEqualStrings("tok1tok2", reply.text.items);
 }
 
 test "lookupAssistantSegments resolves assistant ids and rejects others" {
