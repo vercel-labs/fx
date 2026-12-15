@@ -1937,6 +1937,28 @@ test "a table cell reads its escapes in linear time" {
 /// How many bytes `appendDrawnCell` read to find where each escape ends.
 threadlocal var test_escape_read_bytes: usize = 0;
 
+// From #6570's deep review (FXC-4780): a drawn cell goes out in pieces now,
+// and a piece can end inside a character, or inside a run of bytes that
+// start no character.
+test "a table cell drawn in pieces is the same as drawn whole" {
+    const alloc = std.testing.allocator;
+    const piece = drawn_cell_piece_bytes;
+    const cell = try std.mem.concat(alloc, u8, &.{
+        text_utils.repeat("a", piece - 1), "\u{65e5}",
+        text_utils.repeat("b", piece - 2), "\u{1f680}",
+        text_utils.repeat("c", piece - 1), "\xf0\x9f\x9a\x80\x80\x80\x80\x80",
+        text_utils.repeat("d", piece),     "\x80\x80\x80\x80\x80\x80\x07e",
+    });
+    defer alloc.free(cell);
+    var whole: std.ArrayList(u8) = .empty;
+    defer whole.deinit(alloc);
+    try whole.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell)});
+    var pieces: std.ArrayList(u8) = .empty;
+    defer pieces.deinit(alloc);
+    try appendDrawnCell(alloc, &pieces, cell, null);
+    try std.testing.expectEqualStrings(whole.items, pieces.items);
+}
+
 const line_break = assistant_presentation.table_cell_line_break;
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
