@@ -1177,8 +1177,8 @@ fn executeRegisteredTool(
 /// the web, and `view`/`ask`). Only a bash tool program sends one, so a build without
 /// fx's own tools, such as libfx, whose agents run only their host's tools, leaves
 /// these handlers out. One gate covers all of them, so no bridged operation has its
-/// own.
-const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
+/// own, and a host gives its calls the built-in registry only under it.
+pub const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request

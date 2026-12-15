@@ -72,6 +72,12 @@ const leftOut = [
   "core.tooling.tool_runtime.runBridgeSkillList",
   "core.tooling.tool_runtime.runBridgeSkillOpen",
   "core.tooling.tool_runtime.runBridgeAgentCall",
+  // Under the same gate, libfx's hosts give no call fx's own tool registry to
+  // check bridged calls with, so its names-only tools, which answer each call
+  // with the Unsupported tool text, stay out (`registry` in
+  // src/builtins/tools.zig).
+  "builtins.tools.unavailableCall",
+  "builtins.tools.unavailableDecode",
 ];
 
 const paths = process.argv.slice(2);

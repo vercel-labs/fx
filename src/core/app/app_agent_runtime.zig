@@ -533,7 +533,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 provider_set.Bundle.Capabilities{};
             var ctx: tool_runtime.Context = .{
-                .nested_tool_registry = if (comptime tool_bridge.supported) builtin_tools.registry else null,
+                .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
                 .access_scope = workspace.access_scope,
