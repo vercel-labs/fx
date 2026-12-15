@@ -2299,8 +2299,8 @@ test "a handler's notice reaches the reply header, and its data follows" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tool: FakeTool = .{ .notice = "fx could not read one line of the page." };
-    const registration = try register(tool.capability(), null, "", .{});
-    defer unregister(registration);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const token = wire.parseToken(variables[1].value).?;

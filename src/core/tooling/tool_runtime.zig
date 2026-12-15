@@ -1,6 +1,5 @@
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
-const execution_memory = @import("../agent/execution_memory.zig");
 
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const observation = @import("../agent/runtime/observation.zig");

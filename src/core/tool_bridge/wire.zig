@@ -31,7 +31,6 @@ const json_depth = @import("../shared/json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call = @import("core.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const child_env = @import("../child_env/child_env.zig");
 const io_mod = @import("../shared/io.zig");
 
