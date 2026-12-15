@@ -5476,10 +5476,11 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, which: command_
 
 /// Shows the held line in `pending`, one of `held`'s streams, and clears it.
 /// A label on one stream can name the secret on the other stream's line, so
-/// no line shows while the other stream's held text names a secret.
+/// no line shows while the other stream's held text names a secret, or
+/// joins one with this line (`ask_tool_call_json.joinsSecret`).
 fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, pending: *std.ArrayList(u8)) !void {
     const other = if (pending == &held.stdout) &held.stderr else &held.stdout;
-    if (ask_tool_call_json.holdsSecretWord(other.items)) {
+    if (ask_tool_call_json.holdsSecretWord(other.items) or try ask_tool_call_json.joinsSecret(ctx.alloc, other.items, pending.items)) {
         return cutHeldCommandOutput(ctx, held, ask_tool_call_json.secret_cut_marker ++ "]\n");
     }
     const line = try ask_tool_call_json.showStreamLine(ctx.alloc, pending.items);
@@ -13513,6 +13514,22 @@ test "fx ask --json stderr shows no line while the other stream's held line name
             .{ .stream = .stdout, .bytes = "plain\n" },
             .{ .stream = .stderr, .bytes = "api_key: " },
             .{ .stream = .stdout, .bytes = "OpaqueTailVal995\n" },
+        } },
+        // A cookie header on stdout and its value on stderr, neither line
+        // ended when the command ends, and the other way round.
+        .{ .name = "a cookie header and its value on two streams", .chunks = &.{
+            .{ .stream = .stdout, .bytes = "plain\nCookie: " },
+            .{ .stream = .stderr, .bytes = "sid=OpaqueTailVal995" },
+        } },
+        .{ .name = "a cookie value and its header on two streams", .chunks = &.{
+            .{ .stream = .stdout, .bytes = "plain\nsid=OpaqueTailVal995" },
+            .{ .stream = .stderr, .bytes = "Cookie: " },
+        } },
+        // A Bearer prefix held on stderr while the token's line ends on stdout.
+        .{ .name = "a Bearer prefix and its token on two streams", .chunks = &.{
+            .{ .stream = .stdout, .bytes = "plain\n" },
+            .{ .stream = .stderr, .bytes = "Bearer " },
+            .{ .stream = .stdout, .bytes = "OpaqueTailVal995abcdefghijklmnopqrstuvwxyz\n" },
         } },
     };
     for (cases) |case| {

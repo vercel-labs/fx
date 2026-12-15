@@ -230,6 +230,60 @@ pub fn showStreamLine(alloc: Allocator, line: []const u8) Allocator.Error!Stream
     return .{ .text = text, .ends_stream = runs_on };
 }
 
+/// The most bytes of each side that `joinsSecret` reads across the point
+/// where two streams' texts meet: more than any display mask reads across a
+/// split (`text_utils` reads a whole line's field rules at most 1024 bytes
+/// on each side of a match).
+const cross_stream_reach_bytes = 2 * 1024;
+
+/// Whether `line`, read beside `other`, the text that the other stream of
+/// the same command holds without a line end yet, shows a secret that
+/// neither shows alone: a secret-named word, or a display mask, such as a
+/// cookie header or a Bearer token, that covers bytes of both. The two
+/// streams' bytes may have been written in either order, so both orders are
+/// read, each only near the point where the texts meet.
+pub fn joinsSecret(alloc: Allocator, other: []const u8, line: []const u8) Allocator.Error!bool {
+    if (other.len == 0 or line.len == 0) return false;
+    const other_tail = other[other.len -| cross_stream_reach_bytes..];
+    const other_head = other[0..@min(other.len, cross_stream_reach_bytes)];
+    const line_tail = line[line.len -| cross_stream_reach_bytes..];
+    const line_head = line[0..@min(line.len, cross_stream_reach_bytes)];
+    return try joinedShowsMore(alloc, other_tail, line_head) or try joinedShowsMore(alloc, line_tail, other_head);
+}
+
+/// Whether `first` then `second` name a secret, or mask differently, read
+/// together than each read alone.
+fn joinedShowsMore(alloc: Allocator, first: []const u8, second: []const u8) Allocator.Error!bool {
+    const joined = try std.mem.concat(alloc, u8, &.{ first, second });
+    defer alloc.free(joined);
+    if (holdsSecretWord(joined)) return true;
+    const masked_joined = try execution_memory.maskTextForDisplay(alloc, joined);
+    defer alloc.free(masked_joined);
+    const masked_first = try execution_memory.maskTextForDisplay(alloc, first);
+    defer alloc.free(masked_first);
+    const masked_second = try execution_memory.maskTextForDisplay(alloc, second);
+    defer alloc.free(masked_second);
+    return !(std.mem.startsWith(u8, masked_joined, masked_first) and
+        std.mem.eql(u8, masked_joined[masked_first.len..], masked_second));
+}
+
+test "two streams' texts join a secret when a mask or a word spans them" {
+    const alloc = std.testing.allocator;
+    const Case = struct { other: []const u8, line: []const u8, joins: bool };
+    const cases = [_]Case{
+        .{ .other = "Cookie: ", .line = "sid=S3cretVal", .joins = true },
+        .{ .other = "sid=S3cretVal", .line = "Cookie: ", .joins = true },
+        .{ .other = "Bearer ", .line = "S3cretValabcdefghijklmnopqrstuvwxyz\n", .joins = true },
+        .{ .other = "api_", .line = "key=v\n", .joins = true },
+        .{ .other = "progress 40%", .line = "plain line\n", .joins = false },
+        .{ .other = "", .line = "Cookie: sid=x\n", .joins = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s} + {s}\n", .{ case.other, case.line });
+        try std.testing.expectEqual(case.joins, try joinsSecret(alloc, case.other, case.line));
+    }
+}
+
 test "a stream line ends at a line break that no line continuation escapes" {
     try std.testing.expect(streamLineEnds("plain\n"));
     try std.testing.expect(streamLineEnds("mysql \\\n  -pS3cretVal\n"));
