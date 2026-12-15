@@ -100,6 +100,11 @@ pub fn recordNetworkCall(call: NetworkCall) void {
     network_metrics.record(call);
 }
 
+/// See `network_metrics.markReplacedBySteering`.
+pub fn markNetworkCallReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void {
+    network_metrics.markReplacedBySteering(turn_id, step_id, subagent_id);
+}
+
 pub fn snapshotNetworkCalls(out: []NetworkCall) usize {
     return network_metrics.snapshot(out);
 }

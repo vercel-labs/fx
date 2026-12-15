@@ -188,7 +188,11 @@
 //!   cancelled. Web search calls have none of the three.
 //!   A reply that came back with status 200 but did not answer its request
 //!   has `outcome`: `interrupted` (it stopped before its finish),
-//!   `provider_failure`, or `invalid_completion`; it is a failed call. Each
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   that steering cancelled, when the turn went on with the steering, has
+//!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
+//!   is not a failed call, and the `network` record and its `session` count
+//!   it in `replaced`, not in `ok` or `errors`. Each
 //!   send of a turn's request has `try`, its number among the sends of that
 //!   request, and a failed one has `recovered_on_try` when a later try of the
 //!   same request answered and the ring holds it.
@@ -2388,7 +2392,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .source = sourceId(call.subagent_id),
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
-        .outcome = maybeText(if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
@@ -2437,11 +2441,18 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
     const kept_count = kept.len;
     var ok_count: u64 = 0;
     var error_count: u64 = 0;
+    var replaced_count: u64 = 0;
     var total_ms: u64 = 0;
     var max_ms: u32 = 0;
     var min_ms: u32 = std.math.maxInt(u32);
     for (calls) |*call| {
-        if (call.isError()) error_count += 1 else ok_count += 1;
+        if (call.replaced_by_steering) {
+            replaced_count += 1;
+        } else if (call.isError()) {
+            error_count += 1;
+        } else {
+            ok_count += 1;
+        }
         total_ms += call.duration_ms;
         max_ms = @max(max_ms, call.duration_ms);
         min_ms = @min(min_ms, call.duration_ms);
@@ -2457,6 +2468,7 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
         .retained = count,
         .ok = ok_count,
         .errors = error_count,
+        .replaced = nzU64(replaced_count),
         .avg_ms = optU64(if (count > 0) total_ms / count else null),
         .min_ms = optU64(if (count > 0) @as(u64, min_ms) else null),
         .max_ms = optU64(if (count > 0) @as(u64, max_ms) else null),
@@ -2466,6 +2478,7 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
             .calls = totals.total_calls,
             .ok = totals.ok_calls,
             .errors = totals.error_calls,
+            .replaced = nzU64(totals.replaced_calls),
             .total_ms = totals.total_duration_ms,
         });
     } else {
@@ -7988,6 +8001,36 @@ test "a trace of one chat lists and counts only that chat's records and those th
     try std.testing.expectEqual(@as(i64, 1), try testInt(their_session, "errors"));
     try std.testing.expectEqual(@as(usize, 1), their_trace.count("failed_network_call"));
     try std.testing.expectEqualStrings("other_read", try testString(try testObject(try their_trace.one("problem"), "call"), "call_id"));
+}
+
+test "a request that steering replaced is not a failed call, and the network record counts it as replaced" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var steered: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .turn_id = 3, .step_id = 1, .try_number = 1 };
+    steered.setError("Cancelled");
+    diagnostics.recordNetworkCall(steered);
+    diagnostics.markNetworkCallReplacedBySteering(3, 1, 0);
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 2, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "ok"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "errors"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "replaced"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try testObject(summary, "session"), "replaced"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try testObject(summary, "session"), "errors"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "kept_failures"));
+    const replaced = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("replaced_by_steering", try testString(replaced, "outcome"));
+    try std.testing.expectEqualStrings("Cancelled", try testString(replaced, "error"));
+    try std.testing.expect(replaced.get("recovered_on_try") == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
 }
 
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
