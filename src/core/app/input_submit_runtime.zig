@@ -938,7 +938,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return null;
             switch (agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images)) {
                 .recorded => |input_id| draft.input_id = input_id,
-                .no_log => {},
+                .unrecorded => {},
                 .failed => |cause| return cause,
             }
             return null;
@@ -3305,7 +3305,7 @@ const FakeAcceptLog = struct {
     len: usize = 0,
 
     fn accept(self: *FakeAcceptLog, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) worker_runtime.AcceptRecord {
-        if (!self.saves) return .no_log;
+        if (!self.saves) return .unrecorded;
         if (self.write_fails) return .{ .failed = error.NoSpaceLeft };
         self.records[self.len] = .{ .turn_id = turn_id, .text_bytes = text.len, .images = images.len };
         self.len += 1;
