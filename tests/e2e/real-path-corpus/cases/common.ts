@@ -55,12 +55,13 @@ export async function savedReplies(ctx: Ctx): Promise<string[]> {
 
 /// Ends fx as a person does and checks that it gave the terminal back:
 /// autowrap on, the cursor shown, no alternate screen, mouse, keypad, insert,
-/// or origin mode, no extended keys (from tmux), no bracketed paste, focus
-/// reports, keyboard protocol, or synchronized update left on (from the tape),
-/// and nothing on stderr.
+/// or origin mode, no extended keys (from tmux 3.5 or later), no bracketed
+/// paste, focus reports, keyboard protocol, or synchronized update left on
+/// (from the tape), and nothing on stderr.
 export async function exitAndCheckTerminal(ctx: Ctx, tui: Tui, exitTimeoutMs?: number): Promise<Screen> {
   expect(await tui.exit(exitTimeoutMs)).toBe(0);
-  expect(tui.terminalModes()).toEqual({
+  const terminal = tui.terminalModes();
+  expect(terminal).toEqual({
     wrap_flag: "1",
     cursor_flag: "1",
     alternate_on: "0",
@@ -69,7 +70,7 @@ export async function exitAndCheckTerminal(ctx: Ctx, tui: Tui, exitTimeoutMs?: n
     keypad_cursor_flag: "0",
     insert_flag: "0",
     origin_flag: "0",
-    pane_key_mode: "VT10x",
+    ...("pane_key_mode" in terminal ? { pane_key_mode: "VT10x" } : {}),
   });
   const final = screenOf(ctx.run.tape);
   const { autowrap: _autowrap, ...modes } = final.modes;

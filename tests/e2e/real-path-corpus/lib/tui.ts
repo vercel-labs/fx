@@ -198,11 +198,15 @@ export class Tui {
 
   /// The modes of the terminal as tmux holds them now: after fx exited, what
   /// fx gave back. fx's tape ends before its last restore bytes, so autowrap
-  /// and the cursor are read here.
+  /// and the cursor are read here. tmux 3.5 added `pane_key_mode`, the
+  /// extended keys mode, which it never prints empty; an older tmux, such as
+  /// the 3.4 on CI's runner, prints nothing for it, so it is left out there.
   terminalModes(): Record<string, string> {
     const names = ["wrap_flag", "cursor_flag", "alternate_on", "mouse_any_flag", "keypad_flag", "keypad_cursor_flag", "insert_flag", "origin_flag", "pane_key_mode"];
     const values = this.session.run(["display-message", "-p", "-t", this.session.name, names.map((name) => `#{${name}}`).join("\t")], { encoding: "utf8" }).trim().split("\t");
-    return Object.fromEntries(names.map((name, index) => [name, values[index] ?? ""]));
+    const modes: Record<string, string> = Object.fromEntries(names.map((name, index) => [name, values[index] ?? ""]));
+    if (modes.pane_key_mode === "") delete modes.pane_key_mode;
+    return modes;
   }
 
   async kill(): Promise<void> {
