@@ -1694,7 +1694,7 @@ fn webRowAction(arena: Allocator, specs: tool_dispatch.Registry, name: []const u
         .activity_kind = .read,
         .running_label = if (spec) |tool| tool.action_label else "",
         .done_label = if (spec) |tool| tool.completed_action_label else "",
-        .failed_label = try tool_presentation.subagentFailureLabel(arena, .{ .id = "", .name = name, .arguments_json = "" }, ""),
+        .failed_label = try tool_presentation.subagentFailureLabel(.{ .id = "", .name = name, .arguments_json = "" }, ""),
         .target = target,
     };
 }
