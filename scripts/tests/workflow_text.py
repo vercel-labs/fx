@@ -227,6 +227,16 @@ def has_line(text: str, line: str, indent: str | None = None) -> bool:
     return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
+def space_indent(line: str) -> int:
+    """The number of spaces that indent `line`. YAML refuses a tab in an
+    indent, as read_workflow does, so a tab there raises instead of ending a
+    block early and dropping its later lines out of a check."""
+    lead = line[: len(line) - len(line.lstrip(" \t"))]
+    if "\t" in lead:
+        raise AssertionError(f"a tab in the indent: {line!r}")
+    return len(lead)
+
+
 def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     """The `permissions:` key at exactly `indent` in `text`, or None when there
     is none: its one-line value under `""`, or each `key: value` line of its
@@ -234,9 +244,10 @@ def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     not a comment. A comment after whitespace is not part of a value. A line
     that starts with the key but is no whole header, such as
     `permissions:#note`, which YAML does not read as the key, a second
-    `permissions:` key, a block line that is not one `key: value`, such as
-    `contents: #note`, whose value YAML reads as empty, and a key that appears
-    twice in the block, which YAML refuses, raise."""
+    `permissions:` key, a block line under a one-line value, a block line that
+    is not one `key: value`, such as `contents: #note`, whose value YAML reads
+    as empty, a tab in a block line's indent, and a key that appears twice in
+    the block, all of which YAML refuses, raise."""
     found: dict[str, str] | None = None
     lines = text.splitlines()
     for index, line in enumerate(lines):
@@ -253,8 +264,10 @@ def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
         for entry in lines[index + 1 :]:
             if not entry.strip() or entry.lstrip().startswith("#"):
                 continue
-            if len(entry) - len(entry.lstrip(" ")) <= len(indent):
+            if space_indent(entry) <= len(indent):
                 break
+            if value:
+                raise AssertionError(f"a permissions: line under a one-line value: {entry!r}")
             pair = re.fullmatch(rf"{indent}  ([A-Za-z_-]+):[ \t]+([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", entry)
             if pair is None:
                 raise AssertionError(f"a permissions: line that is not one key: value: {entry!r}")

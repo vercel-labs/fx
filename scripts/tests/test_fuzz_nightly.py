@@ -1126,6 +1126,11 @@ class WorkflowPathTests(unittest.TestCase):
         for bad in ("on:\n  pull_request:#pr\n    paths:\n      - a\n", "on:\n  pull_request:\n    paths:\n      - a#pr more\n"):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 self.read_written(pull_request_paths, f"{bad}jobs:\n{job}")
+        # The deep review of #6384: only spaces were counted, so a tab after
+        # the indent ended the list, and its entry dropped out unseen.
+        for line in ("    \t- b", "      \t- b"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                self.read_written(pull_request_paths, f"on:\n  pull_request:\n    paths:\n      - a\n{line}\njobs:\n{job}")
         self.assertEqual({"scripts/fuzz_nightly.py"}, self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs: # every job\n{job}"))
         with self.assertRaisesRegex(AssertionError, "no top-level 'jobs'"):
             self.read_written(scripts_run_by, f"on:\n  pull_request:\njobs:#every job\n{job}")

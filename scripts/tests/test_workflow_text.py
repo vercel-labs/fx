@@ -11,6 +11,7 @@ from scripts.tests.workflow_text import (
     comment_out,
     first_code_line,
     has_line,
+    permissions_entries,
     read_workflow,
     run_script,
     step_index,
@@ -186,6 +187,48 @@ class TriggerBlocksTests(unittest.TestCase):
         for on in ("on: push\n", "on:\n  push:\n  push:\n", "on:\n    push:\n", "on:\n  push: [main]\n", "on:\n  push:{}\n"):
             with self.subTest(on=on), self.assertRaises(AssertionError):
                 trigger_blocks(on + "jobs:\n")
+
+
+class PermissionsEntriesTests(unittest.TestCase):
+    def test_it_reads_a_block_or_a_one_line_value(self) -> None:
+        block = "permissions: # least\n  # actions: read\n  actions: read # why\n\n  contents: write\t# tab\njobs:\n"
+        self.assertEqual({"actions": "read", "contents": "write"}, permissions_entries(block, ""))
+        self.assertEqual({"": "write-all"}, permissions_entries("permissions: write-all  # wide\njobs:\n", ""))
+        self.assertEqual({}, permissions_entries("permissions:\njobs:\n", ""))
+        self.assertIsNone(permissions_entries("jobs:\n  a:\n    permissions: read-all\n", ""))
+        job = "    runs-on: x\n    permissions:\n      issues: write\n    steps:\n      - run: echo permissions: x\n"
+        self.assertEqual({"issues": "write"}, permissions_entries(job, "    "))
+
+    def test_a_block_yaml_refuses_raises(self) -> None:
+        for text, message in (
+            ("permissions:#note\n  contents: read\n", "not a whole permissions: header"),
+            ("permissions:\n  contents: read\npermissions: write-all\n", "a second permissions: key"),
+            ("permissions:\n  contents: #note\n", "not one key: value"),
+            ("permissions:\n  contents: #\n", "not one key: value"),
+            ("permissions:\n  contents:read\n", "not one key: value"),
+            ("permissions:\n   contents: read\n", "not one key: value"),
+            ("permissions:\n  contents: write\n  contents: read\n", "appears twice"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, message):
+                permissions_entries(text + "jobs:\n", "")
+
+    def test_a_block_line_under_a_one_line_value_raises(self) -> None:
+        # The deep review of #6384: YAML refuses a block under a one-line
+        # value, but it read as both, so `contents: read` counted.
+        for text in ("permissions: write-all\n  contents: read\n", "permissions: {}  # none\n  contents: read\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, "under a one-line value"):
+                permissions_entries(text + "jobs:\n", "")
+        job = "    permissions: read-all\n      issues: write\n    steps:\n"
+        with self.assertRaisesRegex(AssertionError, "under a one-line value"):
+            permissions_entries(job, "    ")
+
+    def test_a_tab_in_a_block_lines_indent_raises(self) -> None:
+        # The deep review of #6384: only spaces were counted, so a tab-indented
+        # line ended the block, and its key dropped out of the read unseen.
+        for line in ("\tissues: write", "  \tissues: write", "\t  issues: write"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                permissions_entries(f"permissions:\n  contents: read\n{line}\njobs:\n", "")
+        self.assertEqual({"contents": "read"}, permissions_entries("permissions:\n  contents: read\n\t# note\n\t\njobs:\n", ""))
 
 
 class WorkflowStepTests(unittest.TestCase):
