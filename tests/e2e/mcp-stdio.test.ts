@@ -424,7 +424,9 @@ function writeFakeUrlOpeners(directory: string, script: string): void {
   }
 }
 
+/// The messages the fixture logged, none before it starts: a launch starts no server, the first prompt does.
 function readWire(path: string): WireEntry[] {
+  if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .trim()
     .split("\n")
@@ -1183,11 +1185,12 @@ describe("modern MCP stdio compatibility", () => {
     "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
     async () => {
       const root = createRoot("idle-words", MODERN_FIXTURE);
-      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
       await tui.waitForComposer(15_000);
-      // The server starts with the shell, lists its one tool, and stops once it has been idle for 300 ms.
+      // The server starts with the first prompt, lists its one tool, and stops once it has been idle for 300 ms.
+      await tui.sendText("Say hello.");
       await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
       expect(readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list")).toBe(true);
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
@@ -8539,13 +8542,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const live = compactRows(liveScreen);
       expect(live.some((line) => /^[├└] Cancelled /.test(line) && !line.includes(TOOL_NAME) && !line.includes(TOOL_ROW))).toBe(true);
       expect(live).toContain(`└ Cancelled using ${TOOL_ROW}`);
-      // The command's notice names no command, so no row holds the command
-      // line, its fx path, or its arguments; the call's own notice names its
-      // server and tool, as its row does.
-      const cancelledNotices = [
-        "▪ Cancelled · What can fx do differently?",
-        `▪ Cancelled using ${TOOL_ROW} · What can fx do differently?`,
-      ];
+      // The one cancel stopped both, so it shows one notice, which names
+      // neither: no row holds the command line, its fx path, or its
+      // arguments.
+      const cancelledNotices = ["▪ Cancelled · What can fx do differently?"];
       expect(live.filter((line) => line.startsWith("▪"))).toEqual(cancelledNotices);
       expect(live.filter((line) => line.includes(TOOL_NAME))).toEqual([]);
       expect(live.join("\n")).not.toContain("> out.txt");
@@ -8617,10 +8617,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      () => {
-        writeFileSync(join(root.workspace, "go"), "");
-        return fakeGatewayFinalText(finalText);
-      },
+      fakeGatewayFinalText(finalText),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
@@ -8639,8 +8636,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     await tui.waitForText("Would you like to run the following command?", 20_000);
     await tui.sendKeys("1");
     await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 40_000);
-    // The turn has ended, and no shell call follows the command: the box
-    // shows at once all the same, and nothing runs before the answer.
+    // The turn has ended, and no shell call follows the command: once the command calls the tool, the box shows at
+    // once all the same, and nothing runs before the answer.
+    writeFileSync(join(root.workspace, "go"), "");
     const mcpPrompt = "Allow this MCP tool call?";
     const pane = await tui.waitForPane((screen) => screen.includes(mcpPrompt) || fileText(codePath) !== "", 20_000);
     const asked = pane.includes(mcpPrompt);
