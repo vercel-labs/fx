@@ -6,9 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_reader = @import("../core/shared/url_reader.zig");
 const execution_memory = @import("../core/agent/execution_memory.zig");
-const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
@@ -81,7 +79,7 @@ test "interruptible full projection checks inside one oversized assistant entry"
         .segments = .{},
     } }};
     defer entries[0].assistant_turn.segments.deinit(alloc);
-    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 4 * build_checkpoint.work_quota);
 
     var probe = PendingInputProbe{};
     var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
@@ -150,7 +148,7 @@ test "interruptible full projection measurement checks inside one static segment
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
 
@@ -181,7 +179,7 @@ test "interruptible stored result measurement preserves projection state" {
     );
     defer capability.deinit();
 
-    const content = try alloc.alloc(u8, 16 * 1024);
+    const content = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(content);
     @memset(content, 'x');
     const handle = try result_store.storeLargeResultManaged(
@@ -247,7 +245,7 @@ test "interruptible full projection rendering retries after cancellation" {
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
     _ = try measureProjection(alloc, &projection, null, 80);
@@ -1852,10 +1850,11 @@ test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
 test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls.
-    const long = try alloc.alloc(u8, 6_000);
+    const run_len = build_checkpoint.work_quota * 3 / 2;
+    const long = try alloc.alloc(u8, run_len);
     defer alloc.free(long);
     @memset(long, 'a');
-    const params = try alloc.alloc(u8, 6_000);
+    const params = try alloc.alloc(u8, run_len);
     defer alloc.free(params);
     for (0..params.len / 2) |index| @memcpy(params[2 * index ..][0..2], "1;");
     const Case = struct { name: []const u8, parts: []const []const u8, tabs: usize = 0, cols: u16 = 80 };
@@ -1864,7 +1863,7 @@ test "a pending key stops the Ctrl+O rows in a long escape sequence or run of ta
         .{ .name = "link closed by BEL", .parts = &.{ "\x1b]8;;https://example.com/", long, "\x07link\x1b]8;;\x07" } },
         .{ .name = "style with many parameters", .parts = &.{ "\x1b[", params, "1mx" } },
         // At one column the `x` fills the row, so each tab moves nowhere.
-        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = 6_000, .cols = 1 },
+        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = run_len, .cols = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
@@ -3326,9 +3325,10 @@ const MergedCommandResultFixture = struct {
         var content: std.ArrayList(u8) = .empty;
         defer content.deinit(alloc);
         try content.appendSlice(alloc, "exit_code=0\n");
+        const line_count = build_checkpoint.work_quota * 3 / 2 / "stdout line 0000\n".len;
         for ([_][]const u8{ "stdout", "stderr" }) |stream| {
             try content.print(alloc, "<{s}>\n", .{stream});
-            for (0..400) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
+            for (0..line_count) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
             try content.print(alloc, "</{s}>\n", .{stream});
         }
         const handle = try result_store.storeLargeResultManaged(
@@ -7977,7 +7977,8 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
         _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored, null);
         const steps = test_command_byte_reader_steps - before;
         errdefer std.debug.print("{d} reader steps for {d} bytes\n", .{ steps, text.items.len });
-        // Five readers, each a piece of up to 4 KiB at a time.
+        // Five readers, each a piece of up to `command_record_piece_bytes`
+        // at a time.
         try std.testing.expect(steps < text.items.len / 100);
     }
 }
@@ -7990,7 +7991,7 @@ test "the Ctrl+O command readers poll for input once for each checkpoint quota t
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    try text.appendNTimes(alloc, 'x', 256 * 1024);
+    try text.appendNTimes(alloc, 'x', 64 * build_checkpoint.work_quota);
     try text.append(alloc, '\n');
     const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
     defer fixture.deinit(alloc);
@@ -8024,7 +8025,7 @@ test "a pending key stops a Ctrl+O command reader while it skips the other strea
     };
     // More of the other stream than the work between two polls, written in
     // chunks of 4 KiB, and a short record of the reader's own stream.
-    const long = try alloc.alloc(u8, 256 * 1024);
+    const long = try alloc.alloc(u8, 64 * build_checkpoint.work_quota);
     defer alloc.free(long);
     @memset(long, 'x');
     long[long.len - 1] = '\n';
@@ -10198,35 +10199,15 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
-/// A fetch's arguments as ACP and `fx ask` show them
-/// (`execution_memory.redactToolArgumentsJson`): each `url`, at any depth,
-/// as `url_reader.writeDisplay` shows it, and none of one that is not a
-/// string or of arguments no reader can tell a URL in (RULES.md R4.8). Other
+/// A fetch's arguments, and a toolbox run's that can carry one, as ACP and
+/// `fx ask` show them (`execution_memory.redactFetchArgumentsJson`): each
+/// `url`, at any depth, as `url_reader.writeDisplay` shows it, and none of
+/// one that is not a string or of arguments no reader can tell a URL in
+/// (RULES.md R4.8), whether toolbox carries the run or refuses it. Other
 /// calls' arguments show as written. The record keeps the call's own
 /// arguments. The result is `arguments_json` or lives in `scratch`.
 fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
-    if (!isFetchTool(detail.tool_name)) return arguments_json;
-    return execution_memory.redactToolArgumentsJson(scratch, detail.tool_name, arguments_json);
-}
-
-/// Puts the arguments a toolbox run of a fetch carries in `arguments`, as a
-/// direct fetch's show (`shownArgumentsJson`). `scratch` owns what it puts
-/// there.
-fn showCarriedFetchArguments(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
-    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
-    if (!isFetchTool(run.name)) return;
-    const carried = arguments.getPtr("arguments") orelse return;
-    const shown = try execution_memory.redactToolArgumentsJson(scratch, run.name, run.arguments_json);
-    carried.* = std.json.parseFromSliceLeaky(std.json.Value, scratch, shown, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The walk writes JSON (its fuzz target `tool_arguments_redaction`);
-        // were it ever not, none of the run's arguments shows.
-        else => .{ .string = url_reader.unreadable_text },
-    };
-}
-
-fn isFetchTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+    return (try execution_memory.redactFetchArgumentsJson(scratch, detail.tool_name, arguments_json)) orelse arguments_json;
 }
 
 /// One `arguments:` row that shows `arguments_json` as it was written.
@@ -10291,8 +10272,6 @@ fn appendFullSemanticArguments(
             return true;
         },
     };
-
-    try showCarriedFetchArguments(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -13283,6 +13262,36 @@ test "full projection shows a call's arguments nested exactly to the stringify l
     try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
     try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
     try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
+}
+
+test "full projection hides the credentials of a toolbox run of web_fetch that toolbox refuses, pads, or nests, as ACP does" {
+    const alloc = std.testing.allocator;
+    const http_url = "http://alice:hunter2@example.com/a";
+    const https_url = "https://alice:hunter2@example.com/p?token=tok_secret_99";
+    const runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"" ++ http_url ++ "\\\"}\",\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":[\"" ++ http_url ++ "\"]}",
+        "{\"run\":\"web_fetch\",\"url\":\"" ++ http_url ++ "\"}",
+        "{\"run\":\"web_fetch\",\"extra\":{\"url\":\"" ++ https_url ++ "\"}}",
+        // Carried, with the spaces toolbox keeps in the run's name.
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"}},\"note\":1}",
+    };
+    var failed_cases: usize = 0;
+    for (runs) |arguments_json| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, "toolbox", arguments_json);
+        defer alloc.free(painted);
+        const hidden = std.mem.find(u8, painted, "hunter2") == null and std.mem.find(u8, painted, "tok_secret_99") == null;
+        const shows_url = std.mem.find(u8, painted, "example.com") != null or std.mem.find(u8, painted, "[redacted URL]") != null;
+        if (hidden and shows_url) continue;
+        failed_cases += 1;
+        std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {

@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-3913",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "lane tests: a planted pull request without the architecture label that creates src/host/x.zig fails, a normal edit in an existing folder passes",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_check_architecture_lane"],
+      "passes": true
+    }
+  ]
+}

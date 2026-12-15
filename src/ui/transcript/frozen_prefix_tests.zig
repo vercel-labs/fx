@@ -702,7 +702,7 @@ fn toolRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metric
     } });
 }
 
-test "output into the running command renders its own block, not the finished ones in its tool run" {
+test "output into the running command leaves the memo no override for its lines" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
     defer runtime.deinit(alloc);
@@ -723,10 +723,13 @@ test "output into the running command renders its own block, not the finished on
     try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", true);
     try prepare(alloc, &runtime);
 
-    const rendered = source_preparation.override_blocks_rendered_for_test;
     try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "eight\n", true);
     try prepare(alloc, &runtime);
-    try std.testing.expectEqual(@as(usize, 1), source_preparation.override_blocks_rendered_for_test - rendered);
+    // The compact projection hides every output line, so the memo keeps no
+    // override for one: only the captured commands' status rows take one.
+    for (runtime.notebook.derived.memo.overrides.items) |override| {
+        try std.testing.expect(override.kind != .command_output);
+    }
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
@@ -756,11 +759,14 @@ test "output into the running command keeps every action and refreshes only its 
     var built: usize = 0;
     var refreshed: usize = 0;
     const maps = source_preparation.override_index_maps_for_test;
+    var blocks_rendered: usize = 0;
     for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
         try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
         const builds = Builds.start();
         const refreshes = source_preparation.override_refreshes_for_test;
+        const rendered = source_preparation.override_blocks_rendered_for_test;
         try prepare(alloc, &runtime);
+        blocks_rendered += source_preparation.override_blocks_rendered_for_test - rendered;
         built += builds.count();
         refreshed += source_preparation.override_refreshes_for_test - refreshes;
         _ = try expectSameAsFull(alloc, &runtime);
@@ -769,6 +775,9 @@ test "output into the running command keeps every action and refreshes only its 
     try std.testing.expectEqual(@as(usize, 4), refreshed);
     // The command's rows went in in order, so no frame mapped them.
     try std.testing.expectEqual(maps, source_preparation.override_index_maps_for_test);
+    // Every row the running command's block names is hidden, so no frame
+    // rendered it for the memo.
+    try std.testing.expectEqual(@as(usize, 0), blocks_rendered);
 
     // The command's end changes its row's status, so the step projects again.
     _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
@@ -895,6 +904,40 @@ test "a pruned command block dropped after a kept memo takes its anchors with it
     try std.testing.expect(try runtime.pruneOrphanedCommandStateAndReport(alloc));
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
     try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a running command reset after the window dropped its first output row clears its kept overrides" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\n", true);
+    // The block still names the dropped row, and it is the block's lowest id.
+    const dropped = command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{dropped}));
+    try std.testing.expectEqual(dropped, command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?);
+    // The compact view hides command output, so the memo keeps an override
+    // only for a row of another class.
+    const shown = runtime.notebook.command_output_blocks.items[0].lines.items[1].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, shown, .tool_status));
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.overrides.items.len > 0);
+
+    command_output_runtime.resetCommandOutputDisplay(&runtime, alloc, "test");
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+    // The command's first row left is the entry after its tool row.
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.derived.floor());
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.derived.memo.overrides.items.len);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
