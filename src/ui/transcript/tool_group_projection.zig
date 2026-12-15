@@ -10486,6 +10486,13 @@ pub fn incrementalRebuildStart(
     return first;
 }
 
+/// Whether `entries` end with a call core grouped, past only its output and
+/// hidden entries: the one case where a reply shown after them, from the
+/// assistant tail, closes a group (`groupStaysOpen`).
+pub fn endsInGroupedCall(entries: []const TranscriptEntry, details: []const ToolDetailRecord) bool {
+    return groupedCallRightBefore(entries, details, entries.len) != null;
+}
+
 /// The index of the call right before `cut`, past only the output and
 /// hidden entries between them, when core grouped that call; null when
 /// another entry or no call comes first.

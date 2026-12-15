@@ -100,7 +100,7 @@ GroupVals(n, st) == {n[j].val : j \in {k \in DOMAIN n : n[k].step = st /\ n[k].k
 \* command's output row belongs to its call and closes nothing.
 Closed(n, st, t) ==
     \/ \E k \in DOMAIN n : n[k].step > st /\ n[k].kind = "tool"
-    \/ t /\ \A k \in DOMAIN n : n[k].step <= st
+    \/ t /\ \A k \in DOMAIN n : n[k].kind = "tool" => n[k].step <= st
 Out(n, i, c, e, t) ==
     IF n[i].kind = "output" THEN <<"output", n[i].out, c>>
     ELSE <<n[i].val, n[i].det, c, e, GroupVals(n, n[i].step), Closed(n, n[i].step, t)>>
