@@ -1,11 +1,12 @@
 //! Best-effort lifecycle reporter for the herdr agent multiplexer.
 //!
-//! Each report uses a short-lived Unix socket. Failures and reply timeouts are
-//! ignored so the integration cannot block or terminate an fx session.
+//! The main loop posts complete lines. One sender waits for replies so a
+//! later connection cannot overtake an earlier one on a healthy server.
 
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const net_connect = @import("../../core/shared/net_connect.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const signal_storm = @import("../../core/shared/testing_signal_storm.zig");
 const host_target = @import("../../core/hosts/target.zig");
@@ -15,9 +16,12 @@ pub const State = enum { idle, working, blocked };
 
 // herdr protocol limits custom status to 32 bytes.
 const custom_status_max = 32;
-/// Maximum wait for herdr's one-line reply.
-/// How long fx waits for herdr's reply to a request.
 const response_wait_ms: i64 = 250;
+const close_check_ms: i64 = 10;
+const max_line_bytes = 1024;
+// Four startup reports and room for a burst of state transitions.
+const queue_capacity = 8;
+const Deadline = std.atomic.Value(i64);
 
 // Third-party reporters use the `custom:` source prefix.
 const source = "custom:fx";
@@ -58,14 +62,74 @@ pub const LastReport = struct {
     }
 };
 
+const Line = struct {
+    bytes: [max_line_bytes]u8 = undefined,
+    len: usize = 0,
+    kind: std.meta.Tag(Request),
+};
+
+const Sender = struct {
+    path: []const u8,
+    storage: [queue_capacity]Line = undefined,
+    queue: std.Io.Queue(Line) = undefined,
+    task: std.Io.Future(void) = undefined,
+    close_deadline: Deadline = .init(std.math.maxInt(i64)),
+
+    fn start(alloc: std.mem.Allocator, path: []const u8) !*Sender {
+        const self = try alloc.create(Sender);
+        errdefer alloc.destroy(self);
+        self.* = .{ .path = path };
+        self.queue = .init(&self.storage);
+        self.task = try io_mod.getIo().concurrent(run, .{self});
+        return self;
+    }
+
+    fn run(self: *Sender) void {
+        const io = io_mod.getIo();
+        while (true) {
+            const line = self.queue.getOne(io) catch return;
+            if (self.closing()) return;
+            self.transmit(&line);
+        }
+    }
+
+    fn closing(self: *Sender) bool {
+        return self.close_deadline.load(.acquire) != std.math.maxInt(i64);
+    }
+
+    fn stop(self: *Sender) void {
+        const io = io_mod.getIo();
+        // One shared budget for the last reply and all pane cleanup, not one per report.
+        self.close_deadline.store(io_mod.awakeMilliTimestamp() + close_check_ms, .release);
+        self.queue.close(io);
+        self.task.await(io);
+    }
+
+    fn transmit(self: *Sender, line: *const Line) void {
+        self.writeLine(line.bytes[0..line.len]) catch |err| {
+            debug_trace.logf("herdr", "send failed kind={s} err={s}", .{ @tagName(line.kind), @errorName(err) });
+            return;
+        };
+        debug_trace.logf("herdr", "sent {s}", .{@tagName(line.kind)});
+    }
+
+    fn writeLine(self: *Sender, bytes: []const u8) !void {
+        const fd = try net_connect.tryConnectUnix(self.path);
+        defer std.Io.Threaded.closeFd(fd);
+        // Never retry a partial line. Closing this socket discards the incomplete request.
+        const sent = std.c.send(fd, bytes.ptr, bytes.len, std.posix.MSG.NOSIGNAL);
+        if (sent < 0 or sent != bytes.len) return error.WriteFailed;
+        drainResponse(fd, &self.close_deadline);
+    }
+};
+
 pub const Client = struct {
     enabled: bool = false,
-    mutex: std.Io.Mutex = .init,
     alloc: ?std.mem.Allocator = null,
     socket_path: []u8 = &.{},
     pane_id: []u8 = &.{},
+    sender: ?*Sender = null,
     next_id: u64 = 1,
-    /// Guarded by `mutex`.
     last_report: LastReport = .{},
 
     pub fn shouldEnable(
@@ -83,6 +147,7 @@ pub const Client = struct {
     }
 
     pub fn initFromEnv(self: *Client, alloc: std.mem.Allocator) void {
+        if (comptime host_target.is_wasm) return;
         const socket_path = io_mod.getenv("HERDR_SOCKET_PATH");
         const pane_id = io_mod.getenv("HERDR_PANE_ID");
         if (!shouldEnable(io_mod.getenv("FX_HERDR"), socket_path, pane_id)) {
@@ -99,6 +164,12 @@ pub const Client = struct {
             alloc.free(path_copy);
             return;
         };
+        self.sender = Sender.start(alloc, path_copy) catch |err| {
+            debug_trace.logf("herdr", "disabled sender err={s}", .{@errorName(err)});
+            alloc.free(path_copy);
+            alloc.free(pane_copy);
+            return;
+        };
         self.alloc = alloc;
         self.socket_path = path_copy;
         self.pane_id = pane_copy;
@@ -107,20 +178,15 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
-        // Clear herdr's pane before freeing paths so exit does not leave a
-        // stale idle "fx" label behind.
+        if (comptime host_target.is_wasm) return;
+        const sender = self.sender orelse return;
+        const alloc = self.alloc.?;
+        sender.stop();
         self.release();
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.alloc) |alloc| {
-            if (self.socket_path.len > 0) alloc.free(self.socket_path);
-            if (self.pane_id.len > 0) alloc.free(self.pane_id);
-        }
-        self.socket_path = &.{};
-        self.pane_id = &.{};
-        self.alloc = null;
-        self.enabled = false;
+        alloc.destroy(sender);
+        alloc.free(self.socket_path);
+        alloc.free(self.pane_id);
+        self.* = .{};
     }
 
     /// Report a semantic lifecycle state. `custom_status` is a short (<=32 byte)
@@ -139,72 +205,48 @@ pub const Client = struct {
     fn sendReport(self: *Client, state: State, status: ?[]const u8, only_changes: bool) void {
         if (comptime host_target.is_wasm) return;
         if (!self.enabled) return;
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (!self.last_report.changed(state, status) and only_changes) return;
-        const request: Request = .{ .report = .{ .state = state, .custom_status = status } };
-        self.sendLocked(request) catch |err| {
-            debug_trace.logf("herdr", "send failed kind={s} err={s}", .{ @tagName(request), @errorName(err) });
-        };
+        var next = self.last_report;
+        if (!next.changed(state, status) and only_changes) return;
+        if (self.post(.{ .report = .{ .state = state, .custom_status = status } })) self.last_report = next;
     }
 
     /// Report fx's session id so herdr can associate the pane with a resumable
     /// session. Does not affect herdr's semantic state.
     pub fn reportSession(self: *Client, session_id: []const u8) void {
         if (session_id.len == 0) return;
-        self.send(.{ .session = session_id });
+        _ = self.post(.{ .session = session_id });
     }
 
     /// Name the pane/agent so herdr lists fx even while idle. Best-effort;
     /// called once at startup after the first state report.
     pub fn announce(self: *Client) void {
-        self.sendAll(&.{
-            .{ .pane_rename = agent_name },
-            .{ .agent_rename = agent_name },
-        });
+        _ = self.post(.{ .pane_rename = agent_name });
+        _ = self.post(.{ .agent_rename = agent_name });
     }
 
-    /// Remove fx from the pane on exit: drop the reported agent and clear the
-    /// label/name. Without this the pane keeps showing "fx" after fx is gone.
-    pub fn release(self: *Client) void {
-        self.sendAll(&.{
-            .{ .agent_rename = null },
-            .clear_authority,
-            .{ .pane_rename = null },
-        });
-    }
-
-    fn send(self: *Client, request: Request) void {
-        self.sendAll(&.{request});
-    }
-
-    fn sendAll(self: *Client, requests: []const Request) void {
-        if (comptime host_target.is_wasm) return;
-        if (!self.enabled) return;
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        for (requests) |request| {
-            self.sendLocked(request) catch |err| {
-                debug_trace.logf(
-                    "herdr",
-                    "send failed kind={s} err={s}",
-                    .{ @tagName(request), @errorName(err) },
-                );
-            };
+    fn release(self: *Client) void {
+        for ([_]Request{ .{ .agent_rename = null }, .clear_authority, .{ .pane_rename = null } }) |request| {
+            const line = self.encode(request) catch continue;
+            self.sender.?.transmit(&line);
         }
     }
 
-    fn sendLocked(self: *Client, request: Request) !void {
-        const io = io_mod.getIo();
-        var stream = try self.connectLocked();
-        defer stream.close(io);
+    fn post(self: *Client, request: Request) bool {
+        if (comptime host_target.is_wasm) return false;
+        const sender = self.sender orelse return false;
+        const line = self.encode(request) catch return true;
+        if ((sender.queue.put(io_mod.getIo(), &.{line}, 0) catch 0) == 1) return true;
+        debug_trace.logf("herdr", "dropped {s}: queue full or closed", .{@tagName(request)});
+        return false;
+    }
 
-        var buffer: [1024]u8 = undefined;
-        var stream_writer = stream.writer(io, &buffer);
-        const w = &stream_writer.interface;
-        const id = self.takeIdLocked();
+    fn encode(self: *Client, request: Request) !Line {
+        errdefer debug_trace.logf("herdr", "dropped {s}: line too long", .{@tagName(request)});
+        var line = Line{ .kind = request };
+        var writer: std.Io.Writer = .fixed(&line.bytes);
+        const w = &writer;
+        const id = self.next_id;
+        self.next_id += 1;
         switch (request) {
             .report => |r| try writeReportAgent(w, id, self.pane_id, r.state, r.custom_status),
             .session => |session_id| try writeReportAgentSession(w, id, self.pane_id, session_id),
@@ -212,20 +254,8 @@ pub const Client = struct {
             .agent_rename => |name| try writeRename(w, id, "agent.rename", "target", self.pane_id, "name", name),
             .clear_authority => try writeClearAuthority(w, id, self.pane_id),
         }
-        try w.flush();
-        drainResponse(stream.socket.handle);
-        debug_trace.logf("herdr", "sent {s} pane_id={s}", .{ @tagName(request), self.pane_id });
-    }
-
-    fn connectLocked(self: *Client) !std.Io.net.Stream {
-        const address = try std.Io.net.UnixAddress.init(self.socket_path);
-        return address.connect(io_mod.getIo());
-    }
-
-    fn takeIdLocked(self: *Client) u64 {
-        const id = self.next_id;
-        self.next_id += 1;
-        return id;
+        line.len = w.buffered().len;
+        return line;
     }
 };
 
@@ -235,22 +265,16 @@ fn clampStatus(custom_status: ?[]const u8) ?[]const u8 {
     return status[0..@min(status.len, custom_status_max)];
 }
 
-/// Wait briefly for herdr's single-line response before closing. herdr applies
-/// each request as it reads it; waiting serializes rapid-fire reports so a
-/// later one cannot race ahead of an earlier one. The wait polls the socket
-/// against a deadline and reads only what has arrived, so a herdr that never
-/// answers costs `response_wait_ms` and nothing more. A receive timeout on the
-/// socket would make `std.Io`'s reader panic on the EAGAIN it returns.
-fn drainResponse(socket: std.posix.socket_t) void {
-    const deadline = io_mod.milliTimestamp() + response_wait_ms;
+fn drainResponse(socket: std.posix.socket_t, close_deadline: *const Deadline) void {
+    const deadline = io_mod.awakeMilliTimestamp() + response_wait_ms;
     var buffer: [512]u8 = undefined;
     while (true) {
-        const remaining = deadline - io_mod.milliTimestamp();
+        const remaining = @min(deadline, close_deadline.load(.acquire)) - io_mod.awakeMilliTimestamp();
         if (remaining <= 0) return;
         var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 }};
-        switch (poll_once.pollOnce(&fds, remaining) catch return) {
+        switch (poll_once.pollOnce(&fds, @min(remaining, close_check_ms)) catch return) {
             .interrupted => continue,
-            .timed_out => return,
+            .timed_out => continue,
             .ready => {},
         }
         const count = std.posix.read(socket, &buffer) catch return;
@@ -349,18 +373,18 @@ test "waiting for herdr's reply ends at its line, at a close, or at the deadline
     // A reply that has arrived ends the wait at once.
     try peer.writeStreamingAll(io_mod.getIo(), "{\"id\":\"1\",\"result\":{}}\n");
     var started = io_mod.milliTimestamp();
-    drainResponse(handles[0]);
+    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
 
     // A herdr that never answers costs the deadline, and returns.
     started = io_mod.milliTimestamp();
-    drainResponse(handles[0]);
+    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
     try std.testing.expect(io_mod.milliTimestamp() - started >= response_wait_ms - 10);
 
     // A herdr that hangs up ends it too.
     _ = std.c.close(handles[1]);
     started = io_mod.milliTimestamp();
-    drainResponse(handles[0]);
+    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
 }
 
@@ -376,12 +400,35 @@ test "waiting for herdr's reply keeps its deadline while signals interrupt it" {
     try storm.start();
     defer storm.stop();
     const started_ms = io_mod.milliTimestamp();
-    drainResponse(handles[0]);
+    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
     std.testing.expect(elapsed_ms < 1_000) catch |err| {
         std.debug.print("the reply wait took {d} ms against its {d} ms deadline\n", .{ elapsed_ms, response_wait_ms });
         return err;
     };
+}
+
+test "a full Herdr queue preserves earlier reports and admits the latest state once space returns" {
+    var sender = Sender{ .path = "unused" };
+    sender.queue = .init(&sender.storage);
+    var client = Client{ .enabled = true, .sender = &sender };
+    var id = "saved-session".*;
+    client.reportSession(&id);
+    @memset(&id, 'x');
+    for (1..queue_capacity) |_| client.reportState(.working, null);
+    client.reportStateIfChanged(.idle, null);
+    try std.testing.expectEqual(State.working, client.last_report.state.?);
+    const first = try sender.queue.getOne(std.testing.io);
+    try std.testing.expect(std.mem.find(u8, first.bytes[0..first.len], "saved-session") != null);
+    client.reportStateIfChanged(.idle, null);
+    sender.queue.close(std.testing.io);
+    try std.testing.expectEqual(State.idle, client.last_report.state.?);
+    for (1..queue_capacity) |_| {
+        const line = try sender.queue.getOne(std.testing.io);
+        try std.testing.expect(std.mem.find(u8, line.bytes[0..line.len], "working") != null);
+    }
+    const last = try sender.queue.getOne(std.testing.io);
+    try std.testing.expect(std.mem.find(u8, last.bytes[0..last.len], "idle") != null);
 }
 
 test "shouldEnable requires both socket path and pane id" {
