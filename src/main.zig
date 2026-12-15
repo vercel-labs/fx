@@ -12081,7 +12081,10 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    // The pacer reads the screen's size, so the shell has one: a layout left
+    // undefined held whatever an earlier test left, and a narrow one shows
+    // the whole backlog at once.
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     const agent = &app.main_agent;
