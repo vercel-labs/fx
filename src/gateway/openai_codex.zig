@@ -977,14 +977,14 @@ test "OpenAI Codex shows none of the bytes of a token that the detail's cut spli
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
         const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
         defer alloc.free(wire);
         const detail = try testCodexDetail(alloc, wire, token);
         defer alloc.free(detail);
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
@@ -995,14 +995,14 @@ test "OpenAI Codex keeps every byte of a detail with no token near its cut" {
     const raw_answer_testing = @import("raw_answer_testing.zig");
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
-    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 400);
+    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 2 * types.provider_failure_detail_max_bytes);
     defer alloc.free(wire);
     const detail = try testCodexDetail(alloc, wire, token);
     defer alloc.free(detail);
     const filler: [39]u8 = @splat('x');
     const stars: [token.len]u8 = @splat('*');
     const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
-    const tail: [types.ModelFailureDiagnostic.max_bytes - "...".len - head.len]u8 = @splat('y');
+    const tail: [types.provider_failure_detail_max_bytes - "...".len - head.len]u8 = @splat('y');
     try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
 }
 
@@ -1408,7 +1408,7 @@ fn fuzzResponsesErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const code = try stream_fuzz.heldKeyText(arena, smith, 64);
-    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.ModelFailureDiagnostic.max_bytes);
+    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.provider_failure_detail_max_bytes);
     // A custom connection also sends a header value, which can sit inside the key.
     const secrets: []const []const u8 = if (smith.boolWeighted(1, 1)) &.{ stream_fuzz.inner_key, stream_fuzz.held_key } else &.{stream_fuzz.held_key};
     const wire = try arena.print("data: {{\"type\":\"error\",\"code\":{f},\"message\":{f}}}\n\n", .{ std.json.fmt(code, .{}), std.json.fmt(message, .{}) });

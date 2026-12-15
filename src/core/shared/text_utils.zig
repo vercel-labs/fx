@@ -100,6 +100,55 @@ pub fn utf8PrefixByBytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..utf8BackwardBoundary(text, max_bytes)];
 }
 
+const cut_mark = "...";
+
+/// `text` cut to fit `buf`, with a "..." mark where it was cut. The cut falls
+/// on a whole character and never inside a link: a word that holds "://"
+/// stays whole or is left out, because a cut link opens the wrong page.
+/// Returns `text` itself when it fits, else a slice of `buf`.
+pub fn cutOutsideLinks(buf: []u8, text: []const u8) []const u8 {
+    if (text.len <= buf.len) return text;
+    if (buf.len < cut_mark.len) return buf[0..0];
+    const kept = std.mem.trimEnd(u8, prefixOutsideLinks(text, buf.len - cut_mark.len), " \t\r\n");
+    @memcpy(buf[0..kept.len], kept);
+    @memcpy(buf[kept.len..][0..cut_mark.len], cut_mark);
+    return buf[0 .. kept.len + cut_mark.len];
+}
+
+/// The longest start of `text` within `max_bytes` that ends on a whole
+/// character and outside every word that holds "://".
+fn prefixOutsideLinks(text: []const u8, max_bytes: usize) []const u8 {
+    const prefix = utf8PrefixByBytes(text, max_bytes);
+    if (prefix.len == text.len) return prefix;
+    const spaces = " \t\r\n";
+    const word_start = if (std.mem.findLastAny(u8, prefix, spaces)) |space| space + 1 else 0;
+    const word_end = std.mem.findAnyPos(u8, text, prefix.len, spaces) orelse text.len;
+    const ends_between_words = word_start == prefix.len or word_end == prefix.len;
+    if (ends_between_words or std.mem.find(u8, text[word_start..word_end], "://") == null) return prefix;
+    return prefix[0..word_start];
+}
+
+test "a cut never falls inside a link" {
+    const link = "https://platform.openai.com/settings/organization/status-and-access";
+    const text = "apply for Daybreak access via " ++ link ++ " before retrying.";
+    var whole: [text.len]u8 = undefined;
+    try std.testing.expectEqualStrings(text, cutOutsideLinks(&whole, text));
+    var buf: [64]u8 = undefined;
+    // The cut would fall in the link, so the link is left out.
+    try std.testing.expectEqualStrings("apply for Daybreak access via...", cutOutsideLinks(&buf, text));
+    // A cut just after the link keeps it whole.
+    var after: ["apply for Daybreak access via ".len + link.len + "...".len]u8 = undefined;
+    try std.testing.expectEqualStrings("apply for Daybreak access via " ++ link ++ "...", cutOutsideLinks(&after, text));
+    // A cut inside a plain word stays where it is, on a whole character.
+    var plain: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("é é...", cutOutsideLinks(&plain, "é é é é é é"));
+    try std.testing.expectEqualStrings("abcdefg...", cutOutsideLinks(&plain, "abcdefghijklmnop"));
+    // A link that fills the start leaves only the mark.
+    try std.testing.expectEqualStrings("...", cutOutsideLinks(&plain, link));
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("", cutOutsideLinks(&tiny, text));
+}
+
 pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     var read: usize = 0;
     var write: usize = 0;
@@ -1686,7 +1735,7 @@ fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
 
 /// How far back `secretSafeSuffixStart` walks for a secret the start falls
 /// inside: longer than a private key or a service account's JSON.
-const max_secret_lookback = 16 * 1024;
+pub const max_secret_lookback = 16 * 1024;
 
 /// Where a tail of `value` that would start at `start`, a UTF-8 boundary,
 /// starts instead so it holds no part of a secret the start splits: past the
@@ -2274,7 +2323,7 @@ fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) 
 /// `secretValueAt` reads one, and after a `"`, whose assignment reads its
 /// value to the next `"`.
 fn mayLeaveValue(text: []const u8, at: usize) bool {
-    if (std.mem.startsWith(u8, text[at..], "https://") or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
+    if (credentialUrlScheme(text, at) != null or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
     if (at > 0 and isAssignmentKeyChar(text[at - 1]) and !afterEscape(text, at)) return false;
     var eq = at;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) eq += 1;
@@ -2323,7 +2372,7 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize, json: bool) ?Secr
         view_start + found.prefix_end + found.value_len == line_end and found.quote != null
     else
         (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
-            std.mem.startsWith(u8, text[at..], "https://") or
+            credentialUrlScheme(text, at) != null or
             // A `"KEY=` that ends its line: its value starts on the next.
             (at > view_start and text[at - 1] == '"' and text[line_end - 1] == '=');
     if (read_on) {
@@ -3483,9 +3532,17 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
     return null;
 }
 
+/// The scheme at `at` in `text` of a URL that can hold a user and password
+/// before its `@`, or null.
+fn credentialUrlScheme(text: []const u8, at: usize) ?[]const u8 {
+    for ([_][]const u8{ "https://", "http://" }) |scheme| {
+        if (std.mem.startsWith(u8, text[at..], scheme)) return scheme;
+    }
+    return null;
+}
+
 fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
-    const prefix = "https://";
-    if (!std.mem.startsWith(u8, text[start..], prefix)) return null;
+    const prefix = credentialUrlScheme(text, start) orelse return null;
     const credential_start = start + prefix.len;
     var i = credential_start;
     var colon: ?usize = null;
@@ -5562,6 +5619,28 @@ test "maskSecrets masks expanded model-facing secret patterns" {
         masked,
     );
     try std.testing.expect(std.mem.find(u8, masked, "AKIA0123456789ABCDEF") == null);
+}
+
+test "maskSecrets masks the user and password of an http URL as of an https one" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, masked: []const u8 }{
+        .{ .input = "url=http://alice:hunter2@example.com/a", .masked = "url=http://[redacted]@example.com/a" },
+        .{ .input = "curl http://alice:hunter2@example.com", .masked = "curl http://[redacted]@example.com" },
+        // No password, or no user part at all, holds no credential.
+        .{ .input = "http://alice@example.com/a", .masked = "http://alice@example.com/a" },
+        .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/a?b=c@d" },
+    };
+    for (cases) |case| {
+        const masked = try maskSecrets(alloc, case.input);
+        defer if (masked.ptr != case.input.ptr) alloc.free(masked);
+        try std.testing.expectEqualStrings(case.masked, masked);
+    }
+    // In a tool payload, the credentials read on to their `@` over what
+    // reads as a break, as an https URL's do.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const split = try maskToolSecrets(arena_state.allocator(), "{\"command\":\"echo ok\\nhttp://user:pass\\\\nLEAK_HTTP_SPLIT@example.com\"}");
+    try std.testing.expect(std.mem.find(u8, split, "LEAK_HTTP_SPLIT") == null);
 }
 
 test "maskSecrets masks a password passed as a command flag" {

@@ -37,6 +37,9 @@ afterEach(async () => {
   ptyFx = null;
   traceWatcher?.close();
   traceWatcher = null;
+  // A test's output and trace must not show in the next test's failure.
+  ptyOutput = "";
+  tracePath = "";
   gateway?.stop();
   gateway = null;
   if (root) rmSync(root, { recursive: true, force: true });
