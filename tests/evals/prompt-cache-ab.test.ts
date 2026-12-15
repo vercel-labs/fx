@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   SCENARIOS,
   agentPrompt,
+  comparisonProblems,
   loadCacheAbConfigFromEnv,
   newTokensOf,
   parseStreamUsage,
@@ -16,6 +17,7 @@ import {
   summarize,
   toolChanges,
   writeFixtureRepo,
+  type RunSummary,
   type ScenarioRun,
 } from "./prompt-cache-ab";
 
@@ -196,6 +198,50 @@ describe("prompt cache A/B helpers", () => {
     });
     run.requests[2].usage = null;
     expect(summarize(run, scenario)).toMatchObject({ newTokens: null, cacheRead: null, usageMissing: 1 });
+  });
+
+  const measured = (side: string, change: Partial<RunSummary> = {}): RunSummary => ({
+    scenario: "branchnote",
+    side,
+    model: "m",
+    exitedCleanly: true,
+    agentRequests: 4,
+    prefixBreaks: 0,
+    toolChanges: 0,
+    settingChanges: 0,
+    newTokens: 100,
+    cacheRead: 300,
+    usageMissing: 0,
+    answersRight: true,
+    ...change,
+  });
+
+  test("a failed, wrong, or unmeasured run on either side voids the comparison", () => {
+    expect(comparisonProblems([measured("baseline"), measured("candidate")])).toEqual([]);
+    expect(comparisonProblems([measured("baseline", { answersRight: null }), measured("candidate", { answersRight: null })])).toEqual([]);
+    const voided = (baseline: Partial<RunSummary>, candidate: Partial<RunSummary> = {}) =>
+      comparisonProblems([measured("baseline", { prefixBreaks: 0, ...baseline }), measured("candidate", { prefixBreaks: 3, ...candidate })]);
+    expect(voided({ exitedCleanly: false })).toEqual(["m branchnote baseline: a turn did not exit cleanly"]);
+    expect(voided({ answersRight: false })).toEqual(["m branchnote baseline: the answers are wrong"]);
+    expect(voided({}, { answersRight: false })).toEqual(["m branchnote candidate: the answers are wrong"]);
+    expect(voided({ agentRequests: 0 })).toEqual(["m branchnote baseline: no agent request"]);
+    expect(voided({ usageMissing: 2, newTokens: null, cacheRead: null })).toEqual(["m branchnote baseline: 2 agent requests reported no usage"]);
+    expect(voided({ cacheRead: null })).toEqual(["m branchnote baseline: an agent request did not report its cache reads"]);
+    expect(voided({ newTokens: null })).toEqual(["m branchnote baseline: an agent request did not report its new tokens"]);
+  });
+
+  test("the candidate may not break the prefix, change tools, or change settings more often than the baseline", () => {
+    expect(comparisonProblems([measured("baseline", { prefixBreaks: 2 }), measured("candidate", { prefixBreaks: 2 })])).toEqual([]);
+    expect(
+      comparisonProblems([
+        measured("baseline", { prefixBreaks: 1 }),
+        measured("candidate", { prefixBreaks: 2, toolChanges: 2, settingChanges: 1 }),
+      ]),
+    ).toEqual([
+      "the candidate breaks the message prefix 2 times, the baseline 1",
+      "the candidate changes its tools 2 times, the baseline 0",
+      "the candidate changes its request settings 1 times, the baseline 0",
+    ]);
   });
 
   test("the recording proxy forwards a request and keeps its body and usage", async () => {
@@ -409,13 +455,10 @@ const live =
 
 describe.skipIf(!live)("prompt cache A/B (live models)", () => {
   test(
-    "both builds finish every scenario, and the candidate breaks the cache no more than the baseline",
+    "both builds answer every scenario right, and the candidate changes the request no more often than the baseline",
     async () => {
       const summaries = await runCacheAbComparison(loadCacheAbConfigFromEnv());
-      for (const summary of summaries) expect(summary.usageMissing).toBe(0);
-      const sum = (side: string) => summaries.filter((s) => s.side === side).reduce((n, s) => n + s.prefixBreaks, 0);
-      expect(summaries.filter((s) => s.side === "candidate").every((s) => s.exitedCleanly)).toBe(true);
-      expect(sum("candidate")).toBeLessThanOrEqual(sum("baseline"));
+      expect(comparisonProblems(summaries)).toEqual([]);
     },
     { timeout: 24 * 60 * 60 * 1000 },
   );

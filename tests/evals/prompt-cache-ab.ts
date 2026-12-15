@@ -533,6 +533,39 @@ export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
   };
 }
 
+/**
+ * Why the comparison of `summaries` cannot stand; empty when it can. A run
+ * on either side that did not exit cleanly, answered wrong, sent no agent
+ * request, or left a usage count unknown voids the comparison, so nothing is
+ * compared. Otherwise the candidate may not break the message prefix, change
+ * its tools, or change its request settings more often than the baseline.
+ */
+export function comparisonProblems(summaries: RunSummary[]): string[] {
+  const problems: string[] = [];
+  for (const s of summaries) {
+    const run = `${s.model} ${s.scenario} ${s.side}`;
+    if (!s.exitedCleanly) problems.push(`${run}: a turn did not exit cleanly`);
+    if (s.answersRight === false) problems.push(`${run}: the answers are wrong`);
+    if (s.agentRequests === 0) problems.push(`${run}: no agent request`);
+    if (s.usageMissing > 0) problems.push(`${run}: ${s.usageMissing} agent requests reported no usage`);
+    else if (s.cacheRead === null) problems.push(`${run}: an agent request did not report its cache reads`);
+    else if (s.newTokens === null) problems.push(`${run}: an agent request did not report its new tokens`);
+  }
+  if (problems.length > 0) return problems;
+  const counts = [
+    ["prefixBreaks", "breaks the message prefix"],
+    ["toolChanges", "changes its tools"],
+    ["settingChanges", "changes its request settings"],
+  ] as const;
+  for (const [count, what] of counts) {
+    const total = (side: string) => summaries.filter((s) => s.side === side).reduce((n, s) => n + s[count], 0);
+    if (total("candidate") > total("baseline")) {
+      problems.push(`the candidate ${what} ${total("candidate")} times, the baseline ${total("baseline")}`);
+    }
+  }
+  return problems;
+}
+
 export interface CacheAbConfig {
   baselineBin: string;
   candidateBin: string;
