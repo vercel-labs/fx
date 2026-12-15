@@ -2279,13 +2279,18 @@ test "fx ask under no_color proves the rows its neutral frames write, bold, dim 
 }
 
 /// Fails when `bytes` open a style or a link: an SGR with a parameter other
-/// than a reset, or an OSC 8 with a URI.
+/// than a reset, or an OSC 8 with a URI. An OSC 8 ends where the terminal
+/// ends it (`display_width.ansiSequenceEnd`), and the bytes inside it are no
+/// style.
 fn expectNoStyleOpens(bytes: []const u8) !void {
     var index: usize = 0;
-    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| {
+        index = escape + 1;
         const rest = bytes[escape..];
         if (std.mem.startsWith(u8, rest, link_rows.osc8_prefix)) {
-            const sequence = bytes[escape..display_width.ansiSequenceEnd(bytes, escape)];
+            index = display_width.ansiSequenceEnd(bytes, escape);
+            const sequence = bytes[escape..index];
+            test_osc8_read_bytes += sequence.len;
             const effect = link_rows.linkSequence(sequence) orelse continue;
             if (effect == .open) {
                 std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(sequence[0..@min(sequence.len, 40)]) });
@@ -2312,6 +2317,29 @@ test "expectNoStyleOpens reads each OSC 8 by itself" {
     try expectNoStyleOpens("\x1b]8;\x07plain");
     try expectNoStyleOpens("\x1b]8;id=1;\x07closed");
     try std.testing.expectError(error.TestUnexpectedResult, expectNoStyleOpens("\x1b]8;id=1;https://example.com\x07docs"));
+}
+
+/// How many bytes `expectNoStyleOpens` read to find where each OSC 8 ends.
+threadlocal var test_osc8_read_bytes: usize = 0;
+
+// From #6516's deep review (FXC-4757): it read on from the ESC after each
+// OSC 8, so it took an SGR inside one for a style, and each OSC 8 that no BEL
+// or ST ends read on to the end of the bytes, in quadratic time.
+test "expectNoStyleOpens reads an OSC 8 once, as the terminal does" {
+    try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x07plain");
+    try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x1b\\plain");
+    try std.testing.expectError(error.TestUnexpectedResult, expectNoStyleOpens("\x1b]8;id=1\x07\x1b[31mred"));
+    var read: [2]usize = undefined;
+    for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(std.testing.allocator);
+        for (0..openers) |_| try bytes.appendSlice(std.testing.allocator, link_rows.osc8_prefix ++ ";x");
+        const before = test_osc8_read_bytes;
+        try expectNoStyleOpens(bytes.items);
+        read[index] = test_osc8_read_bytes - before;
+    }
+    errdefer std.debug.print("{d} bytes read for 2048 openers, {d} for 4096\n", .{ read[0], read[1] });
+    try std.testing.expect(read[1] <= 2 * read[0] + 64);
 }
 
 test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {
