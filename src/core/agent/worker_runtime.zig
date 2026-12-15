@@ -1308,6 +1308,8 @@ pub const WorkerRuntime = struct {
     next_question_ticket: std.atomic.Value(u32) = .init(1),
     pending_question_shared: ?OwnedQuestionBatch = null,
     pending_question_ticket: QuestionTicket = 0,
+    /// Set for a bridged ask whose program can end: once it is true, an answer is refused.
+    pending_question_gate: ?*const std.atomic.Value(bool) = null,
     pending_question_response: QuestionResponse = .pending,
     question_waiters: ?*QuestionWaiter = null,
     /// The settings the next turns start with. Only this file reads or
@@ -5514,7 +5516,7 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn requestQuestionBatchAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, 0);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, 0, null);
     }
 
     pub fn requestQuestionBatchAnswerBlockingWithTicket(
@@ -5523,15 +5525,27 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         ticket: QuestionTicket,
     ) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, ticket);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, ticket, null);
+    }
+
+    /// As `requestQuestionBatchAnswerBlockingWithTicket`, for a question whose program can end:
+    /// once `gate` is true, no answer is accepted, and the question ends as canceled.
+    pub fn requestQuestionBatchAnswerBlockingWithTicketGated(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        ticket: QuestionTicket,
+        gate: *const std.atomic.Value(bool),
+    ) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, ticket, gate);
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery, 0);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery, 0, null);
     }
 
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, 0);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, 0, null);
     }
 
     pub fn requestMcpElicitationAnswerBlockingWithTicket(
@@ -5540,7 +5554,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         ticket: QuestionTicket,
     ) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, ticket);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, ticket, null);
     }
 
     fn removeQuestionWaiterLocked(self: *WorkerRuntime, waiter: *QuestionWaiter) void {
@@ -5568,7 +5582,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested and
                 !self.questionTurnCancelled(source))
             {
-                self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
+                self.waitForChange() catch break;
             }
             if (waiter.cancelled or
                 self.worker_stop_requested or
@@ -5587,6 +5601,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
         ticket: QuestionTicket,
+        gate: ?*const std.atomic.Value(bool),
     ) !?[][]u8 {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
@@ -5601,14 +5616,19 @@ pub const WorkerRuntime = struct {
         } else {
             std.debug.assert(self.pending_question_shared == null);
         }
+        if (gate) |flag| {
+            if (flag.load(.acquire)) return null;
+        }
 
         self.pending_question_shared = owned;
         if (comptime !builtin.single_threaded) self.pending_question_ticket = ticket;
+        self.pending_question_gate = gate;
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = .pending;
         self.worker_events.append(alloc, .question_requested) catch |err| {
             self.pending_question_shared = null;
             self.pending_question_ticket = 0;
+            self.pending_question_gate = null;
             self.pending_question_response = .pending;
             self.worker_cond.broadcast(io_mod.getIo());
             return err;
@@ -5631,6 +5651,7 @@ pub const WorkerRuntime = struct {
             self.pending_question_shared = null;
         }
         self.pending_question_ticket = 0;
+        self.pending_question_gate = null;
 
         const response = self.pending_question_response;
         self.pending_question_response = .pending;
@@ -5666,6 +5687,18 @@ pub const WorkerRuntime = struct {
             freeQuestionResponse(alloc, new_response);
             debug_trace.logf("worker", "ignored late question response pending=false", .{});
             return;
+        }
+        if (answers != null) {
+            if (self.pending_question_gate) |gate| {
+                if (gate.load(.acquire)) {
+                    // The question's program ended first: the answer is refused, and the question ends.
+                    freeQuestionResponse(alloc, new_response);
+                    self.pending_question_response = .cancelled;
+                    debug_trace.logf("worker", "refused a question answer: its program had ended", .{});
+                    self.worker_cond.broadcast(io_mod.getIo());
+                    return;
+                }
+            }
         }
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = new_response;
@@ -15724,6 +15757,93 @@ test "two concurrent question requests serialize on the slot without panicking" 
     try expectAskReturns(second_thread, &second_state.returned, &runtime, null);
     defer freeAnswers(alloc, second_state.answers);
     try std.testing.expectEqualStrings("No", second_state.answers.?[0]);
+}
+
+fn runQuestionRequestGated(
+    state: *QuestionThreadState,
+    runtime: *WorkerRuntime,
+    entries: []const types.QuestionBatchEntry,
+    ticket: WorkerRuntime.QuestionTicket,
+    gate: *const std.atomic.Value(bool),
+) void {
+    defer state.returned.set(io_mod.getIo());
+    state.answers = runtime.requestQuestionBatchAnswerBlockingWithTicketGated(std.testing.allocator, entries, ticket, gate) catch |err| {
+        state.err = err;
+        return;
+    };
+}
+
+test "an answer that arrives after the program ended is refused, and the question ends" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Ended?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(false);
+    const ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    var shown = try waitForQuestionSnapshot(&runtime);
+    defer shown.deinit(alloc);
+
+    // The program ends: its bridged call's cancel flag is set. The watch has not withdrawn yet.
+    gate.store(true, .release);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+
+    const ended = testing_event.setInTime(&state.returned);
+    if (!ended) runtime.requestStop();
+    thread.join();
+    try std.testing.expect(ended);
+    try std.testing.expect(state.err == null);
+    try std.testing.expect(state.answers == null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+}
+
+test "a question whose program already ended is not shown, and an answer that comes later reaches no question" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Late?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(true);
+    const ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    const ended = testing_event.setInTime(&state.returned);
+    if (!ended) runtime.requestStop();
+    thread.join();
+    try std.testing.expect(ended);
+    try std.testing.expect(state.answers == null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+}
+
+test "an answer while the program runs is accepted through the gate" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Running?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(false);
+    const ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    var shown = try waitForQuestionSnapshot(&runtime);
+    defer shown.deinit(alloc);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try expectAskReturns(thread, &state.returned, &runtime, null);
+    defer freeAnswers(alloc, state.answers);
+    try std.testing.expectEqualStrings("Yes", state.answers.?[0]);
 }
 
 fn runQuestionRequestWithTicket(

@@ -4,7 +4,7 @@
 //! Each bash call runs through `tool_runtime.executeToolCallAuthorized` on a
 //! `bash_session` tool, which creates the real `McpCallBridgeState`, registers
 //! the real bridge (`tool_bridge.register`), and runs `managed.startCaptured`
-//! with the real `&registration.hold` and steering yield. Each `fx tool ask`
+//! with the real end notice and steering yield. Each `fx tool ask`
 //! client connects over a real Unix socket to the bridge, passes through
 //! `bridge.zig`'s `holds_prompt` lock and `authorizeGated`, runs `runBridgeAsk`
 //! and `QuestionWatch`, and enters `WorkerRuntime`'s serialized question slot.
@@ -40,8 +40,9 @@ const req_count = 3;
 const ask_req_count = 2;
 const elicit_index = 2;
 const answer_window_ms: i64 = 1500;
+/// A queued ask that takes the lock on a hand-off is slower than an answer: it passes its checks first.
+const hand_off_window_ms: i64 = 5_000;
 const still_waiting_probe_ms: i64 = 50;
-const held_yield_probe_ms: i64 = 400;
 const shutdown_limit_ms: i64 = 5000;
 const admit_limit_ms: i64 = 2000;
 const register_limit_ms: i64 = 2000;
@@ -223,15 +224,19 @@ fn callHarnessBash(ctx: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInpu
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &self.steer,
         .cancel_flag = &run.cancel,
+        .end_notice = .{ .id = tool_bridge.bridge.commandId(registration), .notify = tool_bridge.bridge.commandEnded },
     };
     input.authority = authorityFor(input);
     run.prepared = self.managed.startCaptured(self.alloc, input) catch |err| blk: {
         run.err = err;
         break :blk null;
     };
+    // The program's end ends the registration (end_notice); without a program, nothing will.
+    if (run.prepared == null) tool_bridge.bridge.commandEnded(tool_bridge.bridge.commandId(registration));
     run.captured_done.store(true, .seq_cst);
     run.waitUnregister();
-    endRegistration(registration);
+    // The call returns here, as a yielded call does; the program's requests stay served until it ends.
+    tool_bridge.bridge.unfollow(registration);
     return .{ .success = try ctx.allocator.dupe(u8, "ok") };
 }
 
@@ -453,9 +458,6 @@ const Harness = struct {
     worker: *worker_runtime.WorkerRuntime,
     session: *session_runtime.SessionRuntime,
     steer: std.atomic.Value(bool) = .init(false),
-    gate_mutex: std.Io.Mutex = .init,
-    gate_cond: std.Io.Condition = .init,
-    gate_queued_ask: bool = false,
     first: ?*Run = null,
     last_socket_path: ?[]const u8 = null,
     last_token: tool_bridge.core.Token = @splat(0),
@@ -502,20 +504,8 @@ const Harness = struct {
         _: ?*const @import("src/core/output/diff.zig").FileReview,
         _: ?[]const types.PermissionGrant,
     ) anyerror!permission_request.OwnedPermissionResponse {
-        const self: *Harness = @ptrCast(@alignCast(raw));
-        const io = io_mod.getIo();
-        self.gate_mutex.lockUncancelable(io);
-        while (self.gate_queued_ask) self.gate_cond.waitUncancelable(io, &self.gate_mutex);
-        self.gate_mutex.unlock(io);
+        _ = raw;
         return permission_request.OwnedPermissionResponse.init(alloc, .once, null);
-    }
-
-    fn armQueuedGate(self: *Harness, armed: bool) void {
-        const io = io_mod.getIo();
-        self.gate_mutex.lockUncancelable(io);
-        self.gate_queued_ask = armed;
-        if (!armed) self.gate_cond.broadcast(io);
-        self.gate_mutex.unlock(io);
     }
 
     fn slot(self: *Harness) u32 {
@@ -671,9 +661,8 @@ const Harness = struct {
     fn doYield(self: *Harness) !void {
         if (!std.mem.eql(u8, self.bash(), "first") or self.prog != .running) return self.refuse("yield");
         const run = self.first orelse return self.refuse("yield");
-        const window: i64 = if (self.anyOpen()) held_yield_probe_ms else answer_window_ms;
         self.steer.store(true, .seq_cst);
-        _ = waitDone(&run.captured_done, window);
+        _ = waitDone(&run.captured_done, answer_window_ms);
         self.steer.store(false, .seq_cst);
         if (run.captured_done.load(.seq_cst)) {
             if (run.prepared) |prepared| {
@@ -708,7 +697,6 @@ const Harness = struct {
         for (0..ask_req_count) |idx| {
             const item = self.reqs[idx];
             if (item.stage == .queued) {
-                self.armQueuedGate(true);
                 if (item.call) |call| call.shutdownWrite();
             }
         }
@@ -723,6 +711,32 @@ const Harness = struct {
         }
         if (self.hasQueuedAsk()) io_mod.sleep(15 * std.time.ns_per_ms);
         self.prog = .gone;
+        try self.settleProgramEnd();
+    }
+
+    /// The program's end withdraws every question it had open, at once (AskWait `Gone`).
+    /// Its bridged call's reply is refused, and an admitted request is told withdrawn.
+    fn settleProgramEnd(self: *Harness) !void {
+        const started = io_mod.milliTimestamp();
+        for (0..req_count) |idx| {
+            if (self.reqs[idx].stage != .shown and self.reqs[idx].stage != .slot_wait) continue;
+            // An MCP elicitation has no question watch in this harness: the program's end cancels its
+            // ticket here, as the app's DeadlineWatch does on the lifecycle flag.
+            if (idx >= ask_req_count) {
+                if (self.reqs[idx].elicit) |elicit| _ = self.worker.cancelQuestionTicket(elicit.ticket);
+            }
+            while (!self.reqDone(idx)) {
+                if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            if (!self.reqDone(idx)) {
+                try self.note("program end did not withdraw an open question");
+                continue;
+            }
+            self.reqs[idx].stage = .done;
+            const told = self.reqTold(idx);
+            self.reqs[idx].told = if (told == .unavailable) .withdrawn else told;
+        }
     }
 
     fn doGone(self: *Harness) !void {
@@ -731,7 +745,12 @@ const Harness = struct {
     }
 
     fn doSendElicit(self: *Harness) !void {
-        if (!std.mem.eql(u8, self.bash(), "first")) {
+        if (self.prog != .running) {
+            self.reqs[elicit_index].stage = .done;
+            self.reqs[elicit_index].told = .unavailable;
+            return;
+        }
+        if (!std.mem.eql(u8, self.bash(), "first") and !std.mem.eql(u8, self.bash(), "yielded")) {
             self.reqs[elicit_index].stage = .done;
             self.reqs[elicit_index].told = .unavailable;
             return;
@@ -769,17 +788,12 @@ const Harness = struct {
     }
 
     fn doSend(self: *Harness, k: usize) !void {
-        if (self.prog != .running or self.reqs[k].stage != .none) return self.refuse("send");
+        if (self.reqs[k].stage != .none) return self.refuse("send");
         if (k == elicit_index) return self.doSendElicit();
 
-        const socket_path = if (std.mem.eql(u8, self.bash(), "first"))
-            self.first.?.socket_path
-        else
-            (self.last_socket_path orelse "");
-        const token = if (std.mem.eql(u8, self.bash(), "first"))
-            self.first.?.token
-        else
-            self.last_token;
+        const own_run = self.first != null and std.mem.eql(u8, self.bash(), "first");
+        const socket_path = if (own_run) self.first.?.socket_path else (self.last_socket_path orelse "");
+        const token = if (own_run) self.first.?.token else self.last_token;
         const call = try self.alloc.create(AskCall);
         call.* = .{
             .index = k,
@@ -793,7 +807,7 @@ const Harness = struct {
         thread.detach();
         _ = waitDone(&call.sent, answer_window_ms);
 
-        if (!std.mem.eql(u8, self.bash(), "first") or !self.ui) {
+        if (self.prog != .running or !self.ui) {
             if (!waitDone(&call.done, answer_window_ms)) {
                 try self.note("send refusal timed out");
                 return;
@@ -845,37 +859,6 @@ const Harness = struct {
         self.reqs[k].stage = .queued;
     }
 
-    fn doShow(self: *Harness, k: usize) !void {
-        if (k >= ask_req_count or self.reqs[k].stage != .queued or self.prog != .running) {
-            return self.refuse("show");
-        }
-        for (0..ask_req_count) |idx| {
-            if (self.reqs[idx].stage == .shown or self.reqs[idx].stage == .slot_wait) {
-                return self.refuse("show");
-            }
-        }
-        const call = self.reqs[k].call orelse return self.refuse("show");
-        call.was_queued.store(false, .release);
-        const waiters_before = self.worker.questionWaiterCount();
-        self.armQueuedGate(false);
-        const expected_id: u32 = @intCast(k + 1);
-        const started = io_mod.milliTimestamp();
-        while (self.slot() != expected_id and self.worker.questionWaiterCount() <= waiters_before and !call.done.load(.seq_cst)) {
-            if (io_mod.milliTimestamp() - started >= answer_window_ms) break;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
-        if (self.slot() == expected_id) {
-            self.reqs[k].stage = .shown;
-            self.asked += 1;
-            return;
-        }
-        if (self.worker.questionWaiterCount() > waiters_before) {
-            self.reqs[k].stage = .slot_wait;
-            return;
-        }
-        try self.note("queued ask did not show");
-    }
-
     fn doGiveUp(self: *Harness, k: usize) !void {
         if (k >= ask_req_count or self.reqs[k].stage != .queued or self.prog != .gone) {
             return self.refuse("give_up");
@@ -886,7 +869,6 @@ const Harness = struct {
             }
         }
         const call = self.reqs[k].call orelse return self.refuse("give_up");
-        self.armQueuedGate(false);
         if (!waitDone(&call.done, answer_window_ms)) {
             try self.note("queued ask did not give up");
             return;
@@ -895,16 +877,11 @@ const Harness = struct {
         self.reqs[k].told = .gave_up;
     }
 
-    fn armQueuedAskIfAny(self: *Harness, k: usize) void {
-        if (k >= ask_req_count) return;
-        for (0..ask_req_count) |idx| {
-            if (idx != k and self.reqs[idx].stage == .queued) self.armQueuedGate(true);
-        }
-    }
-
     fn doAnswer(self: *Harness, k: usize) !void {
         if (self.reqs[k].stage != .shown) return self.refuse("answer");
-        self.armQueuedAskIfAny(k);
+        const queued = self.lowestOther(k, .queued);
+        // The waiter that takes the slot on this answer, shown as its slot id; 0 when none waits.
+        const waiter_slot: u32 = if (self.lowestOther(k, .slot_wait)) |w| @intCast(w + 1) else 0;
         try self.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &.{"A"}, null);
         const started = io_mod.milliTimestamp();
         while (!self.reqDone(k)) {
@@ -917,11 +894,53 @@ const Harness = struct {
         self.reqs[k].stage = .done;
         self.reqs[k].told = self.reqTold(k);
         self.promoteWaiterAfter(k);
+        if (queued) |q| try self.handOffTo(q, waiter_slot);
+    }
+
+    /// The first request of `stage` other than `k`, if any, MCP elicitation included.
+    fn lowestOther(self: *const Harness, k: usize, stage: Stage) ?usize {
+        for (0..req_count) |idx| {
+            if (idx != k and self.reqs[idx].stage == stage) return idx;
+        }
+        return null;
+    }
+
+    /// The answer or end that frees `bridge.prompt` hands it to the queued ask `q` in the same
+    /// step (AskWait `AnswerHandOff`): `q` shows at once, or waits in the slot behind a waiter.
+    fn handOffTo(self: *Harness, q: usize, waiter_slot: u32) !void {
+        const call = self.reqs[q].call orelse return self.refuse("hand off");
+        const expected: u32 = @intCast(q + 1);
+        const started = io_mod.milliTimestamp();
+        while (!call.done.load(.seq_cst)) {
+            if (self.handedOff(waiter_slot, expected)) break;
+            if (io_mod.milliTimestamp() - started >= hand_off_window_ms) break;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        if (waiter_slot != 0) {
+            if (self.handedOff(waiter_slot, expected)) {
+                call.was_queued.store(false, .release);
+                self.reqs[q].stage = .slot_wait;
+                return;
+            }
+        } else if (self.slot() == expected) {
+            call.was_queued.store(false, .release);
+            self.reqs[q].stage = .shown;
+            self.asked += 1;
+            return;
+        }
+        const told_text = try self.alloc.print("queued ask did not take the lock on hand-off: done={any} told={s} slot={d} waiters={d}", .{ call.done.load(.seq_cst), @tagName(call.told), self.slot(), self.worker.questionWaiterCount() });
+        try self.note(told_text);
+    }
+
+    /// Whether the hand-off has happened: the waiter holds the slot, and the queued ask waits
+    /// behind it; or, with no waiter, the queued ask holds the slot.
+    fn handedOff(self: *Harness, waiter_slot: u32, expected: u32) bool {
+        if (waiter_slot != 0) return self.slot() == waiter_slot and self.worker.questionWaiterCount() >= 1;
+        return self.slot() == expected;
     }
 
     fn doEsc(self: *Harness, k: usize) !void {
         if (self.reqs[k].stage != .shown) return self.refuse("esc");
-        self.armQueuedAskIfAny(k);
         if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
         self.cancelled = true;
         self.worker.requestInteractiveCancel(.ask);
@@ -950,12 +969,7 @@ const Harness = struct {
             }
         }
         if (shown_idx) |k| {
-            self.armQueuedAskIfAny(k);
             if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
-        } else {
-            for (0..ask_req_count) |idx| {
-                if (self.reqs[idx].stage == .queued) self.armQueuedGate(true);
-            }
         }
         self.cancelled = true;
         self.worker.requestTurnCancel();
@@ -973,40 +987,6 @@ const Harness = struct {
         }
         self.finishTurnCancelWaiters(shown_idx, .cancelled);
         if (self.prog == .running) try self.stopRunningProgram();
-    }
-
-    fn doWithdraw(self: *Harness, k: usize) !void {
-        if ((self.reqs[k].stage != .shown and self.reqs[k].stage != .slot_wait) or self.prog != .gone) {
-            return self.refuse("withdraw");
-        }
-        if (self.reqs[k].stage == .shown) self.armQueuedAskIfAny(k);
-        if (k < ask_req_count) {
-            const call = self.reqs[k].call orelse return self.refuse("withdraw");
-            call.shutdownWrite();
-        } else {
-            const elicit = self.reqs[k].elicit orelse return self.refuse("withdraw");
-            _ = self.worker.cancelQuestionTicket(elicit.ticket);
-        }
-        const expected_slot: u32 = @intCast(k + 1);
-        const started = io_mod.milliTimestamp();
-        while (!self.reqDone(k)) {
-            // Under withdraw-any, a waiting request's cancel steals the active slot and wakes k.
-            if (self.reqs[k].stage == .slot_wait and self.slot() == expected_slot) break;
-            if (io_mod.milliTimestamp() - started >= answer_window_ms) {
-                // watch-off leaves the question open in the slot without ending the call.
-                return;
-            }
-            io_mod.sleep(std.time.ns_per_ms);
-        }
-        if (self.reqDone(k)) {
-            self.reqs[k].stage = .done;
-            self.reqs[k].told = self.reqTold(k);
-            self.promoteWaiterAfter(k);
-        } else {
-            self.reqs[k].stage = .shown;
-            self.asked += 1;
-            self.syncCompleted();
-        }
     }
 
     fn doTimeout(self: *Harness, k: usize) !void {
@@ -1045,17 +1025,14 @@ const Harness = struct {
         if (std.mem.eql(u8, event, "turn_cancel")) return self.doTurnCancel();
         const k = try reqIndex(input.i);
         if (std.mem.eql(u8, event, "send")) return self.doSend(k);
-        if (std.mem.eql(u8, event, "show")) return self.doShow(k);
         if (std.mem.eql(u8, event, "give_up")) return self.doGiveUp(k);
         if (std.mem.eql(u8, event, "answer")) return self.doAnswer(k);
         if (std.mem.eql(u8, event, "esc")) return self.doEsc(k);
-        if (std.mem.eql(u8, event, "withdraw")) return self.doWithdraw(k);
         if (std.mem.eql(u8, event, "timeout")) return self.doTimeout(k);
         try self.note(try self.alloc.print("unknown event: {s}", .{event}));
     }
 
     fn shutdown(self: *Harness) void {
-        self.armQueuedGate(false);
         self.worker.requestStop();
         for (&self.reqs) |*item| {
             if (item.call) |call| call.shutdownWrite();
@@ -1112,6 +1089,8 @@ fn reqIndex(value: ?u32) !usize {
     return id - 1;
 }
 
+const debug_trace = @import("src/core/shared/debug_trace.zig");
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     io_mod.setIo(io);
@@ -1124,6 +1103,7 @@ pub fn main(init: std.process.Init) !void {
         return command_runner.runForegroundSessionBootstrap(args[1..]);
     }
     if (args.len != 5 or !std.mem.eql(u8, args[1], "--root") or !std.mem.eql(u8, args[3], "--ui")) return error.Usage;
+    debug_trace.configureFromEnv(alloc, args[2]);
     const ui = if (std.mem.eql(u8, args[4], "true"))
         true
     else if (std.mem.eql(u8, args[4], "false"))

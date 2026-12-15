@@ -2212,6 +2212,8 @@ const QuestionWatch = struct {
 const TicketedQuestion = struct {
     worker: *WorkerRuntime,
     ticket: WorkerRuntime.QuestionTicket,
+    /// The bridged call's cancel flag: set when its program ends, so no answer is accepted after that.
+    gate: *const std.atomic.Value(bool),
 
     fn request(
         raw_ctx: ?*anyopaque,
@@ -2220,7 +2222,7 @@ const TicketedQuestion = struct {
     ) Allocator.Error!?[][]u8 {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         const worker_alloc = std.heap.c_allocator;
-        const worker_answers = try self.worker.requestQuestionBatchAnswerBlockingWithTicket(worker_alloc, entries, self.ticket);
+        const worker_answers = try self.worker.requestQuestionBatchAnswerBlockingWithTicketGated(worker_alloc, entries, self.ticket, self.gate);
         defer freeQuestionAnswers(worker_alloc, worker_answers);
 
         const answers = worker_answers orelse return null;
@@ -2253,7 +2255,7 @@ fn runBridgeAsk(
         watch.done.store(true, .release);
         task.await(io);
     };
-    var ticketed = TicketedQuestion{ .worker = ctx.worker, .ticket = ticket };
+    var ticketed = TicketedQuestion{ .worker = ctx.worker, .ticket = ticket, .gate = cancel };
     const answer = try ask_user_question_tool.requestPlainAnswer(arena, tool_call.arguments_json, .{
         .ctx = if (use_worker_ticket) @ptrCast(&ticketed) else dispatch_ctx.ask_question_ctx,
         .response_alloc = arena,
