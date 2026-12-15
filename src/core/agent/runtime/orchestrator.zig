@@ -907,6 +907,32 @@ const StepCancel = struct {
         if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
     }
 
+    /// Ends the turn as failed after a provider switch ended its request's
+    /// wait for the person, once `handBackIfSwitched` handed the prompt back
+    /// (`tests/tla/recovery/Resume.tla` EndFail).
+    fn endTurnForSwitch(
+        self: *const StepCancel,
+        request_recovery: *runtime_request_recovery.RequestRecovery,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    ) !void {
+        request_recovery.endWithError();
+        if (endsSavedTurnAsFailed(self.finalization, request_recovery.isClosed())) {
+            try runtime_interruption.persistFailedTurnOnce(
+                self.deps,
+                self.finalization,
+                self.job.*,
+                stream_ctx.interruption_source_or(""),
+                self.interrupted_persisted,
+                self.step_ctx,
+                self.within_turn_suffix.items,
+                &self.stop_state.terminal_materializing,
+            );
+        } else {
+            try self.finalization.finish(.failed, null, null);
+        }
+        self.finish_trace.finish("provider_switch");
+    }
+
     /// Ends the step's request as cancelled before its reply came, and each
     /// call it shows as waiting to start, and returns the text it wrote, in
     /// this attempt or an earlier one cut off before it
@@ -4459,10 +4485,11 @@ fn prepareDeferredDynamicCandidate(
 fn preparedTerminalExecution(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
+    offered: tool_dispatch.OfferedTools,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error!ToolExecutionResult {
-    const outputs = try preparedTerminalOutputs(alloc, tool_registry, call, terminal);
+    const outputs = try preparedTerminalOutputs(alloc, tool_registry, offered, call, terminal);
     return .{
         .status = switch (terminal.status) {
             .success => .success,
@@ -4476,13 +4503,14 @@ fn preparedTerminalExecution(
 fn preparedTerminalOutputs(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
+    offered: tool_dispatch.OfferedTools,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error!struct { model: []const u8, display: ?[]const u8 = null } {
     if (terminal.model_output) |model_output| return .{ .model = model_output, .display = terminal.display_output };
     return switch (terminal.kind) {
         .unsupported => blk: {
-            const texts = try tool_dispatch.unsupportedToolOutputTexts(alloc, tool_registry, call.name);
+            const texts = try tool_dispatch.unsupportedToolOutputTexts(alloc, tool_registry, offered, call.name);
             break :blk .{ .model = texts.model, .display = texts.display };
         },
         else => unreachable,
@@ -4505,6 +4533,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
         const shown = try preparedTerminalExecution(
             arena,
             empty_registry,
+            .{},
             .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" },
             .{ .kind = .unsupported },
         );
@@ -4515,6 +4544,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     const passed = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "x", .name = "read_file", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = kept },
     );
@@ -4533,6 +4563,7 @@ test "FXC-2576: a prepared terminal keeps its plain display text beside the mode
     const validation = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "call_fetch", .name = "web_fetch", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = model, .display_output = plain },
     );
@@ -4544,6 +4575,7 @@ test "FXC-2576: a prepared terminal keeps its plain display text beside the mode
     const unsupported = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "odd", .name = "odd\"tool", .arguments_json = "{}" },
         .{ .kind = .unsupported },
     );
@@ -5791,6 +5823,7 @@ fn finishPreparedCallsOnCancellation(
                         results[i] = try preparedTerminalExecution(
                             arena,
                             deps.tool_registry,
+                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                             call,
                             terminal,
                         );
@@ -9016,9 +9049,11 @@ fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, or
 }
 
 /// Puts the main conversation's prompt back in the composer and withdraws
-/// its accepted input. A subagent has no composer.
+/// its accepted input. A subagent has no composer, and only the person's own
+/// prompt goes back: the composer sends what it holds as the person's words,
+/// so a subagent's report or a parent's task would speak as them (R4.4).
 fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root) return;
+    if (origin != .root or job.author != .user) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -9158,6 +9193,16 @@ fn prepareExternalFailureDiagnostic(
     raw: []const u8,
     fallback: []const u8,
 ) !types.ModelFailureDiagnostic {
+    const text = try providerFailureText(alloc, raw, fallback, types.ModelFailureDiagnostic.max_bytes);
+    defer alloc.free(text);
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+/// A provider's failure text as fx shows it: `fallback: raw`, unless `raw`
+/// starts with its own code, with keys masked, then cut to `max_bytes`
+/// (`text_utils.cutOutsideLinks`) and made terminal-safe (R4.6). The caller
+/// owns the result.
+fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, max_bytes: usize) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const owned_source = if (trimmed.len > 0 and !hasDiagnosticIdentifier(trimmed))
         try alloc.print("{s}: {s}", .{ fallback, trimmed })
@@ -9167,18 +9212,37 @@ fn prepareExternalFailureDiagnostic(
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
     // A provider can quote a key it cut short, which `maskSecrets` finds
     // only whole; the cut below could also drop its `...` (R4.8).
-    var mask_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mask_arena.deinit();
-    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try text_utils.maskSecretsCutShort(arena, source);
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    // The text is already cut, so its encoding is not cut again.
+    var encoded = try text_utils.encodeTerminalSafe(alloc, kept, std.math.maxInt(usize));
+    if (encoded.bytes.len > 0) return encoded.bytes;
+    encoded.deinit(alloc);
+    return alloc.dupe(u8, fallback);
+}
 
-    var encoded = try text_utils.encodeTerminalSafe(
-        alloc,
-        masked,
-        types.ModelFailureDiagnostic.max_bytes,
+/// The text that ends a turn whose request the provider refused: the model it
+/// refused, so the person can pick another, and the provider's whole message,
+/// links included. Allocated with `arena`.
+fn providerRefusalText(arena: Allocator, model: []const u8, completion: types.ModelCompletion, fallback: []const u8) ![]u8 {
+    const message = try providerFailureText(arena, completion.provider_failure_detail orelse "", fallback, types.provider_failure_detail_max_bytes);
+    return arena.print("The provider refused the request to {f}.\n└ {s}", .{ text_utils.terminalSafe(model), message });
+}
+
+test "a refusal names the model and keeps the provider's whole message with its link" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const message = "cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    try std.testing.expectEqualStrings(
+        "The provider refused the request to openai/gpt-5.5.\n└ " ++ message,
+        try providerRefusalText(arena_state.allocator(), "openai/gpt-5.5", .{ .provider_failure_detail = message }, "provider_error"),
     );
-    defer encoded.deinit(alloc);
-    if (encoded.bytes.len == 0) return types.ModelFailureDiagnostic.init(fallback);
-    return types.ModelFailureDiagnostic.init(encoded.bytes);
+    // The short form a status line shows leaves the link out rather than cut it.
+    const short = try prepareExternalFailureDiagnostic(std.testing.allocator, message, "provider_error");
+    try std.testing.expect(std.mem.endsWith(u8, short.view(), "apply for Daybreak access via..."));
 }
 
 fn hasDiagnosticIdentifier(text: []const u8) bool {
@@ -12581,6 +12645,7 @@ fn processQueuedPromptLoop(
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
         request_recovery.exit_flag = config.exit_flag;
+        request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12623,22 +12688,7 @@ fn processQueuedPromptLoop(
                 // EndFail).
                 if (request_recovery.endedForSwitch()) {
                     step_cancel.handBackIfSwitched(&request_recovery);
-                    request_recovery.endWithError();
-                    if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
-                        try runtime_interruption.persistFailedTurnOnce(
-                            deps,
-                            finalization,
-                            job,
-                            stream_ctx.interruption_source_or(""),
-                            &interrupted_persisted,
-                            step_ctx,
-                            within_turn_suffix.items,
-                            &stop_state.terminal_materializing,
-                        );
-                    } else {
-                        try finalization.finish(.failed, null, null);
-                    }
-                    finish_trace.finish("provider_switch");
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
                 switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
@@ -13605,8 +13655,11 @@ fn processQueuedPromptLoop(
                 // the provider and no tool started, so sending it again
                 // repeats no work. A host that can ask keeps the turn and
                 // waits for the person, saying why, also across a relaunch
-                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
-                const not_sent = network_failure == null and
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks). A network
+                // failure is not fx's own, also one whose retry limit ended
+                // the request, and neither is running out of memory.
+                const not_sent = gateway_attempt_evidence.network_failure == null and
+                    err != error.OutOfMemory and
                     !cancel_requested and
                     gateway_delivery.load() == .definitely_unsent and
                     !stream_ctx.saw_tool_start and
@@ -13616,10 +13669,12 @@ fn processQueuedPromptLoop(
                 // A custom connection's own words name what to fix, as the
                 // turn's error notice did before.
                 const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
-                const failure_cause_text = if (not_sent)
-                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
-                else
-                    cause_text;
+                const not_sent_reason = connection_words orelse failure_diagnostic.humanText(&not_sent_words);
+                const failure_cause_text = if (not_sent) notSentCause(&cause_text_buf, not_sent_reason) else cause_text;
+                // The status line cuts a long reason, and a narrow one shows
+                // none, so the transcript keeps it whole, as the turn's error
+                // notice did before.
+                if (not_sent) try deps.pushWarningNotice(try arena.print("Not sent: {s}", .{not_sent_reason}));
                 // Network failures wait and resend through the recovery
                 // module, and so does a send fx could not make. Any other
                 // thrown error keeps its terminal path.
@@ -13688,6 +13743,12 @@ fn processQueuedPromptLoop(
                         delay_completed = wait != .stopped;
                         steered_during_wait = wait == .steered_resend;
                     }
+                }
+                // The wait handed the prompt back (`waitForResend`); an
+                // interrupted turn would drop it.
+                if (request_recovery.endedForSwitch()) {
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
+                    return;
                 }
                 const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
                 if (cancelled_now or (!request_recovery.budgetExhausted() and !delay_completed)) {
@@ -14731,7 +14792,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls.len,
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
-                    try deps.pushTurnFailureNotice(diagnostic.view());
+                    try deps.pushTurnFailureNotice(try providerRefusalText(arena, gateway_model, attempt_completion, finish_reason.label()));
                     restorePromptAfterTerminalFailure(deps, job, config);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
@@ -16205,6 +16266,7 @@ fn processQueuedPromptLoop(
                                 precomputed_results[group_index] = try preparedTerminalExecution(
                                     arena,
                                     deps.tool_registry,
+                                    .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                                     parallel_call,
                                     terminal,
                                 );
@@ -16776,6 +16838,7 @@ fn processQueuedPromptLoop(
                         const terminal_outputs = try preparedTerminalOutputs(
                             arena,
                             deps.tool_registry,
+                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                             tool_call,
                             terminal,
                         );

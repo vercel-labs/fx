@@ -904,8 +904,8 @@ test "the wait row asks for a frame only when its wait changes or its look next 
 
     // Another wait takes over at once.
     state.clearReason(.footer);
-    const models: wait.Wait = .{ .name = .loading_models, .started_ms = 10_520 };
-    try std.testing.expect(state.requestWaitRowDue(&.{ null, models }, 10_520));
+    const starting: wait.Wait = .{ .name = .starting_turn, .started_ms = 10_520 };
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, starting }, 10_520));
     try std.testing.expect(state.hasReason(.footer));
 
     // The waits end: one frame, so the row changes at once, then none.

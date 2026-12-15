@@ -430,6 +430,15 @@ pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
 }
 
 /// How a replayed interrupted turn ends on screen.
+/// Whether a continued turn's prompt joins the composer's ↑ recall, which
+/// sends what it recalls as the person's own words. Only a prompt the person
+/// sent on the main conversation does: a parent's task and a turn a
+/// subagent's report opened are model text, and recalling them would let
+/// that text speak as the person (R4.4).
+fn recallsContinuedPrompt(on_main_conversation: bool, author: types.MessageAuthor) bool {
+    return on_main_conversation and author == .user;
+}
+
 const InterruptedTurnEnd = enum { none, cancellation, notice };
 
 /// The line that ends `entry` in a replay: a cancel shows as cancelled, unless
@@ -3903,8 +3912,29 @@ pub fn Runtime(comptime App: type) type {
             };
             if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, true);
             taken_owned_elsewhere = true;
+            recallContinuedPrompt(app, agent, entry.user);
             debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
+        }
+
+        /// Puts the continued turn's prompt last in this launch's ↑ recall,
+        /// where it was when the person sent it, so a request that still
+        /// waits, such as one fx could not send ("↑ to edit"), is one ↑ away
+        /// rather than the /quit that ended the last launch. The saved
+        /// history keeps what the person typed, in order. Only the person's
+        /// own prompt on the main conversation joins (`recallsContinuedPrompt`).
+        fn recallContinuedPrompt(app: *App, agent: *AppAgent, user: types.UserTurn) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            const on_main = if (comptime @hasField(App, "main_agent")) agent == &app.main_agent else false;
+            if (!recallsContinuedPrompt(on_main, user.author)) return;
+            if (comptime @hasField(App, "prompt_history")) {
+                if (!app.prompt_history.enabled) return;
+            }
+            const recall = &app.input_runtime.composer_history;
+            // One entry past what the launch loaded, so none of those drops.
+            recall.record(app.alloc, recall.entries.items.len + 1, user.text, &.{}, &.{}, &.{}, &.{}) catch |err| {
+                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={s}", .{@errorName(err)});
+            };
         }
 
         /// Saves the row of a call a command made through `fx mcp call` in
@@ -10100,6 +10130,10 @@ test "a new session keeps the launch's flags, and its --effort only once a turn 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
 /// is a turn a previous process stopped after one finished tool step.
 fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
+    try seedStoppedTurnBy(alloc, agent, workspace, .user);
+}
+
+fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, author: types.MessageAuthor) !void {
     const persistence = &agent.session_persistence;
     _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
     var model = "test-model".*;
@@ -10110,12 +10144,49 @@ fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !voi
     });
     var steps = [_]types.ToolExecutionStep{.{}};
     const stopped = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{
-        .user = .{ .text = @constCast("work") },
+        .user = .{ .text = @constCast("work"), .author = author },
         .execution = .{ .tool_steps = &steps },
         .stopped_by_exit = true,
         .terminal_reason = .cancelled,
     } });
     try agent.session.agent.history.append(alloc, stopped);
+}
+
+test "a resumed turn's prompt joins the person's recall only when the person sent it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    // A parent's task and a turn a subagent's report opened are model text:
+    // sent again from the composer, they would speak as the person.
+    for ([_]types.MessageAuthor{ .user, .parent, .child }) |author| {
+        var app = try TestApp.init(alloc, paths.workspace);
+        defer app.deinit();
+        const agent = (&app).agent();
+        try seedStoppedTurnBy(alloc, agent, paths.workspace, author);
+        agent.session_persistence.pending_request_resume = .{};
+
+        Runtime(TestApp).startPendingResume(&app, agent);
+
+        try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+        const recall = &app.input_runtime.composer_history;
+        try std.testing.expectEqual(@as(usize, @intFromBool(author == .user)), recall.entries.items.len);
+        if (author == .user) try std.testing.expectEqualStrings("work", recall.entryText(0).?);
+    }
+}
+
+test "only the person's own prompt on the main conversation joins the recall" {
+    try std.testing.expect(recallsContinuedPrompt(true, .user));
+    try std.testing.expect(!recallsContinuedPrompt(true, .parent));
+    try std.testing.expect(!recallsContinuedPrompt(true, .child));
+    // A subagent's screen shares the composer's recall with the main one.
+    try std.testing.expect(!recallsContinuedPrompt(false, .user));
 }
 
 test "a resumed request that cannot be queued says so in a notice" {
@@ -10947,7 +11018,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* session: nothing to fork yet", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: nothing to fork yet", app.notices.last().?);
 
     for ([_][]const u8{ "first", "second", "third" }) |prompt| {
         try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
@@ -10957,7 +11028,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     }
     app.agent().stream.active = true;
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
     try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 
     app.agent().stream.active = false;
@@ -11001,7 +11072,7 @@ test "/fork's row below the newest prompt waits for a running turn, then forks e
     // report opened: the row waits for it, and the menu stays.
     app.agent().stream.active = true;
     try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
-    try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
     try std.testing.expect(app.agent().session_persistence.fork_menu.active());
     try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
 
@@ -11073,7 +11144,7 @@ test "/fork's subagent question on the row below the newest prompt closes when a
     app.agent().stream.active = true;
     for ([_]bool{ true, false }) |bring| {
         try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), bring) == .menu_open);
-        try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+        try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
         try std.testing.expect(!menu.asking());
         try std.testing.expect(menu.active());
         try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
@@ -11161,7 +11232,7 @@ test "/fork on a session with a damaged line says why it can't list the prompts,
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = bytes });
 
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("⚠ session: " ++ fork_unreadable_notice, app.notices.last().?);
+    try std.testing.expectEqualStrings("! session: " ++ fork_unreadable_notice, app.notices.last().?);
     try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 }
 
@@ -13744,7 +13815,7 @@ test "interactive session resume uses the live transition and shared restore pat
     );
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try std.testing.expectEqualStrings("* session resumed: saved prompt", app.notices.items[0]);
+    try std.testing.expectEqualStrings("» session resumed: saved prompt", app.notices.items[0]);
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
 
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
@@ -14288,7 +14359,7 @@ test "resumeRequestedSession replays active-tool interruption with live cancella
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "System:") == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Cancelling") == null);
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try std.testing.expectEqualStrings("* session resumed: inspect the browser", app.notices.items[0]);
+    try std.testing.expectEqualStrings("» session resumed: inspect the browser", app.notices.items[0]);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "localhost") == null);
 }
 

@@ -431,7 +431,7 @@ test.skipIf(!tmuxAvailable())(
     const { session } = current;
 
     await session.sendText("/effort high");
-    await session.waitForText(/⚠\s+hooks:\s+Hook cfg-fail failed: exited with code 1: oops/, TIMEOUT);
+    await session.waitForText(/!\s+hooks:\s+Hook cfg-fail failed: exited with code 1: oops/, TIMEOUT);
     await session.waitForText("Reasoning effort set to high for acme/thinker", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
@@ -1112,7 +1112,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("/fast");
     await session.waitForText("A hook refused this setting change: no fast", TIMEOUT);
-    expect(await session.capturePane()).not.toContain("* fast: on");
+    expect(await session.capturePane()).not.toContain("» fast: on");
     expect(savedFastMode(fixture)).not.toBe(true);
   },
   TEST_TIMEOUT,
