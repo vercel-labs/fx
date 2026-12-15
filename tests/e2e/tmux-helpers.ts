@@ -10,7 +10,7 @@ import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type Spawn
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
@@ -1784,9 +1784,13 @@ export class TmuxSession {
   /// The process of the command the session runs. The watcher shell that
   /// records the exit status is not always the pane's own process: on Linux,
   /// tmux's bash stays between the pane and the watcher. Every wrapper's command
-  /// line names this session's exit status file and the command's does not, so
-  /// the command is the first child down the chain that does not name it.
+  /// line names this session's exit status file or launch script and the
+  /// command's does not, so the command is the first child down the chain that
+  /// names neither. A wrapper names them quoted once for each shell above it,
+  /// and the temp folder's name can hold a quote, so this looks for their
+  /// names in the folder, which hold no quote at any depth.
   processPid(): number {
+    const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].map((path) => basename(path));
     let parent = this.panePid();
     for (let depth = 0; depth < 4; depth += 1) {
       let children = "";
@@ -1802,9 +1806,6 @@ export class TmuxSession {
       }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
-      // The wrapper shells name these files as the shell quotes them, which is
-      // not the path itself once the temp folder's name holds a single quote.
-      const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].flatMap((path) => [path, shellQuote(path)]);
       if (!wrapperFiles.some((file) => childCmd.includes(file))) return child;
       parent = child;
     }
@@ -2298,6 +2299,15 @@ async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise
 
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/// `path` as a terminal pastes a dropped file, with a backslash before each
+/// space, quote, and backslash, so fx reads it as one word
+/// (`src/core/input/file_picker_path.zig` `token_end`). A test that pastes or
+/// types a path under the temp folder sends this, since the folder's name can
+/// hold any of them.
+export function droppedPath(path: string): string {
+  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
 }
 
 function sleep(ms: number): Promise<void> {
