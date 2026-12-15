@@ -1240,7 +1240,6 @@ fn authorizeBridgeBashTool(
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
-    if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
     const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
     // A web request this check refuses never reaches a permission prompt, as a direct web call does not.
     if (try bridgeWebRefusal(ctx, arena, operation, original_call)) |text| {
