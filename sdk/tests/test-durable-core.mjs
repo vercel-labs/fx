@@ -1703,10 +1703,11 @@ if (durabilityKind === "memory") {
       await session.steer("late").catch(() => {});
       await durability.create().queue.send({ type: "cancel", messageId: "late-cancel", sessionId: "closed", agent: "default" });
     `;
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore" });
-    const exited = await Promise.race([new Promise((resolve) => child.on("exit", () => resolve(true))), sleep(10_000).then(() => false)]);
-    if (!exited) child.kill("SIGKILL");
-    assert.equal(exited, true, "the process exited once its work was done");
+    // Node kills a child still running after `timeout`.
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    const [code, signal] = await new Promise((resolve) => child.on("exit", (...exit) => resolve(exit)));
+    assert.equal(signal, null, "the process exited on its own once its work was done");
+    assert.equal(code, 0);
   });
 }
 
