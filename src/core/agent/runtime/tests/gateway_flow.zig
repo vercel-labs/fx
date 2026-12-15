@@ -12291,6 +12291,28 @@ test "processQueuedPrompt ends an invalid request error event after one request"
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "invalid_request_error: bad input") != null);
 }
 
+test "a provider's refusal ends the turn on its whole message, naming the model it refused" {
+    const alloc = std.testing.allocator;
+    // OpenAI's own refusal text, longer than a status line's diagnostic.
+    const refusal = "cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = refusal },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+    const expected = try std.mem.concat(alloc, u8, &.{ "The provider refused the request to ", gateway.request_models.items[0], ".\n└ ", refusal });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, hooks.system_notices.items[0]);
+    // The host adds no closing line that only repeats it.
+    try std.testing.expect(hooks.turn_failure_told);
+}
+
 test "processQueuedPrompt retries a server error event" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
