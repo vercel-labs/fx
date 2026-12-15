@@ -406,8 +406,8 @@ fn recordNetworkCall(
         .started_at_ms = started_at_ms,
         .duration_ms = clampU64ToU32(elapsedMs(started_at_ms, finished_at_ms)),
         .status = status,
-        .input_tokens = if (usage) |value| clampU64ToU32(value.input_tokens) else 0,
-        .output_tokens = if (usage) |value| clampU64ToU32(value.output_tokens) else 0,
+        .input_tokens = if (usage) |value| clampU64ToU32(value.input_tokens) else null,
+        .output_tokens = if (usage) |value| clampU64ToU32(value.output_tokens) else null,
         .is_web_search = true,
         .web_search_requests = if (usage) |value| value.web_search_requests else 0,
     };
