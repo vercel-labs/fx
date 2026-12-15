@@ -22,7 +22,7 @@ import {
 const plain = (event: string): Input => ({ event });
 const req = (event: string, i: number): Input => ({ event, i });
 
-const NEEDS_REQUEST = new Set(["send", "show", "give_up", "answer", "esc", "withdraw", "timeout"]);
+const NEEDS_REQUEST = new Set(["send", "give_up", "answer", "esc", "timeout"]);
 
 export const SCENARIOS: { name: string; ui: boolean; inputs: Input[] }[] = [
   {
@@ -31,19 +31,19 @@ export const SCENARIOS: { name: string; ui: boolean; inputs: Input[] }[] = [
     inputs: [plain("run"), req("send", 1), req("answer", 1), plain("gone"), plain("return")],
   },
   {
-    name: "a killed program's open question is withdrawn by the watch and the call returns",
+    name: "a killed program's open question is withdrawn as its program ends, and the call returns",
     ui: true,
-    inputs: [plain("run"), req("send", 1), plain("gone"), req("withdraw", 1), plain("return")],
+    inputs: [plain("run"), req("send", 1), plain("gone"), plain("return")],
   },
   {
-    name: "two asks queue on the prompt lock, and the second shows after the first is answered",
+    name: "two asks queue on the prompt lock, and the second shows as the first is answered",
     ui: true,
-    inputs: [plain("run"), req("send", 1), req("send", 2), req("answer", 1), req("show", 2), req("answer", 2), plain("gone"), plain("return")],
+    inputs: [plain("run"), req("send", 1), req("send", 2), req("answer", 1), req("answer", 2), plain("gone"), plain("return")],
   },
   {
     name: "a queued ask gives up when its program is gone and the first question is withdrawn",
     ui: true,
-    inputs: [plain("run"), req("send", 1), req("send", 2), plain("gone"), req("withdraw", 1), req("give_up", 2), plain("return")],
+    inputs: [plain("run"), req("send", 1), req("send", 2), plain("gone"), req("give_up", 2), plain("return")],
   },
   {
     name: "a queued ask gives up after the first question is answered and the program ends",
@@ -66,27 +66,32 @@ export const SCENARIOS: { name: string; ui: boolean; inputs: Input[] }[] = [
     inputs: [plain("run"), req("send", 1), req("send", 3), plain("gone"), plain("return")],
   },
   {
-    name: "an ask after the first bash call yielded is refused",
+    name: "an ask sent after the first bash call yielded is served while the program runs",
     ui: true,
-    inputs: [plain("run"), plain("yield"), req("send", 1), req("send", 3), plain("gone"), plain("return")],
+    inputs: [plain("run"), plain("yield"), req("send", 1), req("answer", 1), req("send", 3), plain("gone"), plain("return")],
   },
   {
-    name: "a yield does not land while a question holds the first call, and lands after it ends",
+    name: "an ask sent after the program ended is refused",
     ui: true,
-    inputs: [plain("run"), req("send", 1), plain("yield"), req("answer", 1), plain("yield"), plain("gone"), plain("return")],
+    inputs: [plain("run"), plain("gone"), req("send", 1), plain("return")],
+  },
+  {
+    name: "a yield lands while a question is open, and the answer still reaches the running program",
+    ui: true,
+    inputs: [plain("run"), req("send", 1), plain("yield"), req("answer", 1), plain("gone"), plain("return")],
   },
   {
     name: "a second program starts after the first returns",
     ui: true,
-    inputs: [plain("run"), req("send", 1), req("answer", 1), plain("gone"), plain("return"), plain("run"), req("send", 1), plain("gone"), req("withdraw", 1), plain("return")],
+    inputs: [plain("run"), req("send", 1), req("answer", 1), plain("gone"), plain("return"), plain("run"), req("send", 1), plain("gone"), plain("return")],
   },
   {
-    name: "an answer after the program is gone ends the question so the call returns",
+    name: "an answer after the program is gone is refused, and the question was already withdrawn",
     ui: true,
     inputs: [plain("run"), req("send", 1), plain("gone"), req("answer", 1), plain("return")],
   },
   {
-    name: "Esc after the program is gone ends the question",
+    name: "Esc after the program is gone is refused, and the question was already withdrawn",
     ui: true,
     inputs: [plain("run"), req("send", 1), plain("gone"), req("esc", 1), plain("return")],
   },
@@ -106,9 +111,9 @@ export const SCENARIOS: { name: string; ui: boolean; inputs: Input[] }[] = [
     inputs: [plain("run"), req("send", 1), req("send", 3), req("timeout", 3), req("answer", 1), plain("gone"), plain("return")],
   },
   {
-    name: "withdrawing a waiting ask after Gone cancels only its ticket while elicitation is shown",
+    name: "a program's end withdraws the shown elicitation and the waiting ask together",
     ui: true,
-    inputs: [plain("run"), req("send", 3), req("send", 1), plain("gone"), req("withdraw", 1), req("withdraw", 3), plain("return")],
+    inputs: [plain("run"), req("send", 3), req("send", 1), plain("gone"), plain("return")],
   },
   {
     name: "Esc while MCP elicitation is shown and ask waits ends both without promoting the ask",
@@ -147,7 +152,7 @@ function faultInput(random: () => number): Input {
   const event = EVENT_NAMES[Math.floor(random() * EVENT_NAMES.length)]!;
   if (!NEEDS_REQUEST.has(event)) return { event };
   if (event === "timeout") return { event, i: 3 };
-  if (event === "show" || event === "give_up") return { event, i: random() < 0.5 ? 1 : 2 };
+  if (event === "give_up") return { event, i: random() < 0.5 ? 1 : 2 };
   const r = random();
   const i = r < 0.34 ? 1 : r < 0.67 ? 2 : 3;
   return { event, i };
@@ -156,8 +161,6 @@ function faultInput(random: () => number): Input {
 export function epilogue(state: Vars): Input | null {
   if (state.crashed) return null;
   if (state.prog === "running") return plain("gone");
-  const waiting = [1, 2, 3].find((r) => state.req[r - 1] === "shown" || state.req[r - 1] === "slot_wait");
-  if (waiting !== undefined) return req("withdraw", waiting);
   const queued = [1, 2].find((r) => state.req[r - 1] === "queued");
   if (queued !== undefined && state.lock === 0) return req("give_up", queued);
   if (state.prog === "gone" && (state.bash === "first" || state.bash === "yielded")) return plain("return");
@@ -166,7 +169,7 @@ export function epilogue(state: Vars): Input | null {
 
 function crashedStateAfter(prev: Vars, input: Input): Vars {
   const nextReq = [...(prev.req as string[])];
-  if (input.i && (input.event === "send" || input.event === "show")) {
+  if (input.i && input.event === "send") {
     nextReq[input.i - 1] = "shown";
   }
   return {

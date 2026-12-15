@@ -123,6 +123,8 @@ pub const Facts = struct {
     /// Whether the command is a bash tool program, which may change files through
     /// `fx tool`. Only such a program's requests get the file handler.
     file_ops: bool = false,
+    /// Where a bash tool program's `fx tool view` images go, set with `file_ops`.
+    images: ?capability_mod.ImageSink = null,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1553,6 +1555,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
+            .images = registration.facts.images,
             .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,
@@ -1627,7 +1630,15 @@ fn gatedCheck(
         .tty_stop => |value| capability.authorizeBashTool(arena, request_id, .{ .tty_stop = value }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
-    return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
+    return checked catch |err| .{ .deny = checkFailedText(arena, operation, err) };
+}
+
+/// Why the permission check of `operation` failed, for the calling command,
+/// which prints it where the model reads it.
+fn checkFailedText(arena: Allocator, operation: wire.Operation, err: anyerror) []const u8 {
+    const fallback = "The permission check failed.";
+    const shown = operation.shownSubject(arena) catch return fallback;
+    return arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(shown), @errorName(err) }) catch fallback;
 }
 
 const KeptOutcome = struct {
@@ -2042,6 +2053,38 @@ test "a failed permission check names the tool as visible escapes, not raw bytes
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
+test "a failed permission check names a web page without its credentials or signed query values" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{ .fail = true };
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const variables = registration.environment();
+    const token = wire.parseToken(variables[1].value).?;
+    // A program can read the URL from a variable the model never saw, and its
+    // output goes back to the model and into the saved session.
+    const url = "https://user:SECRET_PASS@example.com/p?X-Amz-Signature=SECRET_SIG&token=SECRET_TOK";
+    const reply = try client.call(arena, std.testing.io, variables[0].value, token, .{ .web_fetch = .{ .url = url } });
+    try std.testing.expectEqual(wire.Status.denied, reply.header.status);
+    try std.testing.expectEqualStrings("The permission check for https://[redacted]@example.com/p?X-Amz-Signature=[redacted]&token=[redacted] failed: PermissionCheckFailed", reply.bytes);
+    for ([_][]const u8{ "SECRET_PASS", "SECRET_SIG", "SECRET_TOK" }) |secret| try std.testing.expect(std.mem.find(u8, reply.bytes, secret) == null);
+
+    // Other subjects show as sent, with their control bytes as visible escapes.
+    const named = [_]struct { operation: wire.Operation, text: []const u8 }{
+        .{ .operation = .{ .write = .{ .path = "a\x1b]0;x\x07.txt", .content = "" } }, .text = "The permission check for a\\x1b]0;x\\x07.txt failed: PermissionCheckFailed" },
+        .{ .operation = .{ .skill_open = .{ .name = "sk\x1b[2Jill" } }, .text = "The permission check for sk\\x1b[2Jill failed: PermissionCheckFailed" },
+        .{ .operation = .{ .agent_stop = "ag\x07ent" }, .text = "The permission check for ag\\x07ent failed: PermissionCheckFailed" },
+    };
+    for (named) |case| {
+        const named_reply = try client.call(arena, std.testing.io, variables[0].value, token, case.operation);
+        try std.testing.expectEqual(wire.Status.denied, named_reply.header.status);
+        try std.testing.expectEqualStrings(case.text, named_reply.bytes);
+    }
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
 test "a lookup answers without a permission check, and a forged token gets none" {
     if (!supported) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2394,7 +2437,7 @@ test "a handler's notice reaches the reply header, and its data follows" {
     const header = try wire.parseHeader(arena, line);
     try std.testing.expectEqual(wire.Status.ok, header.status);
     try std.testing.expectEqualStrings("fx could not read one line of the page.", header.notice orelse return error.TestUnexpectedResult);
-    const bytes = try reader.interface.readAlloc(arena, @intCast(header.bytes));
+    const bytes = try reader.interface.readAllocAll(arena, @intCast(header.bytes));
     try std.testing.expectEqualStrings("mcp_s_notice {}\n", bytes);
 }
 

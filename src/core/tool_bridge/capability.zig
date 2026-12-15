@@ -257,6 +257,18 @@ pub const AgentCapability = struct {
     }
 };
 
+/// Where a bash program's `fx tool view` images go: the bridge adds each one as
+/// its request reads it, on the request's own thread, while the program waits.
+/// The bash tool's call implements it and takes the images when the program ends.
+pub const ImageSink = struct {
+    context: *anyopaque,
+    add_fn: *const fn (context: *anyopaque, data: []const u8, mime_type: []const u8) anyerror!void,
+
+    pub fn add(self: ImageSink, data: []const u8, mime_type: []const u8) anyerror!void {
+        return self.add_fn(self.context, data, mime_type);
+    }
+};
+
 /// What one request's open is given besides the agent.
 pub const Opening = struct {
     /// The agent's id, so an agent that serves several in turn, such as an
@@ -277,6 +289,9 @@ pub const Opening = struct {
     /// The total of the command's bridged searches, which the bash call reads
     /// when its program ends. Null when no bash call takes the usage.
     usage: ?*UsageTotal = null,
+    /// Where the request's `fx tool view` images go, for a bash tool program
+    /// (`Facts.images`). Null for every other command.
+    images: ?ImageSink = null,
 };
 
 /// The usage a bash program's bridged searches spent, summed as each one

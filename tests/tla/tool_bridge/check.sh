@@ -52,7 +52,7 @@
 # the slot without checking the ticket; ask-mutant-cancel-shown-only cancels only
 # the shown question on a turn cancel so a waiting request promotes into the slot.
 # The ask-witness-* configs show each outcome, including Esc with a waiter, slot
-# waiting, and elicitation timeouts.
+# waiting, elicitation timeouts, and an answer that arrives after the call yielded.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -116,6 +116,7 @@ AskWait ask-witness-unavailable NeverUnavailable
 AskWait ask-witness-two-asked NeverTwoAsked
 AskWait ask-witness-slot-waited NeverSlotWaited
 AskWait ask-witness-timed-out NeverTimedOut
+AskWait ask-witness-yield-answered NeverAnsweredAfterYield
 EOT
 
 # The driver: the design-bridge state graph walked on the real harness,

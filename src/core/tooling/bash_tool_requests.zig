@@ -5,9 +5,14 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const subagent_reports = @import("../subagent/reports.zig");
+const capability_retrieval = @import("capability_retrieval.zig");
+const tool_args = @import("tool_args.zig");
+const toolbox = @import("toolbox.zig");
 
 const Allocator = std.mem.Allocator;
 const capability = tool_bridge.capability;
@@ -173,6 +178,223 @@ pub fn toolCall(
             return .{ .id = request_id, .name = "web_search", .arguments_json = out.written() };
         },
     }
+}
+
+pub const UpdatedRequestResult = union(enum) {
+    ok: capability.BashToolRequest,
+    invalid: []const u8,
+};
+
+/// Validates hook-rewritten `PreToolUse` `updatedInput` JSON against the native
+/// `toolbox` or `subagent` contract and returns the updated `BashToolRequest` or
+/// the direct tool's refusal text.
+pub fn parseUpdatedRequest(
+    arena: Allocator,
+    original: capability.BashToolRequest,
+    updated_args_json: []const u8,
+) Allocator.Error!UpdatedRequestResult {
+    return switch (original) {
+        .skill_list, .skill_open => parseUpdatedToolboxRequest(arena, original, updated_args_json),
+        .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => parseUpdatedSubagentRequest(arena, original, updated_args_json),
+        .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => unreachable,
+    };
+}
+
+const ToolboxAction = enum { open, run, search };
+
+fn parseUpdatedToolboxRequest(
+    arena: Allocator,
+    original: capability.BashToolRequest,
+    updated_args_json: []const u8,
+) Allocator.Error!UpdatedRequestResult {
+    if (json_depth.exceedsDepth(updated_args_json, json_depth.stringify_max_depth)) {
+        return .{ .invalid = "toolbox arguments must be valid JSON" };
+    }
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, updated_args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = "toolbox arguments must be valid JSON" },
+    };
+    if (parsed != .object) return .{ .invalid = "toolbox arguments must be an object" };
+    const args = parsed.object;
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = arena, .scratch = arena, .tool = "toolbox" };
+    decoder.onlyFields(args, &toolbox.fields) catch |err| {
+        return .{ .invalid = try decoder.takeFailure(err) };
+    };
+
+    var action: ?ToolboxAction = null;
+    var target: []const u8 = "";
+    for ([_]ToolboxAction{ .open, .run, .search }) |candidate| {
+        const value = args.get(@tagName(candidate)) orelse continue;
+        if (value != .string) return .{ .invalid = "toolbox open, run, and search take a string" };
+        if (candidate != .search and std.mem.trim(u8, value.string, " \t\r\n").len == 0) {
+            return .{ .invalid = "toolbox open and run must not be empty" };
+        }
+        if (action != null) return .{ .invalid = "toolbox takes exactly one of open, run, or search" };
+        action = candidate;
+        target = value.string;
+    }
+    const chosen = action orelse return .{ .invalid = "toolbox needs one of open, run, or search" };
+
+    const resource_value = args.get("resource");
+    if (resource_value) |value| {
+        if (chosen != .open) return .{ .invalid = "toolbox resource goes with open" };
+        if (value != .string or value.string.len == 0) return .{ .invalid = "toolbox resource must be a file name inside the skill" };
+    }
+    const server_value = args.get("server");
+    if (server_value) |value| {
+        if (chosen != .search) return .{ .invalid = "toolbox server goes with search" };
+        if (value != .string or value.string.len == 0) return .{ .invalid = "toolbox server must be an MCP server's name" };
+    }
+    if (args.get("offset")) |value| {
+        if (chosen != .open) return .{ .invalid = "toolbox offset goes with open" };
+        if (value != .integer or value.integer < 0) return .{ .invalid = "toolbox offset must be a non-negative integer" };
+        return .{ .invalid = "toolbox offset is not supported for bridged skill open" };
+    }
+    if (args.get("arguments")) |value| {
+        if (chosen != .run) return .{ .invalid = "toolbox arguments go with run" };
+        if ((try toolbox.runArguments(arena, value)) == null) {
+            return .{ .invalid = "toolbox arguments must be an object" };
+        }
+    }
+    if (args.get("kind")) |value| {
+        if (chosen != .open) return .{ .invalid = "toolbox kind goes with open" };
+        if (value != .string) return .{ .invalid = "toolbox kind must be skill, mcp_server, or tool" };
+        const kind = std.meta.stringToEnum(toolbox.Kind, value.string) orelse
+            return .{ .invalid = "toolbox kind must be skill, mcp_server, or tool" };
+        if (kind != .skill) return .{ .invalid = "toolbox kind must be skill" };
+    }
+    if (args.get("limit")) |value| {
+        if (chosen != .search) return .{ .invalid = "toolbox limit goes with search" };
+        if (value != .integer or value.integer < 1 or value.integer > capability_retrieval.max_limit) {
+            return .{ .invalid = std.fmt.comptimePrint("toolbox limit must be a whole number from 1 to {d}", .{capability_retrieval.max_limit}) };
+        }
+    }
+    if (args.get("cursor")) |value| {
+        if (chosen != .search) return .{ .invalid = "toolbox cursor goes with search" };
+        if (value != .string or value.string.len == 0) return .{ .invalid = "toolbox cursor must be an earlier search's next_cursor" };
+        if (server_value == null) return .{ .invalid = "toolbox cursor goes with a search of one server: pass the same server again" };
+    }
+    if (chosen == .search) {
+        if (std.mem.trim(u8, target, " \t\r\n").len == 0) {
+            if (server_value == null and original != .skill_list) {
+                return .{ .invalid = "toolbox search needs what you are looking for. To list one MCP server's tools, give its name as server and leave search empty." };
+            }
+            target = "";
+        }
+        _ = lexical_relevance.prepare(target) catch return .{ .invalid = "toolbox search is too long" };
+    }
+
+    return switch (original) {
+        .skill_open => {
+            if (chosen != .open) return .{ .invalid = "toolbox open, run, and search: bridged skill open requires open" };
+            return .{ .ok = .{ .skill_open = .{
+                .name = target,
+                .resource = if (resource_value) |v| v.string else null,
+            } } };
+        },
+        .skill_list => {
+            if (chosen != .search) return .{ .invalid = "toolbox open, run, and search: bridged skill list requires search" };
+            if (target.len > 0 or server_value != null) {
+                return .{ .invalid = "toolbox search: bridged skill list only lists all skills" };
+            }
+            return .{ .ok = .skill_list };
+        },
+        else => unreachable,
+    };
+}
+
+fn parseUpdatedSubagentRequest(
+    arena: Allocator,
+    original: capability.BashToolRequest,
+    updated_args_json: []const u8,
+) Allocator.Error!UpdatedRequestResult {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, updated_args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = "subagent arguments must be valid JSON." },
+    };
+    if (parsed != .object) return .{ .invalid = "subagent arguments must be a JSON object." };
+    const args = parsed.object;
+    const action_val = args.get("action") orelse return .{ .invalid = "action is required: \"message\" with agent and message, \"wait\", \"status\", or \"stop\" or \"close\" or \"approve\" or \"deny\" with agent." };
+    if (action_val != .string) return .{ .invalid = "action must be a string." };
+    const expected_action: []const u8 = switch (original) {
+        .agent_message => "message",
+        .agent_wait => "wait",
+        .agent_status => "status",
+        .agent_stop => "stop",
+        .agent_close => "close",
+        else => unreachable,
+    };
+    if (!std.mem.eql(u8, action_val.string, expected_action)) {
+        if (!tool_args.isOneOf(action_val.string, &.{ "message", "wait", "status", "stop", "close", "approve", "deny" })) {
+            return .{ .invalid = "action must be \"message\", \"wait\", \"status\", \"stop\", \"close\", \"approve\", or \"deny\"." };
+        }
+        return .{ .invalid = "A PreToolUse hook cannot change a bridged agent action." };
+    }
+
+    const allowed_fields: []const []const u8 = switch (original) {
+        .agent_message => &.{ "action", "agent", "instructions", "message", "report", "model", "effort", "profile" },
+        .agent_wait, .agent_status, .agent_stop, .agent_close => &.{ "action", "agent" },
+        else => unreachable,
+    };
+    var it = args.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        if (!tool_args.isOneOf(entry.key_ptr.*, allowed_fields)) {
+            return .{ .invalid = try arena.print("{s} does not apply to {s}.", .{ entry.key_ptr.*, expected_action }) };
+        }
+    }
+
+    switch (original) {
+        .agent_message => {
+            const agent_val = args.get("agent") orelse return .{ .invalid = "message needs agent and message." };
+            if (agent_val != .string) return .{ .invalid = "agent must be a string." };
+            const msg_val = args.get("message") orelse return .{ .invalid = "message needs agent and message." };
+            if (msg_val != .string) return .{ .invalid = "message must be a string." };
+            const instructions = optionalSubagentString(args, "instructions") catch return .{ .invalid = "instructions must be a string." };
+            const model = optionalSubagentString(args, "model") catch return .{ .invalid = "model must be a string." };
+            const effort = optionalSubagentString(args, "effort") catch return .{ .invalid = "effort must be a string." };
+            const profile = optionalSubagentString(args, "profile") catch return .{ .invalid = "profile must be a string." };
+            const report_raw = optionalSubagentString(args, "report") catch return .{ .invalid = "report must be a string." };
+            const report: ?capability.AgentReport = if (report_raw) |raw|
+                capability.AgentReport.parse(raw) orelse return .{ .invalid = "report must be \"final\", \"every_turn\", or \"never\"." }
+            else
+                null;
+            return .{ .ok = .{ .agent_message = .{
+                .agent = agent_val.string,
+                .message = msg_val.string,
+                .instructions = instructions,
+                .model = model,
+                .effort = effort,
+                .profile = profile,
+                .report = report,
+            } } };
+        },
+        .agent_wait => return .{ .ok = .agent_wait },
+        .agent_status => {
+            const agent = optionalSubagentString(args, "agent") catch return .{ .invalid = "agent must be a string." };
+            return .{ .ok = .{ .agent_status = agent } };
+        },
+        .agent_stop => {
+            const agent_val = args.get("agent") orelse return .{ .invalid = "stop needs agent." };
+            if (agent_val != .string) return .{ .invalid = "agent must be a string." };
+            return .{ .ok = .{ .agent_stop = agent_val.string } };
+        },
+        .agent_close => {
+            const agent_val = args.get("agent") orelse return .{ .invalid = "close needs agent or agents." };
+            if (agent_val != .string) return .{ .invalid = "agent must be a string." };
+            return .{ .ok = .{ .agent_close = agent_val.string } };
+        },
+        else => unreachable,
+    }
+}
+
+fn optionalSubagentString(args: std.json.ObjectMap, key: []const u8) error{InvalidSubagentField}!?[]const u8 {
+    const value = args.get(key) orelse return null;
+    return switch (value) {
+        .null => null,
+        .string => |s| s,
+        else => error.InvalidSubagentField,
+    };
 }
 
 const truncated_fmt = "[skill list truncated at {d}-byte limit; {d} more omitted]\n";
@@ -394,4 +616,25 @@ test "bridged skill open names a resource that is not a regular file, with the n
         "resource pipe in skill demo is not a regular file (a folder, a link, a pipe, or a device); name a regular file inside the skill folder.",
         text,
     );
+}
+
+test "parseUpdatedRequest validates rewritten skill opens and rejects malformed inputs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ok = try parseUpdatedRequest(arena, .{ .skill_open = .{ .name = "demo" } }, "{\"open\":\"hidden\",\"kind\":\"skill\",\"resource\":\"guide.md\"}");
+    switch (ok) {
+        .ok => |req| {
+            try std.testing.expectEqualStrings("hidden", req.skill_open.name);
+            try std.testing.expectEqualStrings("guide.md", req.skill_open.resource.?);
+        },
+        .invalid => return error.TestUnexpectedResult,
+    }
+
+    const bad_type = try parseUpdatedRequest(arena, .{ .skill_open = .{ .name = "demo" } }, "{\"open\":5}");
+    try std.testing.expectEqualStrings("toolbox open, run, and search take a string", bad_type.invalid);
+
+    const bad_field = try parseUpdatedRequest(arena, .{ .skill_open = .{ .name = "demo" } }, "{\"name\":\"other\"}");
+    try std.testing.expect(std.mem.startsWith(u8, bad_field.invalid, "toolbox has no field \"name\""));
 }

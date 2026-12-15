@@ -77,12 +77,17 @@ OneShown == MC!OneShown
 SlotIsShown == MC!SlotIsShown
 LockIsAsk == MC!LockIsAsk
 AtMostOneAskInSlot == MC!AtMostOneAskInSlot
-OpenOnlyInFirstCall == MC!OpenOnlyInFirstCall
+OpenOnlyInCall == MC!OpenOnlyInCall
 NoQuestionWithoutUi == MC!NoQuestionWithoutUi
 NoForeignCancel == MC!NoForeignCancel
 NoQuestionOnCancelledTurn == MC!NoQuestionOnCancelledTurn
 NoShowAfterCancel == MC!NoShowAfterCancel
-NoYieldWhileOpen == MC!NoYieldWhileOpen
+YieldKeepsQuestion == MC!YieldKeepsQuestion
+EndsOnlyByItsEnd == MC!EndsOnlyByItsEnd
+NoAnswerCarriesOver == MC!NoAnswerCarriesOver
+FifoShow == MC!FifoShow
+DoneStays == MC!DoneStays
+QueueBehindLock == MC!QueueBehindLock
 
 \* At the end of a run, a question whose program is gone has ended.
 QuestionEndsWhenGone ==

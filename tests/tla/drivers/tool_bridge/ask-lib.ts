@@ -31,15 +31,13 @@ const EVENT_OF: Record<string, string> = {
   Gone: "gone",
   TurnCancel: "turn_cancel",
   Send: "send",
-  Show: "show",
   GiveUp: "give_up",
   Answer: "answer",
   Esc: "esc",
-  Withdraw: "withdraw",
   Timeout: "timeout",
 };
 const WITHOUT_REQUEST = new Set(["Run", "Yield", "Return", "Gone", "TurnCancel"]);
-const ENDS_REQUEST = new Set(["GiveUp", "Answer", "Esc", "Withdraw", "Timeout"]);
+const ENDS_REQUEST = new Set(["GiveUp", "Answer", "Esc", "Timeout"]);
 
 export const EVENT_NAMES = Object.values(EVENT_OF);
 

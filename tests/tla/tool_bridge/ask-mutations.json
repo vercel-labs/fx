@@ -33,10 +33,10 @@
   },
   {
     "id": "cancel-shown-only",
-    "breaks": "requestTurnCancel and requestInteractiveCancel cancel only the shown question and leave waiting requests in the slot queue, so a waiting request promotes into the slot on a cancelled turn (worker_runtime.zig).",
+    "breaks": "requestTurnCancel and requestInteractiveCancel cancel only the shown question and leave waiting requests in the slot queue. Such a waiter is not ended by the turn cancel: it is promoted only when its program stops (worker_runtime.zig). The model's cancel-shown-only promotes it at the cancel, so the recorded state diverges from the model (ConformsToSpec). NoQuestionOnCancelledTurn cannot see it: the program's stop ends the waiter before any recorded state shows it on a cancelled turn.",
     "file": "src/core/agent/worker_runtime.zig",
     "find": "    fn cancelQuestionWaitersLocked(self: *WorkerRuntime) void {\n        var current = self.question_waiters;\n        while (current) |waiter| : (current = waiter.next) {\n            waiter.cancelled = true;\n        }\n    }\n\n    fn questionTurnCancelled(self: *const WorkerRuntime, source: QuestionPromptSource) bool {\n        // Out-of-credits recovery (`route_recovery`) is exempted because Esc on\n        // that prompt does not set turn cancel and a recovery check may still run.\n        return source != .route_recovery and self.turn_cancel_requested.load(.seq_cst);\n    }",
     "replace": "    fn cancelQuestionWaitersLocked(_: *WorkerRuntime) void {}\n\n    fn questionTurnCancelled(_: *const WorkerRuntime, _: QuestionPromptSource) bool {\n        return false;\n    }",
-    "expect": "NoQuestionOnCancelledTurn"
+    "expect": "ConformsToSpec"
   }
 ]
