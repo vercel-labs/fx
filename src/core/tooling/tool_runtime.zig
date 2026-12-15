@@ -15722,3 +15722,135 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
     try std.testing.expect(!outcome.decision.isDenied());
     try std.testing.expect(outcome.human_approval.kind == .none);
 }
+
+test "allow for this session on bridged tty start and tty send keeps grants and skips the next prompt" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var root_dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer root_dir.close();
+    var session_dir = try io_mod.openOrCreateVerifiedPrivateDir(&root_dir, "session");
+    defer session_dir.close();
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir.dir, session_path, .writable, .{});
+    defer capability.deinit();
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    var open = try managed.registerTty(alloc, .{ .execution_id = "shell-open", .command = "cat", .state = .running, .max_output_bytes = 64, .published_running = true });
+    try managed.commitDelivery(open.snapshot.execution_id, open.reservation_id);
+    open.deinit(alloc);
+
+    const AlwaysPrompter = struct {
+        alloc: Allocator,
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        calls: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn clearGrants(self: *@This()) void {
+            for (self.grants.items) |grant| types.freePermissionGrant(self.alloc, grant);
+            self.grants.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *@This()) void {
+            self.clearGrants();
+            self.grants.deinit(self.alloc);
+        }
+    };
+
+    var recorder = AlwaysPrompter{ .alloc = alloc };
+    defer recorder.deinit();
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .ask,
+        .interactive = true,
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+        .session_child_capability = &capability,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.managed_executions = &managed;
+    ctx.permission_prompter = .{
+        .context = @ptrCast(&recorder),
+        .request_fn = AlwaysPrompter.request,
+        .retain_grant_fn = AlwaysPrompter.retain,
+        .person_answers = true,
+    };
+
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-always-1", .{ .tty_start = .{ .command = "printf hi", .cwd = workspace } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.calls);
+    try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
+    try std.testing.expectEqualStrings("bash", recorder.grants.items[0].tool_name);
+    try std.testing.expect(std.mem.startsWith(u8, recorder.grants.items[0].target_path, "@fx-shell-mode:tty:"));
+    try std.testing.expect(std.mem.endsWith(u8, recorder.grants.items[0].target_path, "::printf hi"));
+
+    // Second identical tty start asks no one; a different command still asks.
+    ctx.session_grants = recorder.grants.items;
+    state.runtime = ctx;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-always-2", .{ .tty_start = .{ .command = "printf hi", .cwd = workspace } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.calls);
+
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-always-3", .{ .tty_start = .{ .command = "printf bye", .cwd = workspace } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 2), recorder.calls);
+
+    // Bridged tty send also stores its terminal grant and skips the next prompt.
+    recorder.calls = 0;
+    recorder.clearGrants();
+    ctx.session_grants = &.{};
+    state.runtime = ctx;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-send-1", .{ .tty_send = .{ .session_id = "shell-open", .keys = "hi\n" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.calls);
+    try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
+    try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("shell", recorder.grants.items[0].target_path);
+
+    ctx.session_grants = recorder.grants.items;
+    state.runtime = ctx;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-send-2", .{ .tty_send = .{ .session_id = "shell-open", .keys = "again\n" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.calls);
+}

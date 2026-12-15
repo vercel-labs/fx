@@ -3067,6 +3067,97 @@ describe("TUI bash tty in ask mode", () => {
     },
     120_000,
   );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: choosing 2 on tty start skips the next identical tty start while a different command still asks",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-always-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: {
+          bash: {
+            "sh run-1.sh": "allow",
+            "sh run-2.sh": "allow",
+            "sh run-3.sh": "allow",
+          },
+        },
+      });
+      const fx = JSON.stringify(FX_BIN);
+      writeFileSync(
+        join(fixture.workspace, "run-1.sh"),
+        `out1=$(${fx} tool tty start 'printf hi' 2>&1); rc1=$?\nprintf "rc1=%d out1=%s\\n" "$rc1" "$out1"\n`,
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-2.sh"),
+        `out2=$(${fx} tool tty start 'printf hi' 2>&1); rc2=$?\nprintf "rc2=%d out2=%s\\n" "$rc2" "$out2"\n`,
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-3.sh"),
+        `out3=$(${fx} tool tty start 'printf bye' 2>&1); rc3=$?\nprintf "rc3=%d out3=%s\\n" "$rc3" "$out3"\n`,
+      );
+
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tty_always_3"')) return fakeGatewayFinalText("TUI_TTY_ALWAYS_DONE");
+        if (body.includes('"toolCallId":"tty_always_2"')) {
+          return fakeGatewayToolCall("tty_always_3", "bash", { command: "sh run-3.sh" });
+        }
+        if (body.includes('"toolCallId":"tty_always_1"')) {
+          return fakeGatewayToolCall("tty_always_2", "bash", { command: "sh run-2.sh" });
+        }
+        return fakeGatewayToolCall("tty_always_1", "bash", { command: "sh run-1.sh" });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      await active.sendText("Start printf hi twice and printf bye once.");
+      const firstPrompt = await active.waitForPane(
+        (pane) => pane.includes(APPROVAL) && pane.includes("printf hi"),
+        TIMEOUT,
+      );
+      expect(firstPrompt).toContain("don't ask again for this exact command");
+      await active.sendKeys("2");
+
+      const hasCallResult = (callId: string) =>
+        gateway.requests.some((item) => item.body.includes(`"toolCallId":"${callId}"`));
+      await active.waitForPane(() => hasCallResult("tty_always_1"), TIMEOUT);
+
+      // Wait for the second identical tty start to either finish without a prompt or prompt again.
+      const seenPrompts: string[] = ["printf hi"];
+      const secondEvent = await active.waitForPane(
+        (pane) => hasCallResult("tty_always_2") || (pane.includes(APPROVAL) && pane.includes("printf hi")),
+        TIMEOUT,
+      );
+      if (!hasCallResult("tty_always_2") && secondEvent.includes(APPROVAL) && secondEvent.includes("printf hi")) {
+        seenPrompts.push("printf hi (unexpected 2nd prompt)");
+        await active.sendKeys("1");
+        await active.waitForPane(() => hasCallResult("tty_always_2"), TIMEOUT);
+      }
+
+      const byePrompt = await active.waitForPane(
+        (pane) => pane.includes(APPROVAL) && pane.includes("printf bye"),
+        TIMEOUT,
+      );
+      expect(byePrompt).toContain("printf bye");
+      seenPrompts.push("printf bye");
+      await active.sendKeys("1");
+      await active.waitForText("TUI_TTY_ALWAYS_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      const resultOf = (callId: string) =>
+        toolResultText(gateway.requests.find((item) => item.body.includes(`"toolCallId":"${callId}"`))!.body, callId);
+      const out1 = resultOf("tty_always_1");
+      const out2 = resultOf("tty_always_2");
+      const out3 = resultOf("tty_always_3");
+      expect({ seenPrompts, out1, out2, out3 }).toEqual({
+        seenPrompts: ["printf hi", "printf bye"],
+        out1: expect.stringContaining("rc1=0"),
+        out2: expect.stringContaining("rc2=0"),
+        out3: expect.stringContaining("rc3=0"),
+      });
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
 });
 
 test.skipIf(!tmuxAvailable())(
