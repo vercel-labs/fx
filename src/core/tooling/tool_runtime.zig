@@ -146,6 +146,15 @@ pub const ToolLifecyclePublisher = struct {
     }
 };
 
+/// A surface's place for a command's status line: `show_fn` shows `text`,
+/// cleaned and empty to clear it, on the row of the shell call that
+/// `shell_call` names. It runs on a bridge task, so it only queues the
+/// change.
+pub const CommandStatusSink = struct {
+    context: *anyopaque,
+    show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
+};
+
 pub const Context = struct {
     observer: ?*observation.Observer = null,
     workspace_root: []const u8,
@@ -255,12 +264,9 @@ pub const Context = struct {
     mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
     mcp_progress_ctx: ?*anyopaque = null,
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
-    /// Where a command's status line shows (`fx session status`): on the row
-    /// of the shell call `ToolLifecycleId` names, the text cleaned and empty
-    /// to clear it. Called on a bridge task, so it only queues the change.
-    /// Null where the surface shows none.
-    command_status_ctx: ?*anyopaque = null,
-    on_command_status: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    /// Where a command's status line shows (`fx session status`). Null where
+    /// the surface shows none.
+    command_status: ?CommandStatusSink = null,
     tool_progress_ctx: ?*anyopaque = null,
     on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     /// Where a tool call shows rows for tool calls it makes itself: the MCP
@@ -300,6 +306,9 @@ pub const Context = struct {
     /// A subagent's context: its questions go to its parent as its own
     /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
     questions_go_to_parent: bool = false,
+    /// How a host that is not the terminal puts questions to the user, such
+    /// as an ACP client's form. Null when the host has no way.
+    question_asker: ?tool_dispatch.QuestionAsker = null,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
@@ -864,13 +873,13 @@ fn executeWorkspaceToolCallInner(
         }
     }
     const spec = registeredToolSpec(ctx, call.name) orelse
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     if (ctx.tool_registry.tools.len != 1 or
         !std.mem.eql(u8, spec.name, "shell") or
         spec.executor_kind != .run_command or
         spec.runtime_provider != .run_command)
     {
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
@@ -925,7 +934,7 @@ fn resolveToolDispatchPrelude(
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
-                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
+                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name)
             else
                 try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },
@@ -1111,7 +1120,7 @@ const McpCallBridgeState = struct {
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
-            .status_fn = if (self.runtime.on_command_status != null) showBridgeStatus else null,
+            .status_fn = if (self.runtime.command_status != null) showBridgeStatus else null,
         };
     }
 };
@@ -1121,12 +1130,12 @@ const McpCallBridgeState = struct {
 fn showBridgeStatus(raw: *anyopaque, text: []const u8) void {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    const publish = ctx.on_command_status orelse return;
+    const sink = ctx.command_status orelse return;
     const shell_call = ctx.output_chunk_lifecycle_id orelse {
         debug_trace.logf("mcp-call", "status not shown: the request names no shell call dropped=status bytes={d}", .{text.len});
         return;
     };
-    publish(ctx.command_status_ctx orelse ctx.output_chunk_ctx, shell_call, text);
+    sink.show_fn(sink.context, shell_call, text);
 }
 
 /// The tool context one `fx mcp call` request of an agent runs in, which the
@@ -2557,8 +2566,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
-        .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (questionAskerFor(ctx)) |asker| asker.ctx else null,
+        .ask_question_batch = if (questionAskerFor(ctx)) |asker| asker.ask else null,
         .questions_go_to_parent = ctx.questions_go_to_parent,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
@@ -2612,6 +2621,13 @@ pub fn release_agent_terminal_lease(ctx: Context, session_id: []const u8) !void 
         terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
         session_id,
     );
+}
+
+/// Who answers ask_user_question's questions in `ctx`: the person in the
+/// terminal's box, the host's own asker, or no one.
+fn questionAskerFor(ctx: Context) ?tool_dispatch.QuestionAsker {
+    if (builtin_tools_built and ctx.interactive) return .{ .ctx = ctx.worker, .ask = requestQuestionBatchWithWorker };
+    return ctx.question_asker;
 }
 
 fn requestQuestionBatchWithWorker(

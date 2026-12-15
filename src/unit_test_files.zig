@@ -46,6 +46,7 @@ test {
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/agent/question_answer.zig");
+    _ = @import("core/agent/question_form.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
     _ = @import("core/agent/runtime/assistant_stream.zig");
@@ -184,6 +185,7 @@ test {
     _ = @import("core/auth/plan.zig");
     _ = @import("core/auth/provider_catalog.zig");
     _ = @import("core/auth/provider_picker_catalog.zig");
+    _ = @import("core/auth/save_gate.zig");
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
@@ -200,6 +202,8 @@ test {
     _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
+    _ = @import("core/cli/decision_line.zig");
+    _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/cli/doctor_probes.zig");
