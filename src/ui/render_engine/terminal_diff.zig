@@ -4700,6 +4700,7 @@ test "frame scroll attribution rejects repaint tail scroll rows" {
 test "terminal movement materializes appended document rows before alignment scroll" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
+    try previous.feed("\x1b[?7l\x1b[2;3H");
 
     var movement = try prepareTerminalMovement(
         std.testing.allocator,
@@ -4711,8 +4712,9 @@ test "terminal movement materializes appended document rows before alignment scr
     );
     defer movement.deinit(std.testing.allocator);
 
-    var terminal = try previous.clone(std.testing.allocator);
+    var terminal = try previous.duplicate(std.testing.allocator);
     defer terminal.deinit();
+    try expectSameFrameStart(previous, terminal);
     var stats: vt_emulator.FeedStats = .{};
     try terminal.feedWithStats(movement.bytes, &stats);
     try std.testing.expectEqual(@as(u16, 3), stats.scroll_rows);
