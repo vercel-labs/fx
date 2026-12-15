@@ -2473,9 +2473,9 @@ test "command output overrides from an entry match a full build's from there, at
         }
     };
 
-    // Entries in the order of their ids, as appends leave them, and out of
-    // it, as an insert can.
-    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 } };
+    // Entries in the order of their ids, as appends leave them; out of it, as
+    // an insert can; and with an id twice, where the id's first entry counts.
+    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 }, .{ 1, 2, 2 } };
     for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
         var source: TestSource = .{ .layout = .{ .cols = cols } };
         defer source.deinit(alloc);
@@ -2495,17 +2495,26 @@ test "command output overrides from an entry match a full build's from there, at
         var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
         defer derived.freeOverrides(alloc, &from);
         // Only entries out of order need a map to find their rows.
-        const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
+        const ascending = order[0] < order[1] and order[1] < order[2];
+        const mapped: usize = if (cols != 0 and !ascending) 1 else 0;
         try std.testing.expectEqual(mapped, command_output_runtime.entry_index_maps_for_test - maps);
 
-        // A full build draws no overrides at no width.
+        // A full build draws no overrides at no width. With no entry 3, the
+        // pruned range's override applies to no row, so the refresh has none.
         try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
-        try std.testing.expectEqual(full.items.items.len, from.items.len);
-        for (full.items.items, from.items) |want, got| {
-            try std.testing.expectEqual(full.entry_indices.get(want.entry_id).?, got.index);
+        const has_three = std.mem.findScalar(u32, &order, 3) != null;
+        try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else if (has_three) 2 else 1), from.items.len);
+        var next: usize = 0;
+        for (full.items.items) |want| {
+            const index = full.entry_indices.get(want.entry_id) orelse continue;
+            try std.testing.expect(next < from.items.len);
+            const got = from.items[next];
+            next += 1;
+            try std.testing.expectEqual(index, got.index);
             try std.testing.expectEqual(want.kind, got.kind);
             try std.testing.expectEqualStrings(want.bytes, got.bytes);
         }
+        try std.testing.expectEqual(from.items.len, next);
     };
 }
 

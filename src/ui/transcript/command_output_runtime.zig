@@ -3046,6 +3046,44 @@ test "a block's change notes the first entry it shows, also one only its line or
     }
 }
 
+test "a block's highest shown id reads each part's last id and every pruned range" {
+    const alloc = std.testing.allocator;
+    var block: CommandOutputBlock = .{};
+    defer block.deinit(alloc);
+    try expectHighest(&block, null);
+    block.entry_id = 0;
+    try expectHighest(&block, 0);
+
+    // Lines that went in without an entry follow the last one that has one.
+    try block.lines.appendSlice(alloc, &.{
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 4 },
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 6 },
+        .{ .stream = .stdout, .text = &.{} },
+        .{ .stream = .stderr, .text = &.{} },
+    });
+    try expectHighest(&block, 6);
+    try block.live_entry_ids.appendSlice(alloc, &.{ 2, 3 });
+    try block.source_entry_ids.appendSlice(alloc, &.{ 1, 5 });
+    try expectHighest(&block, 6);
+
+    // A trim can prune any lines, so the highest anchor need not be the last.
+    try block.pruned_ranges.appendSlice(alloc, &.{
+        .{ .anchor_entry_id = 7, .start_record = 0, .end_record = 1 },
+        .{ .anchor_entry_id = 9, .start_record = 1, .end_record = 2 },
+        .{ .anchor_entry_id = 8, .start_record = 2, .end_record = 3 },
+    });
+    try expectHighest(&block, 9);
+}
+
+/// Expects the whole walk's highest id to be `want`, and `highest` to read it.
+fn expectHighest(block: *const CommandOutputBlock, want: ?u32) !void {
+    var ids: ShownEntryIds = .{ .block = block };
+    var walked: ?u32 = null;
+    while (ids.next()) |id| walked = @max(walked orelse id, id);
+    try std.testing.expectEqual(want, walked);
+    try std.testing.expectEqual(want, ShownEntryIds.highest(block));
+}
+
 test "a command output entry's sync that fails an allocation leaves its class, its bytes, and the dirty floor as they were" {
     // #6413's deep review: the sync set the entry's class and noted it as
     // changed before the copy that can fail.
