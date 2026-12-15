@@ -46,6 +46,7 @@ const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
 const share_key = @import("share_key.zig");
 const saved_tool_names = @import("saved_tool_names.zig");
+const command_check = @import("command_check.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -275,6 +276,10 @@ pub const Status = struct {
     /// An attempt since fx loaded the server's config failed and none made it ready, and fx waits to try again or
     /// tries again now (`noteKeepsFailing`). The status line names it (`status_words.attention`).
     keeps_failing: bool = false,
+    /// An idle stdio server whose command names no program fx can find (`command_check.zig`), so the start it waits
+    /// for would fail. Read from the file system after the first frame (`Runtime.checkCommands`); a start says how
+    /// it went in its own words instead. The status line names it (`status_words.attention`).
+    command_missing: bool = false,
 };
 
 /// What a server's attempts since fx loaded its config did.
@@ -562,6 +567,9 @@ const Request = struct {
         /// Starts the tool list of every server whose tool names fx holds
         /// none of (`prepareUnlisted`), without anyone waiting for it.
         need_unlisted,
+        /// Reads whether each stdio server's command names a program
+        /// (`checkCommands`). It starts no process.
+        check_commands,
         /// The tools of a server's list fx already holds. It never starts the
         /// server or asks it for its list.
         known_tools: []const u8,
@@ -587,7 +595,7 @@ const Request = struct {
         fn mayStart(k: Kind) bool {
             return switch (k) {
                 .tools, .need, .need_unlisted, .call, .login, .finish_login, .pick_up => true,
-                .known_tools, .cancel, .logout, .answer, .reload => false,
+                .known_tools, .check_commands, .cancel, .logout, .answer, .reload => false,
             };
         }
 
@@ -599,7 +607,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .known_tools, .need_unlisted, .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .need_unlisted, .check_commands, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -736,6 +744,9 @@ pub const Runtime = struct {
     /// comes back to a value the catalog already saw. Replaced with
     /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
+    /// Owner thread only: `checkCommands` ran, so a reload checks the
+    /// commands of the config it takes too.
+    commands_checked: bool = false,
     /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
     /// reload dropped, so the owner looks again soon.
     holding: bool = false,
@@ -1007,6 +1018,9 @@ pub const Runtime = struct {
 
     const Flags = struct {
         needs_login: bool = false,
+        /// The command check found no program for the server's command, and no start was seen since
+        /// (`Status.command_missing`).
+        command_missing: bool = false,
         signed_in: bool = false,
         /// The last saved credential this server had or tried, so a stale
         /// one isn't taken twice.
@@ -1362,6 +1376,22 @@ pub const Runtime = struct {
             .tools => |t| t,
             .failed => |err| err,
             else => unreachable,
+        };
+    }
+
+    /// Reads, on the owner thread and without waiting, whether each stdio
+    /// server's command names a program fx can find, so the status line
+    /// names one that would fail before anything starts it
+    /// (`Status.command_missing`). It reads only the file system and starts
+    /// no process; a reload reads the new config the same way once this
+    /// ran. The terminal asks for it after its first frame, so the check
+    /// never delays the first screen or the input.
+    pub fn checkCommands(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .check_commands, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
         };
     }
 
@@ -1735,6 +1765,38 @@ pub const Runtime = struct {
         }
     }
 
+    /// Notes, for each stdio server that runs from config, whether its
+    /// command names a program fx can find, as the spawn would look for it:
+    /// in fx's own `PATH`, from the folder the server starts in. Owner
+    /// thread only.
+    fn checkCommandsNow(r: *Runtime) void {
+        if (comptime host_target.is_wasm) return;
+        const path_env = io_mod.getenv("PATH") orelse command_check.default_path;
+        for (r.resolved.servers, r.flags, 0..) |s, *flag, i| {
+            if (s.held != null or s.transport != .stdio) continue;
+            const launch = r.stdioLaunchOf(i) orelse continue;
+            if (launch.argv.len == 0) continue;
+            flag.command_missing = !command_check.found(r.io, launch.argv[0], path_env, launch.cwd);
+        }
+    }
+
+    /// What server `i` runs, from the config it runs from: this session's
+    /// engine, or the shared owner it registered with. Owner thread only.
+    fn stdioLaunchOf(r: *Runtime, i: usize) ?StdioLaunch {
+        const name = r.resolved.servers[i].name;
+        if (r.shared) |*sh| if (sh.configOf(name)) |c| return switch (c.transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+        const k = std.mem.findScalar(usize, r.resolved.engine_server, i) orelse return null;
+        return switch (r.engine.configOf(k).transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+    }
+
+    const StdioLaunch = struct { argv: []const []const u8, cwd: ?[]const u8 };
+
     /// Whether fx holds names of server `i`'s tools: a list it accepted, or
     /// names it kept from a last list that it can read. Owner thread only.
     fn namesHeld(r: *Runtime, i: usize) bool {
@@ -1913,7 +1975,16 @@ pub const Runtime = struct {
                 }
                 r.finish(req, .ok);
             },
-            .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root) }),
+            .check_commands => {
+                r.commands_checked = true;
+                r.checkCommandsNow();
+                r.finish(req, .ok);
+            },
+            .reload => |c| {
+                const reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root);
+                if (r.commands_checked) r.checkCommandsNow();
+                r.finish(req, .{ .reloaded = reloaded });
+            },
             .call => |c| {
                 const i = r.serverIndex(c.server) orelse return r.finish(req, .{ .call = .unknown_server });
                 if (r.resolved.servers[i].held != null) return r.finish(req, .{ .failed = error.Held });
@@ -3328,6 +3399,9 @@ pub const Runtime = struct {
             }
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
+            // Once a start was seen, its own outcome says whether the command runs.
+            if (st.phase != .idle) r.flags[i].command_missing = false;
+            o.command_missing = r.flags[i].command_missing;
             o.keeps_failing = noteKeepsFailing(&r.flags[i].attempts, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
@@ -5357,6 +5431,43 @@ test "a tools wait cancelled before it is queued starts no server and ends cance
         try testing.expectEqual(State.idle, status.state);
     }
     try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "the command check names each stdio server whose program fx cannot find, and starts none" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+        .{ .name = "bare", .command = "fx-no-such-mcp-program" },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try r.checkCommands();
+    // The owner takes its requests in turn and publishes before it answers one, so once a later one is answered,
+    // the check's result shows in the statuses.
+    _ = try r.knownTools(a, "fake");
+    for (try r.statusesNow(a)) |status| {
+        errdefer std.debug.print("server={s}\n", .{status.name});
+        try testing.expectEqual(State.idle, status.state);
+        try testing.expectEqual(!std.mem.eql(u8, status.name, "fake"), status.command_missing);
+    }
+    // A start that fails says so in its own words, which take the place of the check's.
+    switch (try r.tools(a, "gone", null)) {
+        .failed => {},
+        else => return error.TestUnexpectedResult,
+    }
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "gone")) continue;
+        try testing.expect(status.state != .idle);
+        try testing.expect(!status.command_missing);
+    }
 }
 
 // From the review of #6294: the sign-in job passes its cancel so a login

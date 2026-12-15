@@ -1521,6 +1521,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
             }
+            if (comptime @hasDecl(App, "noteFirstFrameForMcp")) {
+                if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
+            }
             noteApprovalOnTerminal(app, result.approval_receipt);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {

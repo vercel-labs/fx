@@ -3520,6 +3520,12 @@ const App = struct {
         }
     }
 
+    /// The first frame is on screen: the MCP host reads, off this thread,
+    /// whether each server's command names a program.
+    pub fn noteFirstFrameForMcp(self: *App) void {
+        self.mcp.checkHostCommands();
+    }
+
     pub fn noteFirstFrameForModelCache(self: *App) void {
         if (self.model_cache.noteFirstFramePainted()) |trigger| {
             self.loadModelCatalog(trigger);

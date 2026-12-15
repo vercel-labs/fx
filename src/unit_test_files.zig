@@ -407,6 +407,7 @@ test {
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/saved_tool_names.zig");
+    _ = @import("core/mcp_host/command_check.zig");
     _ = @import("core/mcp_host/share_key.zig");
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
