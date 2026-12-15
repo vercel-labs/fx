@@ -8129,7 +8129,7 @@ test "a request that steering replaced is not a failed call, and the network rec
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
