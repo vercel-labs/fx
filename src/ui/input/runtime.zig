@@ -713,6 +713,12 @@ pub const Runtime = struct {
         return self.terminal_action_decoder.hasPending();
     }
 
+    /// Whether the unfinished sequence is the start of a bracketed paste's
+    /// start marker.
+    pub fn pendingTerminalActionMayStartPaste(self: *const Runtime) bool {
+        return self.terminal_action_decoder.pendingMayStartPaste();
+    }
+
     pub fn hasPendingTerminalInput(self: *const Runtime) bool {
         return self.hasPendingTerminalAction() or
             self.terminal_theme_monitor.hasPendingInput() or
