@@ -877,6 +877,39 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("a search unrelated to the built-in tools behind toolbox lists none of them and says no_match", async () => {
+    const root = createRoot();
+    const unrelated = ["what is the weather", "is it going to rain", "tell me a joke"];
+    const searches = unrelated.map((search, index) => [`unrelated_${index}`, { search }] as const);
+    const active = start([
+      ...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)),
+      fakeGatewayToolCall("related", "toolbox", { search: "install a skill" }),
+      fakeGatewayFinalText("TOOLBOX_BUILTIN_NO_MATCH_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Look for a weather tool."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_BUILTIN_NO_MATCH_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    type Found = { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    for (const [id, args] of searches) {
+      const found = JSON.parse(resultValue(last, id)) as Found;
+      expect({ search: args.search, tools: found.tools, counts: found.counts?.tools, state: found.state }).toEqual({
+        search: args.search,
+        tools: undefined,
+        counts: undefined,
+        state: "no_match",
+      });
+    }
+    // A search that names what install_skill does still finds it.
+    const related = JSON.parse(resultValue(last, "related")) as Found;
+    expect((related.tools ?? []).map((tool) => tool.name)).toEqual(["install_skill"]);
+    expect(related.state).toBeUndefined();
+  }, 40_000);
+
   test("a settings file, a flag, and --config with the older words toolbox and direct place tools as before, with one note and one warning each", async () => {
     const root = createRoot();
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct", web_fetch: "toolbox" } }));
