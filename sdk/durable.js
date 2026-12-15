@@ -617,7 +617,10 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
   };
   // A message keeps its id across its deliveries, as a queue's does.
   const deliver = (message, attempt, messageId = newId("qmsg")) => {
-    if (handlers.size === 0) return later(() => deliver(message, attempt, messageId), 10);
+    // Nobody is left to deliver to, as when the last agent closed: the
+    // message goes, as the queued ones went then, and the log keeps its
+    // input for the next agent that runs the session.
+    if (handlers.size === 0) return;
     const group = handlers.get(agentOf(message));
     // No agent of that name here yet: tried again, as a failed delivery is.
     if (!group) {
@@ -3353,6 +3356,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          * reconnects. After a line with no epoch it reads from the start.
          */
         stream(cursor = 0) {
+          if (closed) throw new Error(`${label} is closed`);
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
           // The read of the cursor's own line while open() has it, so a cancel
@@ -3452,6 +3456,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          * carry.
          */
         async steer(input, steerOptions = {}) {
+          if (closed) throw new Error(`${label} is closed`);
           if (typeof input === "string" ? input.length === 0 : !Array.isArray(input) || input.length === 0) {
             throw new TypeError("steer input must be a non-empty string or array of content blocks");
           }
@@ -3476,10 +3481,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         },
         /** Cancels the running turn; dropping a turn's view does not. */
         async cancel() {
+          if (closed) throw new Error(`${label} is closed`);
           await send({ type: "cancel", messageId: newId("cnl") });
         },
         /** The session's state as opaque bytes, read without changing it. */
         async checkpoint() {
+          if (closed) throw new Error(`${label} is closed`);
           const { created, id: sessionId } = await resolved;
           const log = await created.session(sessionId);
           const state = foldSessionLog(await log.read());
