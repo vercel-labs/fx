@@ -28,6 +28,8 @@ pub const Output = struct {
 };
 
 const Job = struct {
+    /// Owns the job, its copies, and its output. Thread-safe: the verbs allocate with it on the job's task.
+    alloc: std.mem.Allocator,
     cancelable: bool,
     hooks_enabled: bool,
     /// Whether the job starts inside fx's own agent, which may not trust, untrust, enable, or disable. Read on the UI
@@ -55,6 +57,7 @@ const Job = struct {
         errdefer a.free(root_copy);
         const job = try a.create(Job);
         job.* = .{
+            .alloc = a,
             .cancelable = words.len > 0 and std.mem.eql(u8, words[0], cancelable_verb),
             .hooks_enabled = hooks_enabled,
             .agent_is_fx = agent_is_fx,
@@ -71,7 +74,7 @@ const Job = struct {
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
         _ = hook_verbs.run(.{
-            .gpa = std.heap.c_allocator,
+            .gpa = self.alloc,
             .out = &self.out.writer,
             .err = &self.err.writer,
             .home = self.home,
@@ -83,7 +86,7 @@ const Job = struct {
     }
 
     fn destroy(self: *Job) void {
-        const a = std.heap.c_allocator;
+        const a = self.alloc;
         self.out.deinit();
         self.err.deinit();
         if (self.home) |text| a.free(text);
@@ -145,14 +148,15 @@ pub const State = struct {
     status_buf: [status_max]u8 = undefined,
     status_len: usize = 0,
 
-    /// Starts `/hook` with `words` (the arguments after `hook`) as an `std.Io` task. `words` is copied.
-    /// Returns error.HookJobBusy while another job runs; the caller shows a notice and starts nothing.
-    pub fn start(self: *State, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, words: []const [:0]const u8) !void {
+    /// Starts `/hook` with `words` (the arguments after `hook`) as an `std.Io` task that allocates with `alloc`, which
+    /// must be thread-safe. `words` is copied. Returns error.HookJobBusy while another job runs; the caller shows a
+    /// notice and starts nothing.
+    pub fn start(self: *State, alloc: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, words: []const [:0]const u8) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         if (self.job != null) return error.HookJobBusy;
         // Read here, on the UI thread, so the job carries the answer the process gives: AI_AGENT=fx means fx's own agent.
         const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
-        const job = try Job.create(std.heap.c_allocator, home, workspace_root, hooks_enabled, agent_is_fx, words);
+        const job = try Job.create(alloc, home, workspace_root, hooks_enabled, agent_is_fx, words);
         errdefer job.destroy();
         job.future = try io_mod.getIo().concurrent(Job.run, .{job});
         self.job = job;
@@ -259,7 +263,7 @@ test "a /hook job keeps its output for the tick, and the working line shows whil
     var state: State = .{};
     defer state.deinit();
     const list_words = [_][:0]const u8{"list"};
-    try state.start(home, home, false, &list_words);
+    try state.start(testing.allocator, home, home, false, &list_words);
     try testing.expect(state.running());
     try testing.expect(!state.cancelable());
     try testing.expectEqualStrings("Running /hook list…", state.statusText());
@@ -270,6 +274,20 @@ test "a /hook job keeps its output for the tick, and the working line shows whil
     state.finish();
     try testing.expect(!state.running());
     try testing.expectEqualStrings("", state.statusText());
+}
+
+test "a /hook job allocates from the allocator it is given and frees it all when it cannot start" {
+    const list_words = [_][:0]const u8{"list"};
+    // The word list, each word, the home, the workspace, and the job.
+    const allocations_before_task = 1 + list_words.len + 3;
+    for (0..allocations_before_task) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var state: State = .{};
+        defer state.deinit();
+        try testing.expectError(error.OutOfMemory, state.start(failing.allocator(), "/Users/example", "/Users/example/project", false, &list_words));
+        try testing.expect(!state.running());
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }
 
 test "a second /hook job is refused while one runs, and Esc twice stops only a test" {
@@ -284,12 +302,12 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     var state: State = .{};
     defer state.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try state.start(home, home, false, &test_words);
+    try state.start(testing.allocator, home, home, false, &test_words);
     try testing.expect(state.cancelable());
     try testing.expectEqualStrings("Running /hook test… Esc twice stops it", state.statusText());
 
     const list_words = [_][:0]const u8{"list"};
-    try testing.expectError(error.HookJobBusy, state.start(home, home, false, &list_words));
+    try testing.expectError(error.HookJobBusy, state.start(testing.allocator, home, home, false, &list_words));
     try testing.expect(state.cancel());
     const output = try waitFinished(&state);
     try testing.expect(output.cancelled);
@@ -319,7 +337,7 @@ test "a cancelled /hook test prints no result, even for a hook set to block on f
     var state: State = .{};
     defer state.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try state.start(home, home, false, &test_words);
+    try state.start(testing.allocator, home, home, false, &test_words);
     var line: [64]u8 = undefined;
     const started = pid_signal.waitLine(&line, 5000);
     try testing.expect(state.cancel());
@@ -342,7 +360,7 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     var state: State = .{};
     defer state.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try state.start(home, home, false, &test_words);
+    try state.start(testing.allocator, home, home, false, &test_words);
     const output = try waitFinished(&state);
     try testing.expect(!output.cancelled);
     // Esc does not count the finished job as active work, so it arms no "esc again to interrupt".
@@ -372,7 +390,7 @@ test "a /hook job inside fx's own agent refuses trust, enable, and disable, and 
     {
         var state: State = .{};
         defer state.deinit();
-        try state.start(home, home, false, &trust_words);
+        try state.start(testing.allocator, home, home, false, &trust_words);
         const output = try waitFinished(&state);
         try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
         state.finish();
@@ -380,7 +398,7 @@ test "a /hook job inside fx's own agent refuses trust, enable, and disable, and 
     for ([_][]const [:0]const u8{ &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
-        try state.start(home, home, false, words);
+        try state.start(testing.allocator, home, home, false, words);
         const output = try waitFinished(&state);
         try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
         state.finish();
@@ -393,7 +411,7 @@ test "a /hook job inside fx's own agent refuses trust, enable, and disable, and 
     for ([_][]const [:0]const u8{ &trust_words, &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
-        try state.start(home, home, false, words);
+        try state.start(testing.allocator, home, home, false, words);
         const output = try waitFinished(&state);
         try testing.expect(std.mem.find(u8, output.out, "needs a person") == null);
         try testing.expect(std.mem.find(u8, output.err, "needs a person") == null);
@@ -412,7 +430,7 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
     var state: State = .{};
     defer state.deinit();
     const trust_words = [_][:0]const u8{ "trust", "nope" };
-    try state.start(home, home, false, &trust_words);
+    try state.start(testing.allocator, home, home, false, &trust_words);
     try testing.expect(!state.cancelable());
     try testing.expect(!state.cancel());
     const output = try waitFinished(&state);
@@ -446,7 +464,7 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         var state: State = .{};
         defer state.deinit();
         const words = [_][:0]const u8{verb};
-        try state.start(home, workspace, true, &words);
+        try state.start(testing.allocator, home, workspace, true, &words);
         const output = try waitFinished(&state);
         try testing.expectEqualStrings("", output.err);
         if (std.mem.eql(u8, verb, "untrust")) {

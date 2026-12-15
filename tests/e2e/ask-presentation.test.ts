@@ -38,7 +38,7 @@ import {
 } from "./tmux-helpers";
 import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
-import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
+import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
@@ -2951,6 +2951,22 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  test(
+    "an HTTP 413 shown as its raw JSON body masks every key of fx's providers it quotes",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([providerKeyTooLargeResponse]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--no-save", "Say hi."], { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT });
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toStartWith("fx ask: HTTP 413: {");
+      expect(result.stderr).toContain("lines\\n[redacted] tab\\t[redacted] cut\\n[redacted]...;");
+      expect([result.stdout.includes(PROVIDER_KEY_MARK), result.stderr.includes(PROVIDER_KEY_MARK)]).toEqual([false, false]);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {
@@ -2981,6 +2997,33 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  test("a gateway error that quotes Vercel and Google tokens shows each one masked, in text and JSON", async () => {
+    const root = createRoot();
+    const tokens = [
+      "vck_fxsentinel0d7e2e0gatewaykey01",
+      "vca_fxsentinel0d7e2e0accesstoken02",
+      "AIzaSyfxsentinel0d7e2e0googleapikey0003",
+      "ya29.a0fxsentinel0d7e2e0googleaccess04",
+      "1//0gfxsentinel0d7e2e0googlerefresh05",
+    ];
+    const refusal = () =>
+      Response.json({ error: { message: `rejected ${tokens.join(" ")}`, type: "invalid_request_error" } }, { status: 400 });
+    const gateway = startFakeGateway([refusal, refusal]);
+    gateways.push(gateway);
+    const masked = "rejected [redacted] [redacted] [redacted] [redacted] [redacted]";
+    const env = gatewayEnv(root.home, gateway);
+
+    const text = await runFx(["ask", "--no-save", "--no-color", "Trigger the gateway error."], { cwd: root.workspace, env, timeoutMs: TIMEOUT });
+    const json = await runFx(["ask", "--json", "--no-save", "--no-color", "Trigger the gateway error."], { cwd: root.workspace, env, timeoutMs: TIMEOUT });
+
+    expect(gateway.requests.length).toBe(2);
+    for (const token of tokens) expect(text.stdout + text.stderr + json.stdout + json.stderr).not.toContain(token);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`fx ask: API request failed · HTTP 400 · invalid_request_error: ${masked}`);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout).output).toContain(masked);
+  }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())(
     "TTY clears the Working row before printing HTTP error to stderr",
