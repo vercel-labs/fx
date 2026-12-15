@@ -68,8 +68,6 @@
     "verify-poisoned-repository": 4,
     "verify-provider-compaction": 68,
     "verify-review-model-override": 4,
-    "verify-runner": 187,
-    "verify-sandbox-provider": 5,
     "verify-sessions": 445,
     "verify-slack-install": 11,
     "verify-theme-cli": 4,

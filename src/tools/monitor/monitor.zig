@@ -12,7 +12,6 @@ const monitor = @import("../../core/monitor/monitor.zig");
 const regex = @import("../../core/regex/regex.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
-const sandbox_runner = @import("../../core/runner/runner.zig");
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -320,20 +319,16 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
     if (fp.monitor_kind != .scheduled or fp.monitor_every == null or !std.mem.eql(u8, fp.monitor_every.?, input.every)) {
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: execution authority was not approved for this schedule.") };
     }
-    var sandbox_copy: ?sandbox_runner.Launch = null;
     if (fp.placement != .local) {
         const policy = ctx.sandbox_policy orelse return .{
             .failure = try ctx.allocator.dupe(u8, "monitor scheduled command cannot run: sandbox placement unavailable."),
         };
-        const placed = policy.place(ctx.scratch_allocator, ctx.workspace_root, fp.command, null, null) catch |err| switch (err) {
+        const placed = policy.place(ctx.scratch_allocator, ctx.workspace_root, fp.command, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused by sandbox policy.") },
         };
         if (placed.placement != fp.placement) {
             return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: sandbox placement changed.") };
-        }
-        if (placed.launch) |launch| {
-            sandbox_copy = try sandbox_runner.duplicateLaunch(launch, ctx.scratch_allocator);
         }
     }
     const epoch = shell_snapshot.processOwner().approvalEpoch();
@@ -341,7 +336,6 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         .cwd = fp.resolved_cwd,
         .environment = fp.environment,
         .authority = authority,
-        .sandbox = if (sandbox_copy) |*sb| sb else null,
         .identity = ctx.program_identity,
         .command_artifact_dir = ctx.command_artifact_dir,
         .shell_grant_epoch = epoch,
@@ -356,7 +350,6 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         .cwd = run_cfg.cwd,
         .environment = run_cfg.environment,
         .authority = run_cfg.authority,
-        .sandbox = run_cfg.sandbox,
         .identity = run_cfg.identity,
         .max_output_bytes = monitor.max_unread_output_bytes,
         .timeout_ms = monitor.runTimeoutMs(),

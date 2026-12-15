@@ -10,7 +10,7 @@
 (* person can press Enter on:                                              *)
 (*   - another prompt;                                                     *)
 (*   - a local command, such as /trace, which starts no turn;             *)
-(*   - a command that sends a prompt itself, such as /sandbox setup, which *)
+(*   - a command that sends a prompt itself, which *)
 (*     goes through `installPendingSubmission`;                            *)
 (*   - a command that changes the session, such as /new, which clears the  *)
 (*     waiting prompt (`clearPendingSubmissionForSessionTransition`);      *)

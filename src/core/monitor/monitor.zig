@@ -17,7 +17,6 @@ const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const regex = @import("../regex/regex.zig");
-const sandbox_runner = @import("../runner/runner.zig");
 
 const event_mod = @import("event.zig");
 const schedule_mod = @import("schedule.zig");
@@ -123,20 +122,18 @@ pub const RunConfigInput = struct {
     cwd: []const u8,
     environment: command_environment.Environment,
     authority: command_admission.CommandExecutionAuthority,
-    sandbox: ?*const sandbox_runner.Launch = null,
     identity: child_env.Identity = .{},
     command_artifact_dir: ?[]const u8 = null,
     shell_grant_epoch: u64 = 0,
 };
 
-/// Owned copy of the `start`-time approval, runner, sandbox, and shell epoch
+/// Owned copy of the `start`-time approval, runner, and shell epoch
 /// reused on every subsequent run of a scheduled command monitor.
 pub const StoredRunConfig = struct {
     arena: std.heap.ArenaAllocator,
     cwd: []const u8,
     environment: command_environment.Environment,
     authority: command_admission.CommandExecutionAuthority,
-    sandbox: ?sandbox_runner.Launch = null,
     identity: child_env.Identity = .{},
     command_artifact_dir: ?[]const u8 = null,
     shell_grant_epoch: u64 = 0,
@@ -148,7 +145,6 @@ pub const StoredRunConfig = struct {
         const cwd = try a.dupe(u8, src.cwd);
         const environment = try cloneEnvironment(a, src.environment);
         const authority = try cloneAuthority(a, src.authority);
-        const sandbox = if (src.sandbox) |sb| try sandbox_runner.duplicateLaunch(sb, a) else null;
         const identity = try cloneIdentity(a, src.identity);
         const command_artifact_dir = if (src.command_artifact_dir) |dir| try a.dupe(u8, dir) else null;
         return .{
@@ -156,7 +152,6 @@ pub const StoredRunConfig = struct {
             .cwd = cwd,
             .environment = environment,
             .authority = authority,
-            .sandbox = sandbox,
             .identity = identity,
             .command_artifact_dir = command_artifact_dir,
             .shell_grant_epoch = src.shell_grant_epoch,
@@ -172,7 +167,6 @@ pub const StoredRunConfig = struct {
             .cwd = self.cwd,
             .environment = self.environment,
             .authority = self.authority,
-            .sandbox = if (self.sandbox) |*sb| sb else null,
             .identity = self.identity,
             .command_artifact_dir = self.command_artifact_dir,
             .shell_grant_epoch = self.shell_grant_epoch,
@@ -197,7 +191,6 @@ fn cloneFingerprint(alloc: Allocator, fp: command_admission.AdmissionFingerprint
         .environment = try cloneEnvironment(alloc, fp.environment),
         .execution_mode = fp.execution_mode,
         .placement = fp.placement,
-        .placement_profile = if (fp.placement_profile) |prof| try alloc.dupe(u8, prof) else null,
         .monitor_kind = fp.monitor_kind,
         .monitor_every = if (fp.monitor_every) |every| try alloc.dupe(u8, every) else null,
     };

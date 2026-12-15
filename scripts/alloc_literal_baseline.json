@@ -8,8 +8,6 @@
   "src/core/mcp_host/runtime.zig": 3,
   "src/core/mods/mcp_config.zig": 2,
   "src/core/monitor/monitor.zig": 2,
-  "src/core/runner/launch.zig": 3,
-  "src/core/runner/vercel/sync.zig": 1,
   "src/core/session/prompt_history_store.zig": 1,
   "src/core/session/session_adapter.zig": 2,
   "src/core/session/session_json.zig": 1,

@@ -11,7 +11,6 @@
     "core/images": 5.1,
     "core/mcp": 9.3,
     "core/mcp_host": 34.0,
-    "core/runner/vercel": 17.5,
     "core/session": 49.2,
     "core/shared": 11.7,
     "core/shell_command": 8.6,

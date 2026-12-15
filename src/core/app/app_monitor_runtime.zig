@@ -509,7 +509,6 @@ pub fn Runtime(comptime App: type) type {
                 .cwd = cfg.cwd,
                 .environment = cfg.environment,
                 .authority = cfg.authority,
-                .sandbox = cfg.sandbox,
                 .identity = cfg.identity,
                 .max_output_bytes = monitor.max_unread_output_bytes,
                 .timeout_ms = monitor.runTimeoutMs(),
@@ -710,8 +709,6 @@ pub fn Runtime(comptime App: type) type {
                                     .environment = fp.environment,
                                     .execution_mode = fp.execution_mode,
                                     .placement = fp.placement,
-                                    .placement_profile = fp.placement_profile,
-                                    .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
                                     .monitor_kind = fp.monitor_kind,
                                     .monitor_every = fp.monitor_every,
                                 };
@@ -746,19 +743,16 @@ pub fn Runtime(comptime App: type) type {
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
                 var cur_placement: command_environment.Placement = .local;
-                var cur_profile: ?[]const u8 = null;
                 if (app.sandbox_policy) |policy| {
                     const placed = policy.place(
                         arena,
                         if (comptime @hasField(App, "workspace_root")) app.workspace_root else fp.resolved_cwd,
                         command,
                         null,
-                        null,
                     ) catch return "sandbox placement changed";
                     cur_placement = placed.placement;
-                    cur_profile = placed.profile;
                 }
-                if (!command_admission.keepsPlacement(fp, cur_placement, cur_profile)) {
+                if (!command_admission.keepsPlacement(fp, cur_placement)) {
                     return "sandbox placement changed";
                 }
             }

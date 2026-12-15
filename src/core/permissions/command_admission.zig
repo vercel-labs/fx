@@ -3,7 +3,6 @@ const auto_classifier = @import("auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
-const launch = @import("../runner/runner.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 
@@ -20,14 +19,8 @@ pub const CommandContext = struct {
     execution_mode: CommandExecutionMode = .captured,
     /// Where the command runs. Settings decide it before admission.
     placement: command_environment.Placement = .local,
-    /// For `.isolated`, the profile that runs it. Null means the profile named `default`.
-    placement_profile: ?[]const u8 = null,
-    /// The provider launch for a placed command. It is configuration, not
-    /// identity, so `AdmissionFingerprint` leaves it out.
-    sandbox: ?*const launch.Launch = null,
-    /// The call's timeout, passed to a built-in run (spec L1). Null when the call
-    /// sets none. Like `sandbox`, it is configuration, so `AdmissionFingerprint`
-    /// leaves it out.
+    /// The call's timeout. Null when the call sets none. It is configuration, so
+    /// `AdmissionFingerprint` leaves it out.
     timeout_ms: ?usize = null,
     /// Monitor recurrence bound into the admission fingerprint so single-command
     /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
@@ -44,7 +37,6 @@ pub const AdmissionFingerprint = struct {
     environment: command_environment.Environment = .legacy,
     execution_mode: CommandExecutionMode = .captured,
     placement: command_environment.Placement = .local,
-    placement_profile: ?[]const u8 = null,
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
 
@@ -56,7 +48,6 @@ pub const AdmissionFingerprint = struct {
             .environment = ctx.environment,
             .execution_mode = ctx.execution_mode,
             .placement = ctx.placement,
-            .placement_profile = ctx.placement_profile,
             .monitor_kind = ctx.monitor_kind,
             .monitor_every = ctx.monitor_every,
         };
@@ -69,7 +60,6 @@ pub const AdmissionFingerprint = struct {
             self.environment.eql(ctx.environment) and
             self.execution_mode == ctx.execution_mode and
             self.placement == ctx.placement and
-            sameProfile(self.placement_profile, ctx.placement_profile) and
             self.monitor_kind == ctx.monitor_kind and
             sameOptionalSlice(self.monitor_every, ctx.monitor_every);
     }
@@ -82,7 +72,6 @@ pub const AdmissionFingerprint = struct {
             .environment = other.environment,
             .execution_mode = other.execution_mode,
             .placement = other.placement,
-            .placement_profile = other.placement_profile,
             .monitor_kind = other.monitor_kind,
             .monitor_every = other.monitor_every,
         });
@@ -95,20 +84,11 @@ fn sameOptionalSlice(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-/// Whether a run at `placement` and `profile` keeps the placement that
-/// `fingerprint` admitted. The rest of the context is checked where the run
-/// is routed, so a cwd that resolves to another path here does not refuse it.
-pub fn keepsPlacement(
-    fingerprint: AdmissionFingerprint,
-    placement: command_environment.Placement,
-    profile: ?[]const u8,
-) bool {
-    return fingerprint.placement == placement and sameProfile(fingerprint.placement_profile, profile);
-}
-
-/// A null profile is the profile named `default`, so the two match.
-fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
-    return std.mem.eql(u8, a orelse "default", b orelse "default");
+/// Whether a run at `placement` keeps the placement that `fingerprint` admitted.
+/// The rest of the context is checked where the run is routed, so a cwd that
+/// resolves to another path here does not refuse it.
+pub fn keepsPlacement(fingerprint: AdmissionFingerprint, placement: command_environment.Placement) bool {
+    return fingerprint.placement == placement;
 }
 
 pub const ShellAuthorizationSource = enum {
@@ -311,31 +291,4 @@ fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
 
 test "out of memory in the plan is returned, never read as a planning failure" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkCleanPlanAllocationFailures, .{});
-}
-
-test "admission fingerprint binds the placement" {
-    const local: CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
-    var remote = local;
-    remote.placement = .remote;
-    var isolated = local;
-    isolated.placement = .isolated;
-
-    const fingerprint = AdmissionFingerprint.init(local);
-    try std.testing.expect(fingerprint.matches(local));
-    try std.testing.expect(!fingerprint.matches(remote));
-    try std.testing.expect(!fingerprint.matches(isolated));
-    try std.testing.expect(!AdmissionFingerprint.init(remote).eql(AdmissionFingerprint.init(isolated)));
-
-    var media = isolated;
-    media.placement_profile = "media";
-    var open = isolated;
-    open.placement_profile = "open";
-    var named_default = isolated;
-    named_default.placement_profile = "default";
-
-    const media_fingerprint = AdmissionFingerprint.init(media);
-    try std.testing.expect(media_fingerprint.matches(media));
-    try std.testing.expect(!media_fingerprint.matches(open));
-    try std.testing.expect(!AdmissionFingerprint.init(isolated).matches(media));
-    try std.testing.expect(AdmissionFingerprint.init(isolated).matches(named_default));
 }

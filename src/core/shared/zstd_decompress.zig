@@ -1150,6 +1150,17 @@ test "every saved input of the zstd_decompress fuzz target starts with the lengt
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").zstd_decompress, fuzz_input_max);
 }
 
+test "fuzz target runs on a thread with a 1 MiB stack" {
+    const Run = struct {
+        fn body() void {
+            var smith: testing.Smith = .{ .in = "" };
+            fuzzZstdDecompress({}, &smith) catch unreachable;
+        }
+    };
+    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Run.body, .{});
+    thread.join();
+}
+
 fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
     const fuzz_win: usize = 64 * 1024;
     // The buffers come from the heap, not from `threadlocal` arrays: glibc
