@@ -1876,7 +1876,7 @@ test.skipIf(!tmuxAvailable())(
     expect(bashPid).toBeGreaterThan(0);
     let childPids: number[] = [];
     try {
-      const out = execFileSync("pgrep", ["-P", String(bashPid)], { encoding: "utf8" }).trim();
+      const out = execFileSync("pgrep", ["-P", String(bashPid)], { encoding: "utf8", timeout: 10_000 }).trim();
       childPids = out.split(/\s+/).filter(Boolean).map(Number);
     } catch {}
     for (const pid of childPids) {
