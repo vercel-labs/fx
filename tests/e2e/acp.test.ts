@@ -2115,9 +2115,13 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     const expected: Record<string, unknown> = {};
     for (const testCase of cases) {
       const root = createIsolatedRoot("fx-acp-exclusive-speed-");
+      const credits = Promise.withResolvers<void>();
       const gateway = startDynamicFakeGateway(() => finalText("EXCLUSIVE_SPEED_OK"), {
         models: catalog(false),
-        usage: tokenPassCreditsReply(false),
+        usage: async (url: URL) => {
+          if (testCase.saved && url.pathname === "/coding-agent/v1/credits") await credits.promise;
+          return tokenPassCreditsReply(false)(url);
+        },
         titleResponses: Array.from({ length: 4 }, () => finalText("Exclusive Speed Title")),
       } as any);
       try {
@@ -2133,9 +2137,25 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
           if (initialized.error) throw new Error(JSON.stringify(initialized));
+          const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
+          if (testCase.saved) {
+            // A saved answer lets session/new start before the credits reply arrives.
+            const first = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
+            expect(option(first.result.configOptions, "model")).toBe("deepseek/deepseek-v4.1-flash");
+            credits.resolve();
+            // ACP takes the new answer when it handles a request. Wait for the saved change, not a timer.
+            const deadline = Date.now() + TIMEOUT;
+            while (true) {
+              const listed = await acp.request("session/list", { cwd: root.workspace }) as any;
+              expect(listed.error).toBeUndefined();
+              const saved = JSON.parse(readFileSync(join(root.home, ".fx", "token-pass.json"), "utf8"));
+              if (Object.values(saved.teams).includes("no_pass")) break;
+              if (Date.now() >= deadline) throw new Error("ACP did not save the updated Token Pass answer");
+            }
+          }
           const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
           if (created.error) throw new Error(JSON.stringify(created));
-          const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
+          expect(option(created.result.configOptions, "model")).toBe(testCase.model);
           const started = { fast: option(created.result.configOptions, "fast"), ultrafast: option(created.result.configOptions, "ultrafast") };
           const off = await acp.request("session/set_config_option", { sessionId: created.result.sessionId, configId: "ultrafast", value: "false" }) as any;
           if (off.error) throw new Error(JSON.stringify(off));
@@ -2150,7 +2170,10 @@ describe("ACP session pair rule, row by row against fx ask", () => {
           expected[testCase.name] = { started: { fast: "false", ultrafast: tier ? "true" : undefined }, afterOff: { fast: "false", ultrafast: tier ? "false" : undefined }, sent: [`${testCase.model} standard`] };
           acp.endStdin();
           await acp.waitForExit();
-        } finally { await acp.close(); }
+        } finally {
+          credits.resolve();
+          await acp.close();
+        }
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
