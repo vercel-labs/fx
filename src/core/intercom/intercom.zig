@@ -21,7 +21,6 @@
 //! module along the model. The module imports only the standard library,
 //! so the driver's lab builds it alone.
 
-const std = @import("std");
 const contact = @import("contact.zig");
 const contacts = @import("contacts.zig");
 const availability = @import("availability.zig");
