@@ -192,7 +192,8 @@ def leaks(root: pathlib.Path) -> dict[str, list[int]]:
     paths = sorted(path.relative_to(root).as_posix() for path in (root / "src").rglob("*.zig"))
     sources = {path: zig_text.read(root / path) for path in paths}
     marked_paths = [path for path, source in sources.items() if "check_alloc_literals:" in source]
-    facts_by_path = zig_facts.read(root, paths, code=True)
+    unmarked_paths = [path for path, source in sources.items() if "check_alloc_literals:" not in source]
+    facts_by_path = zig_facts.read(root, unmarked_paths, code=True)
     facts_by_path.update(zig_facts.read(root, marked_paths, code=True, strings=True))
     found = {}
     for path in paths:

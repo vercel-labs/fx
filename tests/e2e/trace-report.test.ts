@@ -200,6 +200,38 @@ describe("runTrace", () => {
   });
 });
 
+// A screen as fx draws it: the transcript, the composer line, and under it the status line, which holds the notes.
+function screen(transcript: string[], status = ""): string {
+  return [...transcript, "", "┃", "", `full access · gpt-5   ${status}`].join("\n");
+}
+
+describe("an answer that quotes a /trace note", () => {
+  const answer = "  The tool said: Could not create trace. Trace saved. Review and redact it before sharing.";
+
+  test("does not hold runTrace back, which returns on the line that names the new trace", async () => {
+    const dir = traceFolder();
+    let written = "";
+    const session = new FakeTraceSession(screen(["┃ say it", "", answer]), (text) => {
+      if (text !== "/trace") return;
+      written = writeTrace(dir, "fx-trace-2026-01-01-000002-cccccccccccc.jsonl");
+      session.scrollback = screen(["┃ say it", "", answer, "", `* Trace saved at ${written}.`], SAVED(written));
+    });
+    const report = await runTrace(session, dir, 5_000);
+    expect(session.sent).toEqual(["/trace"]);
+    expect(report.path).toBe(written);
+  });
+
+  test("does not hold runFailingTrace back, which returns on the note in the status line", async () => {
+    const session = new FakeTraceSession(screen(["┃ say it", "", answer]));
+    const run = runFailingTrace(session, 5_000);
+    // It sent at once, and waits for this /trace's own note.
+    expect(await stillWaitingAfter(session, run, READS_BEFORE_NOTICE)).toBe(true);
+    expect(session.sent).toEqual(["/trace"]);
+    session.scrollback = screen(["┃ say it", "", answer], UNAVAILABLE);
+    await run;
+  });
+});
+
 describe("runFailingTrace", () => {
   test("does not take the note that a /trace is still running, and returns on Failed to build trace.", async () => {
     const session = new FakeTraceSession(`> /trace\n${SAVED("/tmp/fx-trace-a.jsonl")}`);
