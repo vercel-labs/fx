@@ -4652,6 +4652,73 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  // FXC-4585: a terminal whose paste mode is on sends a pasted code between
+  // its markers; fx reads the code without them.
+  test(
+    "fx login grok signs in with a pasted code that came between paste markers",
+    async () => {
+      const home = createIsolatedTestHome();
+      const codes: string[] = [];
+      const grok = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${grok.port}`;
+          if (url.pathname === "/token") {
+            codes.push(new URLSearchParams(await request.text()).get("code") ?? "");
+            return Response.json({ access_token: "grok-granted-access", refresh_token: "grok-granted-refresh", expires_in: 3600 });
+          }
+          if (url.pathname === "/userinfo") return Response.json({ sub: "acct_grok_cli" });
+          if (url.pathname === "/models") {
+            return Response.json({ data: [{ id: "grok-4.20", model: "grok-4.20", api_backend: "responses", context_window: 1_000_000, supports_reasoning_effort: false, reasoning_efforts: [] }] });
+          }
+          if (url.pathname === "/modalities") {
+            return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+          }
+          return Response.json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token` });
+        },
+      });
+      const env: Record<string, string> = {};
+      const own = {
+        HOME: home,
+        TERM: "xterm-256color",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grok.port}`,
+        FX_TEST_GROK_TOKEN_URL: `http://127.0.0.1:${grok.port}/token`,
+        FX_TEST_GROK_USERINFO_URL: `http://127.0.0.1:${grok.port}/userinfo`,
+        FX_TEST_XAI_GROK_MODELS_URL: `http://127.0.0.1:${grok.port}/models`,
+        FX_TEST_XAI_GROK_MODALITIES_URL: `http://127.0.0.1:${grok.port}/modalities`,
+      };
+      for (const [key, value] of Object.entries(fxChildEnv(own))) {
+        if (value !== undefined) env[key] = value;
+      }
+      const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      let stdout = "";
+      const stdoutDone = (async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of fx.stdout) stdout += decoder.decode(chunk, { stream: true });
+      })();
+      try {
+        await pollUntil(home, () => stdout.includes("/authorize?"), 6000, "fx to show the Grok sign-in page");
+        fx.stdin.write("\x1b[200~grok-pasted-code\x1b[201~\n");
+        await fx.stdin.flush();
+        const [code, stderr] = await Promise.all([fx.exited, new Response(fx.stderr).text(), stdoutDone]);
+        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+        expect(codes).toEqual(["grok-pasted-code"]);
+        expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+      } finally {
+        fx.kill("SIGKILL");
+        grok.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!Bun.which("python3"))(
     "fx teams with stdin closed exits 129 with empty stderr and does not pick a team",
     async () => {

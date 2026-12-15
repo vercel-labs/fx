@@ -26,6 +26,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  lastComposerLine,
   shellQuote,
   startFakeGateway,
   TmuxSession,
@@ -1220,6 +1221,47 @@ while :; do sleep 1; done
       expect(resumed).toContain("fx stopped before this turn finished");
       expect(resumed).not.toContain("Cancelled");
       expect(resumed).not.toContain("Failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "after a relaunch, ↑ on a prompt fx still could not send brings back the prompt, not /quit",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unsent-recall-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-unsent-recall", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: "http://[::1", FX_TEST_GATEWAY_CHAT_URL: "http://[::1",
+      };
+      session = await TmuxSession.create({ cwd: workspace, isolated: true, width: 110, height: 30, stderrPath, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("UNSENT_RECALL_TEXT_519");
+      await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      // The relaunch sends it once, fx fails again, and it asks again.
+      await session.waitForText("Enter to send again, ↑ to edit, Esc to stop", TIMEOUT);
+      await session.sendKeys("Up");
+      const recalled = await session.waitForPane(
+        (pane) => (lastComposerLine(pane) ?? "").includes("UNSENT_RECALL_TEXT_519"),
+        TIMEOUT,
+      );
+      expect(lastComposerLine(recalled)).not.toContain("/quit");
+      expect(gateway.requests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 3,
