@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.git_env import run_git
 from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
 
 
@@ -462,7 +463,7 @@ class StableTagDispatchTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = pathlib.Path(temp.name)
-        git = lambda *args: subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git = lambda *args: run_git(self.repo, *args)
         git("init", "-q")
         (self.repo / "src").mkdir()
         self.repo.joinpath(*self.source_file).write_text(f'pub const version = "{VERSION}";\n')
