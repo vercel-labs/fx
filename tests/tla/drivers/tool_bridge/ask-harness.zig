@@ -193,13 +193,17 @@ fn authorityFor(input: managed.StartCapturedInput) command_admission.CommandExec
 fn callHarnessBash(ctx: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const run: *Run = @ptrCast(@alignCast(ctx.output_chunk_ctx));
     const self = run.harness;
-    const capability = ctx.mcp_call_capability orelse return .{ .failure = try ctx.allocator.dupe(u8, "bridge capability missing") };
-    const registration = tool_bridge.register(capability) catch |err| {
+    const agent = ctx.mcp_call_agent orelse return .{ .failure = try ctx.allocator.dupe(u8, "bridge agent missing") };
+    const registration = tool_bridge.bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
+        .workspace_root = self.root,
+        .mcp_tools = true,
+        .file_ops = true,
+    }) catch |err| {
         run.err = err;
         run.registered.store(true, .release);
         return .{ .failure = try ctx.allocator.print("register failed: {s}", .{@errorName(err)}) };
     };
-    errdefer tool_bridge.unregister(registration);
+    errdefer endRegistration(registration);
     const variables = registration.environment();
     run.registration = registration;
     run.socket_path = self.alloc.dupe(u8, variables[0].value) catch return error.OutOfMemory;
@@ -213,7 +217,6 @@ fn callHarnessBash(ctx: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInpu
         .environment = .legacy,
         .authority = undefined,
         .extra_environment = variables,
-        .yield_hold = &registration.hold,
         .max_output_bytes = 4096,
         .timeout_ms = 60_000,
         .command_artifact_dir = null,
@@ -228,8 +231,22 @@ fn callHarnessBash(ctx: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInpu
     };
     run.captured_done.store(true, .seq_cst);
     run.waitUnregister();
-    tool_bridge.unregister(registration);
+    endRegistration(registration);
     return .{ .success = try ctx.allocator.dupe(u8, "ok") };
+}
+
+/// Ends the program's registration the way bash.zig does when its program ends.
+fn endRegistration(registration: *tool_bridge.bridge.Registration) void {
+    tool_bridge.bridge.commandEnded(tool_bridge.bridge.commandId(registration));
+    tool_bridge.bridge.unfollow(registration);
+}
+
+/// The agent the harness lends its bash program's `fx mcp call`: each request opens with the
+/// harness's own tool context, as a real agent's requests do.
+fn openHarnessRequest(raw: *anyopaque, arena: Allocator, opening: tool_bridge.capability.Opening) anyerror!tool_bridge.capability.Capability {
+    const self: *Harness = @ptrCast(@alignCast(raw));
+    const built = self.bridge_ctx orelse return error.AgentEnded;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = built }, opening);
 }
 
 const harness_bash_tool = tool_dispatch.Tool{
@@ -288,7 +305,9 @@ fn firstMain(self: *Harness, run: *Run) void {
         .on_output_chunk = noopOutput,
         .managed_executions = self.managed,
         .interactive = self.ui,
+        .mcp_call_agent = self.agent,
     };
+    self.bridge_ctx = ctx;
     _ = tool_runtime.executeToolCallAuthorized(ctx, .{
         .call_allocator = arena,
         .result_allocator = arena,
@@ -296,7 +315,7 @@ fn firstMain(self: *Harness, run: *Run) void {
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{},
         .classification_complete = true,
     }) catch |err| {
         if (run.err == null) run.err = err;
@@ -448,6 +467,8 @@ const Harness = struct {
     reqs: [req_count]ReqSlot = .{ .{}, .{}, .{} },
     serial: u32 = 0,
     notes: std.ArrayList([]const u8) = .empty,
+    agent: tool_bridge.capability.AgentCapability = undefined,
+    bridge_ctx: ?tool_runtime.Context = null,
 
     fn create(alloc: Allocator, root: []const u8, ui: bool) !*Harness {
         const managed_runtime = try alloc.create(managed.Runtime);
@@ -465,6 +486,7 @@ const Harness = struct {
             .worker = worker,
             .session = session,
         };
+        self.agent = .{ .context = @ptrCast(self), .id = tool_bridge.capability.nextAgentId(), .open_fn = openHarnessRequest };
         return self;
     }
 
