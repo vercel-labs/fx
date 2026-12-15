@@ -2420,9 +2420,10 @@ test.skipIf(!tmuxAvailable())(
 
     const scrollback = await active.captureFullScrollback();
     const grid = (await active.capturePaneGrid()).join("\n");
-    expect(scrollback).toContain("Couldn't fetch");
-    expect(scrollback).toContain("[redacted]@example.com/private");
-    expect(scrollback).toContain("X-Amz-Signature=[redacted]&token=[redacted]");
+    // The row shows each page as its last path segment and host (`tool_group_projection.zig`), so
+    // neither the user info nor the signed query reaches it.
+    expect(scrollback).toContain("Couldn't fetch private · example.com");
+    expect(scrollback).toContain("Couldn't fetch private · 10.0.0.1");
     for (const secret of [credPass, sigVal, tokVal]) {
       expect(scrollback).not.toContain(secret);
       expect(grid).not.toContain(secret);
