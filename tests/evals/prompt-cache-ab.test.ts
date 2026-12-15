@@ -10,9 +10,11 @@ import {
   parseStreamUsage,
   prefixBreaks,
   runCacheAbComparison,
+  settingChanges,
   staleShellReuses,
   startRecordingProxy,
   summarize,
+  toolChanges,
   writeFixtureRepo,
   type ScenarioRun,
 } from "./prompt-cache-ab";
@@ -34,6 +36,49 @@ describe("prompt cache A/B helpers", () => {
     const changed = [system("rules, branch feature"), user("one"), user("two")];
     expect(prefixBreaks([first, changed])).toEqual([{ from: 0, to: 1, why: "message 0 (system) differs" }]);
     expect(prefixBreaks([first, [first[0]]])).toEqual([{ from: 0, to: 1, why: "shorter" }]);
+  });
+
+  test("a changed tool definition or request setting counts apart from the message prefix", () => {
+    const readFile = { type: "function", name: "read_file", description: "Read a file." };
+    const body = (settings: Record<string, unknown> = {}, tools: unknown[] = [readFile]) => ({
+      prompt: [system("rules"), user("one")],
+      tools,
+      reasoning: "low",
+      providerOptions: { gateway: { caching: "auto" } },
+      ...settings,
+    });
+    expect(toolChanges([body(), body()])).toEqual([]);
+    expect(settingChanges([body(), body()])).toEqual([]);
+
+    const described = [body(), body({}, [{ ...readFile, description: "Read one file." }])];
+    expect(prefixBreaks(described.map((b) => b.prompt))).toEqual([]);
+    expect(toolChanges(described)).toEqual([{ from: 0, to: 1, why: "read_file differs" }]);
+    expect(settingChanges(described)).toEqual([]);
+
+    const monitor = { type: "function", name: "monitor", description: "Watch." };
+    expect(toolChanges([body(), body({}, [readFile, monitor]), body({}, [monitor, readFile]), body({}, [monitor])])).toEqual([
+      { from: 0, to: 1, why: "monitor added" },
+      { from: 1, to: 2, why: "order differs" },
+      { from: 2, to: 3, why: "read_file removed" },
+    ]);
+
+    const effort = [body(), body({ reasoning: "high" }), body({ reasoning: "high", maxOutputTokens: 64, providerOptions: {} })];
+    expect(toolChanges(effort)).toEqual([]);
+    expect(settingChanges(effort)).toEqual([
+      { from: 0, to: 1, why: "reasoning differs" },
+      { from: 1, to: 2, why: "providerOptions, maxOutputTokens differ" },
+    ]);
+
+    const scenario = SCENARIOS.find((s) => s.name === "control")!;
+    const bodies = [body(), body({ reasoning: "high" }, [{ ...readFile, description: "Read one file." }])];
+    const run: ScenarioRun = {
+      scenario: "control",
+      side: "candidate",
+      model: "fake/model",
+      turns: [{ prompt: "t1", exit: 0, output: "", requestsEnd: 2 }],
+      requests: bodies.map((b, index) => ({ seq: index + 1, path: "/", body: b, usage: null })),
+    };
+    expect(summarize(run, scenario)).toMatchObject({ prefixBreaks: 0, toolChanges: 1, settingChanges: 1 });
   });
 
   test("only requests with tools and a prompt are agent requests", () => {
@@ -142,6 +187,8 @@ describe("prompt cache A/B helpers", () => {
       exitedCleanly: true,
       agentRequests: 2,
       prefixBreaks: 1,
+      toolChanges: 0,
+      settingChanges: 0,
       newTokens: 160,
       cacheRead: 70,
       usageMissing: 0,

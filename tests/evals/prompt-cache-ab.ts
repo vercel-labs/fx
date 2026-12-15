@@ -10,6 +10,9 @@
  *
  * - prefix breaks: agent requests that do not repeat the previous one byte for
  *   byte before adding to it, so the provider cannot reuse its cache;
+ * - tool and setting changes: agent requests whose tool definitions or other
+ *   request fields, such as reasoning, differ from the previous one's, a risk
+ *   to reuse that is counted apart from the breaks;
  * - new tokens (uncached input plus cache writes) and cache reads;
  * - whether the answers are right for the scenario.
  *
@@ -103,6 +106,64 @@ export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; 
     if (at >= 0) breaks.push({ from: i - 1, to: i, why: `message ${at} (${prev[at].role}) differs` });
   }
   return breaks;
+}
+
+export interface RequestChange {
+  from: number;
+  to: number;
+  why: string;
+}
+
+type RequestBody = Record<string, unknown>;
+
+function differs(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
+function toolsByName(tools: unknown): Map<string, string> {
+  const byName = new Map<string, string>();
+  (Array.isArray(tools) ? tools : []).forEach((tool, index) => byName.set(String(tool?.name ?? index), JSON.stringify(tool)));
+  return byName;
+}
+
+/**
+ * Pairs of consecutive agent requests whose tool definitions differ. A
+ * provider can cache the tools ahead of the messages, so this is a risk to
+ * reuse even when the messages extend the previous request; it is not a
+ * measured miss.
+ */
+export function toolChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    if (!differs(bodies[i - 1].tools, bodies[i].tools)) continue;
+    const prev = toolsByName(bodies[i - 1].tools);
+    const next = toolsByName(bodies[i].tools);
+    const parts: string[] = [];
+    for (const [name, tool] of next) {
+      if (!prev.has(name)) parts.push(`${name} added`);
+      else if (prev.get(name) !== tool) parts.push(`${name} differs`);
+    }
+    for (const name of prev.keys()) if (!next.has(name)) parts.push(`${name} removed`);
+    changes.push({ from: i - 1, to: i, why: parts.length > 0 ? parts.join(", ") : "order differs" });
+  }
+  return changes;
+}
+
+/**
+ * Pairs of consecutive agent requests whose other fields differ, such as
+ * `reasoning` or `providerOptions`: also a risk to reuse, not a measured miss.
+ */
+export function settingChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    const { prompt: _prevPrompt, tools: _prevTools, ...prev } = bodies[i - 1];
+    const { prompt: _nextPrompt, tools: _nextTools, ...next } = bodies[i];
+    if (!differs(prev, next)) continue;
+    const fields = [...new Set([...Object.keys(prev), ...Object.keys(next)])].filter((key) => differs(prev[key], next[key]));
+    const why = fields.length === 0 ? "field order differs" : `${fields.join(", ")} ${fields.length === 1 ? "differs" : "differ"}`;
+    changes.push({ from: i - 1, to: i, why });
+  }
+  return changes;
 }
 
 /** The usage the stream's last `finish` part reports, or null when it reports no input count. */
@@ -441,6 +502,8 @@ export interface RunSummary {
   exitedCleanly: boolean;
   agentRequests: number;
   prefixBreaks: number;
+  toolChanges: number;
+  settingChanges: number;
   /** Uncached input plus cache writes; null when an agent request did not report its part. */
   newTokens: number | null;
   /** Cache reads; null when an agent request did not report its reads. */
@@ -452,6 +515,7 @@ export interface RunSummary {
 
 export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
   const agent = run.requests.filter((r) => agentPrompt(r.body) !== null);
+  const bodies = agent.map((r) => r.body as RequestBody);
   const usages = agent.map((r) => r.usage);
   return {
     scenario: run.scenario,
@@ -460,6 +524,8 @@ export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
     exitedCleanly: run.turns.every((t) => t.exit === 0),
     agentRequests: agent.length,
     prefixBreaks: prefixBreaks(agent.map((r) => agentPrompt(r.body)!)).length,
+    toolChanges: toolChanges(bodies).length,
+    settingChanges: settingChanges(bodies).length,
     newTokens: sumOrUnknown(usages.map((usage) => (usage ? newTokensOf(usage) : null))),
     cacheRead: sumOrUnknown(usages.map((usage) => usage?.cacheRead ?? null)),
     usageMissing: usages.filter((usage) => usage === null).length,
