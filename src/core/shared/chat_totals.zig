@@ -59,7 +59,7 @@ pub fn ChatTotals(comptime Totals: type) type {
         }
 
         fn indexOf(self: *const Self, chat: u64) ?usize {
-            return std.mem.indexOfScalar(u64, &self.chats, chat);
+            return std.mem.findScalar(u64, &self.chats, chat);
         }
     };
 }
