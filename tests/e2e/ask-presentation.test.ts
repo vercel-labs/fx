@@ -7343,6 +7343,9 @@ describe("slice 6 break-it", () => {
           FX_PERMISSION_MODE: "auto",
           FX_TRACE_LOG: traceAuto,
           FX_TRACE_SCOPES: "permission,mcp-call,subagent",
+          // A 500 waits about a second, then the next wait would pass this
+          // budget, so the review sends twice and holds, as main's test does.
+          FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
         },
         timeoutMs: TIMEOUT,
       },
@@ -7351,8 +7354,10 @@ describe("slice 6 break-it", () => {
     expect(autoGateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
     expect(autoGateway.requests).toHaveLength(2); // Only parent turn; no child request started
     const trace = readFileSync(traceAuto, "utf8");
-    expect(trace).toContain("decision=unavailable");
+    expect(trace).toContain("event=auto_review_transport_stop kind=server error= http_status=500 sends=2");
+    expect(trace).toContain("fallback_reason=transport_transient");
     expect(trace).toContain("execution_started=false");
+    expect(trace).not.toContain("auto_review_unavailable_prompt");
   }, TIMEOUT);
 
   test("attack 9 (threat R4.8): bridge token value never appears in fx files, traces, logs, or stderr", async () => {
