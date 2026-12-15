@@ -1233,6 +1233,48 @@ describe("toolbox", () => {
     }
   }, 90_000);
 
+  test("a server search and a search of every server fit the result limit at each size, built-in tools inside it", async () => {
+    const root = createRoot();
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
+    try {
+      const big = manyMcpServerName(0);
+      const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")) as { mcp: Record<string, unknown> };
+      config.mcp[big] = { type: "http", url: many.url(0) };
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+      type Page = { mcp_tools?: unknown[]; tools?: Array<{ name: string }>; counts?: { tools?: number }; total_matches?: { mcp_tools?: number; tools?: number } };
+      // Sizes at which a server search failed with "limit too small", or a
+      // search with built-in tools went past the limit.
+      for (const limit of [625, 725, 1024, 1300, 2000]) {
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("one_server", "toolbox", { search: "echoes text", server: big, limit: 5 }),
+          fakeGatewayToolCall("every_server", "toolbox", { search: "install a skill or find files that echo text", limit: 1 }),
+          fakeGatewayFinalText("TOOLBOX_FIT_DONE"),
+        ] as never, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const result = await runFx(
+          ["--context-limit", `mcp_search_result_bytes=${limit}`, "--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "--no-save", "Find the echo tools."],
+          { cwd: root.workspace, env: env(root, gateway), timeoutMs: 40_000 },
+        );
+        expect(result.code).toBe(0);
+        const last = body(modelRequests(gateway).at(-1)!);
+        for (const id of ["one_server", "every_server"]) {
+          const value = resultValue(last, id);
+          expect({ limit, id, error: JSON.parse(toolResultText(last, id)).type }).toEqual({ limit, id, error: "text" });
+          expect({ limit, id, bytes: Buffer.byteLength(value) <= limit }).toEqual({ limit, id, bytes: true });
+        }
+        const everyServer = JSON.parse(resultValue(last, "every_server")) as Page;
+        // Both built-in tools were found, and the rows that fit are counted.
+        expect(everyServer.total_matches?.tools).toBe(2);
+        expect(everyServer.counts?.tools).toBe(everyServer.tools?.length);
+        if (limit >= 1300) expect((JSON.parse(resultValue(last, "one_server")) as Page).mcp_tools?.length).toBeGreaterThan(0);
+        gateway.stop();
+        gateway = null;
+      }
+      expect(many.stats.toolsCall).toEqual([]);
+    } finally {
+      many.stop();
+    }
+  }, 120_000);
+
   test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
     const root = createRoot();
     // A skill's name can be a built-in's or a server's. The skill's rules

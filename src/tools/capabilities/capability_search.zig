@@ -13,12 +13,25 @@ const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const skill_search = @import("../skills/skill_search.zig");
 
 const Allocator = std.mem.Allocator;
-/// Searches skills and MCP tools for `request`, as toolbox search answers.
-/// A request that loads schemas reports the MCP tools it loaded as selected
-/// for the next step.
+/// The most times a search's result is made again with smaller parts
+/// before it gives up on fitting its limit.
+const max_fit_attempts: usize = 6;
+/// The least room the skill part of a result gets: its page with no rows
+/// fits in it, and a skill search refuses less. An MCP search gives a page
+/// with no rows at any size.
+const min_skill_part_bytes: usize = 128;
+
+/// Searches skills and MCP tools for `request`, as toolbox search answers,
+/// with `builtin_rows`, the JSON rows of the built-in tools the search found,
+/// best first. The whole result fits the result limit: the built-in rows
+/// come first, within half of it, since they are few, and skills and MCP
+/// tools share the rest. A result still over the limit is made again with
+/// its larger part smaller, so each part's own page keeps its rows, its
+/// count of what it left out, and a next_cursor after the rows it shows.
 pub fn search(
     ctx: tool_dispatch.DispatchContext,
     request: capability_retrieval.Request,
+    builtin_rows: []const []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const output_cap = @min(
         ctx.max_tool_result_bytes,
@@ -26,43 +39,91 @@ pub fn search(
     );
     const searches_skills = request.includes(.skill);
     const searches_mcp = request.includes(.mcp);
-    const domain_cap = if (searches_skills and searches_mcp and output_cap > 512)
-        (output_cap - 512) / 2
-    else
-        output_cap;
+    var builtin_kept: usize = 0;
+    var builtin_bytes: usize = 0;
+    for (builtin_rows) |row| {
+        if (builtin_bytes + row.len + 1 > output_cap / 2) break;
+        builtin_bytes += row.len + 1;
+        builtin_kept += 1;
+    }
+    const shared = output_cap -| builtin_bytes;
+    var skill_cap: usize = if (searches_mcp) shared / 2 else shared;
+    var mcp_cap: usize = if (searches_skills) shared / 2 else shared;
     // The skill and MCP results are only read to build the combined output,
     // so they are made in the scratch allocator and freed here.
     var scratch_ctx = ctx;
     scratch_ctx.allocator = ctx.scratch_allocator;
     const scratch = ctx.scratch_allocator;
     var skill_result: ?skill_search.SearchResult = null;
-    if (searches_skills) {
-        skill_result = skill_search.searchRequest(scratch_ctx, request, domain_cap) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return executionFailure(ctx.allocator, "skill", err),
-        };
-    }
     defer if (skill_result) |*result| result.deinit(scratch);
+    var mcp_result: ?tool_mcp_runtime.SearchResult = null;
+    defer if (mcp_result) |*result| result.deinit(scratch);
+    var skills_stale = searches_skills;
+    var mcp_stale = searches_mcp;
 
-    var mcp_result: tool_mcp_runtime.SearchResult = if (searches_mcp) switch (try searchMcp(scratch_ctx, request, domain_cap)) {
-        .page => |page| page,
-        .refused => |why| return .{ .failure = try ctx.allocator.dupe(u8, why) },
-    } else .{ .model_output = try scratch.dupe(u8, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}") };
-    defer mcp_result.deinit(scratch);
-    if (mcp_result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
-
-    const combined = combineProjected(
+    for (0..max_fit_attempts) |_| {
+        if (skills_stale) {
+            if (skill_result) |*result| result.deinit(scratch);
+            skill_result = null;
+            skill_result = skill_search.searchRequest(scratch_ctx, request, @max(skill_cap, min_skill_part_bytes)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return executionFailure(ctx.allocator, "skill", err),
+            };
+            skills_stale = false;
+        }
+        if (mcp_stale) {
+            if (mcp_result) |*result| result.deinit(scratch);
+            mcp_result = null;
+            mcp_result = switch (try searchMcp(scratch_ctx, request, mcp_cap)) {
+                .page => |page| page,
+                .refused => |why| return .{ .failure = try ctx.allocator.dupe(u8, why) },
+            };
+            mcp_stale = false;
+        }
+        const combined = combineProjected(
+            ctx.allocator,
+            scratch,
+            if (skill_result) |*result| result else null,
+            if (mcp_result) |result| result.model_output else empty_mcp_page,
+            builtin_rows[0..builtin_kept],
+            builtin_rows.len,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return executionFailure(ctx.allocator, "combined", err),
+        };
+        if (combined.len <= output_cap) {
+            errdefer ctx.allocator.free(combined);
+            if (mcp_result) |result| if (result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
+            return .{ .success = combined };
+        }
+        ctx.allocator.free(combined);
+        // Make the larger part that still shows rows smaller by what the
+        // result is over, from its own size, so it gives up at least that
+        // much; with no such part, give up the last built-in row.
+        const over = combined.len - output_cap;
+        const skill_bytes = if (skill_result) |result| result.model_output.len else 0;
+        const mcp_bytes = if (mcp_result) |result| result.model_output.len else 0;
+        const skill_rows = if (skill_result) |result| result.count > 0 else false;
+        const mcp_rows = if (mcp_result) |result| !std.mem.startsWith(u8, result.model_output, "{\"tools\":[]") else false;
+        if (mcp_rows and (!skill_rows or mcp_bytes >= skill_bytes)) {
+            mcp_cap = mcp_bytes -| over;
+            mcp_stale = true;
+        } else if (skill_rows) {
+            skill_cap = skill_bytes -| over;
+            skills_stale = true;
+        } else if (builtin_kept > 0) {
+            builtin_kept -= 1;
+        } else break;
+    }
+    return .{ .failure = try fmt_rt.allocPrint(
         ctx.allocator,
-        ctx.scratch_allocator,
-        if (skill_result) |*result| result else null,
-        mcp_result.model_output,
-        output_cap,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return executionFailure(ctx.allocator, "combined", err),
-    };
-    return .{ .success = combined };
+        "This toolbox search's result does not fit in its limit of {d} bytes. Ask the user to raise it with --context-limit mcp_search_result_bytes=BYTES, or open a skill or MCP server by name with toolbox.",
+        .{output_cap},
+    ) };
 }
+
+/// The page of an MCP search that searched no MCP server.
+const empty_mcp_page = "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}";
 
 fn executionFailure(
     alloc: Allocator,
@@ -119,12 +180,16 @@ fn searchMcp(
     return .{ .page = page };
 }
 
+/// The search result: the skill page's rows, the MCP page's rows and what it
+/// says beside them, and `builtin_rows` of the `builtin_total` built-in tools
+/// found. The caller owns the result.
 fn combineProjected(
     alloc: Allocator,
     scratch: Allocator,
     skill_result: ?*const skill_search.SearchResult,
     mcp_output: []const u8,
-    max_bytes: usize,
+    builtin_rows: []const []const u8,
+    builtin_total: usize,
 ) ![]u8 {
     var mcp_parsed = try std.json.parseFromSlice(std.json.Value, scratch, mcp_output, .{});
     defer mcp_parsed.deinit();
@@ -149,13 +214,13 @@ fn combineProjected(
         // Skills and MCP tools page apart, so only a search of MCP alone
         // offers its next page.
         if (skill_result == null) mcp_parsed.value.object.get("next_cursor") else null,
+        builtin_rows,
+        builtin_total,
     ) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
-    if (combined.len <= max_bytes) return combined;
-    alloc.free(combined);
-    return error.CapabilitySearchResultLimitTooSmall;
+    return combined;
 }
 
 fn renderCombined(
@@ -173,6 +238,8 @@ fn renderCombined(
     mcp_unavailable: ?std.json.Value,
     /// The MCP page's next_cursor, for a search of MCP alone.
     mcp_next_cursor: ?std.json.Value,
+    builtin_rows: []const []const u8,
+    builtin_total: usize,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -183,18 +250,14 @@ fn renderCombined(
         if (index > 0) try out.writer.writeByte(',');
         try text_utils.writeJsonCompact(value, &out.writer);
     }
-    try fmt_rt.print(
-        &out.writer,
-        "],\"counts\":{{\"skills\":{d},\"mcp_tools\":{d}}},\"total_matches\":{{\"skills\":{d},\"mcp_tools\":{d}}}",
-        .{
-            skill_count,
-            mcp_tools.len,
-            skill_total_matches,
-            mcp_total_matches,
-        },
-    );
+    try fmt_rt.print(&out.writer, "],\"counts\":{{\"skills\":{d},\"mcp_tools\":{d}", .{ skill_count, mcp_tools.len });
+    if (builtin_total > 0) try fmt_rt.print(&out.writer, ",\"tools\":{d}", .{builtin_rows.len});
+    try fmt_rt.print(&out.writer, "}},\"total_matches\":{{\"skills\":{d},\"mcp_tools\":{d}", .{ skill_total_matches, mcp_total_matches });
+    if (builtin_total > 0) try fmt_rt.print(&out.writer, ",\"tools\":{d}", .{builtin_total});
+    try out.writer.writeByte('}');
     if (skill_total_matches == 0 and
         mcp_total_matches == 0 and
+        builtin_total == 0 and
         authentication_required == null and
         mcp_state == null and
         mcp_error == null)
@@ -225,6 +288,14 @@ fn renderCombined(
         try out.writer.writeAll(",\"next_cursor\":");
         try text_utils.writeJsonCompact(value, &out.writer);
     };
+    if (builtin_total > 0) {
+        try out.writer.writeAll(",\"tools\":[");
+        for (builtin_rows, 0..) |row, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll(row);
+        }
+        try out.writer.writeByte(']');
+    }
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -242,7 +313,7 @@ test "capability search combines bounded skill and MCP results" {
     const mcp =
         "{\"tools\":[{\"name\":\"mcp_mail_send\",\"server\":\"mail\",\"description\":\"Send email\"}],\"count\":1,\"total_matches\":3,\"more_available\":true,\"next_cursor\":\"c1:m:1:1:1\",\"authentication_required\":{\"server\":\"TOKEN=runtime-auth-secret\",\"message\":\"authenticate\"}}";
     const skill_result = testSkillResult(skills, 1, 2);
-    const output = try combineProjected(alloc, alloc, &skill_result, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, &skill_result, mcp, &.{}, 0);
     defer alloc.free(output);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
@@ -266,11 +337,87 @@ test "capability search combines bounded skill and MCP results" {
     );
     defer alloc.free(@constCast(projected_again));
     try std.testing.expectEqualStrings(output, projected_again);
+}
 
-    try std.testing.expectError(
-        error.CapabilitySearchResultLimitTooSmall,
-        combineProjected(alloc, alloc, &skill_result, mcp, output.len - 1),
+test "the built-in tools found join the result as its tools, with their count, so it found something" {
+    const alloc = std.testing.allocator;
+    const output = try combineProjected(alloc, alloc, null, empty_mcp_page, &.{"{\"name\":\"glob_files\"}"}, 2);
+    defer alloc.free(output);
+    try std.testing.expectEqualStrings(
+        \\{"skills":[],"mcp_tools":[],"counts":{"skills":0,"mcp_tools":0,"tools":1},"total_matches":{"skills":0,"mcp_tools":0,"tools":2},"tools":[{"name":"glob_files"}]}
+    ,
+        output,
     );
+}
+
+/// An MCP search that fills its page's limit as `tool_search.rank` does: as
+/// many 100-byte rows as fit, with a next_cursor after them.
+const FillingMcpSearch = struct {
+    fn searchTools(
+        _: *anyopaque,
+        alloc: Allocator,
+        request: capability_retrieval.Request,
+        _: types.PermissionRuleSet,
+        limits: context_limits.Values,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) anyerror!tool_mcp_runtime.SearchResult {
+        const total = 30;
+        var rows = request.limit;
+        while (true) {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try out.writer.writeAll("{\"tools\":[");
+            for (0..rows) |index| {
+                if (index > 0) try out.writer.writeByte(',');
+                try out.writer.print("{{\"name\":\"mcp_srv_tool_{d:0>2}\",\"server\":\"srv\",\"description\":\"{s}\"}}", .{ index, text_utils.repeat("d", 46) });
+            }
+            try out.writer.print("],\"count\":{d},\"total_matches\":{d},\"more_available\":{},\"next_cursor\":", .{ rows, total, rows > 0 and rows < total });
+            if (rows > 0 and rows < total) try out.writer.print("\"c1:m:0123456789abcdef:0123456789abcdef:{d}\"}}", .{rows}) else try out.writer.writeAll("null}");
+            if (out.written().len <= limits.mcp_search_result_bytes.effectiveBytes() or rows == 0) return .{ .model_output = try out.toOwnedSlice() };
+            rows -= 1;
+        }
+    }
+};
+
+test "a search's whole result fits its limit at every size, also when its MCP page fills its own" {
+    const query = try lexical_relevance.prepare("tool");
+    var runtime_marker: u8 = 0;
+    const builtin = "{\"name\":\"install_skill\",\"description\":\"Install a skill.\",\"arguments\":{\"type\":\"object\"}}";
+    for ([_]bool{ true, false }) |one_server| {
+        var cap: usize = 200;
+        while (cap <= 3000) : (cap += 1) {
+            var limits: context_limits.Values = .{};
+            limits.mcp_search_result_bytes = .{ .value = .{ .bytes = cap }, .source = .command_line };
+            const ctx: tool_dispatch.DispatchContext = .{
+                .allocator = std.testing.allocator,
+                .scratch_allocator = std.testing.allocator,
+                .context_limits = limits,
+                .mcp_ctx = &runtime_marker,
+                .mcp_search_tools = FillingMcpSearch.searchTools,
+            };
+            const request: capability_retrieval.Request = if (one_server)
+                .{ .query = &query, .kind = .mcp, .server = "srv", .limit = 20 }
+            else
+                .{ .query = &query, .limit = 20 };
+            const result = try search(ctx, request, if (one_server) &.{} else &.{builtin});
+            switch (result) {
+                .success => |output| {
+                    defer std.testing.allocator.free(output);
+                    std.testing.expect(output.len <= cap) catch |err| {
+                        std.debug.print("one_server={} cap={d} bytes={d}\n", .{ one_server, cap, output.len });
+                        return err;
+                    };
+                },
+                .failure => |text| {
+                    defer std.testing.allocator.free(text);
+                    std.debug.print("one_server={} cap={d}: {s}\n", .{ one_server, cap, text });
+                    return error.TestUnexpectedResult;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
 }
 
 test "a search that matched nothing keeps the MCP servers it couldn't look in" {
@@ -278,7 +425,7 @@ test "a search that matched nothing keeps the MCP servers it couldn't look in" {
     const mcp =
         \\{"tools":[],"count":0,"total_matches":0,"more_available":false,"next_cursor":null,"unavailable":["MCP server 'linear' needs a login."]}
     ;
-    const output = try combineProjected(alloc, alloc, null, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, null, mcp, &.{}, 0);
     defer alloc.free(output);
     try std.testing.expectEqualStrings(
         \\{"skills":[],"mcp_tools":[],"counts":{"skills":0,"mcp_tools":0},"total_matches":{"skills":0,"mcp_tools":0},"state":"no_match","mcp_unavailable":["MCP server 'linear' needs a login."]}
@@ -295,7 +442,7 @@ test "capability search combined projection releases every allocation failure" {
             const mcp =
                 "{\"tools\":[{\"name\":\"mcp_mail_send\",\"server\":\"mail\",\"description\":\"Send email\"}],\"count\":1,\"total_matches\":1,\"more_available\":false,\"next_cursor\":null}";
             const skill_result = testSkillResult(skills, 1, 1);
-            const output = try combineProjected(alloc, alloc, &skill_result, mcp, 1024);
+            const output = try combineProjected(alloc, alloc, &skill_result, mcp, &.{}, 0);
             alloc.free(output);
         }
     };
@@ -306,7 +453,7 @@ test "combineProjected parses its MCP output in the scratch allocator and leaves
     const mcp = "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const output = try combineProjected(turn.allocator(), std.testing.allocator, null, mcp, 4096);
+    const output = try combineProjected(turn.allocator(), std.testing.allocator, null, mcp, &.{}, 0);
     try std.testing.expect(std.mem.find(u8, output, "\"state\":\"no_match\"") != null);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
@@ -318,7 +465,7 @@ test "capability search marks an empty search as terminal" {
     const mcp =
         "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}";
     const skill_result = testSkillResult(skills, 0, 0);
-    const output = try combineProjected(alloc, alloc, &skill_result, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, &skill_result, mcp, &.{}, 0);
     defer alloc.free(output);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
@@ -356,7 +503,7 @@ test "capability search reads a padded MCP result in the scratch allocator and l
         .mcp_ctx = &runtime_marker,
         .mcp_search_tools = PaddedMcpSearch.searchTools,
     };
-    const result = try search(ctx, .{ .query = &query, .kind = .mcp });
+    const result = try search(ctx, .{ .query = &query, .kind = .mcp }, &.{});
     switch (result) {
         .success => |output| try std.testing.expect(std.mem.find(u8, output, "\"state\":\"no_match\"") != null),
         else => return error.TestUnexpectedResult,
@@ -394,7 +541,7 @@ test "a cursor from another search, or from before the tools changed, fails with
             .mcp_ctx = &runtime_marker,
             .mcp_search_tools = case.search,
         };
-        const result = try search(ctx, .{ .query = &query, .kind = .mcp, .server = "srv", .cursor = "c1:m:1:1:1" });
+        const result = try search(ctx, .{ .query = &query, .kind = .mcp, .server = "srv", .cursor = "c1:m:1:1:1" }, &.{});
         switch (result) {
             .failure => |text| {
                 defer std.testing.allocator.free(text);
@@ -433,7 +580,7 @@ test "capability search reads a skill with a 62 KiB description in the scratch a
         .workspace_root = root,
         .skills_dir = skills_dir,
     };
-    const result = try search(ctx, .{ .query = &query, .kind = .skill });
+    const result = try search(ctx, .{ .query = &query, .kind = .skill }, &.{});
     switch (result) {
         .success => |output| {
             try std.testing.expect(std.mem.find(u8, output, "\"name\":\"long\"") != null);
