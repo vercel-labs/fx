@@ -560,10 +560,12 @@ pub const Auth = struct {
         const client_id = text[7] orelse return false;
         a.clearCredential();
         const ca = a.cred_arena.allocator();
+        // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
         a.cred = .{
             .token_endpoint = try ca.dupe(u8, token_endpoint),
             .revocation_endpoint = if (text[5]) |v| try ca.dupe(u8, v) else null,
             .resource = try ca.dupe(u8, resource),
+            // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
             .client = .{ .id = try ca.dupe(u8, client_id), .secret = if (text[8]) |v| try ca.dupe(u8, v) else null, .method = method },
         };
         a.dropTokens();
@@ -879,10 +881,12 @@ pub const Auth = struct {
         const ca = a.cred_arena.allocator();
         const reg = a.registrations[a.flow.flow_issuer - 1].?;
         const meta = a.meta.?;
+        // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
         a.cred = .{
             .token_endpoint = try ca.dupe(u8, meta.token_endpoint),
             .revocation_endpoint = if (meta.revocation_endpoint) |r| try ca.dupe(u8, r) else null,
             .resource = try ca.dupe(u8, a.tokenResource()),
+            // check_alloc_literals: `ca` is `a.cred_arena.allocator()`, the credential's `std.heap.ArenaAllocator`.
             .client = .{
                 .id = try ca.dupe(u8, reg.client_id),
                 .secret = if (reg.client_secret) |s| try ca.dupe(u8, s) else null,

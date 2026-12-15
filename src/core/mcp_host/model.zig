@@ -26,6 +26,7 @@ const tool_search = @import("../mcp/tool_search.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
 const dropped_tools = @import("dropped_tools.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 
@@ -590,10 +591,11 @@ pub const Catalog = struct {
     }
 
     /// The tool names the toolbox menu shows for each of `servers`: the tools
-    /// of a list the catalog or the runtime already holds, but none a rule
+    /// of a list the catalog or the runtime already holds, else the names kept
+    /// from the server's last list (`saved_tool_names.zig`), but none a rule
     /// hides, as toolbox search hides it. It only reads: it never starts a
     /// server, waits on one, or changes the lists the catalog keeps for
-    /// calls. A server with no list held yet is left out, so the menu names
+    /// calls. A server with no list held or kept is left out, so the menu names
     /// it alone, as it names every server when the lists can't be read. The
     /// result lives in `arena`.
     pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
@@ -607,7 +609,8 @@ pub const Catalog = struct {
         var out: collections.List(toolbox.ServerTools) = .empty;
         for (servers) |name| {
             const tools = (try c.catalogToolNames(arena, name, permission_rules)) orelse
-                try runtimeToolNames(c.runtime, arena, name, permission_rules);
+                (try runtimeToolNames(c.runtime, arena, name, permission_rules)) orelse
+                (try c.savedToolNames(arena, name, permission_rules)) orelse continue;
             if (tools.len == 0) continue;
             try out.append(arena, .{ .server = try arena.dupe(u8, name), .tools = tools });
         }
@@ -628,6 +631,27 @@ pub const Catalog = struct {
             try names.append(arena, try arena.dupe(u8, tool.original_name));
         }
         return try names.toOwnedSlice(arena);
+    }
+
+    /// The names kept from server `name`'s last list (`saved_tool_names.zig`) but none a rule hides, for a server
+    /// fx may run; null when none are kept or they can't be read. It reads one small file and starts nothing.
+    fn savedToolNames(c: *Catalog, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) !?[]const []const u8 {
+        const dir = c.runtime.options.tool_names_dir orelse return null;
+        const key = key: {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            const s = c.servers[c.indexLocked(name) orelse return null];
+            if (s.held != null) return null;
+            break :key s.list_key orelse return null;
+        };
+        const saved = saved_tool_names.read(arena, dir, key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf("toolbox", "MCP saved tool names not read server={s} err={s}", .{ name, @errorName(err) });
+                return null;
+            },
+        } orelse return null;
+        return try namesRulesKeep(arena, name, saved, permission_rules);
     }
 
     // ---- lists ----
@@ -1059,13 +1083,20 @@ fn trustedServerNames(out: [][]const u8, servers: []const config.Server) []const
 /// (`Runtime.knownTools`), none when it holds none. A tool the catalog has
 /// not named yet has no alias of its own, so a rule hides it by its
 /// permission name alone.
-fn runtimeToolNames(runtime: *Runtime, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) ![]const []const u8 {
-    const listed = (try runtime.knownTools(arena, name)) orelse return &.{};
+fn runtimeToolNames(runtime: *Runtime, arena: Allocator, name: []const u8, permission_rules: types.PermissionRuleSet) !?[]const []const u8 {
+    const listed = (try runtime.knownTools(arena, name)) orelse return null;
+    const listed_names = try arena.alloc([]const u8, listed.len);
+    for (listed, listed_names) |tool, *n| n.* = tool.name;
+    return try namesRulesKeep(arena, name, listed_names, permission_rules);
+}
+
+/// Of server `server`'s tool names, the ones no rule hides, by their permission names alone, in `arena`.
+fn namesRulesKeep(arena: Allocator, server: []const u8, listed: []const []const u8, permission_rules: types.PermissionRuleSet) ![]const []const u8 {
     var names: collections.List([]const u8) = .empty;
     for (listed) |tool| {
-        const permission_name = try tool_names.permissionNameOf(arena, name, tool.name);
+        const permission_name = try tool_names.permissionNameOf(arena, server, tool);
         if (permissions.mcpRulesHide(permission_rules, .{ .alias = permission_name, .permission = permission_name })) continue;
-        try names.append(arena, tool.name);
+        try names.append(arena, tool);
     }
     return names.toOwnedSlice(arena);
 }
@@ -1524,6 +1555,79 @@ test "the menu names the tools of lists fx already holds, starts no server, and 
         if (!std.mem.eql(u8, server.server, "fake")) continue;
         for (server.tools) |tool| try testing.expect(!std.mem.eql(u8, tool, "echo"));
     }
+}
+
+test "the next launch's menu names the tools a server listed before, and starts no server for them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "mcp-tools" });
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const servers = [_][]const u8{ "fake", "other" };
+
+    {
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+        defer r.deinit();
+        _ = try r.tools(a, "fake", null);
+    }
+
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    const shown = c.menuTools(a, &servers, .{});
+    try testing.expectEqual(@as(usize, 1), shown.len);
+    try testing.expectEqualStrings("fake", shown[0].server);
+    try testing.expectEqual(@as(usize, 1), shown[0].tools.len);
+    try testing.expectEqualStrings("echo", shown[0].tools[0]);
+    try expectNeverStarted(&r, a, "fake", "other");
+
+    // A rule that hides the tool hides its kept name too.
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_fake_echo"), .pattern = @constCast("*"), .action = .deny }};
+    for (c.menuTools(a, &servers, .{ .rules = &deny })) |server| {
+        if (!std.mem.eql(u8, server.server, "fake")) continue;
+        try testing.expectEqual(@as(usize, 0), server.tools.len);
+    }
+}
+
+test "a server whose launch config changed names none of the tools kept for the old one" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "mcp-tools" });
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        const before = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &before, &f.inherited, options);
+        defer r.deinit();
+        _ = try r.tools(a, "fake", null);
+    }
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server, .args = &.{"--other"} }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &after, &f.inherited, options);
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.expectEqual(@as(usize, 0), c.menuTools(a, &.{"fake"}, .{}).len);
 }
 
 test "always-loaded tools cancelled before they load start no server and end cancelled" {
