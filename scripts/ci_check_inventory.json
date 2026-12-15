@@ -1270,6 +1270,21 @@
       "run": "scripts/smoke-binary.sh zig-out/bin/fx"
     },
     {
+      "job": "build",
+      "step": "Check the binary's static thread-local storage",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test",
+        "E2E (deterministic)"
+      ],
+      "run": "python3 -m scripts.check_static_tls zig-out/bin/fx"
+    },
+    {
       "job": "ci-need",
       "step": "Decide which model checks this change needs",
       "job_if": "${{ !inputs.dev_gate }}",
