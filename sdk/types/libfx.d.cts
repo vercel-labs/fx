@@ -938,7 +938,11 @@ export interface FxTurnResult {
   error?: FxErrorSummary;
   /** The lease epoch of the worker that wrote the turn's end. */
   epoch?: number;
-  /** Set when a `prompt()` with an already accepted `messageId` reports that turn's outcome. */
+  /**
+   * Set when a `prompt()` reports the outcome of a turn that an earlier send of its `messageId` started. A retry sent
+   * while that turn still waits to start, behind another turn or before its start is stored, follows the same turn
+   * without it.
+   */
   repeated?: true;
 }
 
@@ -953,7 +957,10 @@ export type FxSessionTurnEvent = FxTurnEvent & { epoch?: number };
 
 /** A view of one durable turn. It reads the session stream only once its events, `readable` or `result` are used. Dropping it cancels nothing; call `session.cancel()` to stop the turn. */
 export interface FxTurnView<Result> {
-  /** Resolves once the prompt is stored, or at once for a prompt whose signal had already aborted. */
+  /**
+   * Resolves once the prompt is stored. A prompt whose signal aborts before its send begins is never stored: `accepted`
+   * resolves with its ids all the same, and `result` resolves with `stopReason: "cancelled"`.
+   */
   readonly accepted: Promise<FxAccepted>;
   /** Resolves when the turn ends. */
   readonly result: Promise<Result>;
@@ -986,6 +993,7 @@ export type FxStreamLine = (
     stopReason: Exclude<FxStopReason, "yielded"> | "error" | "unknown";
     usage?: FxUsage;
     error?: FxErrorSummary;
+    /** Set on a turn view's `readable` as on its `result`; see `FxTurnResult.repeated`. */
     repeated?: true;
   }
   | { type: "idle"; requestId: string }
