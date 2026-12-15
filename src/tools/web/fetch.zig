@@ -529,7 +529,7 @@ fn formatBridgeOutput(alloc: Allocator, success: OutputView) !BridgeParts {
     const data = try alloc.dupe(u8, if (success.content_kind == .binary) "" else success.converted_content);
     errdefer alloc.free(data);
 
-    const display_url = try text_utils.redactUrlForDisplay(alloc, success.final_url);
+    const display_url = try url_reader.displayAlloc(alloc, success.final_url);
     defer alloc.free(display_url);
 
     var notice: std.Io.Writer.Allocating = .init(alloc);

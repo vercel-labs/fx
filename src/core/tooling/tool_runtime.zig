@@ -1688,7 +1688,7 @@ fn runBridgeBashToolCall(
 /// registered spec, so it reads as a direct call's row does. Its failed label is
 /// the one every non-subagent failed call uses, so the transcript writes the verb
 /// once, as "Couldn't fetch <target>".
-fn webRowAction(arena: Allocator, specs: tool_dispatch.Registry, name: []const u8, target: []const u8) !BridgeCallRow.ActionRow {
+fn webRowAction(specs: tool_dispatch.Registry, name: []const u8, target: []const u8) !BridgeCallRow.ActionRow {
     const spec = specs.lookup(name);
     return .{
         .activity_kind = .read,
@@ -1779,12 +1779,12 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
             const display_url = try url_reader.displayAlloc(arena, req.url);
             break :blk .{
                 .tool = "web_fetch",
-                .action = try webRowAction(arena, specs, "web_fetch", try rowPath(arena, display_url)),
+                .action = try webRowAction(specs, "web_fetch", try rowPath(arena, display_url)),
             };
         },
         .web_search => |req| .{
             .tool = "web_search",
-            .action = try webRowAction(arena, specs, "web_search", try rowPath(arena, req.query)),
+            .action = try webRowAction(specs, "web_search", try rowPath(arena, req.query)),
         },
     };
 }
