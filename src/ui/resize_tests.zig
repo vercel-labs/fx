@@ -7787,6 +7787,39 @@ test "the frame after a footer closes with a reset appends its rows, and a folde
     try expectFillScrollbackIsStore(&h, &screen, &.{});
 }
 
+test "a frame that paints a footer-close reset leaves no work for the next frame" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    try std.testing.expect(!h.shell.terminal_reset_pending);
+    // The reset frame painted the viewport it anchored, so another frame
+    // would change nothing.
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+}
+
 test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
