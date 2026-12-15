@@ -54,7 +54,12 @@ else
 fi
 
 printf 'needed=%s\n' "$needed"
-for reason in "${reasons[@]}"; do printf '  %s\n' "$reason"; done
+# Each need adds its reason, so the list is empty only when nothing is
+# needed; bash 3.2, the macOS /bin/bash, refuses an empty "${reasons[@]}"
+# under set -u.
+if [ "$needed" = true ]; then
+  printf '  %s\n' "${reasons[@]}"
+fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'needed=%s\n' "$needed" >>"$GITHUB_OUTPUT"

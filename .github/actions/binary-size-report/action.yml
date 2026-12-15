@@ -109,6 +109,8 @@ runs:
           extra_args+=(--changed-files "$CHANGED_FILES")
         fi
         set +e
+        # macOS runners have bash 3.2, which calls an empty array unbound
+        # under set -u, so its expansion below is guarded.
         python3 -m scripts.binary_size \
           --base-binary "$evidence_dir/base-fx" \
           --head-binary "$evidence_dir/head-fx" \
@@ -121,7 +123,7 @@ runs:
           --fail-bytes 32768 \
           --ceilings "$CEILINGS_PATH" \
           --event "$EVENT_NAME" \
-          "${extra_args[@]}" \
+          ${extra_args[@]+"${extra_args[@]}"} \
           --output-json "$evidence_dir/report.json" \
           --output-markdown "$evidence_dir/report.md" \
           --github-output "$GITHUB_OUTPUT"
