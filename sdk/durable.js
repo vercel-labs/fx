@@ -2716,8 +2716,9 @@ async function uiRankerAt(log, count) {
 // running (`follow`), no trace of it (`fresh`), a turn it already ran,
 // settled from that turn's end on the stream before `from` or from the
 // log's record of its failure, or `unsure` when the log says it ran but
-// neither shows how. Once this call has `sent` the message, a recorded
-// failure may be this send's own run, so it is not called a repeat.
+// neither shows how. When this call `sent` the message before any turn took
+// its id, a recorded failure may be its own run, so it is not called a
+// repeat.
 async function retryOutcome(log, state, messageId, from, { sent }) {
   const waiting = state.inputKeys.has(`prompt:${messageId}`) && !state.taken(messageId);
   if ((state.openTurn?.id === messageId && !state.failed.has(messageId)) || waiting) return { follow: true };
@@ -2800,10 +2801,11 @@ function turnView({ messageId, resumeRequest = null, start }) {
   };
   const read = async () => {
     try {
-      const { log, from, settled, attaching, endWithinMs, unsure } = await started;
+      const { log, from, settled, attaching, endWithinMs, unsure, repeated: earlierSend } = await started;
       // A turn whose end this view finds after its own start may be the
-      // message's first run, so only an end found before it is a repeat.
-      repeated = settled?.repeated === true || (endWithinMs !== undefined && !unsure);
+      // message's first run, so only an end found before it is a repeat,
+      // unless the start knew an earlier send of its id began the turn.
+      repeated = settled?.repeated === true || earlierSend === true || (endWithinMs !== undefined && !unsure);
       if (settled) {
         // A turn that already ended still tells a viewer how, so a route
         // returning `readable` sends its outcome.
@@ -3152,6 +3154,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       // `fresh` is the log whose own write just created the session's run, so
       // the log is empty without reading it. That object, not a new one, goes
       // on: it holds what the creation showed of the log.
+      // Resolves `{ started }`: whether a turn had already taken the message's
+      // id when this call read the log, before it wrote anything.
       const send = async (message, { inRequest = false, fresh = null } = {}) => {
         const { created, id: sessionId } = await resolved();
         const extra = {
@@ -3179,7 +3183,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // Fresh: the caller's own write just created the run, so its log
           // held no entry, as a read before that write would have shown.
           const read = fresh ? [] : await log.read();
-          const appended = await recordMessage(log, foldSessionLog(read), full);
+          const before = foldSessionLog(read);
+          const started = before.taken(message.messageId);
+          const appended = await recordMessage(log, before, full);
           // Taken after the writes, which pass it over a run they created.
           const newestSeen = log.newest?.();
           const queued = queuedMessage(full, created.store);
@@ -3216,12 +3222,13 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 throw error;
               }
               seeded = true;
-              return;
+              return { started };
             }
           }
           await created.queue.send(queued, { idempotencyKey });
           if (message.type === "steer") await readRunningSteers(created.store, sessionId);
           seeded = true;
+          return { started };
         } finally {
           if (worker) letGo(worker, sessionId);
         }
@@ -3268,26 +3275,40 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (retried && !fresh && !aborted()) {
                 // The log, for that answer, is read alongside the one queue
                 // send.
-                const [state] = await Promise.all([
+                const [state, { started }] = await Promise.all([
                   log.read().then(foldSessionLog),
-                  queue().then(() => accept.resolve({ messageId, sessionId })),
+                  queue().then((sent) => {
+                    accept.resolve({ messageId, sessionId });
+                    return sent;
+                  }),
                 ]);
-                // One the log does not know yet is this send's own. When the
-                // log says it ran and nothing shows how, either this send's
-                // own turn already ended, its end after `from`, or a turn
-                // this id ran before never wrote its end.
-                const outcome = await retryOutcome(log, state, messageId, from, { sent: true });
+                // A turn that had taken this id before this call wrote anything
+                // is one an earlier send started, so its outcome is a repeat,
+                // also while it still runs. Otherwise the turn may be this
+                // call's own: an earlier send that stored the input without
+                // queueing it was never accepted. Then, when the log says it
+                // ran and nothing shows how, either this call's own turn already
+                // ended, its end after `from`, or a turn this id ran before
+                // never wrote its end.
+                const repeated = started;
+                const outcome = await retryOutcome(log, state, messageId, from, { sent: !started });
                 if (outcome.settled) return { settled: outcome.settled };
-                if (outcome.unsure) return { log, from, attaching: true, endWithinMs: retryEndWaitMs, unsure: true };
-                return { log, from, attaching: outcome.follow === true };
+                if (outcome.unsure) return { log, from, attaching: true, endWithinMs: retryEndWaitMs, unsure: true, repeated };
+                return { log, from, attaching: outcome.follow === true, repeated };
               }
+              let repeated = false;
               if (retried && !fresh) {
                 // A turn this id already ran answers from the log, without
                 // queueing it again. The viewer's start was read first, so a
                 // turn that ends after it has its end in view.
-                const outcome = await retryOutcome(log, foldSessionLog(await log.read()), messageId, from, { sent: false });
-                if (outcome.follow) attaching = true;
-                else if (!outcome.fresh) {
+                const state = foldSessionLog(await log.read());
+                const outcome = await retryOutcome(log, state, messageId, from, { sent: false });
+                if (outcome.follow) {
+                  attaching = true;
+                  // A turn that already took this id is one an earlier send
+                  // started.
+                  repeated = state.taken(messageId);
+                } else if (!outcome.fresh) {
                   accept.resolve({ messageId, sessionId });
                   if (outcome.settled) return { settled: outcome.settled };
                   return { log, from, attaching: true, endWithinMs: retryEndWaitMs };
@@ -3301,7 +3322,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 // stored; a retry of one the log holds only follows its turn.
                 accept.resolve({ messageId, sessionId });
                 if (!attaching) return { settled: { messageId, stopReason: "cancelled", usage: {} } };
-                return { log, from, attaching };
+                return { log, from, attaching, repeated };
               }
               await queue();
               accept.resolve({ messageId, sessionId });

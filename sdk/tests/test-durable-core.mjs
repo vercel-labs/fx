@@ -797,6 +797,31 @@ test("a retried message runs its turn once", async () => {
   await agent.close();
 });
 
+// The first send of an id runs its turn; a send of the same id while that
+// turn runs, or after it ended, reports the same turn as a repeat.
+test("a retry while its turn runs reports it repeated, as a retry after it ended does", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("iota-1");
+    const first = session.prompt("iota", { messageId: "turn-live" });
+    await holding;
+    const live = session.prompt("iota", { messageId: "turn-live" });
+    await live.accepted;
+    release();
+    const [original, whileRunning] = await Promise.all([first.result, live.result]);
+    const afterEnd = await session.prompt("iota", { messageId: "turn-live" }).result;
+    assert.equal(original.repeated, undefined, "the first send is not a repeat");
+    assert.equal(whileRunning.stopReason, "end_turn");
+    assert.equal(whileRunning.repeated, true, "a retry while the turn runs is a repeat");
+    assert.equal(afterEnd.repeated, true, "a retry after the turn ended is a repeat");
+    assert.deepEqual(prompted.slice(before), ["turn-live"], "the turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
 // A harness whose turns are one record each, with a checkpoint saved after
 // every turn, as fx's engine saves one once its records pass a size: the
 // session's checkpoints then go past every message id a checkpoint lists in
