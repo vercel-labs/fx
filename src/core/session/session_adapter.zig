@@ -9797,12 +9797,12 @@ test "a bridge call record keeps a file row's summary, and an MCP record is writ
     );
 
     const file = types.BridgeCallRecord{ .call_id = "call-1", .request_id = "fx-mcp-call-2", .tool = "edit_file", .outcome = .completed, .summary = "Edited notes.txt +2 / -1" };
-    const decoded = decodeBridgeCall(arena, try encodeBridgeCall(arena, file)) orelse return error.TestUnexpectedResult;
+    const decoded = (try decodeBridgeCall(arena, try encodeBridgeCall(arena, file))) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("edit_file", decoded.tool);
     try testing.expectEqualStrings("Edited notes.txt +2 / -1", decoded.summary orelse return error.TestUnexpectedResult);
 
     // A record saved before the field existed has no summary.
-    const old = decodeBridgeCall(arena, mcp_data) orelse return error.TestUnexpectedResult;
+    const old = (try decodeBridgeCall(arena, mcp_data)) orelse return error.TestUnexpectedResult;
     try testing.expect(old.summary == null);
 }
 
