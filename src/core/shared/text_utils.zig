@@ -3567,8 +3567,12 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
 /// Whether `at` is inside a word of key bytes: right after a letter, digit,
 /// or `_`, unless a terminal escape sequence ends there, as `\x1b[1m` does
 /// before a styled `passwd=`, though its last byte is a letter.
-fn insideKeyWord(text: []const u8, at: usize) bool {
-    return at > 0 and isAssignmentKeyChar(text[at - 1]) and !escapeSequenceEndsAt(text, at);
+inline fn insideKeyWord(text: []const u8, at: usize) bool {
+    if (at == 0 or !isAssignmentKeyChar(text[at - 1])) return false;
+    // Masking asks this at most bytes, and most are inside a plain word,
+    // where one lookup rules out an escape sequence; a call would cost more
+    // than the lookup, so this and `escapeSequenceEndsAt` are inline.
+    return at < 2 or !before_escape_final[text[at - 2]] or !escapeSequenceEndsAt(text, at);
 }
 
 /// `matchesSensitiveAssignment` with no check of the byte before `start`.
@@ -5017,7 +5021,7 @@ fn startsToken(text: []const u8, start: usize) bool {
 
 /// Whether a terminal escape sequence ends right before `end`
 /// (`escapeSequenceStart`).
-fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
+inline fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
     return escapeSequenceStart(text, end) != null;
 }
 
@@ -5035,6 +5039,7 @@ fn escapeSequenceStart(text: []const u8, end: usize) ?usize {
     if (end < 2) return null;
     const final = text[end - 1];
     if (final < 0x30 or final > 0x7e) return null;
+    if (!before_escape_final[text[end - 2]]) return null;
     var at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
     if (escStart(text, at)) |start| return start;
@@ -5046,6 +5051,17 @@ fn escapeSequenceStart(text: []const u8, end: usize) ?usize {
     if (text[at - 1] == '[') return escStart(text, at - 1);
     return null;
 }
+/// The bytes that can stand right before an escape sequence's final byte:
+/// an intermediate or parameter byte (0x20 to 0x3f), `ESC`, C1 CSI, the `[`
+/// of `ESC [`, and the `b` or `B` that ends a spelled `ESC`. Masking asks
+/// `escapeSequenceStart` at most bytes inside a word, whose letters are none
+/// of these, so one lookup ends most asks.
+const before_escape_final: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for (0x20..0x40) |byte| table[byte] = true;
+    for ([_]u8{ 0x1b, 0x9b, '[', 'b', 'B' }) |byte| table[byte] = true;
+    break :blk table;
+};
 
 /// Where C1 CSI that ends right before `end` starts: the byte 0x9b at the
 /// start or after ASCII, or its UTF-8 form `C2 9B`. After any other byte,
@@ -5068,6 +5084,8 @@ const spelled_escapes = [_][]const u8{ "\\u001b", "\\x1b" };
 fn escStart(text: []const u8, end: usize) ?usize {
     if (end == 0) return null;
     if (text[end - 1] == 0x1b) return end - 1;
+    // Each spelled form ends in `b`, so one byte rules out most ends.
+    if (std.ascii.toLower(text[end - 1]) != 'b') return null;
     for (spelled_escapes) |spelled| {
         if (std.ascii.endsWithIgnoreCase(text[0..end], spelled)) return end - spelled.len;
     }
