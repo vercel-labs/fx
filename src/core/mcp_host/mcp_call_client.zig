@@ -22,7 +22,6 @@
 //! exits by the same table (`exit`).
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
