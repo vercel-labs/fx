@@ -2,7 +2,7 @@
 
 fx is moving to a layout where each part is its own Zig module, reached only through its front door: libfx (the engine), the host (the session's leader), the protocol (ACP v1 plus the `sh.fx` extensions), the front-ends, and the SDK bindings. fx stays one binary, and the host and the TUI still run in one process. The split lets any front-end follow a session through the protocol and keeps the SDK builds free of host, TUI, and tool code.
 
-This file holds the target layout and where today's code goes. The work happens in small pull requests with the `architecture` label. No other pull request creates the new folders or moves a file on the move map.
+This file holds the target layout and where today's code goes. The work happens in small pull requests with the `architecture` label. No other pull request creates `src/host/`, `src/libfx/`, `src/frontend/` or `src/bindings/`, or moves a file on the move map.
 
 ## Target layout
 
