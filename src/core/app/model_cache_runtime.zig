@@ -1129,29 +1129,15 @@ pub const Runtime = struct {
         }
     }
 
-    /// Whether a request's read of the catalog would wait for a fetch now
-    /// (`resolveForRequest`), so the turn can say it waits for the list.
-    pub fn fetchPending(self: *Self) bool {
-        self.reapFetches();
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return fetchPendingLocked(self.state, self.fetch_in_flight);
-    }
-
+    /// Whether a request's read of the catalog waits for a fetch
+    /// (`resolveForRequest`).
     fn fetchPendingLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
         return state == .loading or (state == .failed and fetch_in_flight);
     }
 
-    /// Whether `waitForLaunchEffort` would wait for the catalog now: a load
-    /// is due or running. A request's read does not wait for a load that has
-    /// not started (`fetchPending`).
-    pub fn launchEffortWaitPending(self: *Self) bool {
-        self.reapFetches();
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return launchEffortWaitsLocked(self.state, self.fetch_in_flight);
-    }
-
+    /// Whether `waitForLaunchEffort` waits for the catalog: a load is due or
+    /// running. A request's read does not wait for a load that has not
+    /// started (`fetchPendingLocked`).
     fn launchEffortWaitsLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
         return state == .idle or fetchPendingLocked(state, fetch_in_flight);
     }
@@ -3627,10 +3613,7 @@ test "a launch effort's catalog wait ends when the catalog is ready, failed, or 
     runtime.state = .idle;
 }
 
-test "a launch effort's catalog wait shows for every state it waits in, an idle catalog's included, and a request's only for a load that runs" {
-    const alloc = std.testing.allocator;
-    var runtime = Runtime.init(alloc, "/v1/models");
-    defer runtime.deinit();
+test "a launch effort waits for a catalog whose load is due or runs, and a request's read only for a load that runs" {
     const cases = [_]struct { state: ModelCacheState, fetching: bool, launch_effort: bool, request: bool }{
         .{ .state = .idle, .fetching = false, .launch_effort = true, .request = false },
         .{ .state = .loading, .fetching = true, .launch_effort = true, .request = true },
@@ -3639,13 +3622,9 @@ test "a launch effort's catalog wait shows for every state it waits in, an idle 
         .{ .state = .ready, .fetching = false, .launch_effort = false, .request = false },
     };
     for (cases) |case| {
-        runtime.state = case.state;
-        runtime.fetch_in_flight = case.fetching;
-        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitPending());
-        try std.testing.expectEqual(case.request, runtime.fetchPending());
+        try std.testing.expectEqual(case.launch_effort, Runtime.launchEffortWaitsLocked(case.state, case.fetching));
+        try std.testing.expectEqual(case.request, Runtime.fetchPendingLocked(case.state, case.fetching));
     }
-    runtime.state = .idle;
-    runtime.fetch_in_flight = false;
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

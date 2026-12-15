@@ -3201,8 +3201,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await ctx.session.sendHexBytes(["03"]);
       expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
       expect(existsSync(accepted)).toBe(false);
-      // The second approval's panel draws after its request.
-      await sleep(500);
+      // The denied approval's panel is gone, so its text shows only once
+      // the second approval draws.
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT), TIMEOUT);
       // The paste's rest, in a later delivery.
       await ctx.session.sendHexBytes(concatHex(textHex("1"), PASTE_END));
       await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=late_end_marker");
@@ -3322,6 +3323,35 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       TIMEOUT,
     );
   }
+
+  // /settings acts on keys: Left and Right change the highlighted setting,
+  // the permission mode among them. A paste over its search that stalls holds
+  // every key until its end marker, as over a decision, so its late keys
+  // change nothing (vercel-labs/fx#6281 review B3).
+  test(
+    "a paste over /settings that pauses past every timer changes no permission mode",
+    async () => {
+      const ctx = await launchScenario([], "input", {});
+      const settingsPath = join(ctx.root.home, ".fx", "settings.json");
+      const before = readFileSync(settingsPath, "utf8");
+      await ctx.session.sendText("/settings");
+      await ctx.session.waitForText("←→ change", TIMEOUT);
+      await ctx.session.sendLiteralText("permission");
+      await waitForPaneState(ctx.session, "permission row", (value) => value.includes("Permission mode"), TIMEOUT);
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "composer paste dropped bytes=1 reason=stalled");
+      // The pause is the input: longer than a late rest's quiet time.
+      await sleep(2500);
+      // The paste's rest: Right, which would change the mode, and Enter.
+      await ctx.session.sendHexBytes(concatHex(["1b", "5b", "43"], ["0d"]));
+      await ctx.session.sendHexBytes(PASTE_END);
+      await waitForInputTrace(ctx.tracePath, "composer paste late input dropped bytes=4 reason=late_end_marker");
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+      await ctx.session.sendKeys("Escape");
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
 
   test(
     "false paste starts do not pin ownership under approval or question prompts",

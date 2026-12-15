@@ -4939,8 +4939,10 @@ pub const Runtime = struct {
         }
         _ = self.sign_in_flow.cancel(alloc);
         // A cancelled sign-in's worker gets until the deadline, so tokens its
-        // provider granted after the cancel are kept for the next start.
+        // provider granted after the cancel are kept for the next start, and
+        // so does a save that passed its gate before the cancel.
         self.sign_in_flow.awaitRetired(deadline_ms);
+        self.sign_in_flow.awaitSave(deadline_ms);
         self.revokeDiscardedSignIn(alloc, .keep_only);
         self.revokeLateSignIns(alloc, .keep_only);
     }

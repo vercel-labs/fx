@@ -26,6 +26,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  lastComposerLine,
   shellQuote,
   startFakeGateway,
   TmuxSession,
@@ -212,7 +213,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         // reserved binding never runs /version.
         await pressCtrlC();
         await session.waitForText("press ctrl+c again to exit", TIMEOUT);
-        expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("» version:");
         expect(session.isPaneAlive()).toBe(true);
       }
     },
@@ -1228,6 +1229,47 @@ while :; do sleep 1; done
   );
 
   test(
+    "after a relaunch, ↑ on a prompt fx still could not send brings back the prompt, not /quit",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unsent-recall-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-unsent-recall", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: "http://[::1", FX_TEST_GATEWAY_CHAT_URL: "http://[::1",
+      };
+      session = await TmuxSession.create({ cwd: workspace, isolated: true, width: 110, height: 30, stderrPath, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("UNSENT_RECALL_TEXT_519");
+      await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      // The relaunch sends it once, fx fails again, and it asks again.
+      await session.waitForText("Enter to send again, ↑ to edit, Esc to stop", TIMEOUT);
+      await session.sendKeys("Up");
+      const recalled = await session.waitForPane(
+        (pane) => (lastComposerLine(pane) ?? "").includes("UNSENT_RECALL_TEXT_519"),
+        TIMEOUT,
+      );
+      expect(lastComposerLine(recalled)).not.toContain("/quit");
+      expect(gateway.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "a quit while a refused request waits for the person keeps the turn, and the relaunch asks again",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-quit-")));
@@ -1408,6 +1450,40 @@ while :; do sleep 1; done
     expect(existsSync(receipt)).toBe(true);
     expect(gateway.requests).toHaveLength(1);
     expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_520"))).toBe(false);
+  }, TIMEOUT * 3);
+
+  // The same failed sync under `fx ask`: the turn fails without its request,
+  // and the trace names the sync that failed.
+  test.skipIf(!PRELOADS_LIBRARIES)("an fx ask prompt the disk does not take never leaves fx, and the trace names the failed sync", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-sync-before-send-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(home); mkdirSync(workspace);
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    gateway = startFakeGateway([fakeGatewayFinalText("SEED_REPLY_521"), fakeGatewayFinalText("MUST_NOT_BE_ASKED_521")]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-ask-sync-before-send", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt"), tracePath = join(root, "trace.log");
+    writeFileSync(arm, "armed");
+    const asked = await runFx(["ask", "--json", "--resume", id, "SYNC_BEFORE_SEND_521"], { cwd: workspace, timeoutMs: TIMEOUT,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: join(sessionDir(home, id), "log.jsonl"), FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: "SYNC_BEFORE_SEND_521", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" } });
+    expect(asked.code).toBe(1);
+    expect(existsSync(receipt)).toBe(true);
+    expect(gateway.requests).toHaveLength(1);
+    expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_521"))).toBe(false);
+    const trace = readTrace(tracePath);
+    expect(trace).toContain("sync_before_send_failed");
+    expect(trace).not.toContain("synced_before_send");
   }, TIMEOUT * 3);
 
 });
