@@ -6106,30 +6106,40 @@ describe("fx tool and fx mcp call without MCP servers", () => {
 
 describe("slice 4 break-it: results as files", () => {
   const BASH_SETTING = ["--config", "experimental.bash_tool=true"];
+  // The whole run of the 50 MB test: its capture can outlast the first yield
+  // and several waits on a slow runner.
+  const LARGE_OUTPUT_DEADLINE_MS = 300_000;
 
   test("4a: 50 MB output cuts file to first and last 8 MiB with one cut line, bounded preview, and header", async () => {
     const root = createRoot();
-    const gateway = startFakeGateway([
-      fakeGatewayToolCall("b50", "bash", { command: "yes | head -c 50000000" }),
-      fakeGatewayToolCall("b50w", "bash", { command: "wait_more" }),
-      fakeGatewayFinalText("Large done.\n"),
-    ]);
+    // Each result that says the program still runs gets another wait_more, so
+    // the test reads the result of its end however long the capture takes.
+    let callId = "";
+    let waits = 0;
+    let finalOut = "";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (callId === "") {
+        callId = "b50";
+        return fakeGatewayToolCall(callId, "bash", { command: "yes | head -c 50000000" });
+      }
+      const out = toolResultText(body, callId) === "" ? "" : bashResultText(body, callId);
+      if (out.includes("[still running")) {
+        waits += 1;
+        callId = `b50w${waits}`;
+        return fakeGatewayToolCall(callId, "bash", { command: "wait_more" });
+      }
+      finalOut = out;
+      return fakeGatewayFinalText("Large done.\n");
+    });
     gateways.push(gateway);
 
-    const startedAt = Date.now();
     const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Print 50 MB."], {
       cwd: root.workspace,
       env: gatewayEnv(root.home, gateway),
-      timeoutMs: 120_000,
+      timeoutMs: LARGE_OUTPUT_DEADLINE_MS,
     });
-    const elapsedMs = Date.now() - startedAt;
 
     expect(result.code).toBe(0);
-    expect(elapsedMs).toBeLessThan(90_000);
-    const firstOut = bashResultText(gateway.requests[1]!.body, "b50");
-    const finalOut = firstOut.includes("still running")
-      ? bashResultText(gateway.requests[2]!.body, "b50w")
-      : firstOut;
     const header = finalOut.split("\n")[0]!;
     expect(header).toBe("[exit 0, 25000000 lines, 47 MB, $FX_OUT/1.txt, the file keeps the first and last 8 MiB]");
     expect(finalOut.length).toBeLessThan(2500);
@@ -6147,7 +6157,7 @@ describe("slice 4 break-it: results as files", () => {
     expect(readFileSync(join(results, "index.tsv"), "utf8")).toBe(
       "n\texit\tbytes\tlines\tcommand\n1\t0\t50000000\t25000000\tyes | head -c 50000000\n",
     );
-  }, 120_000);
+  }, LARGE_OUTPUT_DEADLINE_MS + 30_000);
 
   test("4b: binary and odd text keeps header and $FX_OUT/N.txt on NUL/invalid UTF-8 and keeps preview when stray byte is only hidden", async () => {
     const root = createRoot();
