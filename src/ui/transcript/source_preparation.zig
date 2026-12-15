@@ -217,23 +217,39 @@ fn collectFinalityNominations(
 pub const RetentionIdentity = struct {
     pub const TextExtent = struct { entry_id: u32, bytes: usize };
     lines: []const transcript_blocks.LineProvenance = &.{},
+    /// When set, `lines` are this shared source's line provenance, which the
+    /// identity releases instead of freeing.
+    lines_shared: ?*SharedSource = null,
     text_extents: []TextExtent = &.{},
     publication_entries: []u32 = &.{},
     publication_release_floor: u32 = 0,
 
     pub fn deinit(self: *RetentionIdentity, alloc: Allocator) void {
-        alloc.free(self.lines);
+        self.freeLines(alloc);
         alloc.free(self.text_extents);
         alloc.free(self.publication_entries);
         self.* = .{};
     }
 
+    fn freeLines(self: *RetentionIdentity, alloc: Allocator) void {
+        if (self.lines_shared) |shared| shared.release() else alloc.free(self.lines);
+        self.lines = &.{};
+        self.lines_shared = null;
+    }
+
     pub fn clone(self: RetentionIdentity, alloc: Allocator) !RetentionIdentity {
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, self.lines);
-        errdefer alloc.free(lines);
+        const lines = if (self.lines_shared == null) try alloc.dupe(transcript_blocks.LineProvenance, self.lines) else self.lines;
+        errdefer if (self.lines_shared == null) alloc.free(lines);
         const text_extents = try alloc.dupe(TextExtent, self.text_extents);
         errdefer alloc.free(text_extents);
-        return .{ .lines = lines, .text_extents = text_extents, .publication_entries = try alloc.dupe(u32, self.publication_entries), .publication_release_floor = self.publication_release_floor };
+        const publication_entries = try alloc.dupe(u32, self.publication_entries);
+        return .{
+            .lines = lines,
+            .lines_shared = if (self.lines_shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = self.publication_release_floor,
+        };
     }
 
     /// Restricts the receipt to the source prefix materialized by a held frame.
@@ -284,7 +300,7 @@ pub const RetentionIdentity = struct {
         const lines = try alloc.dupe(transcript_blocks.LineProvenance, identity.lines[0..line_count]);
         errdefer alloc.free(lines);
         const text_extents = try extents.toOwnedSlice(alloc);
-        alloc.free(identity.lines);
+        identity.freeLines(alloc);
         alloc.free(identity.text_extents);
         identity.lines = lines;
         identity.text_extents = text_extents;
@@ -307,12 +323,62 @@ pub const RetentionIdentity = struct {
             };
             try extents.append(alloc, .{ .entry_id = entry.id(), .bytes = bytes });
         }
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance);
-        errdefer alloc.free(lines);
         const publication_entries = try alloc.dupe(u32, source.publication_entries);
         errdefer alloc.free(publication_entries);
         const release_floor = try publicationReleaseFloor(alloc, source);
-        return .{ .lines = lines, .text_extents = try extents.toOwnedSlice(alloc), .publication_entries = publication_entries, .publication_release_floor = release_floor };
+        // A shared source lends its line provenance, so a frame copies no
+        // array as long as the transcript.
+        const lines = if (source.shared == null) try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance) else source.line_provenance;
+        errdefer if (source.shared == null) alloc.free(lines);
+        const text_extents = try extents.toOwnedSlice(alloc);
+        return .{
+            .lines = lines,
+            .lines_shared = if (source.shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = release_floor,
+        };
+    }
+};
+
+/// The text and line arrays of one prepared source, read at once by the
+/// frame cache, each frame's copy of the source, and the committed flow made
+/// from it. The last holder's `release` frees them, so a frame copies none of
+/// the transcript and its prefix checks against the committed flow compare
+/// the same memory (`src/ui/resize_tests.zig` "a frame that changes only the
+/// composer keeps the committed flow without copying it").
+pub const SharedSource = struct {
+    /// The allocator the arrays came from, which frees them.
+    alloc: Allocator,
+    /// Only the UI thread that owns the transcript holds one.
+    holders: usize,
+    bytes: []u8,
+    folded_summary_indices: []usize,
+    line_provenance: []const transcript_blocks.LineProvenance,
+    publication_entries: []u32,
+    hard_line_starts: []usize,
+    transcript_visible_lines: []viewport_selection.VisibleTranscriptLine,
+    transcript_line_visual_rows: []u16,
+    transcript_visual_row_offsets: []u32,
+
+    pub fn retain(self: *SharedSource) *SharedSource {
+        self.holders += 1;
+        return self;
+    }
+
+    pub fn release(self: *SharedSource) void {
+        self.holders -= 1;
+        if (self.holders > 0) return;
+        const alloc = self.alloc;
+        if (self.bytes.len > 0) alloc.free(self.bytes);
+        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+        alloc.free(self.publication_entries);
+        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        alloc.destroy(self);
     }
 };
 
@@ -340,18 +406,48 @@ pub const TranscriptPreparationSource = struct {
     transcript_line_visual_rows: []u16 = &.{},
     transcript_visual_row_offsets: []u32 = &.{},
     finality: transcript_release.Candidates = .{},
+    /// When set, the text and line arrays above are this storage's: the
+    /// source releases it instead of freeing them, and no holder may take
+    /// them out of the source.
+    shared: ?*SharedSource = null,
 
     pub fn deinit(self: *TranscriptPreparationSource, alloc: Allocator) void {
-        if (self.bytes.len > 0) alloc.free(self.bytes);
-        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
-        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
-        alloc.free(self.publication_entries);
-        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
-        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
-        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
-        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        if (self.shared) |shared| {
+            shared.release();
+        } else {
+            if (self.bytes.len > 0) alloc.free(self.bytes);
+            if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+            if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+            alloc.free(self.publication_entries);
+            if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+            if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+            if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+            if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        }
         self.finality.deinit(alloc);
         self.* = undefined;
+    }
+
+    /// Moves the text and line arrays into a `SharedSource`, so every later
+    /// `clone` lends them instead of copying them.
+    pub fn share(self: *TranscriptPreparationSource, alloc: Allocator) !void {
+        if (self.shared != null) return;
+        // The arrays never change once shared, so the line index is built now.
+        try self.ensureLineIndex(alloc);
+        const shared = try alloc.create(SharedSource);
+        shared.* = .{
+            .alloc = alloc,
+            .holders = 1,
+            .bytes = self.bytes,
+            .folded_summary_indices = self.folded_summary_indices,
+            .line_provenance = self.line_provenance,
+            .publication_entries = self.publication_entries,
+            .hard_line_starts = self.hard_line_starts,
+            .transcript_visible_lines = self.transcript_visible_lines,
+            .transcript_line_visual_rows = self.transcript_line_visual_rows,
+            .transcript_visual_row_offsets = self.transcript_visual_row_offsets,
+        };
+        self.shared = shared;
     }
 
     pub fn ensureLineIndex(self: *TranscriptPreparationSource, alloc: Allocator) !void {
@@ -405,6 +501,12 @@ pub const TranscriptPreparationSource = struct {
     }
 
     pub fn clone(self: *const TranscriptPreparationSource, alloc: Allocator) !TranscriptPreparationSource {
+        if (self.shared) |shared| {
+            var lent = self.*;
+            lent.finality = try self.finality.clone(alloc);
+            lent.shared = shared.retain();
+            return lent;
+        }
         const bytes = try alloc.dupe(u8, self.bytes);
         errdefer alloc.free(bytes);
         const folded_summary_indices = try alloc.dupe(usize, self.folded_summary_indices);
@@ -1495,11 +1597,11 @@ pub const prefix_oracle = builtin.is_test;
 /// entries they read, so a test can bound what a write makes it rebuild.
 pub var projection_builds_for_test: usize = 0;
 pub var projection_entries_built_for_test: usize = 0;
+/// Preparations that kept every action and refreshed only the overrides.
+pub var override_refreshes_for_test: usize = 0;
 /// In test builds, the command blocks the memo's preparations rendered for
 /// their overrides.
 pub var override_blocks_rendered_for_test: usize = 0;
-/// Preparations that kept every action and refreshed only the overrides.
-pub var override_refreshes_for_test: usize = 0;
 /// Override refreshes whose entries were out of order, so they mapped them.
 pub var override_index_maps_for_test: usize = 0;
 
@@ -1811,7 +1913,7 @@ fn takeProjectionFromMemo(
         .reuse => return .{ .kept = memo },
         .overrides_from => |start| {
             if (builtin.is_test) override_refreshes_for_test += 1;
-            var overrides = try commandOutputOverridesFrom(self, alloc, start, checkpoint);
+            var overrides = try commandOutputOverridesFrom(self, alloc, start, keptBlockRows(memo, start), checkpoint);
             defer derived.freeOverrides(alloc, &overrides);
             try self.notebook.derived.memo.refreshOverridesFrom(alloc, start, entries, &overrides);
             self.notebook.derived.settle();
@@ -1841,7 +1943,7 @@ fn takeProjectionFromMemo(
     // A command block's override reads only its own block and detail, so the
     // memo's overrides before the first entry a write changed still hold.
     const overrides_start = reusableOverridesEnd(memo, entries, start, @min(floors.lowest(), covered));
-    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, checkpoint);
+    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, .render, checkpoint);
     defer derived.freeOverrides(alloc, &overrides);
 
     if (shadow) {
@@ -1945,6 +2047,7 @@ fn commandOutputOverridesFrom(
     self: anytype,
     alloc: Allocator,
     start: usize,
+    blocks_shown: BlockRows,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !std.ArrayList(derived.Override) {
     var overrides: std.ArrayList(derived.Override) = .empty;
@@ -1982,6 +2085,11 @@ fn commandOutputOverridesFrom(
         };
     }
 
+    if (blocks_shown == .all_hidden) {
+        // Test builds check the caller's claim (`BlockRows`).
+        if (builtin.is_test) try expectBlockRowsHidden(self, alloc, &index_of, lowest_id);
+        return overrides;
+    }
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
         // Every entry from `start` on has an id at least `lowest_id`.
@@ -1999,6 +2107,10 @@ fn commandOutputOverridesFrom(
         defer projection.deinit(alloc);
         for (projection.entries.items) |entry| {
             const index = index_of.get(entry.entry_id) orelse continue;
+            // The compact projection hides every command output entry, and
+            // an override goes only on a kept action, so such a row needs
+            // none (`tool_group_projection.zig` `fillProjection`).
+            if (derived.rawClass(entries[index]) == .command_output) continue;
             const bytes = try alloc.dupe(u8, projection.bytes.items[entry.byte_start..entry.byte_end]);
             overrides.append(alloc, .{ .index = index, .kind = .command_output, .bytes = bytes }) catch |err| {
                 alloc.free(bytes);
@@ -2007,6 +2119,44 @@ fn commandOutputOverridesFrom(
         }
     }
     return overrides;
+}
+
+/// `BlockRows.all_hidden` when the memo keeps no block override from `start`.
+fn keptBlockRows(memo: *const derived.Memo, start: usize) BlockRows {
+    for (memo.overrides.items) |override| {
+        if (override.kind == .command_output and override.index >= start) return .render;
+    }
+    return .all_hidden;
+}
+
+/// What the caller of `commandOutputOverridesFrom` knows of the blocks' rows
+/// from its start. `all_hidden`: the memo kept no block override from there,
+/// so at the blocks' last render every row they named from there was a
+/// command output entry, which the compact projection hides, and no write
+/// since changed an action, as a class change would (`derived/floors.zig`).
+/// The blocks then need no render.
+const BlockRows = enum { render, all_hidden };
+
+/// The test-build check of `BlockRows.all_hidden`: every row a block's
+/// compact render names from the start is a command output entry.
+fn expectBlockRowsHidden(self: anytype, alloc: Allocator, index_of: *const EntryIndex, lowest_id: u32) !void {
+    const entries = self.notebook.entries.items;
+    for (self.notebook.command_output_blocks.items) |block| {
+        if (blockHighestEntryId(&block) < lowest_id) continue;
+        if (!index_of.blockShowsAny(&block)) continue;
+        var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
+            alloc,
+            block,
+            self.command_output_render,
+            self.layout.cols,
+            command_output_runtime.processPresentationForBlock(self, block),
+        );
+        defer projection.deinit(alloc);
+        for (projection.entries.items) |entry| {
+            const index = index_of.get(entry.entry_id) orelse continue;
+            if (derived.rawClass(entries[index]) != .command_output) return error.TestBlockRowShown;
+        }
+    }
 }
 
 fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
@@ -2422,7 +2572,7 @@ test "command output override preserves a hidden projection entry" {
     try std.testing.expect(actions[0] == .hide);
 }
 
-test "command output overrides from an entry match a full build's from there, at any width" {
+test "command output overrides from an entry leave out what the compact projection hides, at any width" {
     const alloc = std.testing.allocator;
     const TestSource = struct {
         notebook: struct {
@@ -2461,20 +2611,22 @@ test "command output overrides from an entry match a full build's from there, at
 
         var full = try buildCommandOutputOverrides(&source, alloc);
         defer full.deinit(alloc);
-        var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
+        var from = try commandOutputOverridesFrom(&source, alloc, 1, .render, null);
         defer derived.freeOverrides(alloc, &from);
         // Only entries out of order need a map to find their rows.
         const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
         try std.testing.expectEqual(mapped, override_index_maps_for_test - maps);
 
-        // A full build draws no overrides at no width.
+        // A full build draws no overrides at no width. Its two land on
+        // command output entries, which the compact projection hides, so the
+        // memo's overrides from an entry leave them out.
         try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
-        try std.testing.expectEqual(full.items.items.len, from.items.len);
-        for (full.items.items, from.items) |want, got| {
-            try std.testing.expectEqual(full.entry_indices.get(want.entry_id).?, got.index);
-            try std.testing.expectEqual(want.kind, got.kind);
-            try std.testing.expectEqualStrings(want.bytes, got.bytes);
+        for (full.items.items) |want| {
+            try std.testing.expectEqual(transcript_blocks.TranscriptBlockKind.command_output, want.kind);
+            const index = full.entry_indices.get(want.entry_id).?;
+            try std.testing.expectEqual(@as(?transcript_blocks.RawEntryClass, .command_output), derived.rawClass(source.notebook.entries.items[index]));
         }
+        try std.testing.expectEqual(@as(usize, 0), from.items.len);
     };
 }
 

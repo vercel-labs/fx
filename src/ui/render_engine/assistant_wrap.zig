@@ -801,7 +801,9 @@ pub fn gutterWidth(cols: u16) u16 {
     return if (cols >= 3) 2 else if (cols == 2) 1 else 0;
 }
 
-pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16) ![]u8 {
+/// Counts each line's bytes and its break as work for `checkpoint`, so a
+/// pending key stops a table or a code block of many rows (R2.1, FXC-4617).
+pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (gutter == 0 or bytes.len == 0) return alloc.dupe(u8, bytes);
 
     var out: std.ArrayList(u8) = .empty;
@@ -810,6 +812,7 @@ pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16) ![
     while (line_start < bytes.len) {
         const newline = std.mem.findScalarPos(u8, bytes, line_start, '\n');
         const line_end = newline orelse bytes.len;
+        try build_checkpoint.consume(checkpoint, line_end - line_start + 1);
         if (firstVisibleWidth(bytes[line_start..line_end]) != null) {
             try out.appendNTimes(alloc, ' ', gutter);
         }
@@ -3787,7 +3790,7 @@ test "a pending key stops a literal wrap in a long run of tabs past the row's en
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "abc");
-    try text.appendNTimes(alloc, '\t', 2 * 4096);
+    try text.appendNTimes(alloc, '\t', 2 * build_checkpoint.work_quota);
     try text.append(alloc, 'x');
     var probe = Probe{};
     var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
@@ -3997,7 +4000,7 @@ test "a pending key stops a prose wrap after one scan of a long marker or run of
         }
     };
     // More than the checkpoint's work between two polls.
-    const run_len = 3 * 4096;
+    const run_len = 3 * build_checkpoint.work_quota;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     var context: u8 = 0;
@@ -4988,7 +4991,7 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "\u{65e5}");
-    for (0..2 * 4096) |_| try text.appendSlice(alloc, "\t\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, "\t\u{301}");
     try text.append(alloc, 'x');
     const Wrap = enum { reply, open_reply, tool };
     for (std.enums.values(Wrap)) |wrap| {
@@ -5032,7 +5035,7 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "ab ");
-    for (0..8192) |_| try text.appendSlice(alloc, " \u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, " \u{301}");
     try text.append(alloc, 'z');
     for ([_]LastLine{ .closed, .open }) |last_line| {
         errdefer std.debug.print("{t} line\n", .{last_line});
@@ -5071,27 +5074,32 @@ test "a pending key stops the reply wrap in a long marker or escape that it step
             return self.pending;
         }
     };
-    // Each holds more bytes than the checkpoint's work between two polls.
+    // Each holds more bytes than the checkpoint's work between two polls,
+    // but fewer than two quotas of them.
+    const run_len = build_checkpoint.work_quota * 3 / 2;
     var marker: std.ArrayList(u8) = .empty;
     defer marker.deinit(alloc);
     try marker.appendSlice(alloc, "\x1b[2m[");
-    try marker.appendNTimes(alloc, '0', 6000);
+    try marker.appendNTimes(alloc, '0', run_len);
     try marker.appendSlice(alloc, "] \x1b[22mx");
     var link: std.ArrayList(u8) = .empty;
     defer link.deinit(alloc);
     try link.appendSlice(alloc, "\x1b]8;;https://e.x/");
-    try link.appendNTimes(alloc, 'a', 6000);
+    try link.appendNTimes(alloc, 'a', run_len);
     try link.appendSlice(alloc, "\x1b\\text\x1b]8;;\x1b\\");
-    // At 4 columns `ab` fills the row, so the space after it wraps.
+    // At 4 columns `ab` fills the row, so the space after it wraps. The
+    // rest-of-line scan there counts the escapes' bytes in one poll and
+    // leaves a quarter of a quota, less 4, so the escapes' ticks poll once
+    // more; a second count of their bytes would poll a third time.
     var escapes: std.ArrayList(u8) = .empty;
     defer escapes.deinit(alloc);
     try escapes.appendSlice(alloc, "ab ");
-    for (0..2000) |_| try escapes.appendSlice(alloc, "\x1b[1m");
+    for (0..build_checkpoint.work_quota * 7 / 16) |_| try escapes.appendSlice(alloc, "\x1b[1m");
     try escapes.append(alloc, 'z');
     var cut_short: std.ArrayList(u8) = .empty;
     defer cut_short.deinit(alloc);
     try cut_short.appendSlice(alloc, "ab \x1b]8;;https://e.x/");
-    try cut_short.appendNTimes(alloc, 'a', 6000);
+    try cut_short.appendNTimes(alloc, 'a', run_len);
     const Case = struct { text: []const u8, cols: u16 };
     const cases = [_]Case{
         .{ .text = marker.items, .cols = 4 },
@@ -5838,7 +5846,7 @@ test "a pending key stops the wrap at a long rest-of-line scan" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try text.appendSlice(alloc, "abcdefghij");
-    for (0..2 * 4096) |_| try text.appendSlice(alloc, " \t");
+    for (0..2 * build_checkpoint.work_quota) |_| try text.appendSlice(alloc, " \t");
     try text.append(alloc, 'x');
     var probe = Probe{};
     var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);

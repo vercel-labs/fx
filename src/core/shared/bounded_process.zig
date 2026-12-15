@@ -310,6 +310,23 @@ test "a cancel stops a command that sleeps" {
     try std.testing.expect(elapsed_ns < 2 * std.time.ns_per_s);
 }
 
+test "a cancel stops a command that closed its output and still runs" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ &cancel, 100 });
+    const started_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    const outcome = run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "exec >/dev/null 2>&1; exec sleep 5" },
+        .stdout_limit = 64,
+        .stderr_limit = 64,
+        .timeout_ms = 60_000,
+        .cancel = &cancel,
+    });
+    thread.join();
+    try std.testing.expect(std.meta.activeTag(outcome) == .cancelled);
+    const elapsed_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started_ns;
+    try std.testing.expect(elapsed_ns < 2 * std.time.ns_per_s);
+}
+
 test "with scrub_abandoned_stdout, output that arrives after a cancel is zeroed before it is freed" {
     const check = try runLateOutputAfterCancel(true);
     try std.testing.expect(check.frees >= 1);

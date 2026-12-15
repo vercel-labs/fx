@@ -2338,8 +2338,16 @@ const api_tests = struct {
             }
         };
         var threads: [2]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
-        for (threads) |thread| thread.join();
+        {
+            // Joins every started thread, a failed spawn included, before
+            // the session they append to is released.
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+                started += 1;
+            }
+        }
 
         // The entry is built from one read of the session, so its count and
         // the stamp of the log it names cannot come from two moments and
@@ -3286,25 +3294,29 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         const Writer = struct {
             fn run(session: api.Session) void {
                 for (0..200) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch return;
             }
         };
-        const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
-        for (0..200) |_| {
-            var page = try s.read(gpa, .end, .backward, 20);
-            defer page.deinit();
-            // Newest first, one line after another, never a torn line.
-            for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
-                try testing.expectEqual(newer.seq - 1, older.seq);
+        {
+            // Joins the writer before the session it appends to is released,
+            // also when a read or a check below fails.
+            const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
+            defer writer.join();
+            for (0..200) |_| {
+                var page = try s.read(gpa, .end, .backward, 20);
+                defer page.deinit();
+                // Newest first, one line after another, never a torn line.
+                for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
+                    try testing.expectEqual(newer.seq - 1, older.seq);
+                }
             }
         }
-        writer.join();
         try s.close();
         try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
-        s.release();
     }
 
     test "the index entry reads the workspace from its own state copy while another thread moves it" {

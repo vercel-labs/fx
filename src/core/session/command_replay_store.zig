@@ -1193,7 +1193,10 @@ pub const Reader = struct {
             self.byte_buffer_index = 0;
             self.byte_buffer_len = 0;
 
-            if (self.frame_remaining == 0) {
+            var stream = self.byte_stream;
+            var read_offset = self.offset;
+            var remaining = self.frame_remaining;
+            if (remaining == 0) {
                 if (self.offset == self.size) return null;
                 if (self.size - self.offset < frame_header_bytes) {
                     return error.TruncatedReplayFrame;
@@ -1201,25 +1204,27 @@ pub const Reader = struct {
                 var header: [frame_header_bytes]u8 = undefined;
                 try readExactInto(&self.file, self.offset, &header);
                 const decoded = try decodeFrameHeader(&header);
-                self.byte_stream = decoded.stream;
-                self.offset = try std.math.add(usize, self.offset, frame_header_bytes);
+                const payload_start = try std.math.add(usize, self.offset, frame_header_bytes);
                 const payload_end = try std.math.add(
                     usize,
-                    self.offset,
+                    payload_start,
                     decoded.payload_len,
                 );
                 if (payload_end > self.size) return error.TruncatedReplayFrame;
-                self.frame_remaining = decoded.payload_len;
+                stream = decoded.stream;
+                read_offset = payload_start;
+                remaining = decoded.payload_len;
             }
 
-            const read_len = @min(self.byte_buffer.len, self.frame_remaining);
+            const read_len = @min(self.byte_buffer.len, remaining);
             try readExactInto(
                 &self.file,
-                self.offset,
+                read_offset,
                 self.byte_buffer[0..read_len],
             );
-            self.offset = try std.math.add(usize, self.offset, read_len);
-            self.frame_remaining -= read_len;
+            self.byte_stream = stream;
+            self.offset = try std.math.add(usize, read_offset, read_len);
+            self.frame_remaining = remaining - read_len;
             self.byte_buffer_len = read_len;
         }
     }
@@ -2144,11 +2149,14 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     try capture.appendAcceptedRequired(arena, .stderr, "second\n");
     for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     // One byte before the halves moves each page run off the limit, so the
-    // run that reaches the limit holds more bytes than the line has room for.
+    // run that reaches the limit holds more bytes than the line has room for,
+    // and its break is the run's last byte, past that room.
+    const half_line = try arena.dupe(u8, half);
+    half_line[half_line.len - 1] = '\n';
     try capture.appendAcceptedRequired(arena, .stderr, "third\n");
     try capture.appendAcceptedRequired(arena, .stdout, "p");
-    for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
-    try capture.appendAcceptedRequired(arena, .stdout, "\n");
+    try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, half_line);
     try capture.appendAcceptedRequired(arena, .stderr, "z\n");
     for (0..4) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     try capture.appendAcceptedRequired(arena, .stdout, "tail");
@@ -2328,7 +2336,7 @@ test "command replay reader rejects descriptor and frame corruption" {
 
     // Each corruption comes after a whole frame, so a check finds it only if
     // it reads past the first frame, as a read of the replay does.
-    const whole_frame = "\x00\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
     const corruptions = [_]struct { handle: []const u8, tail: []const u8, err: anyerror }{
         .{
             .handle = "fx-command-replay-short-header.bin",
@@ -2371,6 +2379,23 @@ test "command replay reader rejects descriptor and frame corruption" {
         var runs = try Reader.open(alloc, &capability, descriptor);
         defer runs.deinit();
         try std.testing.expectError(corruption.err, runs.validateToEnd());
+
+        // A failed look leaves the reader where the first frame ended, as a
+        // failed `next` does.
+        var looks = try Reader.open(alloc, &capability, descriptor);
+        defer looks.deinit();
+        const run = (try looks.peekRun()) orelse return error.TestExpectedFrame;
+        looks.takeRun(run.bytes.len);
+        const offset = looks.offset;
+        try std.testing.expectError(corruption.err, looks.peekRun());
+        try std.testing.expectEqual(offset, looks.offset);
+        try std.testing.expectEqual(Stream.stderr, looks.byte_stream);
+        try std.testing.expectEqual(@as(usize, 0), looks.frame_remaining);
+
+        try std.testing.expectError(
+            corruption.err,
+            Capture.canonicalizeFramedBytes(alloc, bytes, max_frame_payload_bytes),
+        );
     }
 
     try std.testing.expectError(
@@ -2409,6 +2434,42 @@ test "failed ephemeral replay reader construction leaves its backing reusable" {
         error.InvalidReplayHeader,
         Reader.openEphemeralHandle(alloc, &store, spool.handle),
     );
+}
+
+test "a replay cut short after the reader opened it leaves the reader where the last whole frame ended" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+
+    var spool = try store.createSpoolWithStem(alloc, "fx-command-replay-cut-after-open");
+    defer {
+        spool.file.deinit();
+        store.delete(spool.handle);
+        alloc.free(spool.handle);
+    }
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const second_frame = "\x00\x0a\x00\x00\x00\x00\x00\x00\x000123456789";
+    try spool.file.writeAll(replay_magic ++ whole_frame ++ second_frame);
+    try spool.file.sync();
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, spool.handle);
+    defer reader.deinit();
+    const run = (try reader.peekRun()) orelse return error.TestExpectedFrame;
+    reader.takeRun(run.bytes.len);
+    const offset = reader.offset;
+
+    // The header still reads, so the frame passes the size check and the
+    // payload read is what fails.
+    try spool.file.ephemeral.setLength(io_mod.getIo(), offset + frame_header_bytes + 3);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.peekRun());
+    try std.testing.expectEqual(offset, reader.offset);
+    try std.testing.expectEqual(Stream.stderr, reader.byte_stream);
+    try std.testing.expectEqual(@as(usize, 0), reader.frame_remaining);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.next(alloc));
 }
 
 test "command replay reader storage does not grow" {

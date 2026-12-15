@@ -187,8 +187,9 @@ pub const PostTurnEndInput = struct {
     invocation: Invocation,
     outcome: types.TurnPresentationOutcome,
     provider_disposition: ?types.ProviderCompletionDisposition = null,
-    /// A monitor's event opened the turn, not the person or another agent.
-    opened_by_monitor: bool = false,
+    /// Every message the turn answered was a monitor's event, none the
+    /// person's or another agent's.
+    monitor_events_only: bool = false,
 };
 
 pub const PostTurnEndHandler = struct {
