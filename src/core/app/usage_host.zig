@@ -13,6 +13,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const codex_endpoint = @import("../auth/codex_endpoint.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_api = @import("../hosts/host.zig");
@@ -162,7 +163,9 @@ fn fromParts(
             else
                 "API key (stored)",
         },
-        .chatgpt_subscription => .{
+        // A custom Codex endpoint's key is not a ChatGPT login and must not
+        // reach chatgpt.com.
+        .chatgpt_subscription => if (codex_endpoint.active()) null else .{
             .scope = .codex,
             .bearer = bearer,
             .team = null,

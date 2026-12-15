@@ -32,6 +32,14 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_CODEX_API_KEY": {
+      "job": "credentials",
+      "stability": "stable"
+    },
+    "FX_CODEX_BASE_URL": {
+      "job": "credentials",
+      "stability": "stable"
+    },
     "FX_DEBUG_RECORD_SILENT_BANNER": {
       "job": "diagnostics",
       "stability": "stable"

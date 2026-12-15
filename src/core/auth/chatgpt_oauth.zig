@@ -4,6 +4,7 @@ const jwt_claims = @import("jwt_claims.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
+const codex_endpoint = @import("codex_endpoint.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
@@ -402,6 +403,7 @@ pub fn revokeToken(alloc: Allocator, transport: oauth_transport.Provider, token:
 }
 
 pub fn sourceExists(alloc: Allocator) !bool {
+    if (codex_endpoint.active()) return true;
     var session = (try chatgpt_session.load(alloc)) orelse return false;
     defer session.deinit(alloc);
     return true;
@@ -412,6 +414,17 @@ pub fn loadAccess(
     transport: oauth_transport.Provider,
     mode: RefreshMode,
 ) !?Access {
+    // A custom Codex endpoint's key stands in for the ChatGPT login: it is
+    // never refreshed, and the saved login is left alone.
+    if (codex_endpoint.configured()) |custom| {
+        const access_token = try alloc.dupe(u8, custom.api_key);
+        errdefer secret.zeroAndFree(alloc, access_token);
+        return .{
+            .access_token = access_token,
+            .account_id = try alloc.dupe(u8, codex_endpoint.placeholder_account_id),
+            .refresh_after_ms = std.math.maxInt(i64),
+        };
+    }
     if (mode == .stored) {
         var session = (try chatgpt_session.load(alloc)) orelse return null;
         defer session.deinit(alloc);
