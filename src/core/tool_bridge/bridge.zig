@@ -1549,13 +1549,14 @@ const Check = struct {
         };
         const file_refused = switch (operation) {
             .edit, .write => capability.authorize_file_fn == null,
+            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => capability.authorize_bash_tool_fn == null,
             .call, .list, .search, .help, .hello, .info => false,
         };
         return .{
             .capability = capability,
             .file_refused = file_refused,
             .authorization = if (file_refused) .{ .deny = capability_mod.file_tool_unavailable_text } else switch (operation) {
-                .call, .edit, .write => gatedCheck(arena, capability, registration, id, request_id, operation),
+                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => gatedCheck(arena, capability, registration, id, request_id, operation),
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
                 .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
@@ -1594,6 +1595,13 @@ fn gatedCheck(
         .call => |value| capability.authorize(arena, request_id, value.tool, value.arguments_json),
         .edit => |value| capability.authorizeFile(arena, request_id, .{ .edit = value }),
         .write => |value| capability.authorizeFile(arena, request_id, .{ .write = value }),
+        .skill_list => capability.authorizeBashTool(arena, request_id, .skill_list),
+        .skill_open => |value| capability.authorizeBashTool(arena, request_id, .{ .skill_open = value }),
+        .agent_message => |value| capability.authorizeBashTool(arena, request_id, .{ .agent_message = value }),
+        .agent_wait => capability.authorizeBashTool(arena, request_id, .agent_wait),
+        .agent_status => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_status = agent }),
+        .agent_stop => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_stop = agent }),
+        .agent_close => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_close = agent }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
     return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
@@ -1646,8 +1654,8 @@ fn runOperation(
     if (operation.lookup()) |question| return capability.lookup(arena, question, cancel);
     return switch (operation) {
         .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
-        // A file change's authority holds its call, so the tool and arguments are empty.
-        .edit, .write => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        // A file change's or a gated bash-tool operation's authority holds its call, so the tool and arguments are empty.
+        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
         .list, .search, .help, .hello, .info => unreachable, // answered by the lookup above, or before admission
     };
 }
@@ -1674,6 +1682,8 @@ const FakeTool = struct {
     /// File permission checks begun, and file changes run. The fake changes nothing.
     file_authorize_calls: std.atomic.Value(u32) = .init(0),
     file_calls: std.atomic.Value(u32) = .init(0),
+    /// Bash-tool operation checks begun, each on a capability opened for it.
+    bash_tool_authorize_calls: std.atomic.Value(u32) = .init(0),
     /// The registration offers no file handler, as a shell command's does.
     no_files: bool = false,
     calls: std.atomic.Value(u32) = .init(0),
@@ -1712,7 +1722,16 @@ const FakeTool = struct {
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
-        return .{ .context = raw, .authorize_fn = authorize, .authorize_file_fn = if (self.no_files) null else authorizeFile, .call_fn = run, .lookup_fn = lookup };
+        return .{ .context = raw, .authorize_fn = authorize, .authorize_file_fn = if (self.no_files) null else authorizeFile, .authorize_bash_tool_fn = if (self.no_files) null else authorizeBashTool, .call_fn = run, .lookup_fn = lookup };
+    }
+
+    fn authorizeBashTool(raw: *anyopaque, arena: Allocator, request_id: []const u8, operation: capability_mod.BashToolRequest) anyerror!capability_mod.Authorization {
+        _ = .{ arena, request_id, operation };
+        const self: *FakeTool = @ptrCast(@alignCast(raw));
+        self.authorizing.store(true, .release);
+        _ = self.bash_tool_authorize_calls.fetchAdd(1, .acq_rel);
+        if (self.fail) return error.PermissionCheckFailed;
+        return if (self.allow) .{ .allow = .{ .prepared = @ptrCast(self) } } else .{ .deny = "Denied by the test." };
     }
 
     fn authorizeFile(raw: *anyopaque, arena: Allocator, request_id: []const u8, file: capability_mod.FileRequest) anyerror!capability_mod.Authorization {
@@ -3355,4 +3374,73 @@ fn waitForWaitingFollows(want: u32) !void {
             return bridge.waiting_follows >= context;
         }
     }.done);
+}
+
+test "new skill and agent operations go through authorizeBashTool and never run when denied or unavailable" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ops = [_]wire.Operation{
+        .skill_list,
+        .{ .skill_open = .{ .name = "zig", .resource = "SKILL.md" } },
+        .{ .agent_message = .{ .agent = "worker", .message = "hi" } },
+        .agent_wait,
+        .{ .agent_status = null },
+        .{ .agent_stop = "worker" },
+        .{ .agent_close = "worker" },
+    };
+
+    // Allowed: each operation is checked by authorizeBashTool, then runs.
+    {
+        var tool: FakeTool = .{};
+        const registration = try register(tool.agentCapability(), null, "", .{});
+        const variables = registration.environment();
+        const socket_path = variables[0].value;
+        const token = wire.parseToken(variables[1].value).?;
+        for (ops) |op| {
+            const reply = try client.call(arena, std.testing.io, socket_path, token, op);
+            try std.testing.expectEqual(wire.Status.ok, reply.header.status);
+        }
+        try std.testing.expectEqual(@as(u32, ops.len), tool.bash_tool_authorize_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, ops.len), tool.file_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+        endCommandAndUnfollow(registration);
+    }
+
+    // Denied: the check refuses each one, and nothing runs.
+    {
+        var tool: FakeTool = .{ .allow = false };
+        const registration = try register(tool.agentCapability(), null, "", .{});
+        const variables = registration.environment();
+        const socket_path = variables[0].value;
+        const token = wire.parseToken(variables[1].value).?;
+        for (ops) |op| {
+            const reply = try client.call(arena, std.testing.io, socket_path, token, op);
+            try std.testing.expectEqual(wire.Status.denied, reply.header.status);
+            try std.testing.expectEqualStrings("Denied by the test.", reply.bytes);
+        }
+        try std.testing.expectEqual(@as(u32, ops.len), tool.bash_tool_authorize_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), tool.file_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+        endCommandAndUnfollow(registration);
+    }
+
+    // No bash-tool handler, as a shell command's registration has: refused as fx tool's, and no check runs.
+    {
+        var tool: FakeTool = .{ .no_files = true };
+        const registration = try register(tool.agentCapability(), null, "", .{});
+        const variables = registration.environment();
+        const socket_path = variables[0].value;
+        const token = wire.parseToken(variables[1].value).?;
+        for (ops) |op| {
+            const reply = try client.call(arena, std.testing.io, socket_path, token, op);
+            try std.testing.expectEqual(wire.Status.refused, reply.header.status);
+            try std.testing.expectEqual(wire.Reason.file_tool_unavailable, reply.header.reason.?);
+        }
+        try std.testing.expectEqual(@as(u32, 0), tool.bash_tool_authorize_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), tool.file_calls.load(.acquire));
+        endCommandAndUnfollow(registration);
+    }
 }

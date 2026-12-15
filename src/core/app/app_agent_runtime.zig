@@ -639,6 +639,14 @@ pub fn Runtime(comptime App: type) type {
                 .hook_trust_required = true,
                 .hook_notice_ctx = @ptrCast(agent),
                 .push_hook_notice = if (comptime @hasField(App, "user_hooks")) app_callbacks.Bindings(App).agentPushHookNotice else null,
+                .profile_allows_skill = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "skill",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
                 .profile_allows_edit_file = if (comptime agents.hasAgentField(App, "profile"))
                     profiles.allowsTool(
                         &agent.profile.profile,

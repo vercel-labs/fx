@@ -57,13 +57,21 @@ const leftOut = [
   "core.skills.skill_runtime.discoveryWarningMarker",
   "core.skills.skill_runtime.skillListBudget",
   "core.skills.skill_runtime.writeListShortened",
-  // Only a bash tool program sends a bridged file change (fx tool edit and
-  // write), and libfx runs only its host's tools, so it leaves the bridge's
-  // file handler out (`bridge_file_changes` in src/core/tooling/tool_runtime.zig).
+  // Only a bash tool program sends a bridged file change or skill/agent call
+  // (fx tool edit, write, skill, agent), and libfx runs only its host's
+  // tools, so it leaves those bridge handlers out (`bridge_file_changes` in
+  // src/core/tooling/tool_runtime.zig).
   "core.tooling.tool_runtime.authorizeBridgeFile",
   "core.tooling.tool_runtime.runBridgeFileCall",
   "core.tooling.tool_runtime.failedBridgeFileRow",
   "core.tooling.tool_runtime.publishBridgeFileChange",
+  "core.tooling.tool_runtime.authorizeBridgeBashTool",
+  "core.tooling.tool_runtime.bashToolAvailabilityRefusal",
+  "core.tooling.tool_runtime.runBridgeBashToolCall",
+  "core.tooling.tool_runtime.executeBridgeBashToolOperation",
+  "core.tooling.tool_runtime.runBridgeSkillList",
+  "core.tooling.tool_runtime.runBridgeSkillOpen",
+  "core.tooling.tool_runtime.runBridgeAgentCall",
 ];
 
 const paths = process.argv.slice(2);

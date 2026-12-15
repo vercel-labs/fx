@@ -7261,6 +7261,57 @@ test "linked metadata FIFO is rejected before descriptor open" {
     try std.testing.expect(!writer.failed.load(.seq_cst));
 }
 
+test "loadVisibleSkills and openValidatedSkillCandidate refuse FIFO entries without blocking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.agents/skills/direct-fifo/SKILL.md");
+    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.agents/skills/fifo-entry");
+    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/fifo-target");
+    try createTempSymlinkOrSkip(
+        &tmp,
+        "../../fifo-target",
+        "home/workspace/.agents/skills/linked-fifo-dir",
+    );
+    try createTempFifoOrSkip(alloc, &tmp, "home/.fx/skills/managed-fifo/SKILL.md");
+
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), discovery.skills.len);
+    try std.testing.expectEqual(@as(usize, 3), discovery.diagnostics.len);
+
+    const direct_fifo_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/direct-fifo" });
+    defer alloc.free(direct_fifo_path);
+    const open_res = try openValidatedSkillCandidate(alloc, .{
+        .name = "direct-fifo",
+        .description = "",
+        .path = direct_fifo_path,
+        .source = .workspace_agents,
+        .read_authority = workspace_root,
+    });
+    try std.testing.expect(open_res == .skipped and open_res.skipped == .unreadable);
+
+    const fifo_target_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, "fifo-target" });
+    defer alloc.free(fifo_target_path);
+    try std.testing.expectError(
+        error.NotDir,
+        openSkillRoot(alloc, .{ .path = fifo_target_path, .source = .workspace_agents, .read_authority = workspace_root }, .{}),
+    );
+    try std.testing.expectError(
+        error.NotDir,
+        openSkillRoot(alloc, .{ .path = fifo_target_path, .source = .global_fx, .read_authority = null }, .{}),
+    );
+}
+
 test "loadVisibleSkills discovers and reopens a contained linked workspace candidate" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -242,6 +242,7 @@
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
     {"name": "edit_blocks", "module": "fx", "test": "edit blocks are refused or decode, and decode back the same, on fuzzed text", "iterations": 500000},
+    {"name": "tool_bridge_wire", "module": "fx", "test": "tool bridge wire requests parse or are refused, and parsed requests round-trip, on fuzzed bytes", "iterations": 175000},
     {"name": "bash_results", "module": "fx", "test": "the bash results keep their laws on fuzzed output, split however it arrives", "iterations": 120000}
   ]
 }

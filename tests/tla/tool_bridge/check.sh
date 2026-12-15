@@ -26,6 +26,15 @@
 # tests/tla/drivers/tool_bridge/ runs the real path along ToolEdit after TLC;
 # FX_TLA_TOOL_BRIDGE_TLC_ONLY=1 skips it.
 #
+# AgentWait models `fx tool agent wait`: the subagent's wait reads its cancel
+# flag, and the bridge's agent operations call it with each request's flag.
+# agent-design must pass. agent-mutant-ignore-cancel and
+# agent-mutant-ignore-cancel-hang plant a wait that ignores its cancel flag, so
+# a wait whose program is gone never ends and its bash call never returns.
+# agent-mutant-takes-mail plants a wait that takes the mail it saw, so the
+# mail reaches no one. The agent-witness-* configs show a canceled wait, a
+# quiet wait, and a wait that ended on mail.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -65,11 +74,23 @@ ToolEdit witness-prompted NeverPrompted
 ToolEdit witness-stale NeverStale
 ToolEdit simulate-ideal simulate $sim
 ToolEdit simulate-nonideal simulate $sim
+AgentWait agent-design -
+AgentWait agent-mutant-ignore-cancel temporal
+AgentWait agent-mutant-ignore-cancel-hang temporal
+AgentWait agent-mutant-takes-mail NoMailLost
+AgentWait agent-witness-canceled NeverCanceled
+AgentWait agent-witness-quiet NeverQuiet
+AgentWait agent-witness-mail NeverMailAfterWait
 EOT
 
-# The driver walks the design-bridge state graph on the real harness, checks
-# recorded code traces with TraceToolEdit.tla, and catches each planted bug in
-# mutations.json. FX_TLA_TOOL_BRIDGE_QUICK=1 runs the quick settings.
+# The driver: the design-bridge state graph walked on the real harness,
+# code traces checked by TraceToolEdit.tla, and each planted bug in
+# mutations.json caught. The AgentWait graph is walked on the real subagent
+# wait, its traces are checked by TraceAgentWait.tla, and each planted bug in
+# agent-mutations.json is caught.
+# FX_TLA_TOOL_BRIDGE_QUICK=1 runs the quick settings.
+# FX_TLA_TOOL_BRIDGE_TLC_ONLY=1 skips the driver and keeps the TLC verdicts,
+# which every pull request checks in ci.yml.
 if [ "${FX_TLA_TOOL_BRIDGE_TLC_ONLY:-0}" != "1" ]; then
     bun ../drivers/tool_bridge/verify.ts
 fi
