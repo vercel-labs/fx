@@ -4811,7 +4811,7 @@ describe("cli: status", () => {
   }, TIMEOUT);
 
   test(
-    "status and doctor expose the MCP profile error that blocks ask startup",
+    "status and doctor expose the MCP profile error, and ask answers without MCP and says why",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-mcp-config-diagnostic-"));
       const home = join(root, "home");
@@ -4820,7 +4820,8 @@ describe("cli: status", () => {
       mkdirSync(fxDir, { recursive: true, mode: 0o700 });
       mkdirSync(workspace);
       writeFileSync(join(fxDir, "mcp.json"), "{invalid json", { mode: 0o600 });
-      const gateway = startFakeGateway([]);
+      const gateway = startFakeGateway([fakeGatewayFinalText("Done without MCP.")]);
+      const startedWithoutMcp = "fx started without MCP: ~/.fx/mcp.json isn't valid JSON. fx left the file as it is; run fx doctor mcp to see what to fix.";
 
       try {
         const env = {
@@ -4875,13 +4876,17 @@ describe("cli: status", () => {
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again",
           },
         ]);
-        expect(ask.code).toBe(1);
-        expect(ask.stderr).toBe("");
+        // A broken profile stops no prompt: ask answers without MCP, warns
+        // once with the file and fx doctor mcp, and leaves the file as it was.
+        expect(ask.code).toBe(0);
+        expect(ask.stderr).toBe(`[notice] ${startedWithoutMcp}\n`);
         expect(JSON.parse(ask.stdout)).toMatchObject({
-          exit_code: 1,
-          error: "McpConfigInvalidJson",
+          exit_code: 0,
+          final_output: "Done without MCP.",
+          notices: [{ topic: "mcp", tone: "warning", text: startedWithoutMcp }],
         });
-        expect(gateway.requestCount()).toBe(0);
+        const asked = gateway.requestCount();
+        expect(asked).toBeGreaterThan(0);
         expect(snapshotTree(home)).toEqual(before);
 
         writeFileSync(
@@ -4919,7 +4924,7 @@ describe("cli: status", () => {
             (check: { name: string }) => check.name === "mcp_config",
           ),
         ).toEqual([{ name: "mcp_config", area: "mcp", status: "ok", detail: "no MCP server is configured" }]);
-        expect(gateway.requestCount()).toBe(0);
+        expect(gateway.requestCount()).toBe(asked);
         expect(snapshotTree(home)).toEqual(validBefore);
       } finally {
         gateway.stop();
