@@ -97,30 +97,49 @@ pub fn noteRowsAt(notebook: anytype, index: usize) void {
 
 /// Notes the entry with `entry_id`, when `notebook` holds it.
 pub fn noteEntryId(notebook: anytype, entry_id: u32) void {
-    noteEntryIdAs(notebook, entry_id, .actions);
+    _ = noteEntryIdAs(notebook, entry_id, .actions);
 }
 
 /// Notes the entry with `entry_id` as `noteRowsAt` does, when `notebook`
 /// holds it.
 pub fn noteRowsEntryId(notebook: anytype, entry_id: u32) void {
-    noteEntryIdAs(notebook, entry_id, .rows);
+    _ = noteEntryIdAs(notebook, entry_id, .rows);
+}
+
+/// Notes as `noteRowsAt` does a group of entries whose ids are all at least
+/// `lowest_id`, such as a command output block's: from the entry with
+/// `lowest_id`, or, when `notebook` no longer holds it, from the first entry
+/// whose id is above it. No kept entry of the group lies before that one,
+/// whatever the order of the entries.
+pub fn noteRowsFromLowestEntryId(notebook: anytype, lowest_id: u32) void {
+    if (comptime !@hasField(@TypeOf(notebook.*), "derived")) return;
+    if (noteEntryIdAs(notebook, lowest_id, .rows)) return;
+    const entries = notebook.entries.items;
+    const below_floor = @min(notebook.derived.floors.rows, entries.len);
+    for (entries[0..below_floor], 0..) |entry, index| {
+        if (entry.id() < lowest_id) continue;
+        noteRowsAt(notebook, index);
+        return;
+    }
 }
 
 const NoteKind = enum { rows, actions };
 
-fn noteEntryIdAs(notebook: anytype, entry_id: u32, kind: NoteKind) void {
-    if (comptime !@hasField(@TypeOf(notebook.*), "derived")) return;
+/// Whether the floor now covers the entry with `entry_id`: false only when
+/// `notebook` does not hold it.
+fn noteEntryIdAs(notebook: anytype, entry_id: u32, kind: NoteKind) bool {
+    if (comptime !@hasField(@TypeOf(notebook.*), "derived")) return true;
     const notes_now = notebook.derived.floors;
     const floor = switch (kind) {
         .rows => notes_now.rows,
         .actions => notes_now.actions,
     };
     // Nothing lies below 0, and a resumed notebook's appends reach it first.
-    if (floor == 0) return;
+    if (floor == 0) return true;
     const entries = notebook.entries.items;
     // Output chunks repeatedly dirty the same command until the next
     // preparation. Its first entry can be thousands of rows behind the tail.
-    if (floor < entries.len and entries[floor].id() == entry_id) return;
+    if (floor < entries.len and entries[floor].id() == entry_id) return true;
     var index = entries.len;
     while (index > 0) {
         index -= 1;
@@ -129,8 +148,9 @@ fn noteEntryIdAs(notebook: anytype, entry_id: u32, kind: NoteKind) void {
             .rows => noteRowsAt(notebook, index),
             .actions => noteAt(notebook, index),
         }
-        return;
+        return true;
     }
+    return false;
 }
 
 /// Notes an entry inserted at `index` or removed from it, and a class that
