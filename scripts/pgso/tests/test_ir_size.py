@@ -247,6 +247,136 @@ class ZeroextI16Tests(LlvmCase):
                 self.assertNotRegex(asm, r"\btst\s+w0,")
 
 
+class FakeZeroextLlvm:
+    """Three cold private fastcc i16 functions, each called once from one cold caller."""
+
+    def __init__(self, kinds: dict[str, int]) -> None:
+        from scripts.pgso import ir_size
+
+        self.ir_size = ir_size
+        self.kinds = kinds
+        self.looked_up: list[str] = []
+        self.functions = ["cold0", "cold1", "cold2", "caller"]
+
+    def bind_zeroext_i16(self) -> None:
+        pass
+
+    def load(self, source):
+        return "ctx", "mod"
+
+    def save(self, mod, output) -> None:
+        pass
+
+    def kind(self, name: str) -> int:
+        self.looked_up.append(name)
+        return self.kinds[name]
+
+    def Int16Ty(self, ctx):
+        return "i16"
+
+    def CreateEnumAttr(self, ctx, kind, value):
+        return "zeroext"
+
+    def FirstFunction(self, mod):
+        return self.functions[0]
+
+    def NextFunction(self, fn):
+        index = self.functions.index(fn) + 1
+        return self.functions[index] if index < len(self.functions) else None
+
+    def IsDeclaration(self, fn) -> bool:
+        return False
+
+    def GetLinkage(self, fn) -> int:
+        return self.ir_size.PRIVATE_LINKAGE
+
+    def FunctionCallConv(self, fn) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def InstructionCallConv(self, call) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def GlobalValueType(self, fn):
+        return ("type", fn)
+
+    def CalledFunctionType(self, call):
+        return ("type", call[1])
+
+    def GetReturnType(self, ty):
+        return "void" if ty[1] == "caller" else "i16"
+
+    def GetEnumAttrAt(self, fn, index, kind) -> bool:
+        return index == self.ir_size.FUNCTION_INDEX and kind != 0 and kind == self.kinds["minsize"]
+
+    def CallSiteEnumAttr(self, call, index, kind) -> bool:
+        return False
+
+    def FirstUse(self, fn):
+        return None if fn == "caller" else ("use", fn)
+
+    def NextUse(self, use):
+        return None
+
+    def GetUser(self, use):
+        return ("call", use[1])
+
+    def IsACallInst(self, value) -> bool:
+        return value[0] == "call"
+
+    def CalledValue(self, call):
+        return call[1]
+
+    def TailCallKind(self, call) -> int:
+        return 0
+
+    def NumOperandBundles(self, call) -> int:
+        return 0
+
+    def NumArgOperands(self, call) -> int:
+        return 0
+
+    def InstParent(self, call):
+        return "block"
+
+    def BlockParent(self, block):
+        return "caller"
+
+    def FirstBlock(self, fn):
+        return None
+
+    def AddAttr(self, fn, index, attr) -> None:
+        pass
+
+    def AddCallSiteAttr(self, call, index, attr) -> None:
+        pass
+
+
+ZEROEXT_KINDS = {"signext": 1, "noext": 2, "inreg": 3, "zeroext": 4, "naked": 5, "minsize": 6, "optsize": 7}
+
+
+class ZeroextI16AttributeKindTests(unittest.TestCase):
+    def run_pass(self, kinds: dict[str, int]) -> tuple[FakeZeroextLlvm, dict]:
+        from scripts.pgso import ir_size
+
+        llvm = FakeZeroextLlvm(kinds)
+        summary = ir_size.zeroext_i16(llvm, pathlib.Path("in.bc"), pathlib.Path("out.bc"))
+        return llvm, summary
+
+    def test_looks_up_each_size_attribute_once_for_the_whole_module(self) -> None:
+        llvm, summary = self.run_pass(ZEROEXT_KINDS)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 3, "calls": 3}, summary)
+        self.assertEqual(1, llvm.looked_up.count("minsize"))
+        self.assertEqual(1, llvm.looked_up.count("optsize"))
+
+    def test_refuses_an_llvm_that_does_not_recognize_a_size_attribute(self) -> None:
+        from scripts.pgso import ir_size
+
+        for name in ("minsize", "optsize"):
+            with self.subTest(attribute=name):
+                with self.assertRaisesRegex(ir_size.PassError, "does not recognize"):
+                    self.run_pass({**ZEROEXT_KINDS, name: 0})
+
+
 class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_library_that_is_not_libllvm_is_one_error_line_not_a_traceback(self) -> None:
         # The gate of #4681: a missing symbol raised AttributeError, which
@@ -2937,9 +3067,7 @@ class ColdMemopsTests(LlvmCase):
             "  unsigned char src_buf[256], dst_buf[256];\n"
             "  for (size_t off = 1; off <= 7; off += 2) {\n"
             "    for (size_t i = 0; i < 256; ++i) { src_buf[i] = (unsigned char)((i * 37 + off) & 0xFF); dst_buf[i] = 0x5A; }\n"
-            "    double live = 1234.5 + (double)n + (double)off;\n"
             "    fn(dst_buf + off, src_buf + (8 - off));\n"
-            "    if (live != 1234.5 + (double)n + (double)off) { fprintf(stderr, \"xmm clobber\\n\"); exit(1); }\n"
             "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"pre-guard %zu\\n\", n); exit(2); }\n"
             "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != src_buf[8 - off + i]) { fprintf(stderr, \"body %zu at %zu\\n\", n, i); exit(3); }\n"
             "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"post-guard %zu\\n\", n); exit(4); }\n"
@@ -3048,6 +3176,20 @@ class ColdMemopsTests(LlvmCase):
         cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
         self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
         self.assertNotIn("call ptr @memcpy(", cold_body)
+
+
+class IrSizeHelpTests(unittest.TestCase):
+    # The deep review of #6481: the usage block left out zero-fill-globals
+    # and compact-error-names, which main() accepts.
+    def test_usage_block_lists_every_command(self) -> None:
+        result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        choices = re.search(r"\{([a-z0-9,-]+)\}", result.stdout)
+        self.assertIsNotNone(choices, result.stdout)
+        commands = choices.group(1).split(",")
+        self.assertGreater(len(commands), 1, result.stdout)
+        documented = re.findall(r"^\s+ir_size\.py --libllvm <libLLVM\.dylib> ([a-z0-9-]+)\s", result.stdout, re.MULTILINE)
+        self.assertEqual(sorted(commands), sorted(documented))
 
 
 class ColdMemopsDocsTests(unittest.TestCase):

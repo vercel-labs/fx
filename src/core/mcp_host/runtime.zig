@@ -1494,19 +1494,19 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
-        // A call or a tools wait cancelled before it is queued is never
-        // queued: the owner would send the call, or start the server for its
-        // list, before it reads the cancel. Each ends as one that a cancel
-        // takes from the queue does. A logout keeps its cancel's own meaning:
-        // it still signs out and stops waiting for its revocation. A tools
-        // wait cancelled once queued still starts the list; only its wait
-        // ends.
+        // A call, a tools wait, or a login cancelled before it is queued is
+        // never queued: the owner would send the call, start the server for
+        // its list, or open the login's listener and browser, before it reads
+        // the cancel. Each ends as one that a cancel takes from the queue
+        // does. A logout keeps its cancel's own meaning: it still signs out
+        // and stops waiting for its revocation. A tools wait cancelled once
+        // queued still starts the list; only its wait ends.
         if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
             .call => {
                 req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
                 return;
             },
-            .tools => {
+            .tools, .login => {
                 req.result = .{ .failed = error.Cancelled };
                 return;
             },
@@ -4843,8 +4843,16 @@ test "tools and calls go through the owner thread, from several threads at once"
     };
     var ok: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
-    for (threads) |t| t.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // runtime they call goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
+            started += 1;
+        }
+    }
     try testing.expectEqual(@as(u32, 4), ok.load(.acquire));
 }
 
@@ -5259,6 +5267,24 @@ test "a tools wait cancelled before it is queued starts no server and ends cance
         try testing.expectEqual(State.idle, status.state);
     }
     try testing.expectEqual(@as(usize, 1), seen);
+}
+
+// From the review of #6294: the sign-in job passes its cancel so a login
+// cancelled at exit never opens a listener or a browser.
+test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The owner's first step for a login refuses a stdio server with
+    // `error.NotHttp`, so `error.Cancelled` shows the owner never took it.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.login("fake", false, &cancel));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
 }
 
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {

@@ -102,6 +102,24 @@ pub fn directoryIdentity(
     return fileIdentity(try descriptorDevice(dir.handle), stat);
 }
 
+/// The identity of the file that `path` names, through any symlinks. Its device, inode, and
+/// kind come from one stat, so they describe one file, and the path is never opened.
+pub fn pathIdentity(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    const io = io_mod.getIo();
+    const cwd = std.Io.Dir.cwd();
+    switch (builtin_mod.target.os.tag) {
+        .linux => {
+            const statx = try io_mod.linuxStatx(io, cwd.handle, path, true);
+            return fileIdentity(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
+        },
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+            const native = try io_mod.posixStat(io, cwd.handle, path, true);
+            return fileIdentity(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
+        },
+        else => return fileIdentity(0, try io_mod.statFile(cwd, path, .{})),
+    }
+}
+
 pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
     return switch (builtin_mod.target.os.tag) {
         .linux => blk: {
@@ -128,8 +146,7 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
-                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -182,8 +199,7 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
-                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -194,6 +210,11 @@ pub fn directoryEntryDevice(
         },
         else => 0,
     };
+}
+
+/// Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
+fn darwinDevice(dev: std.c.dev_t) u64 {
+    return @as(u32, @bitCast(dev));
 }
 
 fn linuxDevice(major: u32, minor: u32) u64 {
@@ -1000,6 +1021,53 @@ pub fn resolveAbsoluteCreateTargetPath(
         error.FileNotFound => try resolveAbsoluteCreateTargetFromNearestExisting(arena, absolute, depth),
         else => return err,
     };
+}
+
+/// Resolves `absolute`, whose path runs through a part that is not a folder,
+/// so nothing can be there: the nearest folder above it, with its symlinks
+/// resolved, joined with the rest of the path as written. The result lives
+/// in `arena`.
+pub fn resolveBelowNonFolder(arena: std.mem.Allocator, absolute: []const u8) ![]const u8 {
+    var rest: std.ArrayList([]const u8) = .empty;
+    defer rest.deinit(arena);
+    var current = absolute;
+    while (std.Io.Dir.path.dirname(current)) |parent| {
+        try rest.append(arena, std.Io.Dir.path.basename(current));
+        current = parent;
+        var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), current, .{}) catch |err| switch (err) {
+            error.NotDir, error.FileNotFound => continue,
+            else => return err,
+        };
+        dir.close(io_mod.getIo());
+        var resolved = try io_mod.realpathAlloc(arena, current);
+        var i = rest.items.len;
+        while (i > 0) {
+            i -= 1;
+            resolved = try std.Io.Dir.path.join(arena, &.{ resolved, rest.items[i] });
+        }
+        return resolved;
+    }
+    return error.NotDir;
+}
+
+test "a path below a file resolves through the nearest folder above it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "real");
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+    var file = try tmp.dir.createFile(io_mod.getIo(), "real/plain", .{});
+    file.close(io_mod.getIo());
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const below = try std.Io.Dir.path.join(arena, &.{ root, "link", "plain", "sub", "AGENTS.md" });
+
+    try std.testing.expectEqualStrings(
+        try std.Io.Dir.path.join(arena, &.{ root, "real", "plain", "sub", "AGENTS.md" }),
+        try resolveBelowNonFolder(arena, below),
+    );
 }
 
 fn resolveAbsoluteCreateTargetFromNearestExisting(

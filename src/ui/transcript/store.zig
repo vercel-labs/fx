@@ -349,17 +349,19 @@ fn pruneOrphanedFoldedCommandBlocks(
     return changed;
 }
 
-fn firstExistingCommandOutputSourceEntryId(
+/// The first entry `block` still shows a line on: of the ids it names that
+/// `entry_ids` holds, the lowest, since a block's entries go in in the order
+/// of their ids.
+fn firstKeptShownEntryId(
     entry_ids: *const EntryIdSet,
-    block: command_output_runtime.CommandOutputBlock,
+    block: *const command_output_runtime.CommandOutputBlock,
 ) ?u32 {
-    for (block.pruned_ranges.items) |range| {
-        if (entry_ids.contains(range.anchor_entry_id)) return range.anchor_entry_id;
+    var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+    var first: ?u32 = null;
+    while (ids.next()) |id| {
+        if (entry_ids.contains(id)) first = @min(first orelse id, id);
     }
-    for (block.source_entry_ids.items) |entry_id| {
-        if (entry_ids.contains(entry_id)) return entry_id;
-    }
-    return null;
+    return first;
 }
 
 fn retargetCommandOutputDetails(self: anytype, old_entry_id: u32, new_entry_id: u32) void {
@@ -378,11 +380,7 @@ fn commandOutputBlockHasDetail(
 ) bool {
     if (comptime !hasNotebookField(@TypeOf(self.*), "tool_details")) return false;
     for (self.notebook.tool_details.items) |detail| {
-        if (detail.command_output_entry_id) |entry_id| {
-            if (command_output_runtime.commandBlockOwnsEntry(block, entry_id)) {
-                return true;
-            }
-        }
+        if (command_output_runtime.commandBlockOwnsDetailOutput(block, detail)) return true;
         if (detail.lifecycle_id != null and block.lifecycle_id != null and
             command_output_runtime.sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
         {
@@ -449,7 +447,7 @@ fn pruneOrphanedCommandOutputBlocks(
         const entry_id = self.notebook.command_output_blocks.items[i].entry_id;
         if (entry_id) |id| {
             if (!entry_ids.contains(id)) {
-                if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+                if (firstKeptShownEntryId(entry_ids, &self.notebook.command_output_blocks.items[i])) |replacement| {
                     derived.noteEntryId(&self.notebook, replacement);
                     self.notebook.command_output_blocks.items[i].entry_id = replacement;
                     retargetCommandOutputDetails(self, id, replacement);
@@ -462,7 +460,7 @@ fn pruneOrphanedCommandOutputBlocks(
                 continue;
             }
         } else {
-            if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+            if (firstKeptShownEntryId(entry_ids, &self.notebook.command_output_blocks.items[i])) |replacement| {
                 derived.noteEntryId(&self.notebook, replacement);
                 self.notebook.command_output_blocks.items[i].entry_id = replacement;
                 changed = true;
@@ -2233,6 +2231,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_process_presentation = source.command_process_presentation,
         .outcome = source.outcome,
         .streaming = source.streaming,
+        .compact_row_shown = source.compact_row_shown,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,
         .lifecycle_id = lifecycle_id,
@@ -3027,17 +3026,19 @@ pub fn lookupAssistantSegments(self: anytype, id: u32) ?*AssistantTurnSegments {
 /// The text of the last entry when it is a shown reply, for its caller to
 /// add to: it notes the reply as changed (`derived/derived.zig`).
 pub fn tailAssistantSegments(self: anytype) ?*AssistantTurnSegments {
+    const index = shownTailReplyIndex(self) orelse return null;
+    derived.noteAt(&self.notebook, index);
+    return &self.notebook.entries.items[index].assistant_turn.segments;
+}
+
+/// The index of the last entry when it is a shown reply. It notes nothing.
+fn shownTailReplyIndex(self: anytype) ?usize {
     if (self.notebook.entries.items.len == 0) return null;
     const index = self.notebook.entries.items.len - 1;
-    const last = &self.notebook.entries.items[index];
-    switch (last.*) {
-        .assistant_turn => |*e| {
-            if (e.inline_hidden) return null;
-            derived.noteAt(&self.notebook, index);
-            return &e.segments;
-        },
-        else => return null,
-    }
+    return switch (self.notebook.entries.items[index]) {
+        .assistant_turn => |turn| if (turn.inline_hidden) null else index,
+        else => null,
+    };
 }
 
 /// Entry id of every tail entry. A committed entry never has it, so a cache
@@ -3104,16 +3105,19 @@ fn appendFrozenTailEntry(
     tail_entry: TranscriptEntry,
     text_bytes: *usize,
 ) !u32 {
-    if (std.meta.activeTag(tail_entry) == .assistant_turn) {
-        const text = tail_entry.assistant_turn.segments.text.items;
+    const text: []const u8 = switch (tail_entry) {
+        .assistant_turn => |turn| turn.segments.text.items,
+        else => "",
+    };
+    const count = shadow.notebook.entries.items.len;
+    if (tail_entry == .assistant_turn and count > 0 and
+        std.meta.activeTag(shadow.notebook.entries.items[count - 1]) == .assistant_turn)
+    {
+        const trailing = &shadow.notebook.entries.items[count - 1].assistant_turn;
+        try trailing.segments.text.appendSlice(alloc, text);
+        derived.noteAt(&shadow.notebook, count - 1);
         text_bytes.* += text.len;
-        const count = shadow.notebook.entries.items.len;
-        if (count > 0 and std.meta.activeTag(shadow.notebook.entries.items[count - 1]) == .assistant_turn) {
-            const trailing = &shadow.notebook.entries.items[count - 1].assistant_turn;
-            derived.noteAt(&shadow.notebook, count - 1);
-            try trailing.segments.text.appendSlice(alloc, text);
-            return trailing.id;
-        }
+        return trailing.id;
     }
     var copy = try cloneEntryForSnapshot(alloc, tail_entry);
     errdefer copy.deinit(alloc);
@@ -3124,6 +3128,7 @@ fn appendFrozenTailEntry(
     shadow.notebook.entries.appendAssumeCapacity(copy);
     replaceable_line.end(&shadow.notebook);
     shadow.notebook.next_entry_id +%= 1;
+    text_bytes.* += text.len;
     return id;
 }
 
@@ -3217,9 +3222,14 @@ fn commitAssistantStreamChunkFast(
     metrics: *Metrics,
     text: []const u8,
 ) !AssistantStreamAdmission {
-    const tail_segments = tailAssistantSegments(self);
-    const entry_id = if (tail_segments != null)
-        self.notebook.entries.items[self.notebook.entries.items.len - 1].id()
+    // The reply is noted as changed only after the steps that can fail.
+    const tail_index = shownTailReplyIndex(self);
+    const tail_segments: ?*AssistantTurnSegments = if (tail_index) |index|
+        &self.notebook.entries.items[index].assistant_turn.segments
+    else
+        null;
+    const entry_id = if (tail_index) |index|
+        self.notebook.entries.items[index].id()
     else
         self.notebook.next_entry_id;
 
@@ -3240,6 +3250,7 @@ fn commitAssistantStreamChunkFast(
     try self.writeTranscriptBytesFrom(alloc, metrics, text, true, entry_id);
 
     if (tail_segments) |segments| {
+        derived.noteAt(&self.notebook, tail_index.?);
         segments.text.appendSliceAssumeCapacity(text);
     } else {
         derived.noteAppend(&self.notebook, null);
@@ -3596,7 +3607,6 @@ pub fn streamAssistantChunk(
     text: []const u8,
 ) !u32 {
     if (text.len > 0) try self.assertCanMutateTranscript();
-    if (text.len > 0) clearAssistantTail(self, alloc);
 
     const prior_entry_count = self.notebook.entries.items.len;
     const prior_tail_kind: []const u8 = if (prior_entry_count == 0)
@@ -3612,6 +3622,7 @@ pub fn streamAssistantChunk(
         .question_answers => "question_answers",
     };
     const admission = try commitAssistantStreamChunkFast(self, alloc, metrics, text);
+    if (text.len > 0) clearAssistantTail(self, alloc);
 
     if (admission.opened_new_turn) {
         debug_trace.logf(
@@ -3817,7 +3828,13 @@ pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text
     const new_bytes: ?[]u8 = if (tail != null) try alloc.dupe(u8, text) else null;
     var entry_owns_bytes = false;
     errdefer if (!entry_owns_bytes) if (new_bytes) |bytes| alloc.free(bytes);
-    try self.notebook.transcript.ensureTotalCapacity(alloc, self.notebook.replaceable_start + text.len);
+    // The capped write keeps no more than the cap, so the room it needs
+    // stops there too.
+    const transcript_capacity = @min(
+        self.notebook.max_transcript_bytes,
+        self.notebook.replaceable_start +| text.len,
+    );
+    try self.notebook.transcript.ensureTotalCapacity(alloc, transcript_capacity);
     self.notebook.transcript_cache_origin_untrimmed = false;
     self.notebook.transcript.items.len = self.notebook.replaceable_start;
     _ = try appendCappedWithinCapacity(
@@ -4100,6 +4117,61 @@ test "an in-place write that fails an allocation leaves the dirty floor as it wa
     try expectFailedWriteKeepsFloor(updateFirstRow);
     try expectFailedWriteKeepsFloor(replaceFirstStatus);
     try expectFailedWriteKeepsFloor(appendRowInPlace);
+}
+
+/// A runtime whose only entry is a reply that holds "one", with no spare
+/// room in its text or its transcript, and a settled dirty floor.
+fn initReplyWithNoSpareRoom(runtime: *FloorTestRuntime, alloc: Allocator) !*AssistantTurnSegments {
+    var metrics = Metrics{};
+    _ = try streamAssistantChunk(runtime, alloc, &metrics, "one");
+    const segments = &runtime.notebook.entries.items[0].assistant_turn.segments;
+    segments.text.shrinkAndFree(alloc, segments.text.items.len);
+    runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
+    runtime.notebook.derived.settle();
+    return segments;
+}
+
+test "a streamed chunk that fails an allocation leaves the reply and the dirty floor as they were" {
+    // #6413's deep review: the chunk noted its reply as changed before the
+    // reservations that can fail.
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+        defer runtime.deinit(alloc);
+        const segments = try initReplyWithNoSpareRoom(&runtime, alloc);
+
+        var metrics = Metrics{};
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        _ = streamAssistantChunk(&runtime, failing.allocator(), &metrics, " two") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqualStrings("one", segments.text.items);
+            try std.testing.expectEqual(derived.clean, runtime.notebook.derived.floor());
+            continue;
+        };
+        try std.testing.expectEqualStrings("one two", segments.text.items);
+        if (!failing.has_induced_failure) return;
+    }
+}
+
+test "a frozen tail's text that fails an allocation leaves the reply, the dirty floor, and the byte count as they were" {
+    // #6413's deep review: the freeze counted the text and noted the reply
+    // as changed before the append that can fail.
+    const alloc = testing_allocator.no_resize;
+    var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    const segments = try initReplyWithNoSpareRoom(&runtime, alloc);
+    var tail_segments: AssistantTurnSegments = .{};
+    defer tail_segments.deinit(alloc);
+    try tail_segments.text.appendSlice(alloc, " two");
+    const tail_entry: TranscriptEntry = .{ .assistant_turn = .{ .id = tail_entry_id, .segments = tail_segments } };
+
+    var text_bytes: usize = 0;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, appendFrozenTailEntry(&runtime, failing.allocator(), tail_entry, &text_bytes));
+    try std.testing.expectEqualStrings("one", segments.text.items);
+    try std.testing.expectEqual(@as(usize, 0), text_bytes);
+    try std.testing.expectEqual(derived.clean, runtime.notebook.derived.floor());
 }
 
 test "refreshFoldedCommandSummaryIndices uses final preparation indices" {

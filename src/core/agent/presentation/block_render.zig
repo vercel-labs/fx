@@ -529,7 +529,7 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const geist_bytes = shared_theme.namedTheme("geist").?.bytes(false);
     const geist = try shared_theme.parse(alloc, geist_bytes, .{ .truecolor = false });
     var boldlink = geist;
@@ -588,7 +588,7 @@ test "a link with a code span or emphasis in its label closes each span it opens
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
     var boldlink = geist;
     boldlink.name = "boldlink";
@@ -612,10 +612,11 @@ test "a link with a code span or emphasis in its label closes each span it opens
         .{ .name = "nested-emphasis", .from = boldlink, .to = italiclink, .text = "[*a **b** c*](https://example.com) d [**e *f* g**](https://example.com) h" },
     }) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
-        shared_theme.activate(case.from);
+        activateTestTheme(case.from);
         var drawn: std.ArrayList(u8) = .empty;
         var link_id: u32 = 1;
         try inline_render.writeInline(alloc, case.text, &drawn, null, &link_id, .committed);
+        if (std.mem.findScalar(u8, case.text, '`') != null) try std.testing.expect(std.mem.find(u8, drawn.items, case.from.inline_code_open) != null);
         var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
         var retint: theme_retint.Retint = .{};
         var retinted: std.Io.Writer.Allocating = .init(alloc);
@@ -628,7 +629,7 @@ test "emphasis inside a link label or a heading leaves the theme's bold, italic,
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
     var bolditalic = geist;
     bolditalic.name = "bolditalic";
@@ -654,7 +655,7 @@ test "a link label or heading keeps the theme's bold or italic after a span clos
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
     var boldlink = geist;
     boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
@@ -710,7 +711,7 @@ test "a style a heading or an image description hides draws no link style or hea
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
     var italichead = geist;
     italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
@@ -721,18 +722,21 @@ test "a style a heading or an image description hides draws no link style or hea
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, image, geist.link_style));
 }
 
-/// Themes whose link style or heading color sets bold, italic, or a
-/// background, so a close inside a link or a heading can end them. Test helper.
+/// Themes whose link style, code style, or heading color sets bold, italic,
+/// or a background, so a close inside a link or a heading can end them. Test helper.
 const StyledThemes = struct {
     geist: shared_theme.Theme,
     boldlink: shared_theme.Theme,
     italiclink: shared_theme.Theme,
     bglink: shared_theme.Theme,
+    boldcode: shared_theme.Theme,
+    italiccode: shared_theme.Theme,
     italichead: shared_theme.Theme,
     plainhead: shared_theme.Theme,
     /// No heading color, as the builtins, so a heading draws no base.
     nohead: shared_theme.Theme,
     nohead_boldlink: shared_theme.Theme,
+    nohead_boldcode: shared_theme.Theme,
 
     fn init(alloc: Allocator) !StyledThemes {
         const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
@@ -741,11 +745,18 @@ const StyledThemes = struct {
             .boldlink = geist,
             .italiclink = geist,
             .bglink = geist,
+            .boldcode = geist,
+            .italiccode = geist,
             .italichead = geist,
             .plainhead = geist,
             .nohead = geist,
             .nohead_boldlink = geist,
+            .nohead_boldcode = geist,
         };
+        themes.boldcode.name = "boldcode";
+        themes.boldcode.inline_code_open = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.inline_code_open[2..] });
+        themes.italiccode.name = "italiccode";
+        themes.italiccode.inline_code_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.inline_code_open[2..] });
         themes.boldlink.name = "boldlink";
         themes.boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
         themes.italiclink.name = "italiclink";
@@ -761,19 +772,25 @@ const StyledThemes = struct {
         themes.nohead_boldlink = themes.boldlink;
         themes.nohead_boldlink.name = "nohead-boldlink";
         themes.nohead_boldlink.heading_open = "";
+        themes.nohead_boldcode = themes.boldcode;
+        themes.nohead_boldcode.name = "nohead-boldcode";
+        themes.nohead_boldcode.heading_open = "";
         return themes;
     }
 
     /// Each theme, then the theme a live switch goes to from it. A switch
     /// cannot color a heading that had no color, so a theme with no heading
     /// color goes only to another one.
-    fn switches(self: StyledThemes) [8][2]shared_theme.Theme {
+    fn switches(self: StyledThemes) [11][2]shared_theme.Theme {
         return .{
             .{ shared_theme.fx_dark, shared_theme.fx_dark },
             .{ self.nohead, self.nohead_boldlink },
+            .{ self.nohead_boldcode, self.nohead },
             .{ self.geist, self.italichead },
             .{ self.boldlink, self.italiclink },
             .{ self.italiclink, self.boldlink },
+            .{ self.boldcode, self.italiccode },
+            .{ self.italiccode, self.boldcode },
             .{ self.bglink, self.plainhead },
             .{ self.italichead, self.bglink },
             .{ self.plainhead, self.geist },
@@ -821,7 +838,7 @@ test "a code span or a link inside emphasis in a link label or a heading keeps t
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     try expectSameStylesInEveryTheme(alloc, 0, "zz [*aa `code` bb*](https://example.com) cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
     try expectSameStylesInEveryTheme(alloc, 0, "zz [**aa `code` bb**](https://example.com) cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
     try expectSameStylesInEveryTheme(alloc, 2, "Head *aa `code` bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
@@ -835,7 +852,7 @@ test "an unfinished heading closes the emphasis it draws on its base at the end 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     const themes = try StyledThemes.init(alloc);
     for (themes.switches()) |pair| {
         errdefer std.debug.print("theme {s} -> {s}\n", .{ pair[0].name, pair[1].name });
@@ -854,12 +871,32 @@ test "a heading or bold text keeps its style after a footnote marker" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     var note_number: usize = 1;
     const notes: payload.FootnoteSink = .{ .ctx = &note_number, .register = registerTestNote };
-    try expectSameStylesInEveryThemeWithNotes(alloc, 2, "Head[^a] tail", &.{.{ "Head", "tail" }}, &notes);
-    try expectSameStylesInEveryThemeWithNotes(alloc, 4, "Head *aa[^a] bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } }, &notes);
+    for (1..7) |level| {
+        try expectSameStylesInEveryThemeWithNotes(alloc, level, "Head[^a] tail", &.{.{ "Head", "tail" }}, &notes);
+        try expectSameStylesInEveryThemeWithNotes(alloc, level, "Head *aa[^a] bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } }, &notes);
+    }
     try expectSameStylesInEveryThemeWithNotes(alloc, 0, "zz **aa[^a] bb** cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } }, &notes);
+}
+
+test "a code span in a link label keeps the emphasis and the heading around the link on after it" {
+    // From #6458's deep review (blocking 1): a code style's bold or italic
+    // close in a label ended the emphasis and the heading's bold or dim
+    // around the link, and the label drew only the link style again.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer activateTestTheme(shared_theme.fx_dark);
+    const label_words: []const SameStyle = &.{ .{ "bb", "dd" }, .{ "aa", "ee" }, .{ "zz", "ff" } };
+    try expectSameStylesInEveryTheme(alloc, 0, "zz **aa [bb `cc` dd](https://example.com) ee** ff", label_words);
+    try expectSameStylesInEveryTheme(alloc, 0, "zz *aa [bb `cc` dd](https://example.com) ee* ff", label_words);
+    try expectSameStylesInEveryTheme(alloc, 0, "zz [bb **aa `cc` ee** dd](https://example.com) ff", &.{ .{ "bb", "dd" }, .{ "aa", "ee" }, .{ "zz", "ff" } });
+    for (1..7) |level| {
+        try expectSameStylesInEveryTheme(alloc, level, "Head [bb `cc` dd](https://example.com) tail", &.{ .{ "bb", "dd" }, .{ "Head", "tail" } });
+        try expectSameStylesInEveryTheme(alloc, level, "Head *aa [bb `cc` dd](https://example.com) ee* tail", &.{ .{ "bb", "dd" }, .{ "aa", "ee" }, .{ "Head", "tail" } });
+    }
 }
 
 test "a link in an underlined heading or inside emphasis leaves the heading and the emphasis on after it" {
@@ -869,7 +906,7 @@ test "a link in an underlined heading or inside emphasis leaves the heading and 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
     for ([_]usize{ 1, 3, 5 }) |level| {
         try expectSameStylesInEveryTheme(alloc, level, "Head [docs](https://example.com) tail", &.{.{ "Head", "tail" }});
         try expectSameStylesInEveryTheme(alloc, level, "Head *aa [docs](https://example.com) bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
@@ -882,21 +919,30 @@ test "a link in an underlined heading or inside emphasis leaves the heading and 
 test "a table header cell stays bold around links and emphasis, and a live switch draws it as the new theme does" {
     // From #6351's deep review (follow-up 4): the header put a bold open after
     // every bold close in the cell, also after a close inside a link, so the
-    // bold went on top of the link's underline and color.
+    // bold went on top of the link's underline and color. From #6458's deep
+    // review: a code span in a label ended the header's bold (blocking 1),
+    // the italic around a link stayed open for a live switch (follow-up 2),
+    // and no test drew a footnote marker in a header (follow-up 1). From
+    // #6585's deep review (follow-up 1): an italic or strikethrough that the
+    // span's close did not end stayed open under the bold drawn again.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    defer shared_theme.activate(shared_theme.fx_dark);
+    defer activateTestTheme(shared_theme.fx_dark);
+    var note_number: usize = 1;
+    const notes: payload.FootnoteSink = .{ .ctx = &note_number, .register = registerTestNote };
     const themes = try StyledThemes.init(alloc);
-    const table = "| zz [**aa** bb](https://example.com) cc | [*dd*](https://example.com) ee `ff` gg |\n|---|---|\n| x | y |\n";
+    const table = "| zz [**aa** bb](https://example.com) cc | [*dd*](https://example.com) ee `ff` gg | hh [ii `jj` kk](https://example.com) ll " ++
+        "| *mm [nn](https://example.com) oo* pp | qq[^a] rr | *ss[^a] tt* | ~~uu [vv](https://example.com) ww~~ | *~~AB `CD` EF~~* |\n" ++
+        "|---|---|---|---|---|---|---|---|\n| x | y | z | w | v | u | t | s |\n";
     for (themes.switches()) |pair| {
         errdefer std.debug.print("theme {s} -> {s}\n", .{ pair[0].name, pair[1].name });
-        const drawn = try renderTableIn(alloc, pair[0], table);
-        for ([_][]const u8{ "zz", "aa", "bb", "cc", "dd", "ee", "ff", "gg" }) |word| {
+        const drawn = try renderTableIn(alloc, pair[0], table, &notes);
+        for ([_][]const u8{ "zz", "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii", "jj", "kk", "ll", "mm", "nn", "oo", "pp", "qq", "rr", "ss", "tt", "uu", "vv", "ww", "AB", "CD", "EF" }) |word| {
             errdefer std.debug.print("word {s}\n", .{word});
             try std.testing.expect((try styleOfWord(alloc, drawn, word)).flags.bold);
         }
-        for ([_]SameStyle{ .{ "zz", "cc" }, .{ "cc", "ee" }, .{ "ee", "gg" } }) |words| {
+        for ([_]SameStyle{ .{ "zz", "cc" }, .{ "cc", "ee" }, .{ "ee", "gg" }, .{ "gg", "hh" }, .{ "hh", "ll" }, .{ "ii", "kk" }, .{ "mm", "oo" }, .{ "ll", "pp" }, .{ "pp", "qq" }, .{ "qq", "rr" }, .{ "ss", "tt" }, .{ "uu", "ww" }, .{ "AB", "EF" } }) |words| {
             errdefer std.debug.print("words {s} and {s}\n", .{ words[0], words[1] });
             try std.testing.expect((try styleOfWord(alloc, drawn, words[0])).eql(try styleOfWord(alloc, drawn, words[1])));
         }
@@ -908,7 +954,56 @@ test "a table header cell stays bold around links and emphasis, and a live switc
         _ = try retint.feed(&sink.writer, header, map);
         try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
         const retinted = (try theme_retint.rewrite(alloc, drawn, map)) orelse drawn;
-        try expectSameCellsOnRows(alloc, try renderTableIn(alloc, pair[1], table), retinted, 4);
+        try expectSameCellsOnRows(alloc, try renderTableIn(alloc, pair[1], table, &notes), retinted, 4);
+    }
+}
+
+test "a heading with no heading color closes the emphasis around a span before it draws the level again, so a live switch keeps none open" {
+    // From #6585's deep review (follow-up 1): in a theme with no heading
+    // color, as the builtins, an italic or strikethrough that the span's
+    // close did not end stayed open under the level's bold or dim drawn again.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer activateTestTheme(shared_theme.fx_dark);
+    var note_number: usize = 1;
+    const notes: payload.FootnoteSink = .{ .ctx = &note_number, .register = registerTestNote };
+    const themes = try StyledThemes.init(alloc);
+    for (1..7) |level| {
+        for ([_][]const u8{
+            "Head *aa[^a] bb* tail",
+            "Head ~~aa [docs](https://example.com) bb~~ tail",
+            "Head *~~aa `cc` bb~~* tail",
+        }) |text| {
+            try expectSameStylesInEveryThemeWithNotes(alloc, level, text, &.{ .{ "aa", "bb" }, .{ "Head", "tail" } }, &notes);
+            // Levels 2, 3, and 6 draw one attribute, so the level drawn again
+            // goes back on the span of the one a close ended.
+            if (level != 2 and level != 3 and level != 6) continue;
+            for (themes.switches()) |pair| {
+                if (pair[0].heading_open.len != 0) continue;
+                errdefer std.debug.print("level {d}, text {s}, theme {s} -> {s}\n", .{ level, text, pair[0].name, pair[1].name });
+                const drawn = try renderLineWithNotesThenDone(alloc, pair[0], level, text, &notes);
+                var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+                var retint: theme_retint.Retint = .{};
+                var sink: std.Io.Writer.Allocating = .init(alloc);
+                _ = try retint.feed(&sink.writer, drawn[0..std.mem.findScalar(u8, drawn, '\r').?], theme_retint.tokens(pair[0], pair[1], &buf));
+                try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+            }
+        }
+    }
+}
+
+test "emphasis in a link label keeps an italic heading's italic on the label after it" {
+    // From #6585's deep review (follow-up 3): the italic's close in the label
+    // ended the heading color's italic, and the label drew only the link
+    // style again.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer activateTestTheme(shared_theme.fx_dark);
+    for (1..7) |level| {
+        try expectSameStylesInEveryTheme(alloc, level, "Head [aa *bb* cc](https://example.com) tail", &.{ .{ "aa", "cc" }, .{ "Head", "tail" } });
+        try expectSameStylesInEveryTheme(alloc, level, "Head [aa ~~*bb*~~ cc](https://example.com) tail", &.{ .{ "aa", "cc" }, .{ "Head", "tail" } });
     }
 }
 
@@ -917,19 +1012,25 @@ fn registerTestNote(ctx: *anyopaque, _: Allocator, _: []const u8) anyerror!usize
     return number.*;
 }
 
-/// `table` drawn in `theme`. Test helper.
-fn renderTableIn(alloc: Allocator, theme: shared_theme.Theme, table: []const u8) ![]u8 {
+/// Makes `theme` the theme a render draws in, its code style too. Test helper.
+fn activateTestTheme(theme: shared_theme.Theme) void {
     shared_theme.activate(theme);
+    ansi.applyTheme(theme);
+}
+
+/// `table` drawn in `theme`. Test helper.
+fn renderTableIn(alloc: Allocator, theme: shared_theme.Theme, table: []const u8, footnotes: ?*const payload.FootnoteSink) ![]u8 {
+    activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
-    try renderTable(alloc, table, &out, null, &link_id, .{});
+    try renderTable(alloc, table, &out, footnotes, &link_id, .{});
     return out.toOwnedSlice(alloc);
 }
 
 /// `text` drawn in `theme` as a level 2 heading the stream has not finished,
 /// then "DONE" on the row below. Test helper.
 fn renderOpenHeadingThenDone(alloc: Allocator, theme: shared_theme.Theme, text: []const u8) ![]u8 {
-    shared_theme.activate(theme);
+    activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
     var fired = false;
@@ -983,7 +1084,7 @@ fn renderLineWithNotesThenDone(
     text: []const u8,
     footnotes: ?*const payload.FootnoteSink,
 ) ![]u8 {
-    shared_theme.activate(theme);
+    activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
     if (level == 0) {
