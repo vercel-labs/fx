@@ -1043,7 +1043,8 @@ pub const SessionPickerOpen = struct {
         /// turn yet.
         holds_previous_cycle: bool = false,
         /// The cycle failed to compact, so `cycle` holds only its newest
-        /// turns and Ctrl+O reads nothing older.
+        /// turns, the install says so before them, and Ctrl+O reads nothing
+        /// older.
         cycle_cut: bool = false,
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
@@ -1167,12 +1168,6 @@ pub const SessionPickerOpen = struct {
                     try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
                     visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
-
-                /// The install shows the notices before the turns, where the
-                /// cut cycle starts.
-                pub fn cycleCut(visitor: *@This()) !void {
-                    keepNotice(visitor.task, session_adapter.open_cut_notice);
-                }
             };
             var visitor = Visitor{ .task = self };
             const visit = try session.visitHistorySinceCompaction(alloc, &visitor);
@@ -1218,9 +1213,8 @@ pub const SessionPickerOpen = struct {
             return false;
         }
 
-        /// Keeps a line for the install: what the conversion says, or that
-        /// the open cut a cycle. The line that the open is slow is not kept:
-        /// the row shows the open meanwhile.
+        /// Keeps a line the conversion says for the install. The line that
+        /// the open is slow is not kept: the row shows the open meanwhile.
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
@@ -2084,15 +2078,19 @@ pub const TranscriptArchiveRead = struct {
         back: u32,
         /// The compaction line the cycle opens at, or null at the log's start.
         start: ?session_adapter.LogCursor,
+        /// The compaction line that ends the cycle, or null when it runs to
+        /// the log's end; it bounds the read of a cycle that failed to
+        /// compact.
+        end: ?session_adapter.LogCursor = null,
         /// The transcript's archive generation when the read started: a
         /// compaction, resume, or drop since then makes the read stale.
         generation: u64,
     };
 
-    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
-    /// and `read_ns` until `done`: the input loop reads them only after the
-    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
-    /// rest, and `request` never changes after `start`; `done` and
+    /// Once the read runs, its thread owns `turns`, `damaged`, `cut`,
+    /// `failure`, and `read_ns` until `done`: the input loop reads them only
+    /// after the task's await (`completed`, `reapRetired`, `deinit`). The loop
+    /// owns the rest, and `request` never changes after `start`; `done` and
     /// `cancel_requested` are the two sides' sync points. A cancel that
     /// retires a running read touches only what the loop owns.
     pub const Task = struct {
@@ -2109,6 +2107,9 @@ pub const TranscriptArchiveRead = struct {
         turns: std.ArrayList(types.HistoryTurn) = .empty,
         /// Reading stopped at a damaged line, so turns are missing.
         damaged: bool = false,
+        /// The cycle failed to compact, so `turns` holds only its newest
+        /// turns, and the page says so before them.
+        cut: bool = false,
         failure: ?anyerror = null,
         /// The main thread's replay of the turns read, which runs a few
         /// turns per loop turn so no frame waits for the whole cycle. The
@@ -2143,9 +2144,13 @@ pub const TranscriptArchiveRead = struct {
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
+
+                pub fn cycleCut(visitor: *@This()) !void {
+                    visitor.task.cut = true;
+                }
             };
             var visitor = Visitor{ .task = self };
-            self.damaged = self.reader.visitHistoryCycle(alloc, self.request.start, &visitor) catch |err| blk: {
+            self.damaged = self.reader.visitHistoryCycle(alloc, .{ .start = self.request.start, .end = self.request.end }, &visitor) catch |err| blk: {
                 self.failure = err;
                 break :blk false;
             };
