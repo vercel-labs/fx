@@ -8456,9 +8456,9 @@ fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool 
 
 /// The replay that goes with `reply`, the text a turn keeps for a reply the
 /// provider finished. Its text parts index `provider_content`. When the
-/// stream changed the text, such as with a paragraph break after a tool with
-/// no row, those parts would put the provider's options on other text, so
-/// only the replay's other parts stay.
+/// turn's text is other text, such as with a paragraph break after a tool
+/// with no row or an answer that cut replies began, those parts would put the
+/// provider's options on other text, so only the replay's other parts stay.
 fn replayForProviderReply(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -15218,10 +15218,12 @@ fn processQueuedPromptLoop(
                     // reasoning, which led to the cut, is not sent again: the
                     // note follows the request alone, as the malformed tool
                     // call feedback does.
+                    // Its text parts index the provider's content, so they go
+                    // only while the streamed text is that content.
                     if (reply_text) try within_turn_suffix.append(arena, .{
                         .role = .assistant,
                         .content = try arena.dupe(u8, partial_assistant),
-                        .provider_replay = try cutReplyReplay(deps, arena, provider_replay, &.{}, true),
+                        .provider_replay = try cutReplyReplay(deps, arena, provider_replay, &.{}, std.mem.eql(u8, partial_assistant, completion.content orelse "")),
                     });
                     try within_turn_suffix.append(arena, .{ .role = .user, .content = note, .recovery_prompt = true });
                     continued_answer.noteEnd(within_turn_suffix.items.len);
@@ -15267,8 +15269,11 @@ fn processQueuedPromptLoop(
                 finish_reason.label(),
                 completion.tool_calls.len,
             });
+            // The turn's text gains the notice, so it is never the provider's
+            // content: the replay keeps no text part, and no part of a call
+            // the turn does not send.
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, provider_replay, .finalizing))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing))
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -15357,7 +15362,10 @@ fn processQueuedPromptLoop(
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
             const history_text = try arena.dupe(u8, raw_final);
-            const history_replay = if (has_content) final_provider_replay else try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
+            const history_replay = if (has_content)
+                try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
+            else
+                try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.

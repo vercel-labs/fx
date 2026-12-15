@@ -2422,6 +2422,58 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// From #6545's deep review: `/theme` rewrote the theme at once while a closed
+// instance's handed-off finalize still read it on its worker.
+test.skipIf(!tmuxAvailable())(
+  "/theme waits while a closed instance's handed-off open still finalizes, and applies once it ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,input_loop",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      await active.sendText("/theme light");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("theme: light"), TIMEOUT);
+      // The theme the finalize reads stays as it is.
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("event=theme_change_redraw");
+      expect(readFileSync(fixture.tracePath, "utf8")).toContain("event=theme_choice_held reason=session_picker_open");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("light · applies once the session open ends"), TIMEOUT);
+      // The choice is saved at once.
+      expect(JSON.parse(readFileSync(join(fixture.home, ".fx", "settings.json"), "utf8")).theme).toBe("light");
+
+      writeFileSync(finalizeRelease, "");
+      const applied = await waitForTrace(fixture.tracePath, "event=theme_change_redraw");
+      expect(applied.indexOf("event=theme_choice_applied")).toBeGreaterThan(applied.indexOf("event=theme_choice_held"));
+      expect(applied.indexOf("event=theme_choice_applied")).toBeLessThan(applied.indexOf("event=theme_change_redraw"));
+      await active.waitForPane((pane) => /theme: light\s*$/m.test(stripAnsi(pane)), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      writeFileSync(finalizeRelease, "");
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
 // From #6064's deep review: past the exit's handover a closed instance's
 // finalize still ran, and the exit freed the named theme it read.
 test.skipIf(!tmuxAvailable())(

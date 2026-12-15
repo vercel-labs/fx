@@ -24,26 +24,71 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.toolchain import Toolchain
 
 
-def _zig_function_exists(symbol: str) -> bool:
+def _zig_function_exists(symbol: str, src: pathlib.Path | None = None) -> bool:
     """Whether `symbol`, such as `ui.full_transcript_screen.CommandByteReader.peekRun`,
     names a function in a Zig file under `src/`: the longest dotted prefix that
     is a file, then the containers in it, then the function.
     """
-    src = pathlib.Path(__file__).resolve().parents[3] / "src"
+    src = src or pathlib.Path(__file__).resolve().parents[3] / "src"
     parts = symbol.split(".")
     for end in range(len(parts) - 1, 0, -1):
         path = src.joinpath(*parts[:end]).with_suffix(".zig")
         if path.is_file():
             text = zig_text.read(path)
             *containers, fn = parts[end:]
+            indent = ""
             for name in containers:
-                start = re.search(rf"^( *)(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
+                start = re.search(rf"^{indent}(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
                 if start is None:
                     return False
-                close = text.find(f"\n{start.group(1)}}};", start.end())
+                close = text.find(f"\n{indent}}};", start.end())
                 text = text[start.end() : close if close != -1 else len(text)]
-            return re.search(rf"^ *(?:pub )?fn {re.escape(fn)}\(", text, re.M) is not None
+                indent += "    "
+            return re.search(rf"^{indent}(?:pub )?(?:noinline |inline )?fn {re.escape(fn)}\(", text, re.M) is not None
     return False
+
+
+class ZigFunctionExistsTests(unittest.TestCase):
+    def test_finds_a_function_only_at_the_scope_its_name_gives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "ui").mkdir()
+            (src / "ui" / "screen.zig").write_text(
+                "const Reader = struct {\n"
+                "    pub fn peekRun(self: *Reader) void {}\n"
+                "    noinline fn openInto(out: *Reader) void {}\n"
+                "    const Inner = struct {\n"
+                "        fn deep() void {}\n"
+                "    };\n"
+                "};\n"
+                "\n"
+                "pub inline fn top() void {}\n",
+                encoding="utf-8",
+            )
+            found = {
+                symbol: _zig_function_exists(symbol, src)
+                for symbol in [
+                    "ui.screen.Reader.peekRun",
+                    "ui.screen.peekRun",
+                    "ui.screen.Reader.openInto",
+                    "ui.screen.top",
+                    "ui.screen.Reader.deep",
+                    "ui.screen.Reader.Inner.deep",
+                    "ui.screen.Inner.deep",
+                ]
+            }
+        self.assertEqual(
+            found,
+            {
+                "ui.screen.Reader.peekRun": True,
+                "ui.screen.peekRun": False,
+                "ui.screen.Reader.openInto": True,
+                "ui.screen.top": True,
+                "ui.screen.Reader.deep": False,
+                "ui.screen.Reader.Inner.deep": True,
+                "ui.screen.Inner.deep": False,
+            },
+        )
 
 
 def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
