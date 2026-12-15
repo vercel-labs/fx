@@ -380,11 +380,7 @@ fn commandOutputBlockHasDetail(
 ) bool {
     if (comptime !hasNotebookField(@TypeOf(self.*), "tool_details")) return false;
     for (self.notebook.tool_details.items) |detail| {
-        if (detail.command_output_entry_id) |entry_id| {
-            if (command_output_runtime.commandBlockOwnsEntry(block, entry_id)) {
-                return true;
-            }
-        }
+        if (command_output_runtime.commandBlockOwnsDetailOutput(block, detail)) return true;
         if (detail.lifecycle_id != null and block.lifecycle_id != null and
             command_output_runtime.sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
         {

@@ -1686,7 +1686,7 @@ fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
 
 /// How far back `secretSafeSuffixStart` walks for a secret the start falls
 /// inside: longer than a private key or a service account's JSON.
-const max_secret_lookback = 16 * 1024;
+pub const max_secret_lookback = 16 * 1024;
 
 /// Where a tail of `value` that would start at `start`, a UTF-8 boundary,
 /// starts instead so it holds no part of a secret the start splits: past the

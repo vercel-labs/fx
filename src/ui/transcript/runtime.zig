@@ -8102,8 +8102,7 @@ pub const TranscriptRuntime = struct {
                 (detail.command_artifact_handle != null or has_stored_replay))
             {
                 for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                    const same_entry = detail.command_output_entry_id != null and
-                        block.entry_id == detail.command_output_entry_id;
+                    const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
                     const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
                     if (same_entry or same_lifecycle) {
                         _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
@@ -9168,7 +9167,7 @@ pub const TranscriptRuntime = struct {
         var index = self.notebook.command_output_blocks.items.len;
         while (index > 0) {
             index -= 1;
-            if (self.notebook.command_output_blocks.items[index].entry_id) |entry_id| return entry_id;
+            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index])) |entry_id| return entry_id;
         }
         return null;
     }
@@ -11493,10 +11492,25 @@ pub const TranscriptRuntime = struct {
                     receipt.projection_rebase_pending or !recovery_progress_compatible;
                 const recovery_tracks_semantic_progress =
                     receipt.tracks_semantic_progress and source_compatible;
+                const retained_semantic_progress_rows =
+                    if (recovery_progress_compatible and
+                    recovery_tracks_semantic_progress)
+                        receipt.remaining_semantic_progress_rows
+                    else
+                        0;
+                // New rows push rows off the top only past the view the
+                // recovery scrolls from once it pays what it owes, as a
+                // stable frame counts from its view; a row that lands in a
+                // free row scrolls nothing (FXC-3851). That view comes from
+                // the progress, not from the attempt's offset, which can be a
+                // history floor or a view painted at another area height.
                 const growth_rows: u32 = if (recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     source_prefix_growth)
-                    target_total_visual_rows - receipt.attempt_total_visual_rows
+                    @min(
+                        target_total_visual_rows - receipt.attempt_total_visual_rows,
+                        target_offset -| (receipt.accepted_visual_offset +| retained_semantic_progress_rows),
+                    )
                 else
                     0;
                 const measured_resize_rebase =
@@ -11510,12 +11524,6 @@ pub const TranscriptRuntime = struct {
                     receipt.remaining_semantic_rows
                 else
                     0;
-                const retained_semantic_progress_rows =
-                    if (recovery_progress_compatible and
-                    recovery_tracks_semantic_progress)
-                        receipt.remaining_semantic_progress_rows
-                    else
-                        0;
                 const candidate_semantic_rows = retained_semantic_rows + growth_rows;
                 const candidate_semantic_progress_rows =
                     retained_semantic_progress_rows + growth_rows;
@@ -15984,7 +15992,10 @@ pub const TranscriptRuntime = struct {
             }
         }
         const page_id_bounds = snapshotEntryIdBounds(source.entries.items);
-        for (self.notebook.command_output_blocks.items) |block| {
+        const page_block_indices = try alloc.alloc(?usize, self.notebook.command_output_blocks.items.len);
+        defer alloc.free(page_block_indices);
+        @memset(page_block_indices, null);
+        for (self.notebook.command_output_blocks.items, page_block_indices) |block, *page_block_index| {
             if (!snapshotCommandBlockIntersects(
                 source.entries.items,
                 page_id_bounds,
@@ -15994,6 +16005,7 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 &source,
                 block,
+                page_block_index,
             );
             const snapshot_block = &source.command_blocks.items[block_index];
             if (page_id_bounds) |bounds| {
@@ -16025,9 +16037,8 @@ pub const TranscriptRuntime = struct {
         var detail_index: usize = 0;
         while (detail_index < source.details.items.len) : (detail_index += 1) {
             const detail = source.details.items[detail_index];
-            for (self.notebook.command_output_blocks.items) |block| {
-                const same_output_entry = detail.command_output_entry_id != null and
-                    block.entry_id == detail.command_output_entry_id;
+            for (self.notebook.command_output_blocks.items, page_block_indices) |block, *page_block_index| {
+                const same_output_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail);
                 const same_lifecycle = if (detail.lifecycle_id) |lifecycle_id|
                     command_output_runtime.sameLifecycleId(
                         block.lifecycle_id,
@@ -16036,7 +16047,7 @@ pub const TranscriptRuntime = struct {
                 else
                     false;
                 if (!same_output_entry and !same_lifecycle) continue;
-                _ = try appendSnapshotCommandBlock(alloc, &source, block);
+                _ = try appendSnapshotCommandBlock(alloc, &source, block, page_block_index);
                 break;
             }
         }
@@ -16278,22 +16289,21 @@ pub const TranscriptRuntime = struct {
         } });
     }
 
+    /// The index of the page's copy of `block`, copied the first time.
+    /// `page_block_index` keeps it by the block's place in the notebook,
+    /// since two blocks can have neither an entry nor a lifecycle.
     fn appendSnapshotCommandBlock(
         alloc: Allocator,
         source: *full_transcript_worker.Source,
         block: CommandOutputBlock,
+        page_block_index: *?usize,
     ) !usize {
-        for (source.command_blocks.items, 0..) |existing, index| {
-            if (existing.entry_id == block.entry_id and
-                command_output_runtime.sameLifecycleId(
-                    existing.lifecycle_id,
-                    block.lifecycle_id,
-                )) return index;
-        }
+        if (page_block_index.*) |index| return index;
         try source.command_blocks.append(
             alloc,
             try full_transcript_worker.cloneCommandBlockForPageSnapshot(alloc, block),
         );
+        page_block_index.* = source.command_blocks.items.len - 1;
         return source.command_blocks.items.len - 1;
     }
 
@@ -20890,4 +20900,135 @@ test "a Ctrl+O page that holds only an entry a command's line shows takes the co
         TranscriptRuntime.snapshotEntryIdBounds(&other_page),
         block,
     ));
+}
+
+fn testStartCommand(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId) !void {
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf demo\"}",
+    } });
+}
+
+test "a command whose lines were all pruned before it ended keeps its pruned range's anchor as its entry" {
+    // #6466's deep review: the seal took the block's entry only from its
+    // source entries, so the block and its detail kept none.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 4, .call_id = "command-sealed" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, id);
+    const anchor = runtime.notebook.entries.items[anchor_index].id();
+
+    var metrics: Metrics = .{};
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, test_command_output_styles, id, true);
+    try std.testing.expectEqual(@as(?u32, anchor), runtime.notebook.command_output_blocks.items[0].entry_id);
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    try std.testing.expectEqual(@as(?u32, anchor), runtime.toolDetailForEntry(status_entry_id).?.command_output_entry_id);
+}
+
+test "the latest command output entry of a command whose lines are all pruned is its pruned range's anchor" {
+    // #6466's deep review: the lookup read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    try std.testing.expectEqual(@as(?u32, runtime.notebook.entries.items[anchor_index].id()), runtime.latestCommandOutputEntryId());
+}
+
+test "a Ctrl+O page keeps two commands that no lifecycle owns and whose lines are all pruned" {
+    // #6466's deep review: the page took two blocks with no entry and no
+    // lifecycle as one block.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    for (0..2) |_| {
+        const anchor = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "│ … 1 line more"), .command_output);
+        var block = CommandOutputBlock{ .total_lines = 1 };
+        errdefer block.deinit(alloc);
+        try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = anchor, .start_record = 0, .end_record = 1 });
+        try runtime.notebook.command_output_blocks.append(alloc, block);
+    }
+
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 80,
+        .anchor = .tail,
+    }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), source.command_blocks.items.len);
+}
+
+test "a command detail that names a pruned range's anchor as its output gives the block its process row" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 5, .call_id = "command-exit" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = 7 } },
+    } });
+    runtime.attachCommandOutputEntryForLifecycle(id, runtime.notebook.entries.items[anchor_index].id());
+
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?types.ToolLifecycleId, null), block.lifecycle_id);
+    try std.testing.expectEqual(
+        @as(?types.CommandProcessPresentation, .{ .exit_code = 7 }),
+        command_output_runtime.processPresentationForBlock(&runtime, block),
+    );
+}
+
+test "a Ctrl+O page with a command detail takes the block whose pruned range's anchor the detail names" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 6, .call_id = "command-page" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    runtime.attachCommandOutputEntryForLifecycle(id, runtime.notebook.entries.items[anchor_index].id());
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    var status_index: usize = 0;
+    while (runtime.notebook.entries.items[status_index].id() != status_entry_id) status_index += 1;
+
+    var source = try runtime.snapshotEntryRange(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 80,
+        .anchor = .tail,
+    }, .{ .start = status_index, .end = status_index + 1 }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(@as(usize, 1), source.details.items.len);
+    try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
+}
+
+test "a finished command with a stored copy trims the block whose live entry its detail names" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 7, .call_id = "command-trim" };
+    try testStartCommand(&runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "1\n2\n3\n4\n5\n6\n7\n8\n", true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .command_artifact_handle = "fx-command-trim.log",
+    } });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?types.ToolLifecycleId, null), block.lifecycle_id);
+    try std.testing.expect(!block.tail_trimmed);
+    runtime.attachCommandOutputEntryForLifecycle(id, command_output_runtime.commandBlockEntryId(block.*).?);
+
+    var resolved: ?[]u8 = null;
+    runtime.settleToolDetailAfterTerminal(alloc, runtime.toolActivityRecord(id).?.entry_id, id, .command, null, &resolved);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
 }

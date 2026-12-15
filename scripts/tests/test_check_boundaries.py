@@ -39,14 +39,15 @@ FRONT_DOORS = {
     "live-steering": ("src/core/live_steering", "live_steering.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "session-usage": ("src/core/session_usage", "session_usage.zig"),
+    "task-snapshot": ("src/core/task_snapshot", "task_snapshot.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
     "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "team-readiness")
-ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
+ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
     "src/core/workspace/file_index.zig",
