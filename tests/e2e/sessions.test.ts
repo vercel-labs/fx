@@ -934,6 +934,59 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+  const fixture = createFixture("fx-newer-fork-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
+  const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+  try {
+    const created = await ask(fixture, gateway, ["First question."]);
+    expect(created.code).toBe(0);
+    const id: string = JSON.parse(created.stdout).session_id;
+    // A newer fx saved permissions after the turn and closed the session,
+    // both in a format this fx does not read.
+    const newer = 3;
+    rebuildLog(fixture.home, id, (line) => line.kind !== "closed" ? line : [
+      { v: newer, seq: 0, ts: line.ts, kind: "set", key: "permissions", value: { schema_version: 2, next_generation: 1, rules: [] } },
+      { ...line, v: newer },
+    ]);
+    const log = join(storeRoot(fixture.home), id, "log.jsonl");
+    const before = readFileSync(log);
+    const lines = endedLogLines(fixture.home, id) as { v: number; kind: string }[];
+    expect(lines.map((line) => line.v)).toEqual([...lines.slice(0, -2).map(() => 1), newer, newer]);
+    expect(lines.findLastIndex((line) => line.kind === "turn_committed")).toBeLessThan(lines.length - 2);
+
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+    expect(resumed.code).toBe(1);
+    expect(JSON.parse(resumed.stdout).error).toBe("UnsupportedSessionFormat");
+
+    const forkedJson = await run(["session", "fork", id, "--json"]);
+    expect(forkedJson.signal).toBeNull();
+    expect(forkedJson.code).toBe(1);
+    expect(forkedJson.stderr).toBe("");
+    expect(JSON.parse(forkedJson.stdout)).toMatchObject({ kind: "session", code: "UnsupportedSessionSchema" });
+
+    for (const source of [id, "last"]) {
+      const forked = await run(["session", "fork", source]);
+      expect(forked.signal).toBeNull();
+      expect(forked.code).toBe(1);
+      expect(forked.stdout).toBe("");
+      expect(forked.stderr).toBe(`fx session: session ${id} uses an unsupported session version\n`);
+    }
+
+    expect(rootSessionIds(fixture.home)).toEqual([id]);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    // fx still shows it, without writing to it.
+    const shown = await run(["session", "--id", id, "--json"]);
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout).id).toBe(id);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    expect(gateway.requests.length).toBe(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("fx sessions finds a saved conversation whose first index entry was torn off", async () => {
   const fixture = createFixture("fx-missing-entry-");
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("KEPT_ANSWER"));
