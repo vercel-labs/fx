@@ -1254,7 +1254,7 @@
         "Build & Test",
         "E2E (deterministic)"
       ],
-      "run": "python3 scripts/check_static_tls.py zig-out/bin/fx"
+      "run": "python3 -m scripts.check_static_tls zig-out/bin/fx"
     },
     {
       "job": "ci-need",

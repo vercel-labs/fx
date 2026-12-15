@@ -6,7 +6,7 @@ byte is resident once per thread. Zig keeps each thread's alternate signal
 stack there (`std_options.signal_stack_size` in src/main.zig), which is most
 of it.
 
-    python3 scripts/check_static_tls.py zig-out/bin/fx
+    python3 -m scripts.check_static_tls zig-out/bin/fx
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ import argparse
 import struct
 import sys
 from pathlib import Path
+
+from scripts.zig_imports import display
 
 # A stripped build's 64 KiB signal stack, and room for fx's other
 # thread-local variables.
@@ -45,18 +47,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-bytes", type=int, default=MAX_STATIC_TLS_BYTES)
     args = parser.parse_args(argv)
     size = static_tls_bytes(args.binary.read_bytes())
+    name = display(str(args.binary))
     if size is None:
-        print(f"{args.binary}: no static thread-local storage")
+        print(f"{name}: no static thread-local storage")
         return 0
     if size > args.max_bytes:
         print(
-            f"::error title=Static thread-local storage::{args.binary} holds {size} bytes of static "
-            f"thread-local storage, more than {args.max_bytes}. Every thread keeps all of it resident "
+            f"::error title=Static thread-local storage::{name} holds {size:d} bytes of static "
+            f"thread-local storage, more than {args.max_bytes:d}. Every thread keeps all of it resident "
             "(scripts/check_static_tls.py).",
             file=sys.stderr,
         )
         return 1
-    print(f"{args.binary}: {size} bytes of static thread-local storage, at most {args.max_bytes}")
+    print(f"{name}: {size} bytes of static thread-local storage, at most {args.max_bytes}")
     return 0
 
 
