@@ -461,7 +461,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
-    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
     ("src/core/auth/auth_runtime.zig", "leavePreparationForExit"),
@@ -1072,6 +1071,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # The fuzz test's body, which std.testing.fuzz takes as a
             # function, so it cannot sit inside the test block.
             allowed_in=(("src/core/session_usage/session_usage.zig", "fuzzSavedValue"),),
+        ),
+    ),
+    "task-snapshot": (
+        FrontDoor("src/core/task_snapshot", "task_snapshot.zig", "Only src/core/task_snapshot/task_snapshot.zig may be imported from outside the task snapshot module:"),
+        OwnImports("src/core/task_snapshot", "The task snapshot module may import only std and its own files:"),
+        Scan(
+            "src/core/task_snapshot",
+            ACTS,
+            "The task snapshot board only keeps facts, so a report never waits: no I/O, clocks, threads, allocation, or mutable globals outside its tests:",
+            globals=True,
         ),
     ),
     "team-readiness": (

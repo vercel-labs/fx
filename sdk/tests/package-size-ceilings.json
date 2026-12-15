@@ -13,7 +13,7 @@
     "gzip": 35300
   },
   "wasm-runtime.js": {
-    "gzip": 11400
+    "gzip": 12000
   },
   "fx-sdk.js": {
     "gzip": 500

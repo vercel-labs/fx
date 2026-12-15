@@ -27,6 +27,12 @@ pub const Decoder = struct {
         return self.stage != 0;
     }
 
+    /// Whether the unfinished sequence is the start of a bracketed paste's
+    /// start marker.
+    pub fn pendingMayStartPaste(self: *const Decoder) bool {
+        return escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2);
+    }
+
     /// Decodes one byte the terminal sent. The result carries the chord the
     /// byte names, next to its unchanged event.
     pub fn feed(
@@ -433,6 +439,31 @@ test "the decoder says which bytes it dropped with no event, so a caller can cou
     const escape = decoder.flush(31, 30, false);
     try std.testing.expectEqual(input_action.Action.escape, escape.event.?.action.action);
     try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, escape.discarded);
+}
+
+test "the decoder says when its unfinished sequence is the start of a paste's start marker, and only then" {
+    const context: input_action.TerminalDecodeContext = .{
+        .now_ms = 1,
+        .paste_active = false,
+        .cancel_pending = false,
+    };
+    var decoder = Decoder{};
+    try std.testing.expect(!decoder.pendingMayStartPaste());
+    for ("\x1b[200") |byte| {
+        _ = decoder.feed(byte, context);
+        try std.testing.expect(decoder.pendingMayStartPaste());
+    }
+    try std.testing.expectEqual(input_action.Action.paste_start, decoder.feed('~', context).event.?.action.action);
+    try std.testing.expect(!decoder.pendingMayStartPaste());
+
+    // Other sequences, finished or not, start no start marker.
+    for ([_][]const u8{ "\x1b[201", "\x1b[3", "\x1b[02", "\x1b[2000", "\x1b[20;", "\x1bO", "\x1b[<", "\x1b\x1b", "\x1b\x1b[" }) |bytes| {
+        errdefer std.log.err("bytes={f}", .{std.ascii.hexEscape(bytes, .lower)});
+        decoder.reset();
+        for (bytes) |byte| _ = decoder.feed(byte, context);
+        try std.testing.expect(decoder.hasPending());
+        try std.testing.expect(!decoder.pendingMayStartPaste());
+    }
 }
 
 test "legacy Alt+m is the Alt chord with its unchanged ignored event, and a doubled Escape names none" {

@@ -15,6 +15,7 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
+    _ = @import("core/agent/question_form.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");
@@ -42,6 +43,7 @@ test {
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
+    _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");

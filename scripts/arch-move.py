@@ -10,8 +10,9 @@ Blank lines and lines that start with `#` are skipped.
 The script works out every change before it touches the tree, and changes
 nothing when a check fails:
 
-- Zig `@import` and `@embedFile`: a relative path that names a moved file, or
-  that a moved file holds, is written again from the file's new place.
+- Zig `@import` and `@embedFile` in code, not in a comment or a string: a
+  relative path that names a moved file, or that a moved file holds, is
+  written again from the file's new place.
 - Every other text in tracked files names paths from the repository root:
   build.zig, the CI path filters, the boundary checks, the count baselines,
   the model drivers, and the docs. Each old path, or a path under an old
@@ -20,20 +21,23 @@ nothing when a check fails:
   CHANGELOG.md, whose entries name the paths of their time, and this script's
   own tests, whose fixture paths stand only for themselves. They are listed
   when they name an old path.
-- scripts/unit_test_weights.json names unit test groups from src/: a group
-  whose moved files all go to one new group is renamed.
+- scripts/unit_test_weights.json names unit test groups from src/, each the
+  files in it with named tests that fx's test binary runs: a group whose
+  moved files all go to one new group is renamed.
 - CI runs the same jobs for each moved file as before. Each detector in
   DETECTORS runs on the old path with the old script, and on the new path with
-  the new script. When a case arm matched the old path by a glob that the new
-  path misses, the new path is added to that arm. Every workflow's `paths:`
-  and `paths-ignore:` filter must match the new path as it matched the old one.
+  the new script; in each one of ARM_DETECTORS, the same case arm must take
+  both. When a case arm matched the old path by a glob that the new path
+  misses, the new path is added to that arm. Every workflow's `paths:` and
+  `paths-ignore:` filter must match the new path as it matched the old one.
 
 Two kinds of names are listed for a person to check, not rewritten. Zig
 names a symbol after its file's path from src/, such as
 `core.app.crash_panic.prepare`, so the quoted ones outside src/ that start
-with a moved file's namespace are listed. A Zig import in other text, such as
-a test fixture's source, is relative to where the fixture pretends to be, so
-one whose path ends with a moved file's path is listed.
+with a moved file's namespace are listed. A Zig import in other text, or in a
+Zig comment or string, such as a test fixture's source, is relative to where
+the fixture pretends to be, so one whose path ends with a moved file's path
+is listed.
 
 Then it moves the files with `git mv`, writes and stages the rewritten files,
 runs `zig fmt` on the Zig files it changed, and runs `zig build`. `--no-zig`
@@ -49,23 +53,30 @@ import dataclasses
 import fcntl
 import fnmatch
 import json
+import os
 import pathlib
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import child_process, zig_text  # noqa: E402
 from scripts.clean_git import clean_git_environment, git_command  # noqa: E402
-from scripts.unit_test_shards import group_of  # noqa: E402
-from scripts.zig_imports import show_error  # noqa: E402
+from scripts.unit_test_shards import group_of, test_names  # noqa: E402
+from scripts.zig_imports import display, show_error  # noqa: E402
 
 # The scripts that decide which of CI's jobs a change starts, by its paths.
 DETECTORS = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh")
+# A detector that needs more than a scratch folder holds, such as the macOS
+# one, which reads macos.yml and runs scripts/zig_platform_code.py. Its case
+# arms are read instead: the same first arm takes the old and the new path.
+ARM_DETECTORS = ("scripts/detect-macos-need.sh",)
 DETECTOR_HELPER = "scripts/clean-git.sh"
 WEIGHTS = "scripts/unit_test_weights.json"
 # CHANGELOG.md names the paths of its time. The script's own tests use paths
@@ -90,12 +101,19 @@ MAP_LINE = re.compile(r"(\S+)\s+->\s+(\S+)")
 SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 # zig fmt writes a long one over three lines, with a comma after the string.
 ZIG_PATH_BUILTIN = re.compile(r'@(import|embedFile)(\s*\(\s*")([^"\\\n]*)("\s*,?\s*\))')
+# What Zig source holds that is not code: a comment, a line of a multiline
+# string, a character literal, and a string. A builtin's name is code, and
+# none of the others starts with `@`.
+ZIG_TOKEN = re.compile(r"""//[^\n]*|\\\\[^\n]*|'(?:[^'\\\n]+|\\.)*'|"(?:[^"\\\n]+|\\.)*"|@(?:import|embedFile)(?![A-Za-z0-9_])""")
 # A path segment that stands for a folder the path starts from: `.`, `..`, a
 # shell variable, or a command's output, as in `$root/src` or `$(pwd)/src`.
 ROOT_SEGMENT = re.compile(r"(?:\.\.?|\$\{?\w+\}?|.*\))$")
 SEGMENT_BEFORE = re.compile(r"[\w.${}()-]*$")
 CASE_START = re.compile(r'^\s*case\s+"\$path"\s+in\s*$')
 FILTER_KEY = re.compile(r"^(\s*)(paths|paths-ignore):\s*(.*?)\s*$")
+# A flow list on one line, with an optional comment after it.
+FLOW_LIST = re.compile(r"""\[((?:[^\]'"]|'[^']*'|"[^"]*")*)\]\s*(?:#.*)?""")
+FLOW_ITEM = re.compile(r"""'[^']*'|"[^"]*"|[^,\s][^,]*""")
 
 
 class MoveError(Exception):
@@ -163,8 +181,8 @@ def expand(pairs: list[tuple[str, str]], tracked: set[str]) -> Moves:
         for old_path, new_path in found:
             if not all(SAFE_SEGMENT.fullmatch(part) for part in new_path.split("/")):
                 raise MoveError(f"{old_path}: its name may hold only letters, digits, `_`, `.`, `-` and `/`; move it by hand")
-            if old_path in (*DETECTORS, DETECTOR_HELPER):
-                raise MoveError(f"{old_path}: the move check runs it from where it is, so move it by hand")
+            if old_path in (*DETECTORS, *ARM_DETECTORS, DETECTOR_HELPER):
+                raise MoveError(f"{old_path}: the move check uses it where it is, so move it by hand")
             if old_path in files:
                 raise MoveError(f"{old_path} moves twice")
             files[old_path] = new_path
@@ -237,12 +255,25 @@ def new_zig_path(builtin: str, arg: str, old_file: str, new_file: str, files: di
     return relative
 
 
-def rewrite_zig(text: str, old_file: str, new_file: str, moves: Moves, tracked: set[str], rewriter: PathRewriter) -> str:
-    """A Zig file's text after the move: its import and embed paths are
-    relative to the file, and the rest of its text names paths from the root."""
+def zig_path_builtins(text: str) -> tuple[list[re.Match[str]], list[re.Match[str]]]:
+    """The `@import` and `@embedFile` calls of Zig source: those in its code,
+    and those in its comments and strings, such as a test fixture's source,
+    which is relative to where the fixture pretends to be."""
+    code_starts = {token.start() for token in ZIG_TOKEN.finditer(text) if token.group(0).startswith("@")}
+    code: list[re.Match[str]] = []
+    other: list[re.Match[str]] = []
+    for match in ZIG_PATH_BUILTIN.finditer(text):
+        (code if match.start() in code_starts else other).append(match)
+    return code, other
+
+
+def rewrite_zig(text: str, code: list[re.Match[str]], old_file: str, new_file: str, moves: Moves, tracked: set[str], rewriter: PathRewriter) -> str:
+    """A Zig file's text after the move: the import and embed paths in its
+    code, `code` from zig_path_builtins, are relative to the file, and the
+    rest of its text names paths from the root."""
     parts = []
     last = 0
-    for match in ZIG_PATH_BUILTIN.finditer(text):
+    for match in code:
         parts.append(rewriter.rewrite(text[last : match.start(3)]))
         parts.append(new_zig_path(match.group(1), match.group(3), old_file, new_file, moves.files, tracked))
         last = match.end(3)
@@ -255,16 +286,24 @@ def namespace(path: str) -> str | None:
     return path[len("src/") : -len(".zig")] if path.startswith("src/") and path.endswith(".zig") else None
 
 
-def rewrite_weights(text: str, files: dict[str, str], tracked: set[str]) -> str:
-    """scripts/unit_test_weights.json after the move: a group whose moved
-    files all go to one new group gets that group's name. A group that keeps
-    some files keeps its name and seconds."""
-    run_seconds = json.loads(text).get("run_seconds", {})
+def rewrite_weights(text: str, files: dict[str, str], tested: set[str]) -> str:
+    """scripts/unit_test_weights.json after the move. A group is the unit
+    test files in it, `tested`, the files in src/ with named tests that fx's
+    test binary runs, as scripts/unit_test_shards.py counts them. A group
+    whose moved files all go to one new group gets that group's name. A group
+    that keeps some files keeps its name and seconds."""
+    try:
+        weights = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise MoveError(f"{WEIGHTS} is not JSON: {error}") from None
+    run_seconds = weights.get("run_seconds", {}) if isinstance(weights, dict) else None
+    if not isinstance(run_seconds, dict):
+        raise MoveError(f"{WEIGHTS} must hold run_seconds, a map of each group to its seconds")
     members: dict[str, list[str]] = {}
-    for path in tracked:
+    for path in tested:
         if (name := namespace(path)) is not None:
             members.setdefault(group_of(name), []).append(path)
-    renames = {}
+    renames: dict[str, str] = {}
     for group in run_seconds:
         paths = members.get(group, [])
         if not any(path in files for path in paths):
@@ -280,6 +319,8 @@ def rewrite_weights(text: str, files: dict[str, str], tracked: set[str]) -> str:
         (new_group,) = new_groups
         if new_group in run_seconds:
             raise MoveError(f"{WEIGHTS} lists {group}, whose files move to {new_group}, which it lists too: add the seconds by hand")
+        if other := next((old for old, new in renames.items() if new == new_group), None):
+            raise MoveError(f"{WEIGHTS} lists {other} and {group}, whose files all move to {new_group}: add their seconds by hand")
         renames[group] = new_group
     for old, new in renames.items():
         text = re.sub(rf'(?m)^(\s*)"{re.escape(old)}":', lambda match, new=new: f'{match.group(1)}"{new}":', text)
@@ -402,33 +443,76 @@ class DetectorRunner:
         return frozenset(name for name, _, value in (line.partition("=") for line in lines) if value == "true")
 
 
-def same_detector_jobs(runner: DetectorRunner, detector: str, old: str, new: str, helpers: tuple[str, str], files: dict[str, str]) -> tuple[str, int]:
-    """The new text of `detector` after it runs the same jobs for each moved
-    file as the old text did, and how many arms got a new path. Raises
-    MoveError when no arm can be fixed by adding the new path."""
-    old_helper, new_helper = helpers
+def first_arms(text: str, path: str) -> tuple[int | None, ...]:
+    """For each `case "$path" in` block, the arm, counted from 0 over all
+    blocks, that takes `path` first, or None. Bash runs only that arm."""
+    arms = case_arms(text)
+    blocks = sorted({arm.block for arm in arms})
+    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and arm_matches(arm, path)), None) for block in blocks)
+
+
+@dataclasses.dataclass(frozen=True)
+class DetectorCheck:
+    """What a detector does for a change to one path, by its old text and by
+    a new one, and how to tell a person they differ."""
+
+    before: Callable[[str], object]  # old path -> what the old text does
+    after: Callable[[str, str], object]  # new text, new path -> what it does
+    differ: Callable[[str, str, object, object, str], str]  # old path, new path, before, after, new text -> the error
+
+
+def keep_detector(detector: str, old: str, new: str, files: dict[str, str], check: DetectorCheck) -> tuple[str, int]:
+    """The new text of `detector` after it does the same for each moved
+    file's new path as the old text did for its old path, and how many arms
+    got a new path. When the first arm that took the old path misses the new
+    one, the new path is added to it. Raises MoveError when that is not
+    enough."""
     added = 0
     for old_path, new_path in files.items():
-        before = runner.jobs(detector, old, old_helper, old_path)
-        after = runner.jobs(detector, new, new_helper, new_path)
-        if before == after:
+        before = check.before(old_path)
+        if check.after(new, new_path) == before:
             continue
         old_arms, new_arms = case_arms(old), case_arms(new)
         if len(old_arms) != len(new_arms):
             raise MoveError(f"{detector}: the rewrite changed its case arms")
-        for block in sorted({arm.block for arm in old_arms}):
-            first = next((i for i, arm in enumerate(old_arms) if arm.block == block and arm_matches(arm, old_path)), None)
+        for first in first_arms(old, old_path):
             if first is not None and not arm_matches(new_arms[first], new_path):
                 new = add_to_arm(new, new_arms[first], new_path)
                 new_arms = case_arms(new)
                 added += 1
-        after = runner.jobs(detector, new, new_helper, new_path)
-        if before != after:
-            raise MoveError(
-                f"{detector} starts {sorted(before) or 'no job'} for {old_path} but {sorted(after) or 'no job'} for {new_path}: "
-                "an earlier case arm takes the new path; fix the arms by hand"
-            )
+        after = check.after(new, new_path)
+        if after != before:
+            raise MoveError(check.differ(old_path, new_path, before, after, new) + ": an earlier case arm takes the new path; fix the arms by hand")
     return new, added
+
+
+def same_detector_jobs(runner: DetectorRunner, detector: str, old: str, new: str, helpers: tuple[str, str], files: dict[str, str]) -> tuple[str, int]:
+    """A DETECTORS script, run on each path: it starts the same jobs."""
+    old_helper, new_helper = helpers
+
+    def differ(old_path: str, new_path: str, before: object, after: object, _: str) -> str:
+        return f"{detector} starts {sorted(before) or 'no job'} for {old_path} but {sorted(after) or 'no job'} for {new_path}"
+
+    check = DetectorCheck(
+        before=lambda path: runner.jobs(detector, old, old_helper, path),
+        after=lambda text, path: runner.jobs(detector, text, new_helper, path),
+        differ=differ,
+    )
+    return keep_detector(detector, old, new, files, check)
+
+
+def same_detector_arms(detector: str, old: str, new: str, files: dict[str, str]) -> tuple[str, int]:
+    """An ARM_DETECTORS script, read by its case arms: the same arm takes
+    each path."""
+
+    def differ(old_path: str, new_path: str, before: object, after: object, text: str) -> str:
+        def shown(found: tuple[int | None, ...], arms: list[CaseArm]) -> str:
+            return "; ".join(" | ".join(arms[i].patterns) if i is not None else "no arm" for i in found)
+
+        return f"{detector} takes {old_path} in `{shown(before, case_arms(old))}` but {new_path} in `{shown(after, case_arms(text))}`"
+
+    check = DetectorCheck(before=lambda path: first_arms(old, path), after=first_arms, differ=differ)
+    return keep_detector(detector, old, new, files, check)
 
 
 def unquote(word: str) -> str:
@@ -438,7 +522,8 @@ def unquote(word: str) -> str:
 
 def workflow_filters(text: str) -> list[tuple[int, str, tuple[str, ...]]]:
     """Each `paths:` and `paths-ignore:` list of a workflow: its line, from
-    0, its key, and its patterns."""
+    0, its key, and its patterns. Raises MoveError on a list it cannot read,
+    so a filter it misread never lets a move through."""
     lines = text.split("\n")
     found = []
     for index, line in enumerate(lines):
@@ -446,15 +531,19 @@ def workflow_filters(text: str) -> list[tuple[int, str, tuple[str, ...]]]:
         if match is None:
             continue
         indent, key, rest = len(match.group(1)), match.group(2), match.group(3)
-        if rest.startswith("["):
-            items = [unquote(item) for item in rest.strip("[]").split(",") if item.strip()]
+        if rest and not rest.startswith("#"):
+            flow = FLOW_LIST.fullmatch(rest)
+            if flow is None:
+                raise MoveError(f"line {index + 1}: cannot read this {key} filter; write it as a list on one line, or one item a line")
+            items = [unquote(item) for item in FLOW_ITEM.findall(flow.group(1))]
         else:
             items = []
             for later in lines[index + 1 :]:
                 stripped = later.strip()
                 if not stripped or stripped.startswith("#"):
                     continue
-                if len(later) - len(later.lstrip()) <= indent or not stripped.startswith("- "):
+                # YAML lets a block list start at its key's own indent.
+                if len(later) - len(later.lstrip()) < indent or not stripped.startswith("- "):
                     break
                 items.append(unquote(re.sub(r"\s+#.*$", "", stripped[2:])))
         found.append((index, key, tuple(items)))
@@ -495,7 +584,10 @@ def filter_matches(patterns: tuple[str, ...], path: str) -> bool:
 
 
 def check_workflow(workflow: str, old: str, new: str, files: dict[str, str]) -> None:
-    old_filters, new_filters = workflow_filters(old), workflow_filters(new)
+    try:
+        old_filters, new_filters = workflow_filters(old), workflow_filters(new)
+    except MoveError as error:
+        raise MoveError(f"{workflow} {error}") from None
     if len(old_filters) != len(new_filters):
         raise MoveError(f"{workflow}: the rewrite changed its filters")
     for (line, key, old_patterns), (_, _, new_patterns) in zip(old_filters, new_filters):
@@ -536,9 +628,15 @@ def frozen_patterns(repo: pathlib.Path) -> tuple[str, ...]:
     path = repo / ARCH_V2_RULES
     if not path.is_file():
         return ()
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["FROZEN_PATHS"]:
-            return tuple(ast.literal_eval(node.value))
+    try:
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["FROZEN_PATHS"]:
+                patterns = ast.literal_eval(node.value)
+                if not isinstance(patterns, tuple) or not all(isinstance(pattern, str) for pattern in patterns):
+                    raise MoveError(f"{ARCH_V2_RULES}: FROZEN_PATHS is not a tuple of strings")
+                return patterns
+    except (UnicodeDecodeError, SyntaxError, ValueError) as error:
+        raise MoveError(f"{ARCH_V2_RULES} cannot be read: {error}") from None
     raise MoveError(f"{ARCH_V2_RULES} has no FROZEN_PATHS")
 
 
@@ -560,13 +658,17 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
     moves = expand(pairs, tracked)
     targets = set(moves.files.values())
     for new_path in sorted(targets):
-        if (repo / new_path).exists():
-            raise MoveError(f"{new_path} exists already")
         parts = new_path.split("/")
         for end in range(1, len(parts)):
             folder = "/".join(parts[:end])
-            if folder in tracked or folder in targets or (repo / folder).is_file():
+            # git mv refuses a path beyond a symlink, even one to a folder.
+            if (repo / folder).is_symlink():
+                raise MoveError(f"{new_path}: its folder {folder} is a symlink")
+            if folder in tracked or folder in targets or (os.path.lexists(repo / folder) and not (repo / folder).is_dir()):
                 raise MoveError(f"{new_path}: its folder {folder} is a file")
+        # lexists, since git mv refuses to write over a broken symlink too.
+        if os.path.lexists(repo / new_path):
+            raise MoveError(f"{new_path} exists already")
     rewriter = PathRewriter(moves.names, moves.folders)
     # Each tail of a moved file's path, such as `regex/regex.zig`: a Zig
     # import in other text, as in a test fixture, names a file from where the
@@ -589,25 +691,33 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
         new_path = moves.files.get(old_path, old_path)
         if symbols_re is not None and not old_path.startswith("src/"):
             symbols += [f"{new_path}:{text.count(chr(10), 0, m.start()) + 1}" for m in symbols_re.finditer(text)]
-        if not old_path.endswith(".zig"):
-            for match in ZIG_PATH_BUILTIN.finditer(text):
-                tail = "/".join(part for part in match.group(3).split("/") if part not in (".", ".."))
-                if tail in tails:
-                    imports.append(f"{new_path}:{text.count(chr(10), 0, match.start()) + 1}")
+        if old_path.endswith(".zig"):
+            code, outside_code = zig_path_builtins(text)
+        else:
+            code, outside_code = [], list(ZIG_PATH_BUILTIN.finditer(text))
+        for match in outside_code:
+            tail = "/".join(part for part in match.group(3).split("/") if part not in (".", ".."))
+            if tail in tails:
+                imports.append(f"{new_path}:{text.count(chr(10), 0, match.start()) + 1}")
         if old_path in KEEP_AS_WRITTEN or any(fnmatch.fnmatchcase(old_path, pattern) for pattern in frozen):
             kept += [f"{old_path}:{line}" for line in rewriter.mention_lines(text)]
             continue
         if old_path.endswith(".zig"):
-            new = rewrite_zig(text, old_path, new_path, moves, tracked, rewriter)
+            new = rewrite_zig(text, code, old_path, new_path, moves, tracked, rewriter)
         else:
             new = rewriter.rewrite(text)
-        if old_path == WEIGHTS:
-            new = rewrite_weights(new, moves.files, tracked)
         if new != text:
             texts[new_path] = new
 
     def now(path: str) -> str:
         return texts.get(moves.files.get(path, path), olds.get(path, ""))
+
+    if WEIGHTS in olds:
+        tested_names = set(test_names(repo / "src"))
+        tested = {path for path in tracked if namespace(path) in tested_names}
+        weights = rewrite_weights(now(WEIGHTS), moves.files, tested)
+        if weights != olds[WEIGHTS]:
+            texts[moves.files.get(WEIGHTS, WEIGHTS)] = weights
 
     arms_added = 0
     if any(detector in olds for detector in DETECTORS):
@@ -620,6 +730,12 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
                     arms_added += added
                     if new != olds[detector]:
                         texts[moves.files.get(detector, detector)] = new
+    for detector in ARM_DETECTORS:
+        if detector in olds:
+            new, added = same_detector_arms(detector, olds[detector], now(detector), moves.files)
+            arms_added += added
+            if new != olds[detector]:
+                texts[detector] = new
     for workflow in sorted(path for path in olds if path.startswith(WORKFLOWS) and path.endswith((".yml", ".yaml"))):
         check_workflow(workflow, olds[workflow], now(workflow), moves.files)
     return Plan(files=moves.files, texts=texts, kept=kept, symbols=symbols, imports=imports, arms_added=arms_added)
@@ -673,16 +789,24 @@ def report(plan: Plan) -> str:
         f"moved {count} file{'s' * (count != 1)} ({moved_rewritten} with new paths in it), rewrote {others} other file{'s' * (others != 1)}",
         f"CI starts the same jobs for each moved file; {plan.arms_added} case arm{'s' * (plan.arms_added != 1)} got a new path",
     ]
+    # Each `path:line` names a tracked file, which is outside text.
     if plan.kept:
         lines.append("kept as written, though it names an old path:")
-        lines += [f"  {where}" for where in plan.kept]
+        lines += [f"  {display(where)}" for where in plan.kept]
     if plan.imports:
         lines.append("names a moved file in a Zig import outside Zig source; check it by hand:")
-        lines += [f"  {where}" for where in plan.imports]
+        lines += [f"  {display(where)}" for where in plan.imports]
     if plan.symbols:
         lines.append("names a moved file's Zig namespace; check it by hand:")
-        lines += [f"  {where}" for where in plan.symbols]
+        lines += [f"  {display(where)}" for where in plan.symbols]
     return "\n".join(lines)
+
+
+def read_map(path: pathlib.Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise MoveError(f"{path} is not UTF-8: {error}") from None
 
 
 def main(argv: list[str]) -> int:
@@ -694,10 +818,13 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     repo = pathlib.Path(args.repo).resolve()
     try:
+        # apply runs zig after the tree changed, so a zig that cannot run stops the move first.
+        if not args.no_zig and shutil.which(args.zig) is None:
+            raise MoveError(f"cannot run {args.zig}: name a zig with --zig, or pass --no-zig")
         with move_lock(repo):
             if git_text(repo, "status", "--porcelain", "--untracked-files=no").strip():
                 raise MoveError("the tree has changes: commit or stash them first, so the move is the only change")
-            pairs = parse_map(pathlib.Path(args.map).read_text(encoding="utf-8"))
+            pairs = parse_map(read_map(pathlib.Path(args.map)))
             plan = make_plan(repo, pairs)
             apply(repo, plan, None if args.no_zig else args.zig)
     except (MoveError, OSError, subprocess.TimeoutExpired) as error:

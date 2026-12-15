@@ -8,7 +8,13 @@ import tempfile
 import unittest
 
 from scripts.tests.git_env import run_git
-from scripts.tests.job_files import files_job_runs, files_job_steps_name, files_python_file_imports
+from scripts.tests.job_files import (
+    files_job_runs,
+    files_job_steps_name,
+    files_one_file_loads,
+    files_python_file_imports,
+    files_shell_text_names,
+)
 
 
 class JobFilesTests(unittest.TestCase):
@@ -84,6 +90,84 @@ class JobFilesTests(unittest.TestCase):
             "sdk/tests/test-node.mjs",
             "sdk/node.js",
         }, files_job_runs(self.root, job))
+
+    def test_a_comment_after_steps_still_splits_the_steps(self) -> None:
+        self.write("tests/e2e/first.ts")
+        self.write("tests/e2e/other.ts")
+        job = """\
+    steps: # each step runs on its own
+      - name: First
+        working-directory: tests/e2e
+        run: bun first.ts
+      - name: Other
+        run: bun other.ts
+"""
+        self.assertEqual({"tests/e2e/first.ts"}, files_job_steps_name(self.root, job))
+
+    def test_a_package_that_runs_itself_through_another_prefix_is_read_once(self) -> None:
+        self.write("sdk/package.json", '{"scripts": {"loop": "npm run --prefix ../sdk loop"}}\n')
+        started: set[tuple[pathlib.Path, str]] = set()
+        files_shell_text_names(self.root, self.root, "npm run --prefix sdk loop", started)
+        self.assertEqual(1, len(started))
+
+    def test_a_package_outside_the_repository_is_not_read(self) -> None:
+        with tempfile.TemporaryDirectory() as parent:
+            root = pathlib.Path(parent) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "inside.py").write_text("", encoding="utf-8")
+            run_git(root, "init", "-q")
+            outside = pathlib.Path(parent) / "outside"
+            outside.mkdir()
+            (outside / "package.json").write_text(
+                '{"scripts": {"go": "python3 ../repo/scripts/inside.py"}}\n', encoding="utf-8")
+            job = """\
+    steps:
+      - run: npm run --prefix ../outside go
+"""
+            self.assertEqual(set(), files_job_runs(root, job))
+
+    def test_a_script_reads_its_paths_from_the_folder_it_moves_to(self) -> None:
+        self.write("tests/e2e/runner/run.sh", "\n".join((
+            "./before.sh",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")/..\"",
+            "bun test ./suite/",
+            "",
+        )))
+        self.write("tests/e2e/runner/before.sh")
+        self.write("tests/e2e/runner/suite/wrong.test.ts")
+        self.write("tests/e2e/suite/one.test.ts")
+        self.assertEqual(
+            {"tests/e2e/runner/before.sh", "tests/e2e/suite/one.test.ts"},
+            files_one_file_loads(self.root, "tests/e2e/runner/run.sh"),
+        )
+
+    def test_a_cd_inside_a_command_substitution_does_not_move_the_script(self) -> None:
+        self.write("tests/e2e/runner/run.sh", "\n".join((
+            "root=\"$(CDPATH='' cd -- \"$(dirname -- \"$0\")/..\" && pwd)\"",
+            "bun test ./suite/",
+            "",
+        )))
+        self.write("tests/e2e/runner/suite/one.test.ts")
+        self.write("tests/e2e/suite/wrong.test.ts")
+        self.assertEqual(
+            {"tests/e2e/runner/suite/one.test.ts"},
+            files_one_file_loads(self.root, "tests/e2e/runner/run.sh"),
+        )
+
+    def test_a_decision_script_counts_only_what_it_starts(self) -> None:
+        for script in ("scripts/detect-ci-need.sh", "scripts/detect-macos-need.sh",
+                       "scripts/detect-session-compat-need.sh"):
+            with self.subTest(script):
+                self.write("scripts/watched.sh")
+                self.write("scripts/started.sh")
+                self.write(script, "\n".join((
+                    '. "$(dirname "$0")/started.sh"',
+                    "case $path in",
+                    "  scripts/watched.sh) needed=true ;;",
+                    "esac",
+                    "",
+                )))
+                self.assertEqual({"scripts/started.sh"}, files_one_file_loads(self.root, script))
 
 
 if __name__ == "__main__":
