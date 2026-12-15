@@ -317,6 +317,7 @@ pub fn release(slot: Slot) void {
 /// already (`child.id` null) only loses its listing. The child's pipes stay
 /// its caller's to close.
 pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) void {
+    if (comptime !can_start) return release(slot);
     const pid = child.id orelse return release(slot);
     if (builtin.is_test) if (test_before_kill) |hook| hook(pid);
     switch (stopOf(slot.value)) {
