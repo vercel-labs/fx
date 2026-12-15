@@ -96,6 +96,9 @@ describe("prompt cache A/B helpers", () => {
       'data: {"type":"text-delta","delta":"finish"}\n\n' +
       'data: {"type":"finish","usage":{"inputTokens":{"total":120,"noCache":20,"cacheRead":90,"cacheWrite":10}}}\n\n';
     expect(parseStreamUsage(stream)).toEqual({ total: 120, noCache: 20, cacheRead: 90, cacheWrite: 10 });
+    const partial = parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":50,"cacheRead":30}}}\n');
+    expect(partial).toEqual({ total: 50, noCache: null, cacheRead: 30, cacheWrite: null });
+    expect(newTokensOf(partial!)).toBe(20);
     expect(parseStreamUsage("data: {\"type\":\"text-delta\"}\n")).toBeNull();
   });
 
