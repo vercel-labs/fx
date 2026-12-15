@@ -70,6 +70,7 @@ pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
     first_call_tool_choice: types.ToolChoice = .auto,
+    respond_style_short: bool = false,
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
@@ -1103,6 +1104,8 @@ pub const WorkerRuntime = struct {
     turn_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// fx is exiting (`exitFlag`).
     exit_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The turn's request waits to be sent again (`resendWaitFlag`).
+    request_waits_to_resend: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// The turns whose cancel their log keeps, and the turns that can never
     /// resume, by turn id. The worker asks for a turn's mark only for the
     /// person's cancel of that turn, or a parent's stop of the work it is,
@@ -1503,8 +1506,19 @@ pub const WorkerRuntime = struct {
         // Before the cancel, so a turn the cancel wakes in a wait to resend
         // sees that fx is exiting and leaves the turn for the next launch.
         self.exit_requested.store(true, .seq_cst);
-        self.markExplicitCancellationLocked();
+        // Such a turn saves its start capture before it leaves (D98,
+        // `RequestRecovery.leavesForExit`), so the exit wakes it without
+        // stopping its captures.
+        const stops_captures = !self.request_waits_to_resend.load(.seq_cst);
+        self.markCancellationLocked(stops_captures);
         self.requestStopLocked();
+    }
+
+    /// Set while the turn's request waits to be sent again, for time or for
+    /// the person (`Config.resend_wait_flag`), so an exit then leaves the
+    /// turn's captures running (`requestShutdown`).
+    pub fn resendWaitFlag(self: *WorkerRuntime) *std.atomic.Value(bool) {
+        return &self.request_waits_to_resend;
     }
 
     /// Whether this worker was asked to stop (`requestStop`,
@@ -1548,12 +1562,18 @@ pub const WorkerRuntime = struct {
     }
 
     fn markExplicitCancellationLocked(self: *WorkerRuntime) void {
+        self.markCancellationLocked(true);
+    }
+
+    /// A cancel that stops the turn; `stops_captures` also stops its
+    /// workspace captures (`turn_cancel_requested`).
+    fn markCancellationLocked(self: *WorkerRuntime, stops_captures: bool) void {
         if (comptime builtin.is_test) {
             if (self.test_cancel_observer) |observe| observe(self);
         }
         self.steering_cancel_turn_id = null;
         self.clearHandoffLocked();
-        self.turn_cancel_requested.store(true, .seq_cst);
+        if (stops_captures) self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
@@ -5898,6 +5918,22 @@ test "an approval wait's cancel names the turn that waits, and reaches nothing o
     try std.testing.expect(!runtime.cancelApprovalWait(.kept_in_log));
     try std.testing.expect(!runtime.turn_marks.requested(42));
     runtime.finishProcessing();
+}
+
+test "a shutdown wakes a turn whose request waits to be sent again without stopping its captures (D98)" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |waits| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try std.testing.expect(runtime.beginDirectProcessing(1));
+        runtime.resendWaitFlag().store(waits, .seq_cst);
+        runtime.requestShutdown();
+        // The turn wakes either way; only a turn that leaves for the next
+        // launch keeps its start capture running until it saves it.
+        try std.testing.expect(runtime.isCancelRequested());
+        try std.testing.expectEqual(!waits, runtime.isTurnCancelRequested());
+        runtime.finishProcessing();
+    }
 }
 
 test "a person's cancel asks for its own turn's mark, a shutdown never does, and a final turn speaks only for itself (D108)" {
@@ -12267,6 +12303,7 @@ test "fromStartup takes each turn setting from the startup field of the same nam
         .max_tool_result_bytes = 4096,
         .auto_compact_percent = 60,
         .first_call_tool_choice = .none,
+        .respond_style_short = true,
         .fast_mode = true,
         .ultrafast_mode = true,
         .effort = types.ReasoningEffort.literal("high"),
@@ -12278,6 +12315,7 @@ test "fromStartup takes each turn setting from the startup field of the same nam
     try std.testing.expectEqual(@as(usize, 4096), settings.max_tool_result_bytes);
     try std.testing.expectEqual(@as(u8, 60), settings.auto_compact_percent);
     try std.testing.expectEqual(types.ToolChoice.none, settings.first_call_tool_choice);
+    try std.testing.expect(settings.respond_style_short);
     try std.testing.expect(settings.fast_mode and settings.ultrafast_mode and settings.provider_strict);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), settings.effort);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);

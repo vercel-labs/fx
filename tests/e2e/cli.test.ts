@@ -4652,6 +4652,73 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  // FXC-4585: a terminal whose paste mode is on sends a pasted code between
+  // its markers; fx reads the code without them.
+  test(
+    "fx login grok signs in with a pasted code that came between paste markers",
+    async () => {
+      const home = createIsolatedTestHome();
+      const codes: string[] = [];
+      const grok = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${grok.port}`;
+          if (url.pathname === "/token") {
+            codes.push(new URLSearchParams(await request.text()).get("code") ?? "");
+            return Response.json({ access_token: "grok-granted-access", refresh_token: "grok-granted-refresh", expires_in: 3600 });
+          }
+          if (url.pathname === "/userinfo") return Response.json({ sub: "acct_grok_cli" });
+          if (url.pathname === "/models") {
+            return Response.json({ data: [{ id: "grok-4.20", model: "grok-4.20", api_backend: "responses", context_window: 1_000_000, supports_reasoning_effort: false, reasoning_efforts: [] }] });
+          }
+          if (url.pathname === "/modalities") {
+            return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+          }
+          return Response.json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token` });
+        },
+      });
+      const env: Record<string, string> = {};
+      const own = {
+        HOME: home,
+        TERM: "xterm-256color",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grok.port}`,
+        FX_TEST_GROK_TOKEN_URL: `http://127.0.0.1:${grok.port}/token`,
+        FX_TEST_GROK_USERINFO_URL: `http://127.0.0.1:${grok.port}/userinfo`,
+        FX_TEST_XAI_GROK_MODELS_URL: `http://127.0.0.1:${grok.port}/models`,
+        FX_TEST_XAI_GROK_MODALITIES_URL: `http://127.0.0.1:${grok.port}/modalities`,
+      };
+      for (const [key, value] of Object.entries(fxChildEnv(own))) {
+        if (value !== undefined) env[key] = value;
+      }
+      const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      let stdout = "";
+      const stdoutDone = (async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of fx.stdout) stdout += decoder.decode(chunk, { stream: true });
+      })();
+      try {
+        await pollUntil(home, () => stdout.includes("/authorize?"), 6000, "fx to show the Grok sign-in page");
+        fx.stdin.write("\x1b[200~grok-pasted-code\x1b[201~\n");
+        await fx.stdin.flush();
+        const [code, stderr] = await Promise.all([fx.exited, new Response(fx.stderr).text(), stdoutDone]);
+        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+        expect(codes).toEqual(["grok-pasted-code"]);
+        expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+      } finally {
+        fx.kill("SIGKILL");
+        grok.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!Bun.which("python3"))(
     "fx teams with stdin closed exits 129 with empty stderr and does not pick a team",
     async () => {
@@ -5626,7 +5693,7 @@ describe("cli: status", () => {
           [["config", "set", "models.codex", "gpt-5.5"], "fx config: can't change models.codex with fx config; use /model in a session\n"],
           [
             ["config", "set", "experimental", "true"],
-            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution\n",
+            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n",
           ],
           [
             ["config", "set", "sound", "true"],
@@ -11983,6 +12050,46 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
+  test("with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    enableChildCooperation(home);
+    const go = join(home, "go");
+    // The main agent's command asks, yields, and waits until the subagent's
+    // command has asked too, so both commands hold the bridge at once.
+    const mainCommand = `"$FX_BIN" session info --json > '${join(home, "main.json")}'; while [ ! -f '${go}' ]; do sleep 0.1; done`;
+    const childCommand = `"$FX_BIN" session info --json > '${join(home, "child.json")}'; touch '${go}'`;
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) {
+        if (body.includes('"worker_info"')) return fakeGatewayFinalText("CHILD_DONE\n");
+        return fakeGatewayToolCall("worker_info", "shell", { request: { action: "run", command: childCommand, profile: "clean" } });
+      }
+      if (body.includes('"delegate_info"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      if (body.includes('"main_wait"')) {
+        return fakeGatewayToolCall("delegate_info", "subagent", { request: { action: "message", agent: "worker", message: "Ask about your session." } });
+      }
+      return fakeGatewayToolCall("main_wait", "shell", { request: { action: "run", command: mainCommand, profile: "clean", yield_time_ms: 1000 } });
+    });
+    try {
+      const env = {
+        HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "info-both-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+      const result = await runFx(["ask", "--json", "Wait, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const chat: string = JSON.parse(result.stdout).session_id;
+      // The subagent asked while the main agent's command still ran.
+      expect(existsSync(go)).toBe(true);
+      const main = JSON.parse(readFileSync(join(home, "main.json"), "utf8"));
+      const child = JSON.parse(readFileSync(join(home, "child.json"), "utf8"));
+      expect({ session: main.session_id, agent: main.agent }).toEqual({ session: chat, agent: null });
+      expect({ session: child.session_id, agent: child.agent }).toEqual({ session: chat, agent: "worker" });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
   test("with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
@@ -12696,6 +12803,77 @@ describe("cli: ask success", () => {
     }
   }
 
+  // No person and no parent answers a question in fx ask, so the run offers
+  // no question tool, and a call that comes anyway, from a model's guess or a
+  // session saved where the tool was offered, gets an error that says so.
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test(
+      `fx ask --json offers no question tool (${placement}), a question call gets an error result, and the session resumes`,
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-no-question-"));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const noAnswerRoute = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("ask_1", call.name, call.input),
+          fakeGatewayFinalText("Which next step do you want: run tests, or stop?"),
+          fakeGatewayFinalText("Resumed after the question."),
+        ]);
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace);
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+          const env = {
+            HOME: realpathSync(home),
+            AI_GATEWAY_API_KEY: "fake-no-question-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          };
+          const first = await runFx(["ask", "--json", "--auto", "Ask me, then finish."], { cwd: realpathSync(workspace), env, timeoutMs: TIMEOUT });
+          expect(first.code, first.stderr).toBe(0);
+          const run = JSON.parse(first.stdout);
+          expect(run.output).toBe("Which next step do you want: run tests, or stop?");
+          expect(run.tool_calls.map((entry: any) => [entry.name, entry.status])).toEqual([["ask_user_question", "error"]]);
+
+          const bodies = gateway.requests.map((request) => JSON.parse(request.body)).filter((body) => (body.tools ?? []).length > 0);
+          expect(bodies).toHaveLength(2);
+          const toolNames = (body: any) => (body.tools as Array<{ name?: string }>).map((tool) => tool.name);
+          const menu = (body: any) => (body.prompt as Array<{ role: string; content: unknown }>)
+            .filter((message) => message.role === "system")
+            .map((message) => JSON.stringify(message.content))
+            .join("\n");
+          for (const body of bodies) {
+            expect(toolNames(body)).not.toContain("ask_user_question");
+            expect(menu(body)).not.toContain("ask_user_question");
+            // The run's instructions ask for a plain-text question instead.
+            expect(menu(body)).toContain("this is a noninteractive run with no question UI");
+          }
+          const result = (bodies[1].prompt as Array<{ content: unknown }>)
+            .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+            .find((part: any) => part.type === "tool-result" && part.toolCallId === "ask_1");
+          expect(result.output).toEqual({ type: "error-text", value: noAnswerRoute });
+
+          const resumed = await runFx(["ask", "--json", "--auto", "--resume", run.session_id, "Run the tests."], { cwd: realpathSync(workspace), env, timeoutMs: TIMEOUT });
+          expect(resumed.code, resumed.stderr).toBe(0);
+          expect(JSON.parse(resumed.stdout).output).toBe("Resumed after the question.");
+          const last = JSON.parse(gateway.requests.at(-1)!.body);
+          expect(toolNames(last)).not.toContain("ask_user_question");
+          expect(JSON.stringify(last.prompt)).toContain(noAnswerRoute);
+        } finally {
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx ask stdin prompts above the old 1 MiB limit reach Gateway byte-for-byte",
     async () => {
@@ -13190,7 +13368,9 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        await session.waitForText("(available: low, medium, high)", 30_000);
+        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // which moves the notice into the scrollback.
+        await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
         // The refusal starts its own row and fits it whole, so no banner text
         // runs into it and the screen's edge cuts nothing.
@@ -15940,9 +16120,9 @@ describe("fx login Token Pass status", () => {
           .join("\n");
         // The E2E binary is a stable build, as the --version test above expects.
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
-        expect(system).toContain("marked `(dev channel only, ships in v...)`");
-        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
-        expect(system).toContain("`fx upgrade --channel dev`");
+        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
+        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
+        expect(system).toContain("or waiting for release instead of trying it.");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

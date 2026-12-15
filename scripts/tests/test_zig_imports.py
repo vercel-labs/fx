@@ -45,7 +45,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
 ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
@@ -165,7 +165,7 @@ class ShellScriptTests(unittest.TestCase):
         # ./ or ../ goes to the first CDPATH folder that has it, and prints the
         # folder. So each cd runs with CDPATH cleared, captured or not, and
         # with -- so that a folder whose name starts with - is not an option.
-        names = subprocess.run(["git", "ls-files", "-z", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        names = run_git(ROOT, "ls-files", "-z", "*.sh")
         for name in filter(None, names.split("\0")):
             for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 for problem in shell_path_problems(line):

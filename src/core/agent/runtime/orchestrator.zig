@@ -907,6 +907,32 @@ const StepCancel = struct {
         if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
     }
 
+    /// Ends the turn as failed after a provider switch ended its request's
+    /// wait for the person, once `handBackIfSwitched` handed the prompt back
+    /// (`tests/tla/recovery/Resume.tla` EndFail).
+    fn endTurnForSwitch(
+        self: *const StepCancel,
+        request_recovery: *runtime_request_recovery.RequestRecovery,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+    ) !void {
+        request_recovery.endWithError();
+        if (endsSavedTurnAsFailed(self.finalization, request_recovery.isClosed())) {
+            try runtime_interruption.persistFailedTurnOnce(
+                self.deps,
+                self.finalization,
+                self.job.*,
+                stream_ctx.interruption_source_or(""),
+                self.interrupted_persisted,
+                self.step_ctx,
+                self.within_turn_suffix.items,
+                &self.stop_state.terminal_materializing,
+            );
+        } else {
+            try self.finalization.finish(.failed, null, null);
+        }
+        self.finish_trace.finish("provider_switch");
+    }
+
     /// Ends the step's request as cancelled before its reply came, and each
     /// call it shows as waiting to start, and returns the text it wrote, in
     /// this attempt or an earlier one cut off before it
@@ -7843,7 +7869,8 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
 /// A root request keeps the copy it started with, so only a non-root origin
-/// calls this.
+/// calls this, and only for a send that a pick made
+/// (`RequestRecovery.takePickedModel`).
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -7859,20 +7886,12 @@ fn applyContinuedSelection(
 
 /// A subagent's waiting request continues on the model the view's picker
 /// chose: true when the person picked one, so the caller runs the attempt
-/// again (`tests/tla/subagent/ViewWaits.tla` ModelChosen). False for a root
-/// request, which keeps its own prompt and model.
-fn continueOnPickedModel(
-    deps: *const AgentRuntimeDeps,
-    arena: Allocator,
-    job: *QueuedPrompt,
-    capabilities: *model_capabilities.Capabilities,
-    request_recovery: *runtime_request_recovery.RequestRecovery,
-    config: Config,
-) !bool {
+/// again, which takes the pick (`tests/tla/subagent/ViewWaits.tla`
+/// ModelChosen). False for a root request, which keeps its own prompt and
+/// model.
+fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestRecovery, config: Config) !bool {
     if (config.origin == .root) return false;
-    if (try request_recovery.waitForSend() == null) return false;
-    try applyContinuedSelection(deps, arena, job, capabilities);
-    return true;
+    return try request_recovery.waitForSend() != null;
 }
 
 /// Reports a failure that needs the user and waits for their answer.
@@ -8323,6 +8342,32 @@ test "size rejections retry with fewer images only while images remain" {
     }));
     try std.testing.expectEqual(@as(usize, 30_000), loweredRequestByteLimit(40_000));
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
+}
+
+fn isHumanPrompt(job: QueuedPrompt) bool {
+    return job.author == .user and job.mail == .none and !job.delivery.isContinuation() and !isResumedRequest(job);
+}
+
+test "short response style distinguishes the current human prompt from reports and resume notes" {
+    var job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("Résumé"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    try std.testing.expect(isHumanPrompt(job));
+    job.author = .child;
+    try std.testing.expect(!isHumanPrompt(job));
+    job.author = .user;
+    job.resumed.request = .{};
+    try std.testing.expect(!isHumanPrompt(job));
+    job.resumed.request = null;
+    job.delivery = .continuation;
+    try std.testing.expect(!isHumanPrompt(job));
 }
 
 /// fx never asks a model to extend an assistant message, and models without
@@ -8997,9 +9042,11 @@ fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, or
 }
 
 /// Puts the main conversation's prompt back in the composer and withdraws
-/// its accepted input. A subagent has no composer.
+/// its accepted input. A subagent has no composer, and only the person's own
+/// prompt goes back: the composer sends what it holds as the person's words,
+/// so a subagent's report or a parent's task would speak as them (R4.4).
 fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root) return;
+    if (origin != .root or job.author != .user) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -9739,10 +9786,7 @@ fn toolboxMenu(
         skill_runtime.writeDescriptionsShortened(&notice.writer, descriptions_limited, config.context_limits) catch return error.OutOfMemory;
         try deps.pushContextNotice(notice.written());
     }
-    // Sorted here, so the menu never depends on the order a host lists them.
-    const servers = try arena.dupe([]const u8, config.toolbox_mcp_servers);
-    sort_utils.sort([]const u8, servers, {}, sort_utils.lessThanBytes);
-    for (servers) |name| try entries.append(arena, if (kept) .{ .kind = .mcp_server, .name = name } else try toolbox.mcpServerEntry(arena, name, config.toolbox_mcp_tools));
+    try appendMcpServerEntries(arena, &entries, config.toolbox_mcp_servers, config.toolbox_mcp_tools, kept);
     for (config.toolbox_behind) |name| {
         const tool = deps.tool_registry.lookup(name) orelse continue;
         try entries.append(arena, .{ .kind = .tool, .name = name, .description = if (kept) "" else tool.description });
@@ -9804,6 +9848,57 @@ fn appendSkillEntries(
         try entries.append(arena, .{ .kind = .skill, .name = skill.name, .description = description.text, .open_as = open_as });
     }
     return descriptions_limited;
+}
+
+/// Adds MCP servers `servers` to `entries`, sorted, so the menu never depends
+/// on the order a host lists them. A kept menu needs only their names, so
+/// only a new one reads their tool names from `menu_tools`.
+fn appendMcpServerEntries(
+    arena: Allocator,
+    entries: *std.ArrayList(toolbox.Entry),
+    servers: []const []const u8,
+    menu_tools: ?toolbox.MenuTools,
+    kept: bool,
+) !void {
+    const sorted = try arena.dupe([]const u8, servers);
+    sort_utils.sort([]const u8, sorted, {}, sort_utils.lessThanBytes);
+    const known: []const toolbox.ServerTools = if (kept or sorted.len == 0)
+        &.{}
+    else if (menu_tools) |source|
+        source.read(arena, sorted)
+    else
+        &.{};
+    for (sorted) |name| try entries.append(arena, try toolbox.mcpServerEntry(arena, name, known));
+}
+
+test "only a new toolbox menu reads MCP tool names, and a kept one lists the same servers" {
+    const Reader = struct {
+        reads: usize = 0,
+
+        fn read(raw: *anyopaque, _: Allocator, servers: []const []const u8, _: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            std.debug.assert(std.mem.eql(u8, servers[0], "linear"));
+            return &.{.{ .server = "paper", .tools = &.{"create_frame"} }};
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reader: Reader = .{};
+    const source: toolbox.MenuTools = .{ .reader = .{ .context = &reader, .read_fn = Reader.read }, .rules = .{} };
+    const servers = [_][]const u8{ "paper", "linear" };
+
+    var first: std.ArrayList(toolbox.Entry) = .empty;
+    try appendMcpServerEntries(arena, &first, &servers, source, false);
+    try std.testing.expectEqual(@as(usize, 1), reader.reads);
+    try std.testing.expectEqualStrings("linear", first.items[0].name);
+    try std.testing.expectEqual(@as(?usize, 1), first.items[1].tool_count);
+
+    var kept: std.ArrayList(toolbox.Entry) = .empty;
+    try appendMcpServerEntries(arena, &kept, &servers, source, true);
+    try std.testing.expectEqual(@as(usize, 1), reader.reads);
+    try std.testing.expectEqual(toolbox.entriesHash(first.items), toolbox.entriesHash(kept.items));
 }
 
 /// The menu a request sends, and the note to push when the toolbox holds
@@ -10082,9 +10177,10 @@ fn processQueuedPromptInner(
         debug_trace.logf("context", "stale shell handles note queued turn_start=true recovered_messages={d}", .{within_turn_suffix.items.len - 1});
     }
 
-    // The overlay arena is reset for every model step so refreshed env,
-    // background snapshots do not accumulate for the whole turn.
-    var overlay_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    // Reuse request storage across steps. On macOS, return its pages at turn
+    // end instead of leaving successively larger request buffers in malloc.
+    const overlay_backing = if (builtin.target.os.tag == .macos) std.heap.page_allocator else std.heap.c_allocator;
+    var overlay_arena_state = std.heap.ArenaAllocator.init(overlay_backing);
     inner_scope.overlay_arena = &overlay_arena_state;
 
     // Owned by function-scoped `arena_state`, released in bulk by `inner_scope.release()`.
@@ -10346,6 +10442,7 @@ fn processQueuedPromptInner(
             session_runtime.resumedRequestNote(resumed_history)
         else
             job.prompt,
+        .human_prompt = isHumanPrompt(job),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -12512,6 +12609,7 @@ fn processQueuedPromptLoop(
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
         request_recovery.exit_flag = config.exit_flag;
+        request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12554,22 +12652,7 @@ fn processQueuedPromptLoop(
                 // EndFail).
                 if (request_recovery.endedForSwitch()) {
                     step_cancel.handBackIfSwitched(&request_recovery);
-                    request_recovery.endWithError();
-                    if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
-                        try runtime_interruption.persistFailedTurnOnce(
-                            deps,
-                            finalization,
-                            job,
-                            stream_ctx.interruption_source_or(""),
-                            &interrupted_persisted,
-                            step_ctx,
-                            within_turn_suffix.items,
-                            &stop_state.terminal_materializing,
-                        );
-                    } else {
-                        try finalization.finish(.failed, null, null);
-                    }
-                    finish_trace.finish("provider_switch");
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
                 switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
@@ -12610,6 +12693,12 @@ fn processQueuedPromptLoop(
                 call_rows.beginAttempt(&request_recovery);
             }
 
+            // A subagent's send that the person's model pick made, at once or
+            // after the resend it waited on failed, goes out on that model
+            // (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A root request
+            // keeps its own model.
+            const picked_model = request_recovery.takePickedModel();
+            if (picked_model and config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -12837,7 +12926,11 @@ fn processQueuedPromptLoop(
             const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
             // Saved turns keep steering without its envelope; the model gets it
             // back as the live update it saw when the turn took it.
-            const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
+            const steering_messages = try runtime_execution_memory.projectUserMessages(
+                overlay_arena,
+                image_projection.messages,
+                config.origin == .root and job.agent_settings.respond_style_short,
+            );
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
             const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);
@@ -13526,8 +13619,11 @@ fn processQueuedPromptLoop(
                 // the provider and no tool started, so sending it again
                 // repeats no work. A host that can ask keeps the turn and
                 // waits for the person, saying why, also across a relaunch
-                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
-                const not_sent = network_failure == null and
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks). A network
+                // failure is not fx's own, also one whose retry limit ended
+                // the request, and neither is running out of memory.
+                const not_sent = gateway_attempt_evidence.network_failure == null and
+                    err != error.OutOfMemory and
                     !cancel_requested and
                     gateway_delivery.load() == .definitely_unsent and
                     !stream_ctx.saw_tool_start and
@@ -13537,10 +13633,12 @@ fn processQueuedPromptLoop(
                 // A custom connection's own words name what to fix, as the
                 // turn's error notice did before.
                 const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
-                const failure_cause_text = if (not_sent)
-                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
-                else
-                    cause_text;
+                const not_sent_reason = connection_words orelse failure_diagnostic.humanText(&not_sent_words);
+                const failure_cause_text = if (not_sent) notSentCause(&cause_text_buf, not_sent_reason) else cause_text;
+                // The status line cuts a long reason, and a narrow one shows
+                // none, so the transcript keeps it whole, as the turn's error
+                // notice did before.
+                if (not_sent) try deps.pushWarningNotice(try arena.print("Not sent: {s}", .{not_sent_reason}));
                 // Network failures wait and resend through the recovery
                 // module, and so does a send fx could not make. Any other
                 // thrown error keeps its terminal path.
@@ -13609,6 +13707,12 @@ fn processQueuedPromptLoop(
                         delay_completed = wait != .stopped;
                         steered_during_wait = wait == .steered_resend;
                     }
+                }
+                // The wait handed the prompt back (`waitForResend`); an
+                // interrupted turn would drop it.
+                if (request_recovery.endedForSwitch()) {
+                    try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
+                    return;
                 }
                 const cancelled_now = cancel_requested or config.cancel_flag.load(.seq_cst);
                 if (cancelled_now or (!request_recovery.budgetExhausted() and !delay_completed)) {
@@ -14211,10 +14315,6 @@ fn processQueuedPromptLoop(
                             google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
-                            // A subagent's request continues on the model the
-                            // person chose for it while it waited
-                            // (`ViewWaits.tla` ModelChosen).
-                            if (config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                             reset_stream_for_next_attempt = true;
                             continue;
@@ -14233,7 +14333,7 @@ fn processQueuedPromptLoop(
                             // ModelChosen). Closing the picker without a choice
                             // leaves the wait open and the card comes back;
                             // only a cancel ends the turn.
-                            if (try continueOnPickedModel(deps, arena, &job, &request_capabilities, &request_recovery, config)) {
+                            if (try continueOnPickedModel(&request_recovery, config)) {
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;

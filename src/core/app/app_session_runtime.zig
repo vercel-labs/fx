@@ -430,6 +430,15 @@ pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
 }
 
 /// How a replayed interrupted turn ends on screen.
+/// Whether a continued turn's prompt joins the composer's ↑ recall, which
+/// sends what it recalls as the person's own words. Only a prompt the person
+/// sent on the main conversation does: a parent's task and a turn a
+/// subagent's report opened are model text, and recalling them would let
+/// that text speak as the person (R4.4).
+fn recallsContinuedPrompt(on_main_conversation: bool, author: types.MessageAuthor) bool {
+    return on_main_conversation and author == .user;
+}
+
 const InterruptedTurnEnd = enum { none, cancellation, notice };
 
 /// The line that ends `entry` in a replay: a cancel shows as cancelled, unless
@@ -2102,6 +2111,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn clearDiffEntries(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "diff_entries")) return;
+            for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
+            agent.diff_entries.clearAndFree(std.heap.c_allocator);
+        }
+
         fn applyIdleLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
@@ -2168,6 +2183,7 @@ pub fn Runtime(comptime App: type) type {
             closeSessionForSwitch(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             agent.session.reset(app.alloc);
             app.input_runtime.inputResetState().resetForSession(app.alloc);
             // A draft a menu set aside, such as the session picker's, goes
@@ -2601,6 +2617,7 @@ pub fn Runtime(comptime App: type) type {
         fn continueWithFreshJsHostSession(app: *App, agent: *AppAgent) !void {
             agent.session.reset(app.alloc);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             clearCachedSessionTitle(app, agent);
             forgetRoutedModel(agent);
             try beginFreshJsHostSession(app, agent, null);
@@ -3895,8 +3912,29 @@ pub fn Runtime(comptime App: type) type {
             };
             if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, true);
             taken_owned_elsewhere = true;
+            recallContinuedPrompt(app, agent, entry.user);
             debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
+        }
+
+        /// Puts the continued turn's prompt last in this launch's ↑ recall,
+        /// where it was when the person sent it, so a request that still
+        /// waits, such as one fx could not send ("↑ to edit"), is one ↑ away
+        /// rather than the /quit that ended the last launch. The saved
+        /// history keeps what the person typed, in order. Only the person's
+        /// own prompt on the main conversation joins (`recallsContinuedPrompt`).
+        fn recallContinuedPrompt(app: *App, agent: *AppAgent, user: types.UserTurn) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            const on_main = if (comptime @hasField(App, "main_agent")) agent == &app.main_agent else false;
+            if (!recallsContinuedPrompt(on_main, user.author)) return;
+            if (comptime @hasField(App, "prompt_history")) {
+                if (!app.prompt_history.enabled) return;
+            }
+            const recall = &app.input_runtime.composer_history;
+            // One entry past what the launch loaded, so none of those drops.
+            recall.record(app.alloc, recall.entries.items.len + 1, user.text, &.{}, &.{}, &.{}, &.{}) catch |err| {
+                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={s}", .{@errorName(err)});
+            };
         }
 
         /// Saves the row of a call a command made through `fx mcp call` in
@@ -10092,6 +10130,10 @@ test "a new session keeps the launch's flags, and its --effort only once a turn 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
 /// is a turn a previous process stopped after one finished tool step.
 fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
+    try seedStoppedTurnBy(alloc, agent, workspace, .user);
+}
+
+fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, author: types.MessageAuthor) !void {
     const persistence = &agent.session_persistence;
     _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
     var model = "test-model".*;
@@ -10102,12 +10144,49 @@ fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !voi
     });
     var steps = [_]types.ToolExecutionStep{.{}};
     const stopped = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{
-        .user = .{ .text = @constCast("work") },
+        .user = .{ .text = @constCast("work"), .author = author },
         .execution = .{ .tool_steps = &steps },
         .stopped_by_exit = true,
         .terminal_reason = .cancelled,
     } });
     try agent.session.agent.history.append(alloc, stopped);
+}
+
+test "a resumed turn's prompt joins the person's recall only when the person sent it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    // A parent's task and a turn a subagent's report opened are model text:
+    // sent again from the composer, they would speak as the person.
+    for ([_]types.MessageAuthor{ .user, .parent, .child }) |author| {
+        var app = try TestApp.init(alloc, paths.workspace);
+        defer app.deinit();
+        const agent = (&app).agent();
+        try seedStoppedTurnBy(alloc, agent, paths.workspace, author);
+        agent.session_persistence.pending_request_resume = .{};
+
+        Runtime(TestApp).startPendingResume(&app, agent);
+
+        try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+        const recall = &app.input_runtime.composer_history;
+        try std.testing.expectEqual(@as(usize, @intFromBool(author == .user)), recall.entries.items.len);
+        if (author == .user) try std.testing.expectEqualStrings("work", recall.entryText(0).?);
+    }
+}
+
+test "only the person's own prompt on the main conversation joins the recall" {
+    try std.testing.expect(recallsContinuedPrompt(true, .user));
+    try std.testing.expect(!recallsContinuedPrompt(true, .parent));
+    try std.testing.expect(!recallsContinuedPrompt(true, .child));
+    // A subagent's screen shares the composer's recall with the main one.
+    try std.testing.expect(!recallsContinuedPrompt(false, .user));
 }
 
 test "a resumed request that cannot be queued says so in a notice" {

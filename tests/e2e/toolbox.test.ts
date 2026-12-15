@@ -20,7 +20,8 @@ const MCP_RESULT = "TOOLBOX_MCP_TOOL_RESULT";
 const SKILL_BODY = "TOOLBOX_SKILL_BODY: review each changed file and cite file:line.";
 
 // The built-in tools `fx ask --no-save` sends, in order, with toolbox in the
-// place of the tools it replaces. `subagent` needs a saved session.
+// place of the tools it replaces. `subagent` needs a saved session, and
+// `ask_user_question` someone to answer it.
 const NO_SAVE_TOOLS = [
   "read_file",
   "glob_files",
@@ -29,7 +30,6 @@ const NO_SAVE_TOOLS = [
   "write_file",
   "shell",
   "toolbox",
-  "ask_user_question",
   "web_fetch",
   "exa_search",
   "read_tool_result",

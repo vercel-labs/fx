@@ -2549,12 +2549,18 @@ pub fn Runtime(comptime App: type) type {
             if (pendingPromptNeedsAdoption(app, agent)) return;
             // A cancelled preparation ends at once, even one in the middle of
             // a sign-in refresh, which keeps running until it saves the login.
+            // Its notice names what the person started: a provider switch, a
+            // team pick that turns AI Gateway on included, or a team change.
+            const switches_provider = app.auth.providerPreparationSwitchesProvider();
             if (app.auth.takeCancelledProviderPreparation()) {
                 holdPromptAfterPreparationFailure(app, agent);
                 try app.writeDomainNotice(.{
-                    .topic = "provider",
+                    .topic = if (switches_provider) "provider" else "auth",
                     .tone = .neutral,
-                    .body = "Provider preparation cancelled. The current provider is unchanged.",
+                    .body = if (switches_provider)
+                        "Provider preparation cancelled. The current provider is unchanged."
+                    else
+                        "Team change cancelled. The current team is unchanged.",
                 }, true);
                 return;
             }
@@ -7419,6 +7425,41 @@ test "a screen change cancels a provider switch still preparing, and ends a team
         try std.testing.expectEqual(@as(usize, if (case.ends == .left_running) 0 else 1), app.notice_write_count);
         try std.testing.expectEqual(case.ends == .provider_not_changed, std.mem.find(u8, app.transcript.items, "Provider not changed: you left this chat before the switch finished. Run /provider again.") != null);
         try std.testing.expectEqual(case.ends == .team_not_changed, std.mem.find(u8, app.transcript.items, "Team not changed: you left this chat before the change finished. Open the team list again and choose a team.") != null);
+    }
+}
+
+test "a cancelled team change says the team is unchanged, and a team pick that turns AI Gateway on says the provider is" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const cases = [_]struct { activates_gateway: bool, notice: []const u8, other: []const u8 }{
+        .{
+            .activates_gateway = false,
+            .notice = "Team change cancelled. The current team is unchanged.",
+            .other = "Provider preparation cancelled.",
+        },
+        .{
+            .activates_gateway = true,
+            .notice = "Provider preparation cancelled. The current provider is unchanged.",
+            .other = "Team change cancelled.",
+        },
+    };
+    for (cases) |case| {
+        const alloc = std.testing.allocator;
+        var app: SignInSwitchApp = .{ .workspace_root = "/tmp/workspace", .provider_selection = .init(alloc) };
+        defer app.deinit();
+        try app.auth.beginProviderPreparation(alloc, .{
+            .intent = .{ .team = .{ .index = 0, .activate_gateway = case.activates_gateway } },
+            .catalog_provider = app.providerCatalog(.gateway).?,
+            .models_path = "/models",
+            .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+        });
+        // Esc, a new session, or a changed sign-in cancels it.
+        try std.testing.expect(app.auth.cancelProviderPreparation());
+
+        try Runtime(SignInSwitchApp).collectProviderPreparationFacts(&app, &app.main_agent);
+
+        try std.testing.expect(!app.auth.providerPreparationPending());
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, case.notice) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, case.other) == null);
     }
 }
 

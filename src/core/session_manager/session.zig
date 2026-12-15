@@ -2621,6 +2621,7 @@ fn newestPermissionsAfter(env: *const Env, src: storage.File, from: u64, end: u6
             error.OutOfMemory => return error.OutOfMemory,
             else => |io_err| return storage.ioFault(io_err),
         }) orelse break;
+        try forkReads(line.header);
         if (line.header.kind != .set) continue;
         _ = arena.reset(.retain_capacity);
         const body = schema.parseBody(arena.allocator(), .set, line.body()) catch |err| switch (err) {
@@ -2750,6 +2751,9 @@ fn findChildCut(env: *const Env, source: []const u8, src: storage.File, end: u64
         };
         cut = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .line1_end = line1_end, .ts_ms = line.header.ts_ms };
     }
+    // A newer line past the cut refuses the copy too, whatever lines come
+    // before it, as a resume of the child refuses it.
+    try forkReadsRest(&reader);
     return cut;
 }
 
@@ -2900,18 +2904,40 @@ const ForkPointFound = struct {
 
 /// A fork refuses a source line of a newer format than fx reads, as a
 /// resume does: copying it with the version fx writes would rewrite a
-/// format fx does not know (R3.5). Each pass 1 checks every line it reads,
-/// which holds every line pass 2 copies.
+/// format fx does not know (R3.5). Each pass 1 checks every line of the
+/// source's good part, past its point too (`forkReadsRest`), so a fork
+/// refuses every source a resume refuses, and holds every line pass 2
+/// copies.
 fn forkReads(header: schema.Header) error{UnsupportedVersion}!void {
     if (header.v > schema.version) return error.UnsupportedVersion;
+}
+
+/// Checks the lines `reader` has not read yet with `forkReads`, up to the
+/// end of the log or its first damaged line, where a resume stops too.
+fn forkReadsRest(reader: *log_mod.ForwardReader) ForkError!void {
+    if (reader.damaged_at != null) return;
+    while (true) {
+        const line = (reader.next() catch |err| switch (err) {
+            error.Corrupt => return,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |io_err| return storage.ioFault(io_err),
+        }) orelse return;
+        try forkReads(line.header);
+    }
 }
 
 /// Pass 1 of a fork: where S is. Reading stops at the first damage: a bad
 /// line, or a line naming a missing or damaged blob (D39).
 fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u64, at: ForkPoint) ForkError!ForkPointFound {
-    const gpa = env.gpa;
-    var reader = log_mod.ForwardReader.init(gpa, env.s, src, 0, end, 1);
+    var reader = log_mod.ForwardReader.init(env.gpa, env.s, src, 0, end, 1);
     defer reader.deinit();
+    const point = try forkPointIn(env, source, &reader, at);
+    try forkReadsRest(&reader);
+    return point;
+}
+
+fn forkPointIn(env: *const Env, source: []const u8, reader: *log_mod.ForwardReader, at: ForkPoint) ForkError!ForkPointFound {
+    const gpa = env.gpa;
     const line1 = (reader.next() catch |err| return mapRead(err)) orelse return error.Corrupt;
     try forkReads(line1.header);
     if (line1.header.kind != .session_created) return error.Corrupt;
@@ -3006,6 +3032,10 @@ fn copyFolded(
         _ = arena.reset(.retain_capacity);
         const source_line = copied[at .. nl + 1];
         const source_header = log_mod.checkLine(source_line) catch |io_err| return storage.ioFault(io_err);
+        // Pass 1 refused it (`forkReads`), so the source changed under the
+        // fork. This holds for a snapshot too, though the fork encodes it
+        // again rather than copying it.
+        if (source_header.v > schema.version) return error.Io;
         const start = session.batch.items.len;
         if (source_header.kind == .snapshot) {
             encoded.clearRetainingCapacity();
@@ -3013,10 +3043,6 @@ fn copyFolded(
         } else {
             if (source_header.v == schema.first_version) {
                 try session.batch.appendSlice(gpa, source_line);
-            } else if (source_header.v > schema.version) {
-                // Pass 1 refused it (`forkReads`), so the source changed
-                // under the fork.
-                return error.Io;
             } else {
                 // A line of a version fx no longer writes is copied with the
                 // first one, which it means the same in (`schema.version`),
@@ -3711,6 +3737,116 @@ const session_tests = struct {
         defer gpa.free(after);
         try testing.expectEqualSlices(u32, before, after);
         try closeAndDestroy(s);
+    }
+
+    test "a fork of a session with lines of a newer version than fx reads only after its fork point fails and leaves the source as it was (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"allow\":[]}" } }});
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        // Turn 1 ends on line 4; the permissions, turn 2, and the close are newer.
+        try raiseLines(&t, id, 5, schema.version + 1);
+        const before = try lineVersions(&t, id);
+        defer gpa.free(before);
+        try testing.expectEqual(schema.first_version, before[3]);
+        const points = [_]session_mod.ForkPoint{ .{ .turn = 0 }, .{ .turn = 1 }, .{ .line = 1 }, .{ .line = 4 } };
+        for (points) |at| {
+            try testing.expectError(error.UnsupportedVersion, session_mod.openFork(&t.env, .{ .source = id, .at = at, .workspace = "/w", .host = .app }));
+            try testing.expectError(error.UnsupportedVersion, session_mod.forkPointLine(&t.env, id, at));
+            try testing.expectError(error.UnsupportedVersion, session_mod.stateAt(&t.env, id, at));
+        }
+        const after = try lineVersions(&t, id);
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u32, before, after);
+    }
+
+    test "a fork of a session whose line 1 alone has a newer version than fx reads fails (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try raiseLines(&t, id, 1, schema.version + 1);
+        try raiseLines(&t, id, 2, schema.first_version);
+        const before = try lineVersions(&t, id);
+        defer gpa.free(before);
+        try testing.expectEqual(schema.version + 1, before[0]);
+        for (before[1..]) |v| try testing.expectEqual(schema.first_version, v);
+        const points = [_]session_mod.ForkPoint{ .{ .line = 1 }, .{ .turn = 0 }, .now };
+        for (points) |at| {
+            try testing.expectError(error.UnsupportedVersion, session_mod.openFork(&t.env, .{ .source = id, .at = at, .workspace = "/w", .host = .app }));
+        }
+        const after = try lineVersions(&t, id);
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u32, before, after);
+    }
+
+    test "a copy of a child with a line of a newer version than fx reads past the cut fails, whatever lines come between (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const k = try newChild(&t, s.id());
+        _ = try k.append(&.{ .turn_started, item, .turn_committed });
+        const kid = try gpa.dupe(u8, k.id());
+        defer gpa.free(kid);
+        try closeAndDestroy(k);
+        // Every line after line 1 is past a cut at time 0: line 2 has the
+        // first version, and the lines after it are newer.
+        try raiseLines(&t, kid, 3, schema.version + 1);
+        const before = try lineVersions(&t, kid);
+        defer gpa.free(before);
+        try testing.expectEqual(schema.first_version, before[1]);
+        try testing.expectError(error.UnsupportedVersion, openChildCopy(&t.env, .{ .source = kid, .parent = s.id(), .workspace = "/w", .cut_ms = 0 }));
+        const after = try lineVersions(&t, kid);
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u32, before, after);
+        try closeAndDestroy(s);
+    }
+
+    test "pass 2 of a fork refuses a snapshot line of a newer version than fx reads, which pass 1 did not see (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        const path = try gpa.print("{s}/log.jsonl", .{id});
+        defer gpa.free(path);
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        var newer: std.ArrayList(u8) = .empty;
+        defer newer.deinit(gpa);
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const line = bytes[at .. nl + 1];
+            if ((try log_mod.checkLine(line)).kind == .snapshot) {
+                try log_mod.appendWithVersion(gpa, &newer, line, schema.version + 1);
+                break;
+            }
+        }
+        try testing.expect(newer.items.len > 0);
+        const f = try openNew(&t.env, .{ .workspace = "/w", .host = .app });
+        defer {
+            f.phase = .closed;
+            f.destroy();
+        }
+        f.batch.clearRetainingCapacity();
+        f.bounds.clearRetainingCapacity();
+        var seq: u64 = 1;
+        try testing.expectError(error.Io, copyFolded(f, newer.items, 1, &seq, 0));
     }
 
     test "every line of a session has the first version, through a resume" {

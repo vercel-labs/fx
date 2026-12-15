@@ -14,6 +14,7 @@ const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_provider = @import("../../../config/model_provider.zig");
+const config_runtime = @import("../../../config/config_runtime.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const image_attachments = @import("../../../images/image_attachments.zig");
 const png_downscale = @import("../../../images/png_downscale.zig");
@@ -4107,7 +4108,7 @@ const switch_overrides = [_]ModelCapabilityOverride{
     .{ .model = switch_other_gpt6, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } },
     .{ .model = switch_claude, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } },
 };
-const retry_after_credits = [_]runtime_deps.OutOfCreditsChoice{.retry};
+const switch_model_after_credits = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
 
 /// A subagent turn on `from` that asks for low after a turn at high. Its
 /// first request runs out of credits, the person picks `to` on the card, and
@@ -4116,13 +4117,12 @@ fn runSwitchedSubagentTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, 
     var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
     hooks.available_capability_overrides = &switch_overrides;
     hooks.capability_overrides = &switch_overrides;
-    hooks.out_of_credits_choices = &retry_after_credits;
-    hooks.continue_model = to;
+    hooks.out_of_credits_choices = &switch_model_after_credits;
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
     var config = fixture.config();
-    config.recovery_continue_flag = &continue_flag;
-    config.origin = .subagent;
+    pickForSubagentWait(hooks, &config, &continue_flag, &pick_flag, to, null);
     var job = fixture.job();
     job.agent_settings.effort = types.ReasoningEffort.literal("low");
     job.model = @constCast(from);
@@ -13170,6 +13170,133 @@ test "a request fx itself could not send still ends the turn where nobody can an
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
 }
 
+test "a provider switch while a request fx could not send waits ends the turn as failed and hands the prompt back" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    // The person switches provider while the request waits for them.
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The request was built for the provider the person left: no resend, and
+    // the prompt goes back to the composer (`tests/tla/recovery/Resume.tla`
+    // EndFail). An interrupted turn would drop the restored prompt.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    try expectPromptRestored(&hooks, job);
+}
+
+test "a provider switch never hands a subagent's report back to the composer as the person's words" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    // A subagent's report opened this turn of the main conversation.
+    var job = fixture.job();
+    job.author = .child;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // Sent again from the composer, the report would speak as the person.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") == null);
+}
+
+test "a send fx could not make after its last OS error or out of memory still ends the turn where the person can answer" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const FakeCompletion{
+        // An OS error Zig has no name for ends the request on its third try,
+        // also when that try never left (`unnamedOsErrorEndsRequest`).
+        &.{
+            .{ .pre_send_error = error.Unexpected },
+            .{ .pre_send_error = error.Unexpected },
+            .{ .pre_send_error = error.Unexpected },
+            .{ .content = "MUST_NOT_RUN" },
+        },
+        &.{
+            .{ .pre_admission_error = error.OutOfMemory },
+            .{ .content = "MUST_NOT_RUN" },
+        },
+    };
+    for (cases) |completions| {
+        var gateway = FakeGateway.init(alloc, completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        hooks.continue_on_need_user = &continue_flag;
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+
+        const thrown = completions[completions.len - 2];
+        const expected = thrown.pre_send_error orelse thrown.pre_admission_error.?;
+        try std.testing.expectError(expected, runFakePrompt(&gateway, &hooks, config, fixture.job()));
+        try std.testing.expectEqual(completions.len - 1, gateway.request_models.items.len);
+        try std.testing.expect(needUserText(&hooks) == null);
+    }
+}
+
+test "a request fx could not send writes its whole reason in the transcript, past what the status line takes" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.ConfiguredProviderChanged },
+        .{ .content = "SENT_AFTER_ANSWER" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_interactive_notices = true;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    const reason = config_runtime.sessionConnectionNotice(error.ConfiguredProviderChanged).?;
+    try std.testing.expect(reason.len > recovery.max_cause_text_bytes);
+    var noted = false;
+    for (hooks.interactive_notices.items) |notice| {
+        const whole = std.mem.startsWith(u8, notice.body, "Not sent: ") and std.mem.endsWith(u8, notice.body, reason);
+        if (whole and notice.tone == .warning) noted = true;
+    }
+    try std.testing.expect(noted);
+    // The status line keeps its cut form, so it fits.
+    try std.testing.expect(std.mem.endsWith(u8, needUserText(&hooks).?, "... · Enter to send again, ↑ to edit, Esc to stop"));
+}
+
 test "processQueuedPrompt clears the waiting status when the retrying status cannot be published" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -15692,6 +15819,171 @@ test "a subagent's request at a daily limit goes on at once on the model the per
     // The resend is the person's pick, not the reset's resend on the model
     // that hit the limit.
     try std.testing.expectEqualStrings(switch_claude, gateway.request_models.items[1]);
+}
+
+/// Makes `config` a subagent's request whose wait the person answers by
+/// picking `model` once the wait's wording holds `pick_text`, as the view's
+/// picker does (`session_commands.zig` continueWaitingRequest).
+fn pickForSubagentWait(
+    hooks: *FakeAgentRuntimeDeps,
+    config: *runtime_config.Config,
+    continue_flag: *std.atomic.Value(bool),
+    pick_flag: *std.atomic.Value(bool),
+    model: []const u8,
+    pick_text: ?[]const u8,
+) void {
+    hooks.continue_model = model;
+    hooks.pick_on_need_user = pick_flag;
+    hooks.pick_on_need_user_text = pick_text;
+    config.recovery_continue_flag = continue_flag;
+    config.recovery_model_pick_flag = pick_flag;
+    config.origin = .subagent;
+}
+
+/// The models of the gateway's requests, in order, are `expected`.
+fn expectRequestModels(gateway: *const FakeGateway, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, gateway.request_models.items.len);
+    for (expected, gateway.request_models.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "a subagent's request past the content filter's resends goes on at once on the model the person picked" {
+    const alloc = std.testing.allocator;
+    const blocked: FakeCompletion = .{
+        .finish_reason = .content_filter,
+        .provider_failure_detail = "content_filter: filtered",
+    };
+    const completions = [_]FakeCompletion{ blocked, blocked, blocked, blocked, .{ .content = "Done" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    pickForSubagentWait(&hooks, &config, &continue_flag, &pick_flag, switch_claude, null);
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectRequestModels(&gateway, &.{ job.model, job.model, job.model, job.model, switch_claude });
+}
+
+test "a subagent's request fx could not send goes on at once on the model the person picked" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    pickForSubagentWait(&hooks, &config, &continue_flag, &pick_flag, switch_claude, null);
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectRequestModels(&gateway, &.{ job.model, switch_claude });
+}
+
+/// A subagent's request on an fx login that expired: it waits for a
+/// sign-in, and the person picks `switch_claude` while the wait's own
+/// resend is on the wire. That resend gets `resend_failure`.
+fn runPickDuringSignInResend(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fixture: *PromptFixture) !QueuedPrompt {
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    hooks.credential_refresh_tokens = &.{"token-before"};
+    hooks.credential_refresh_fail_force = true;
+    var config = fixture.config();
+    // The sign-in status the resend keeps while it is on the wire.
+    pickForSubagentWait(hooks, &config, &continue_flag, &pick_flag, switch_claude, "trying again");
+    // A request that asks again, as fx did, ends the test instead of waiting.
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    hooks.cancel_on_need_user_text = "rejected";
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+    try runFakePrompt(gateway, hooks, config, job);
+    return job;
+}
+
+test "a model picked during a subagent's sign-in resend goes out on that model when the resend fails on the way" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .status = .internal_server_error, .err_body = "{\"error\":{\"message\":\"try later\"}}" },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    const job = try runPickDuringSignInResend(&gateway, &hooks, &fixture);
+
+    try expectRequestModels(&gateway, &.{ job.model, job.model, switch_claude });
+}
+
+test "a model picked during a subagent's sign-in resend goes out on that model when the old model rejects the resend" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}" },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    const job = try runPickDuringSignInResend(&gateway, &hooks, &fixture);
+
+    try expectRequestModels(&gateway, &.{ job.model, job.model, switch_claude });
+    try std.testing.expectEqualStrings("Done", hooks.finish_assistant_text.?);
+}
+
+test "a model picked during a sign-in resend that then succeeds decides no later request of the turn" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"a\"}")};
+    // The resend the pick waited on succeeds with a tool call, and the next
+    // step's request is rejected and resent on Enter.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .tool_calls = &calls },
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}" },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{"token-before"};
+    hooks.credential_refresh_fail_force = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    pickForSubagentWait(&hooks, &config, &continue_flag, &pick_flag, switch_claude, "trying again");
+    hooks.continue_on_need_user = &continue_flag;
+    hooks.continue_on_need_user_text = "rejected";
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The Enter resends on the turn's model: the pick was for the sign-in
+    // wait that the resend's answer ended (`tests/tla/subagent/ViewWaits.tla`
+    // PickForItsWaitOnly).
+    try expectRequestModels(&gateway, &.{ job.model, job.model, job.model, job.model });
 }
 
 test "processQueuedPrompt waits for the user when a request is still too long after compacting" {

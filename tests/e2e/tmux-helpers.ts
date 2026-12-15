@@ -2008,6 +2008,24 @@ export class TmuxSession {
   }
 
   /**
+   * As `waitForText`, on the scrollback and the pane: for text that can leave
+   * the pane before a look finds it. After fx ask's prompt the reply starts
+   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * can scroll a short reply into the scrollback.
+   */
+  async waitForScrollbackText(
+    pattern: string | RegExp,
+    timeoutMs = 15_000,
+  ): Promise<string> {
+    return this.waitForCapture(
+      () => this.captureFullScrollback(),
+      (captured) => typeof pattern === "string" ? captured.includes(pattern) : pattern.test(captured),
+      timeoutMs,
+      "scrollback text",
+    );
+  }
+
+  /**
    * Waits for one capture that shows every text in `texts` and returns it. A
    * wait for one text alone can return a pane drawn before the others, such as
    * the cancel row while it still reads "Cancelling…", so a test that checks
