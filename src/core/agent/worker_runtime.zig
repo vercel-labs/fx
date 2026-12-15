@@ -21,6 +21,7 @@ const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
+const write_test_controls = @import("../session/write_test_controls.zig");
 const TurnMarks = @import("../session/turn_marks.zig").TurnMarks;
 const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -2671,6 +2672,7 @@ pub const WorkerRuntime = struct {
     ) !void {
         var queued = prompt;
         if (queued.turn_id == 0) queued.turn_id = debug_trace.nextTurnId();
+        if (queued.author == .user and write_test_controls.workerRefusesPrompts()) return error.OutOfMemory;
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         if (self.finalization_failure != null) {
