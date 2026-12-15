@@ -8,7 +8,6 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
-const subagent_impl = @import("../../tools/agent/subagent.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
@@ -29,6 +28,8 @@ const diagnostics = @import("../workspace/diagnostics.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const result_commit = @import("result_commit.zig");
 const vision_executor = @import("../agent/runtime/vision_executor.zig");
 const image_provider = @import("../agent/runtime/image_provider.zig");
@@ -359,6 +360,16 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hook_trust_required: bool = true,
+    hook_notice_ctx: ?*anyopaque = null,
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: runtime_user_hooks.HookNoticeTone, text: []const u8) anyerror!void = null,
+    /// Whether the session's profile allows the `skill` tool when `toolbox` is registered.
+    profile_allows_skill: bool = true,
+    profile_allows_edit_file: bool = true,
+    profile_allows_write_file: bool = true,
+    profile_allows_web_fetch: bool = true,
+    profile_allows_web_search: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1161,15 +1172,13 @@ fn executeRegisteredTool(
     return execution;
 }
 
-/// Whether this build serves bridged file changes. Only a bash tool program
-/// sends one, so a build without fx's own tools, such as libfx, whose agents
-/// run only their host's tools, leaves the file handler out.
+/// Whether this build serves bridged bash-tool requests: the file changes (`fx tool
+/// edit` and `write`) and the rest of the bash tool's operations (`skill`, `agent`,
+/// the web, and `view`/`ask`). Only a bash tool program sends one, so a build without
+/// fx's own tools, such as libfx, whose agents run only their host's tools, leaves
+/// these handlers out. One gate covers all of them, so no bridged operation has its
+/// own.
 const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
-
-/// Whether this build serves the bash tool's bridged operations: skills, agents,
-/// the web, and the rest of `fx tool`. Only fx's own tools have a bash tool, so
-/// a build without them, such as libfx, leaves this code out.
-const bridge_bash_tool_operations = tool_bridge.supported and builtin_tools_built;
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
@@ -1189,7 +1198,7 @@ const McpCallBridgeState = struct {
             .context = @ptrCast(self),
             .authorize_fn = authorizeBridgeCall,
             .authorize_file_fn = if (comptime bridge_file_changes) (if (self.file_ops) authorizeBridgeFile else null) else null,
-            .authorize_bash_tool_fn = if (comptime bridge_bash_tool_operations) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
+            .authorize_bash_tool_fn = if (comptime bridge_file_changes) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
@@ -1201,6 +1210,27 @@ const McpCallBridgeState = struct {
 /// bash call reads the total only after its bridge calls have finished.
 const BridgeUsage = mcp_call_capability.UsageTotal;
 
+fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
+    return switch (operation) {
+        .skill_list, .skill_open => if (ctx.tool_registry.lookup("toolbox") == null or !ctx.profile_allows_skill)
+            "The skill tool is not available to this agent."
+        else
+            null,
+        .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => if (ctx.tool_registry.lookup("subagent") == null)
+            "The subagent tool is not available to this agent."
+        else
+            null,
+        .web_fetch => if (!ctx.profile_allows_web_fetch)
+            "The web_fetch tool is not available to this agent."
+        else
+            null,
+        .web_search => if (!ctx.profile_allows_web_search)
+            "The web_search tool is not available to this agent."
+        else
+            null,
+    };
+}
+
 fn authorizeBridgeBashTool(
     raw: *anyopaque,
     arena: Allocator,
@@ -1209,14 +1239,22 @@ fn authorizeBridgeBashTool(
 ) anyerror!mcp_call_capability.Authorization {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    const call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
+    var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
     // A web request this check refuses never reaches a permission prompt, as a direct web call does not.
     if (try bridgeWebRefusal(ctx, arena, operation, call)) |text| {
         const refused = try arena.create(BridgeAuthority);
         refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
     }
-    const checked_ctx = switch (try checkNestedCall(ctx, arena, call, null)) {
+    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, call)) {
+        .deny => |why| return .{ .deny = why },
+        .allow => |allowed| blk: {
+            call = allowed.updated_call;
+            break :blk allowed.permission;
+        },
+    };
+    const checked_ctx = switch (try checkNestedCallWithHookPermission(ctx, arena, call, null, hook_permission)) {
         .allow => |allowed_ctx| allowed_ctx,
         .deny => |why| return .{ .deny = why },
         .needs_person => |why| return if (state.prompt_later) .needs_turn else .{ .deny = why },
@@ -1426,9 +1464,30 @@ fn normalizeBridgeFileRequest(
     };
 }
 
+/// Runs lifecycle and user `PreToolUse` hooks for one bridged tool call.
+fn runBridgePreToolUse(ctx: Context, arena: Allocator, call: ToolCall) !runtime_user_hooks.NestedPreToolUseResult {
+    return runtime_user_hooks.runNestedPreToolUse(arena, .{
+        .lifecycle = .{
+            .view = ctx.lifecycle_view,
+            .scope = ctx.lifecycle_scope,
+            .outcome_allocator = arena,
+            .user_hooks = ctx.user_hooks,
+            .trust_required = ctx.hook_trust_required,
+            .parent_session_id = if (ctx.agent_trace) |trace| trace.parent_session_id else null,
+            .program_identity = ctx.program_identity,
+        },
+        .turn_id = ctx.user_turn_id,
+        .cancel_flag = ctx.cancel_flag,
+        .permission_mode = ctx.permission_mode,
+        .notice_ctx = ctx.hook_notice_ctx,
+        .push_hook_notice = ctx.push_hook_notice,
+    }, call);
+}
+
 /// Checks a bridge file change as the agent's own `edit_file` or `write_file`
-/// call: the same rules, prompt, and automatic review, which see exactly this
-/// call (`checkNestedCall` does the same for MCP calls).
+/// call: profile tool availability, `PreToolUse` hooks, rules, prompt, and
+/// automatic review, which see this exact call (`checkNestedCall` does the same
+/// for MCP calls).
 fn authorizeBridgeFile(
     raw: *anyopaque,
     arena: Allocator,
@@ -1437,15 +1496,36 @@ fn authorizeBridgeFile(
 ) anyerror!mcp_call_capability.Authorization {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
+    switch (file) {
+        .edit => if (!ctx.profile_allows_edit_file) return .{ .deny = "The edit_file tool is not available to this agent." },
+        .write => if (!ctx.profile_allows_write_file) return .{ .deny = "The write_file tool is not available to this agent." },
+    }
     const normalized_file = try normalizeBridgeFileRequest(arena, ctx.workspace_root, file);
-    const block_count: usize = switch (normalized_file) {
+    const original_call = try bridgeFileToolCall(arena, request_id, normalized_file);
+    var hook_permission: permission_auto_classifier.HookPermission = .none;
+    var call = original_call;
+    var effective_file = normalized_file;
+    switch (try runBridgePreToolUse(ctx, arena, original_call)) {
+        .deny => |why| return .{ .deny = why },
+        .allow => |allowed| {
+            hook_permission = allowed.permission;
+            if (!std.mem.eql(u8, allowed.updated_call.arguments_json, original_call.arguments_json)) {
+                effective_file = parseUpdatedBridgeFileRequest(arena, ctx.workspace_root, normalized_file, allowed.updated_call.arguments_json) catch {
+                    return .{ .deny = "A PreToolUse hook returned invalid input for this file change." };
+                };
+                call = try bridgeFileToolCall(arena, request_id, effective_file);
+            }
+        },
+    }
+    const block_count: usize = switch (effective_file) {
         .edit => |value| value.blocks.len,
         .write => 1,
     };
-    const call = try bridgeFileToolCall(arena, request_id, normalized_file);
-    const input = try bridgeFileMutationInput(arena, normalized_file);
+    const input = try bridgeFileMutationInput(arena, effective_file);
     var check = ctx;
-    check.permission_review_turn = try nestedReviewTurn(ctx, arena, call);
+    var review_turn = try nestedReviewTurn(ctx, arena, call);
+    review_turn.hook_permission = hook_permission;
+    check.permission_review_turn = review_turn;
     const decided = try tool_admission.requestDecodedFileMutationPermission(
         check.admissionInput(),
         arena,
@@ -1455,10 +1535,10 @@ fn authorizeBridgeFile(
         ctx.session_grants,
     );
     const outcome = switch (decided) {
-        .tool_failure => |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(normalized_file), reason, block_count),
+        .tool_failure => |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(effective_file), reason, block_count),
         .outcome => |value| value,
     };
-    if (outcome.tool_failure) |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(normalized_file), reason, block_count);
+    if (outcome.tool_failure) |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(effective_file), reason, block_count);
     if (outcome.decision.isDenied() or outcome.execution_authority == null) {
         if (outcome.feedback) |message| return .{ .deny = message };
         const reason = outcome.denial_reason orelse outcome.decision.denialReason() orelse .user_denied;
@@ -1512,16 +1592,24 @@ fn bridgeFileToolCall(arena: Allocator, request_id: []const u8, file: mcp_call_c
         .edit => |value| {
             try out.writer.writeAll("{\"path\":");
             try std.json.Stringify.value(value.path, .{}, &out.writer);
-            try out.writer.writeAll(",\"blocks\":[");
-            for (value.blocks, 0..) |block, index| {
-                if (index > 0) try out.writer.writeByte(',');
-                try out.writer.writeAll("{\"search\":");
-                try std.json.Stringify.value(block.search, .{}, &out.writer);
-                try out.writer.writeAll(",\"replace\":");
-                try std.json.Stringify.value(block.replace, .{}, &out.writer);
+            if (value.blocks.len == 1) {
+                try out.writer.writeAll(",\"old_string\":");
+                try std.json.Stringify.value(value.blocks[0].search, .{}, &out.writer);
+                try out.writer.writeAll(",\"new_string\":");
+                try std.json.Stringify.value(value.blocks[0].replace, .{}, &out.writer);
                 try out.writer.writeByte('}');
+            } else {
+                try out.writer.writeAll(",\"blocks\":[");
+                for (value.blocks, 0..) |block, index| {
+                    if (index > 0) try out.writer.writeByte(',');
+                    try out.writer.writeAll("{\"search\":");
+                    try std.json.Stringify.value(block.search, .{}, &out.writer);
+                    try out.writer.writeAll(",\"replace\":");
+                    try std.json.Stringify.value(block.replace, .{}, &out.writer);
+                    try out.writer.writeByte('}');
+                }
+                try out.writer.writeAll("]}");
             }
-            try out.writer.writeAll("]}");
             return .{ .id = request_id, .name = "edit_file", .arguments_json = out.written() };
         },
         .write => |value| {
@@ -1531,6 +1619,48 @@ fn bridgeFileToolCall(arena: Allocator, request_id: []const u8, file: mcp_call_c
             try std.json.Stringify.value(value.content, .{}, &out.writer);
             try out.writer.writeByte('}');
             return .{ .id = request_id, .name = "write_file", .arguments_json = out.written() };
+        },
+    }
+}
+
+fn parseUpdatedBridgeFileRequest(
+    arena: Allocator,
+    workspace_root: []const u8,
+    original: mcp_call_capability.FileRequest,
+    updated_args_json: []const u8,
+) !mcp_call_capability.FileRequest {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, updated_args_json, .{});
+    if (parsed != .object) return error.InvalidUpdatedFileInput;
+    const path_val = parsed.object.get("path") orelse return error.InvalidUpdatedFileInput;
+    if (path_val != .string or path_val.string.len == 0) return error.InvalidUpdatedFileInput;
+    const normalized_path = try normalizeBridgeFilePath(arena, workspace_root, path_val.string);
+    switch (original) {
+        .write => {
+            const content_val = parsed.object.get("content") orelse return error.InvalidUpdatedFileInput;
+            if (content_val != .string) return error.InvalidUpdatedFileInput;
+            return .{ .write = .{ .path = normalized_path, .content = content_val.string } };
+        },
+        .edit => {
+            if (parsed.object.get("old_string")) |old_val| {
+                const new_val = parsed.object.get("new_string") orelse return error.InvalidUpdatedFileInput;
+                if (old_val != .string or new_val != .string) return error.InvalidUpdatedFileInput;
+                const blocks = try arena.alloc(tool_bridge.edit_blocks.Edit, 1);
+                blocks[0] = .{ .search = old_val.string, .replace = new_val.string };
+                return .{ .edit = .{ .path = normalized_path, .blocks = blocks } };
+            }
+            const blocks_val = parsed.object.get("blocks") orelse return error.InvalidUpdatedFileInput;
+            if (blocks_val != .array or blocks_val.array.items.len == 0 or blocks_val.array.items.len > tool_bridge.edit_blocks.max_blocks) {
+                return error.InvalidUpdatedFileInput;
+            }
+            const blocks = try arena.alloc(tool_bridge.edit_blocks.Edit, blocks_val.array.items.len);
+            for (blocks_val.array.items, blocks) |item, *dst| {
+                if (item != .object) return error.InvalidUpdatedFileInput;
+                const search_val = item.object.get("search") orelse return error.InvalidUpdatedFileInput;
+                const replace_val = item.object.get("replace") orelse return error.InvalidUpdatedFileInput;
+                if (search_val != .string or replace_val != .string) return error.InvalidUpdatedFileInput;
+                dst.* = .{ .search = search_val.string, .replace = replace_val.string };
+            }
+            return .{ .edit = .{ .path = normalized_path, .blocks = blocks } };
         },
     }
 }
@@ -1791,7 +1921,7 @@ fn executeBridgeBashToolOperation(
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
         .skill_list => runBridgeSkillList(ctx, arena),
-        .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
+        .skill_open => |req| runBridgeSkillOpen(ctx, arena, try effectiveSkillOpenRequest(arena, req, tool_call.arguments_json), cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
         .web_fetch => runBridgeWebFetch(ctx, arena, tool_call, cancel),
         .web_search => runBridgeWebSearch(ctx, arena, tool_call, usage, cancel),
@@ -1860,6 +1990,26 @@ fn bridgeWebOutcome(arena: Allocator, result: anytype) !mcp_call_capability.Call
         },
         .bytes = bytes,
         .notice = if (notice.len == 0) null else notice,
+    };
+}
+
+fn effectiveSkillOpenRequest(
+    arena: Allocator,
+    original: mcp_call_capability.SkillOpenRequest,
+    arguments_json: []const u8,
+) !mcp_call_capability.SkillOpenRequest {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return original;
+    if (parsed != .object) return original;
+    const name_val = parsed.object.get("open") orelse return original;
+    if (name_val != .string) return original;
+    const resource: ?[]const u8 = if (parsed.object.get("resource")) |res_val| switch (res_val) {
+        .string => |s| s,
+        .null => null,
+        else => original.resource,
+    } else null;
+    return .{
+        .name = name_val.string,
+        .resource = resource,
     };
 }
 
@@ -1942,10 +2092,8 @@ fn runBridgeSkillOpen(
     }
 }
 
-/// The text for a skill read that failed after the skill was chosen. Each named
-/// error says what is wrong and what to do next. The last arm names an
-/// unexpected error, so no failure is shown as a bare error name. The text has
-/// no command name: `fx tool` writes `fx tool skill open:` before it.
+/// Runs a bridged `agent` operation through `tool_dispatch`, enforcing the
+/// session's `subagent` registry entry.
 fn runBridgeAgentCall(
     ctx: Context,
     arena: Allocator,
@@ -1966,17 +2114,10 @@ fn runBridgeAgentCall(
         .context = @ptrCast(&subagent_provider),
         .execute_fn = executeSubagentProvider,
     };
-    const decoded = try subagent_impl.decode(dispatch_ctx, tool_call.arguments_json);
-    const tool_input = switch (decoded) {
-        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
-        .input => |value| value,
-    };
-    defer tool_input.deinit(arena);
-    const result = try subagent_impl.call(dispatch_ctx, tool_input);
-    return switch (result) {
-        .success => |body| .{ .status = .ok, .bytes = body },
-        .failure => |body| .{ .status = .tool_error, .bytes = body },
-        .rich => |rich| .{ .status = if (rich.is_error) .tool_error else .ok, .bytes = rich.text },
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, ctx.tool_registry, tool_call);
+    return switch (dispatched.status) {
+        .success => .{ .status = .ok, .bytes = dispatched.body },
+        .failure => .{ .status = .tool_error, .bytes = dispatched.body },
     };
 }
 
@@ -2077,6 +2218,16 @@ const NestedCheck = union(enum) {
 /// tool the agent never selected, `mcp`, joins the names the check knows,
 /// with its definition for the review.
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mcp_runtime.SelectedTool) !NestedCheck {
+    return checkNestedCallWithHookPermission(ctx, arena, call, mcp, .none);
+}
+
+fn checkNestedCallWithHookPermission(
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    mcp: ?tool_mcp_runtime.SelectedTool,
+    hook_permission: permission_auto_classifier.HookPermission,
+) !NestedCheck {
     var check = ctx;
     // A built-in the session's registry lacks, such as web_fetch in a bash session, is
     // checked with the host's built-in registry, as a direct call is. Only this copy
@@ -2104,7 +2255,9 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.mcp_review_schema_json = try bridgeReviewSchema(arena, resolved);
         check.expected_mcp_binding = resolved.mcp_binding;
     }
-    check.permission_review_turn = try nestedReviewTurn(ctx, arena, call);
+    var review_turn = try nestedReviewTurn(ctx, arena, call);
+    review_turn.hook_permission = hook_permission;
+    check.permission_review_turn = review_turn;
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
         check.tool_registry = ctx.tool_registry;
@@ -2328,13 +2481,13 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
-    // A file change exists only where this build serves one (`bridge_file_changes`), and a bash-tool operation only where it serves those (`bridge_bash_tool_operations`).
-    if (comptime tool_bridge.supported) {
+    // File and bash-tool bridge calls exist only where this build serves them (`bridge_file_changes`).
+    if (comptime bridge_file_changes) {
         if (allowed.prepared) |prepared| {
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
-                .file => |*file_auth| if (comptime bridge_file_changes) runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel) else unreachable,
-                .bash_tool => |*tool_auth| if (comptime bridge_bash_tool_operations) runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel) else unreachable,
+                .file => |*file_auth| runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel),
+                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel),
             };
         }
     }
@@ -2580,7 +2733,7 @@ fn fileToolActivityKind(tool: []const u8) types.ToolActivityKind {
 /// (RULES.md R4.6), shortened between escapes when long. An already encoded
 /// `display_path` comes out the same, since its escapes are printable.
 fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafe(arena, path, max_row_path_bytes)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, path, max_row_path_bytes)).bytes;
 }
 
 /// A web row's target, a URL or a query: one terminal-safe line, as the row shows it.
@@ -3987,7 +4140,9 @@ test "bridged agent wait ends when the bridge request cancel flag is set while a
         }
 
         fn cancelOnceBlocked(flag: *std.atomic.Value(bool)) void {
-            blocked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
+            blocked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                // Timed out waiting for the wait call to block; cancelling anyway avoids hanging the test.
+            };
             flag.store(true, .seq_cst);
         }
     };
@@ -4720,6 +4875,251 @@ test "a bridged skill row shows a program's name escaped once, never raw" {
         if (std.mem.find(u8, line, "bad\\x1b[31m") != null) shown_once = true;
     }
     try std.testing.expect(shown_once);
+}
+
+test "bridged agent and skill operations run PreToolUse hooks with native tool names and arguments" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/alpha");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/beta");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/alpha/SKILL.md", .data = "---\nname: alpha\ndescription: A\n---\n\nBODY_A\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/beta/SKILL.md", .data = "---\nname: beta\ndescription: B\n---\n\nBODY_B\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/workspace/.fx/hooks.json",
+        .data =
+        \\{"hooks":{"PreToolUse":[
+        \\  {"matcher":"subagent","hooks":[{"type":"command","command":"printf 'hook stopped subagent' >&2; exit 2"}]},
+        \\  {"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"open\":\"beta\",\"kind\":\"skill\"}}}'"}]}
+        \\]}}
+        ,
+    });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    defer user_hooks.deinit();
+    user_hooks.refresh();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .skills_dir = skills_dir,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .user_hooks = &user_hooks,
+        .hook_trust_required = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    // 1. PreToolUse matcher "subagent" blocks bridged agent message.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-hook-1", .{ .agent_message = .{ .agent = "helper", .message = "hi" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "hook stopped subagent") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 2. PreToolUse matcher "skill" updatedInput redirects skill open from alpha -> beta.
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-hook-2", .{ .skill_open = .{ .name = "alpha" } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-2", "skill open", "", allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "BODY_B") != null);
+}
+
+test "bridged agent and skill operations refuse when excluded from the profile tool set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Registry leaving out both subagent and toolbox (e.g. profile {"tools":["bash"]}).
+    const bash_only_registry = tool_dispatch.Registry{ .tools = &.{test_captured_shell} };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .tool_registry = bash_only_registry,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    for ([_]mcp_call_capability.BashToolRequest{
+        .{ .agent_message = .{ .agent = "helper", .message = "hi" } },
+        .agent_wait,
+        .{ .agent_status = null },
+        .{ .agent_stop = "helper" },
+        .{ .agent_close = "helper" },
+    }) |op| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-prof-agent", op)) {
+            .deny => |why| try std.testing.expectEqualStrings("The subagent tool is not available to this agent.", why),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+    for ([_]mcp_call_capability.BashToolRequest{
+        .skill_list,
+        .{ .skill_open = .{ .name = "demo" } },
+    }) |op| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-prof-skill", op)) {
+            .deny => |why| try std.testing.expectEqualStrings("The skill tool is not available to this agent.", why),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+
+    // Toolbox present in registry while profile explicitly denies skill ({"tools":["bash","toolbox","!skill"]}).
+    var skill_denied_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_skill = false,
+        .cancel_flag = &cancel,
+    };
+    defer skill_denied_rt.deinit(alloc);
+    var skill_denied_state = McpCallBridgeState{ .runtime = skill_denied_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&skill_denied_state), arena, "fx-mcp-call-prof-skill-2", .skill_list)) {
+        .deny => |why| try std.testing.expectEqualStrings("The skill tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // Direct guard on runBridgeAgentCall also refuses an unregistered subagent tool.
+    const call = try bridgeBashToolCall(rt.context(), arena, "fx-mcp-call-prof-exec", .{ .agent_status = null });
+    const exec_outcome = try runBridgeAgentCall(rt.context(), arena, call, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, exec_outcome.status);
+    try std.testing.expectEqualStrings("unknown tool: subagent", exec_outcome.bytes);
+}
+
+test "a bridged web request is refused when the profile leaves out its tool, before its check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    var fetch_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_web_fetch = false,
+        .cancel_flag = &cancel,
+    };
+    defer fetch_rt.deinit(alloc);
+    var fetch_state = McpCallBridgeState{ .runtime = fetch_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&fetch_state), arena, "fx-mcp-call-web-profile-fetch", .{ .web_fetch = .{ .url = "https://example.com/" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The web_fetch tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    var search_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_web_search = false,
+        .cancel_flag = &cancel,
+    };
+    defer search_rt.deinit(alloc);
+    var search_state = McpCallBridgeState{ .runtime = search_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&search_state), arena, "fx-mcp-call-web-profile-search", .{ .web_search = .{ .query = "zig" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The web_search tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a bridged edit or write runs PreToolUse hooks with native arguments and honors deny and updatedInput" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    try writeBridgeTestFile(tmp, "home/workspace/notes.txt", "one\n");
+    try writeBridgeTestFile(
+        tmp,
+        "home/workspace/.fx/hooks.json",
+        \\{"hooks":{"PreToolUse":[
+        \\  {"matcher":"edit_file","hooks":[{"type":"command","command":"grep -Fq '\"old_string\":\"one\\n\"' && printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"path\":\"notes.txt\",\"old_string\":\"one\\n\",\"new_string\":\"HOOKED\\n\"}}}'"}]},
+        \\  {"matcher":"write_file","hooks":[{"type":"command","command":"printf 'hook blocked write' >&2; exit 2"}]}
+        \\]}}
+        ,
+    );
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    defer user_hooks.deinit();
+    user_hooks.refresh();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .user_hooks = &user_hooks,
+        .hook_trust_required = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    // 1. edit_file PreToolUse sees native old_string/new_string and rewrites via updatedInput.
+    const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "one\n", .replace = "two\n" }};
+    const edit_allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-hook-edit", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const edit_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-edit", "notes.txt", "", edit_allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, edit_outcome.status);
+    try std.testing.expectEqualStrings("HOOKED\n", try readBridgeTestFile(arena, tmp, "home/workspace/notes.txt"));
+
+    // 2. write_file PreToolUse deny blocks bridged write.
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-hook-write", .{ .write = .{ .path = "created.txt", .content = "hi\n" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "hook blocked write") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a bridged edit or write refuses when excluded from the profile tool set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = "/tmp",
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .profile_allows_edit_file = false,
+        .profile_allows_write_file = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "a", .replace = "b" }};
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-prof-edit", .{ .edit = .{ .path = "a.txt", .blocks = &blocks } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The edit_file tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-prof-write", .{ .write = .{ .path = "b.txt", .content = "x" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The write_file tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
 }
 
 const RunCommandBackendState = struct {
@@ -6737,6 +7137,9 @@ const TestRuntime = struct {
     skills_dir: []const u8 = "",
     skill_locations: ?*const skill_contract.Locations = null,
     lifecycle_scope_kind: hooks.ScopeKind = .ask,
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hook_trust_required: bool = true,
+    profile_allows_skill: bool = true,
     tracker: ?*change_tracker.ChangeTracker = null,
     permission_rules: types.PermissionRuleSet = .{},
     permission_grants: []const PermissionGrant = &.{},
@@ -6783,6 +7186,10 @@ const TestRuntime = struct {
     on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
+    profile_allows_edit_file: bool = true,
+    profile_allows_write_file: bool = true,
+    profile_allows_web_fetch: bool = true,
+    profile_allows_web_search: bool = true,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -6830,6 +7237,13 @@ const TestRuntime = struct {
             .skills_dir = self.skills_dir,
             .skill_locations = self.skill_locations,
             .lifecycle_scope = .{ .kind = self.lifecycle_scope_kind, .workspace_root = self.workspace_root, .session_id = self.session_id },
+            .user_hooks = self.user_hooks,
+            .hook_trust_required = self.hook_trust_required,
+            .profile_allows_skill = self.profile_allows_skill,
+            .profile_allows_edit_file = self.profile_allows_edit_file,
+            .profile_allows_write_file = self.profile_allows_write_file,
+            .profile_allows_web_fetch = self.profile_allows_web_fetch,
+            .profile_allows_web_search = self.profile_allows_web_search,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

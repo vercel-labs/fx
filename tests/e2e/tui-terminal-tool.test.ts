@@ -2457,3 +2457,203 @@ test.skipIf(!tmuxAvailable())(
   },
   60_000,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile): profile leaving out subagent and skill refuses bridged agent and skill ops in yolo and ask mode",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "bashonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      const skillDir = join(fixture.workspace, ".fx", "skills", "demo");
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(
+        join(skillDir, "SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n\nBODY\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-profile.sh"),
+        [
+          'a_out=$(agent message helper "child-should-not-start" 2>&1); a_rc=$?',
+          's_out=$(skill open demo 2>&1); s_rc=$?',
+          'printf "a_rc=%d a_out=%s\\ns_rc=%d s_out=%s\\n" "$a_rc" "$a_out" "$s_rc" "$s_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_prof_${mode}`, "bash", {
+          command: ". ./run-profile.sh",
+        }),
+        fakeGatewayFinalText(`PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile bashonly`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run profile test.");
+      await active.waitForText(`PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2); // No child request reached gateway; no prompt needed in ask mode
+      const out = toolResultText(gateway.requests[1]!.body, `tui_prof_${mode}`);
+      expect(out).toContain("a_rc=5");
+      expect(out).toContain("subagent tool is not available to this agent");
+      expect(out).toContain("s_rc=5");
+      expect(out).toContain("skill tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile, web): profile leaving out web_fetch and web_search refuses bridged web ops in yolo and ask mode",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-web-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "webless");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-web-profile.sh"),
+        [
+          'f_out=$(web https://example.com/ 2>&1); f_rc=$?',
+          's_out=$(search zig 2>&1); s_rc=$?',
+          'printf "f_rc=%d f_out=%s\\ns_rc=%d s_out=%s\\n" "$f_rc" "$f_out" "$s_rc" "$s_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_web_prof_${mode}`, "bash", {
+          command: ". ./run-web-profile.sh",
+        }),
+        fakeGatewayFinalText(`WEB_PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile webless`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run web profile test.");
+      await active.waitForText(`WEB_PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultText(gateway.requests[1]!.body, `tui_web_prof_${mode}`);
+      expect(out).toContain("f_rc=5");
+      expect(out).toContain("The web_fetch tool is not available to this agent.");
+      expect(out).toContain("s_rc=5");
+      expect(out).toContain("The web_search tool is not available to this agent.");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash profile leaving out edit_file or write_file refuses bridged edit or write while default allows them",
+  async () => {
+    {
+      const fixture = createFixture("fx-tui-bash-profile-no-file-", { experimental: { bash_tool: true } });
+      const profileDir = join(fixture.home, ".fx", "agents", "bashonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      const target = join(fixture.workspace, "app.py");
+      writeFileSync(target, "before\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("bash_prof_none", "bash", {
+          command: [
+            "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nbefore\n=======\nafter\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+            "w_out=$(write created.txt <<'EOF' 2>&1\nhi\nEOF\n); w_rc=$?",
+            'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("PROFILE_NONE_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, `${shellQuote(FX_BIN)} --profile bashonly`);
+
+      await active.sendText("Try edit and write.");
+      await active.waitForText("PROFILE_NONE_DONE", TIMEOUT);
+
+      expect(readFileSync(target, "utf8")).toBe("before\n");
+      expect(existsSync(join(fixture.workspace, "created.txt"))).toBe(false);
+      const out = toolResultText(gateway.requests[1]!.body, "bash_prof_none");
+      expect(out).toContain("e_rc=5");
+      expect(out).toContain("edit_file tool is not available to this agent");
+      expect(out).toContain("w_rc=5");
+      expect(out).toContain("write_file tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+    {
+      const fixture = createFixture("fx-tui-bash-profile-editonly-", { experimental: { bash_tool: true } });
+      const profileDir = join(fixture.home, ".fx", "agents", "editonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Edit only", tools: ["bash", "edit_file"] }) + "\n",
+      );
+      const target = join(fixture.workspace, "app.py");
+      writeFileSync(target, "before\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("bash_prof_edit", "bash", {
+          command: [
+            "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nbefore\n=======\nafter\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+            "w_out=$(write created.txt <<'EOF' 2>&1\nhi\nEOF\n); w_rc=$?",
+            'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+          ].join("\n"),
+        }),
+        fakeGatewayFinalText("PROFILE_EDIT_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, `${shellQuote(FX_BIN)} --profile editonly`);
+
+      await active.sendText("Try edit and write.");
+      await active.waitForText("PROFILE_EDIT_DONE", TIMEOUT);
+
+      expect(readFileSync(target, "utf8")).toBe("after\n");
+      expect(existsSync(join(fixture.workspace, "created.txt"))).toBe(false);
+      const out = toolResultText(gateway.requests[1]!.body, "bash_prof_edit");
+      expect(out).toContain("e_rc=0");
+      expect(out).toContain("w_rc=5");
+      expect(out).toContain("write_file tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);

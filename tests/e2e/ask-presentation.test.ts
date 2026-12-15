@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
 import { processAlive } from "./process-alive";
+import { spawnFx } from "./fx-spawn";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -6037,6 +6037,118 @@ describe("fx ask with experimental.bash_tool", () => {
     expect(writeReview!.body).toContain("additions: 1");
     expect(writeReview!.body).toContain("deletions: 2");
   }, TIMEOUT);
+
+  test("2k: PreToolUse hooks for edit_file and write_file block or rewrite bridged edit and write", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "app.py"), "old\n");
+    const editHookMarker = join(root.workspace, "edit-hook-ran");
+    const writeHookMarker = join(root.workspace, "write-hook-ran");
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "edit_file",
+              hooks: [{ type: "command", command: `touch '${editHookMarker}'; echo 'blocked by edit_file hook' >&2; exit 2` }],
+            },
+            {
+              matcher: "write_file",
+              hooks: [{ type: "command", command: `touch '${writeHookMarker}'; echo 'blocked by write_file hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const trust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("bash-hook-deny", "bash", {
+        command: [
+          "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+          "w_out=$(write created.txt <<'EOF' 2>&1\nhi\nEOF\n); w_rc=$?",
+          'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook blocked.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--yolo", "--no-save", ...BASH_SETTING, "--config", "experimental.hooks=true", "Try edit and write with PreToolUse hooks."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    expect(existsSync(editHookMarker)).toBe(true);
+    expect(existsSync(writeHookMarker)).toBe(true);
+    expect(readFileSync(join(root.workspace, "app.py"), "utf8")).toBe("old\n");
+    expect(existsSync(join(root.workspace, "created.txt"))).toBe(false);
+    const out = toolResultText(gateway.requests[1]!.body, "bash-hook-deny");
+    expect(out).toContain("e_rc=5");
+    expect(out).toContain("blocked by edit_file hook");
+    expect(out).toContain("w_rc=5");
+    expect(out).toContain("blocked by write_file hook");
+
+    // Verify updatedInput on edit_file (old_string/new_string) and write_file (path/content).
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "edit_file",
+              hooks: [{
+                type: "command",
+                command: 'grep -q \'"old_string":"old\\\\n"\' && printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"path":"app.py","old_string":"old\\n","new_string":"rewritten\\n"}}}\'',
+              }],
+            },
+            {
+              matcher: "write_file",
+              hooks: [{
+                type: "command",
+                command: 'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"path":"hooked.txt","content":"from-hook\\n"}}}\'',
+              }],
+            },
+          ],
+        },
+      }),
+    );
+    const reTrust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(reTrust.code).toBe(0);
+
+    const rewriteGw = startFakeGateway([
+      fakeGatewayToolCall("bash-hook-rewrite", "bash", {
+        command: [
+          "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+          "w_out=$(write created.txt <<'EOF' 2>&1\nraw\nEOF\n); w_rc=$?",
+          'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook rewrote.\n"),
+    ]);
+    gateways.push(rewriteGw);
+
+    const rewriteRes = await runFx(
+      ["ask", "--json", "--yolo", "--no-save", ...BASH_SETTING, "--config", "experimental.hooks=true", "Rewrite edit and write via PreToolUse."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, rewriteGw), timeoutMs: TIMEOUT },
+    );
+    expect(rewriteRes.code).toBe(0);
+    expect(readFileSync(join(root.workspace, "app.py"), "utf8")).toBe("rewritten\n");
+    expect(existsSync(join(root.workspace, "created.txt"))).toBe(false);
+    expect(readFileSync(join(root.workspace, "hooked.txt"), "utf8")).toBe("from-hook\n");
+  }, TIMEOUT);
 });
 
 describe("fx tool and fx mcp call without MCP servers", () => {
@@ -6094,9 +6206,10 @@ describe("fx tool and fx mcp call without MCP servers", () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "app.py"), "print('a')\n");
     const command =
-      'echo "socket=[$FX_MCP_CALL_SOCKET] token=[$FX_MCP_CALL_TOKEN]"; "' +
+      'echo "socket=[$FX_MCP_CALL_SOCKET] token=[$FX_MCP_CALL_TOKEN]"; ' +
+      'err=$("' +
       FX_BIN +
-      '" tool edit app.py <<\'EOF\'\n<<<<<<< SEARCH\nprint(\'a\')\n=======\nprint(\'b\')\n>>>>>>> REPLACE\nEOF\necho "exit=$?"';
+      '" tool edit app.py <<\'EOF\' 2>&1\n<<<<<<< SEARCH\nprint(\'a\')\n=======\nprint(\'b\')\n>>>>>>> REPLACE\nEOF\n); rc=$?; printf "err=[%s]\\nexit=%s\\n" "$err" "$rc"';
     const gateway = startFakeGateway([
       fakeGatewayToolCall("run_tool_edit", "shell", { action: "run", command }),
       fakeGatewayFinalText("Checked.\n"),
@@ -7287,8 +7400,7 @@ describe("slice 6 break-it", () => {
     });
     gateways.push(gateway);
 
-    const child = nodeSpawn(
-      FX_BIN,
+    const child = spawnFx(
       ["ask", "--json", "--yolo", ...BASH_SETTING, "Hold on agent wait."],
       {
         cwd: root.workspace,
@@ -7383,8 +7495,7 @@ describe("slice 6 break-it", () => {
     });
     gateways.push(gateway);
 
-    const child = nodeSpawn(
-      FX_BIN,
+    const child = spawnFx(
       ["ask", "--json", "--yolo", ...BASH_SETTING, "Start helper and wait."],
       {
         cwd: root.workspace,
@@ -7945,6 +8056,118 @@ describe("slice 6 break-it", () => {
     expect(out).not.toContain("The MCP call failed");
     expect(out).not.toContain("InvalidSkillLocation");
   }, 15_000);
+
+  test("attack 13 (hooks, R4.1): bridged agent and skill ops honor PreToolUse deny hooks", async () => {
+    const root = createRoot();
+    const skillDir = join(root.workspace, ".fx", "skills", "demo");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\n\nBODY\n",
+    );
+    const agentHookMarker = join(root.workspace, "subagent-hook-ran");
+    const skillHookMarker = join(root.workspace, "skill-hook-ran");
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "subagent",
+              hooks: [{ type: "command", command: `touch '${agentHookMarker}'; echo 'blocked by subagent hook' >&2; exit 2` }],
+            },
+            {
+              matcher: "skill",
+              hooks: [{ type: "command", command: `touch '${skillHookMarker}'; echo 'blocked by skill hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const trust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("hooks_bash", "bash", {
+        command: [
+          'a_out=$(agent message helper "should-not-run" 2>&1); a_rc=$?',
+          's_out=$(skill open demo 2>&1); s_rc=$?',
+          'printf "a_rc=%d a_out=%s\\ns_rc=%d s_out=%s\\n" "$a_rc" "$a_out" "$s_rc" "$s_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook check done.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--yolo", "--config", "experimental.bash_tool=true", "--config", "experimental.hooks=true", "Test PreToolUse hooks."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(2);
+    expect(existsSync(agentHookMarker)).toBe(true);
+    expect(existsSync(skillHookMarker)).toBe(true);
+    const out = bashResultText(gateway.requests[1]!.body, "hooks_bash");
+    expect(out).toContain("a_rc=5");
+    expect(out).toContain("blocked by subagent hook");
+    expect(out).toContain("s_rc=5");
+    expect(out).toContain("blocked by skill hook");
+  }, TIMEOUT);
+
+  test("attack 14 (hooks, R4.1): bridged web ops honor PreToolUse deny hooks", async () => {
+    const root = createRoot();
+    const webHookMarker = join(root.workspace, "web-hook-ran");
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "web_fetch",
+              hooks: [{ type: "command", command: `touch '${webHookMarker}'; echo 'blocked by web hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const trust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("hooks_web", "bash", {
+        command: [
+          'w_out=$(web https://example.com/ 2>&1); w_rc=$?',
+          'printf "w_rc=%d w_out=%s\\n" "$w_rc" "$w_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Web hook check done.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--yolo", "--config", "experimental.bash_tool=true", "--config", "experimental.hooks=true", "Test web PreToolUse hooks."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(2);
+    expect(existsSync(webHookMarker)).toBe(true);
+    const out = bashResultText(gateway.requests[1]!.body, "hooks_web");
+    expect(out).toContain("w_rc=5");
+    expect(out).toContain("blocked by web hook");
+  }, TIMEOUT);
 });
 
 
