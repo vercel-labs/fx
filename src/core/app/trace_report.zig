@@ -100,6 +100,12 @@
 //!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
 //!   a `last_crash_record` per embedded line, with the line's object as
 //!   `record`.
+//! - `coverage`: `covers` (`this_process`: the call, tool, and event records
+//!   hold only what this fx process recorded) and `turn_ids` (`this_process`:
+//!   turn and step ids count from 1 in each process). A resumed session also
+//!   has `restored_turns`, the turns the session held before this process,
+//!   and `restored_saved_at`, when it was saved, so a trace with no calls is
+//!   not read as a session that did no work.
 //! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
 //!   bounded ring dropped; then a `compaction_event` per retained event:
 //!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
@@ -165,7 +171,9 @@
 //! - `network`: `retained`, `ok`, `errors`, `avg_ms`, `min_ms`, `max_ms`;
 //!   `session` {`calls`, `ok`, `errors`, `total_ms`}, totals that the bounded
 //!   ring does not limit; `complete`, whether the ring holds every call, and
-//!   when it does not, `oldest_retained_at`; `turns_retained`,
+//!   when it does not, `oldest_retained_at`; `restored_history` (true for a
+//!   resumed session, whose earlier calls are not in the totals, so
+//!   `complete` is false); `turns_retained`,
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
@@ -263,7 +271,9 @@
 //!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
-//!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
+//!   {`calls`, `outcomes`, `total_ms`}, `complete` (false for a resumed
+//!   session, with `restored_history` true, as for `network`),
+//!   `web_search_retained`,
 //!   `failed_retained`, the number of `failed_tool_call` records, and
 //!   `failed_complete`, whether they hold every call this session that did
 //!   not succeed.
