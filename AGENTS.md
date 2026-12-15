@@ -456,7 +456,10 @@ FX_RECORD=/tmp/bug.fxtape ./zig-out/bin/fx
 ./zig-out/bin/fx replay /tmp/bug.fxtape --frames
 ./zig-out/bin/fx replay /tmp/bug.fxtape --json
 ./zig-out/bin/fx replay /tmp/bug.fxtape --golden out.txt
+./zig-out/bin/fx replay /tmp/bug.fxtape --cells
 ```
+
+`--cells` prints the final screen as JSON: each row's text, the runs of cells that carry a style or a link, the cursor, and the terminal modes.
 
 The tape is deterministic — any reviewer can replay it without a TTY, and a golden file can be checked in as a regression test.
 
