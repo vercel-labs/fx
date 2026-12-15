@@ -7,7 +7,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import top_level_block, trigger_blocks, workflow_jobs
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 
@@ -49,6 +49,17 @@ def job_condition(workflow: str, check: str) -> str:
     raise AssertionError(f"no job reports {check}")
 
 
+def concurrency_group(workflow: str) -> str | None:
+    """The `group:` of the workflow's top-level `concurrency:` block, or None
+    when it has no such block or group. The block is read with
+    top_level_block, so a header with a comment after it is read as one, and
+    a line that starts with the key but is no whole header raises."""
+    if re.search(r"(?m)^concurrency:", workflow) is None:
+        return None
+    group = re.search(r"(?m)^  group: (.+)$", top_level_block(workflow, "concurrency"))
+    return None if group is None else group.group(1)
+
+
 def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
     """Evaluates the workflow's top-level `cancel-in-progress` for one event.
     GitHub reads only `true`, `false`, or one `${{ }}` expression there. This
@@ -58,10 +69,8 @@ def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bo
     It never coerces a type: `!`, `&&`, and `||` take booleans, `==` and
     `!=` take two values of the same type and do not chain, and the result
     must be a boolean. It raises AssertionError on anything else."""
-    block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
-    if block is None:
-        raise AssertionError("the workflow has no top-level concurrency")
-    value = re.search(r"^  cancel-in-progress: (.+)$", block.group(1), re.MULTILINE)
+    block = top_level_block(workflow, "concurrency")
+    value = re.search(r"^  cancel-in-progress: (.+)$", block, re.MULTILINE)
     if value is None:
         raise AssertionError("the workflow's concurrency has no cancel-in-progress")
     text = value.group(1).strip()
@@ -223,10 +232,10 @@ class MergeGroupTests(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             workflow = path.read_text(encoding="utf-8")
             events = triggers(workflow) & {"push", "schedule"}
-            group = re.search(r"^concurrency:\n(?:[ \t].*\n)*?  group: (.+)$", workflow, re.MULTILINE)
+            group = concurrency_group(workflow)
             # No group, or a group for each commit, leaves a newer run no
             # running run to cancel.
-            if not events or group is None or "github.sha" in group.group(1):
+            if not events or group is None or "github.sha" in group:
                 continue
             for event in sorted(events):
                 with self.subTest(workflow=path.name, event=event):
@@ -240,6 +249,21 @@ class MergeGroupTests(unittest.TestCase):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
                 self.assertTrue(cancels_in_progress(workflow, "pull_request"))
                 self.assertFalse(cancels_in_progress(workflow, "workflow_dispatch"))
+
+    def test_the_concurrency_readers_read_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so cancels_in_progress failed a workflow GitHub
+        # reads well, and the check over every workflow skipped it unseen. A
+        # `#` glued to the colon is no such key, as YAML reads it.
+        commented = "on:\n  push:\nconcurrency: # wait\n  group: g\n  cancel-in-progress: true\n\njobs:\n"
+        self.assertEqual("g", concurrency_group(commented))
+        self.assertTrue(cancels_in_progress(commented, "push"))
+        self.assertIsNone(concurrency_group("on:\n  push:\njobs:\n  a:\n    concurrency:\n      group: g\n"))
+        glued = commented.replace("concurrency: # wait", "concurrency:#wait")
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            concurrency_group(glued)
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            cancels_in_progress(glued, "push")
 
     def test_the_cancel_reader_evaluates_each_form(self) -> None:
         def workflow(value: str) -> str:
