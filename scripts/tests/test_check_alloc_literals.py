@@ -6,6 +6,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import check_alloc_literals as literals
 
@@ -215,7 +216,7 @@ class TreeTests(unittest.TestCase):
         forms = {
             "src/plain.zig": body("cafe", "state.arena.allocator()"),
             "src/accent.zig": body("caf\u00e9", "state.arena.allocator()"),
-            "src/wrapped.zig": body("cafe", "state\n        .arena\n        .allocator()").replace("    return", "    return", 1),
+            "src/wrapped.zig": body("cafe", "state\n        .arena\n        .allocator()"),
         }
         for path, text in forms.items():
             self.write(path, text)
@@ -232,6 +233,37 @@ class TreeTests(unittest.TestCase):
             "        .second = try gpa.dupe(u8, b),\n    };\n}\n",
         )
         self.assertEqual(literals.leaks(self.root), {"src/w.zig": [2]})
+
+    def test_only_the_object_or_first_argument_up_to_a_paren_or_comma_says_arena(self) -> None:
+        def literal(call: str) -> str:
+            return f"    return .{{ .first = try {call.format('a')}, .second = try {call.format('b')} }};\n"
+
+        self.write(
+            "src/calls.zig",
+            "pub fn f(self: *S, gpa: Allocator, a: []const u8, b: []const u8) !Pair {\n"
+            + literal("dupeAll(self.arena.allocator(), {})")
+            + literal("MY_ARENA.dupe(u8, {})")
+            + literal("dupeAll(get(arena), {})")
+            + literal("dupeAll(gpa, arena, {})")
+            + "}\n",
+        )
+        self.assertEqual(literals.leaks(self.root), {"src/calls.zig": [4, 5]})
+
+    def test_each_file_is_parsed_once(self) -> None:
+        self.write("src/plain.zig", "pub fn f() void {}\n")
+        self.write("src/marked.zig", "// check_alloc_literals: not a literal\npub fn g() void {}\n")
+        calls = []
+        real_read = literals.zig_facts.read
+
+        def read(root: pathlib.Path, paths: list[str], **views: bool) -> dict:
+            calls.append((sorted(paths), views.get("strings", False)))
+            return real_read(root, paths, **views)
+
+        with mock.patch.object(literals.zig_facts, "read", read):
+            self.assertEqual(literals.leaks(self.root), {})
+        parsed = [path for paths, _ in calls for path in paths]
+        self.assertEqual(sorted(parsed), ["src/marked.zig", "src/plain.zig"])
+        self.assertIn((["src/marked.zig"], True), calls)
 
     def test_a_pub_helper_is_production_code(self) -> None:
         self.write("src/a.zig", LEAKY.replace("fn makeTestPair", "pub fn makeTestPair"))

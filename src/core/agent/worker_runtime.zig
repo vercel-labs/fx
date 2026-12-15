@@ -5648,16 +5648,18 @@ pub const WorkerRuntime = struct {
         return try dupePendingBatchSnapshot(alloc, pending);
     }
 
-    /// True while the worker waits on an answer to its question batch.
-    /// Whether a permission request waits on the user's decision. The loop
-    /// checks it for a hidden agent, whose worker queues no event while it
-    /// waits, so that agent's approval prompt still shows.
-    pub fn awaitsPermissionDecision(self: *WorkerRuntime) bool {
+    /// The id of the permission request that waits on a decision, or null.
+    /// The loop checks it for a hidden agent, whose worker queues no event
+    /// while it waits, so that agent's approval prompt shows that request
+    /// and not one answered before it.
+    pub fn awaitedPermissionRequestId(self: *WorkerRuntime) ?u64 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        return self.permissionRequestAwaitingDecisionLocked();
+        if (!self.permissionRequestAwaitingDecisionLocked()) return null;
+        return self.pending_permission_request_shared.?.id;
     }
 
+    /// True while the worker waits on an answer to its question batch.
     pub fn hasPendingQuestionBatch(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
