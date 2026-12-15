@@ -59,7 +59,7 @@ The left column lists every path on the move map, `scripts/architecture_move_map
 | Today | Goes to |
 | --- | --- |
 | `src/core/agent/`, `src/core/session/`, `src/core/compactor/`, `src/core/subagent/`, `src/core/skills/`, `src/core/mcp/` | `src/libfx/` |
-| `src/core/tooling/`, `src/core/permissions/` | the tool runner and asking the host to `src/libfx/`; `tool_admission.zig` and the `file_mutation*` checks to `src/host/tools/`; the `auto` reviewer (`auto_classifier*`) to `src/host/` |
+| `src/core/tooling/`, `src/core/permissions/` | the tool runner and asking the host to `src/libfx/`; `src/core/tooling/tool_admission.zig` and the `src/core/tooling/file_mutation*` checks to `src/host/tools/`; the `auto` reviewer (`src/core/permissions/auto_classifier*`) to `src/host/` |
 | `src/builtins/gateway/permission_reviewer.zig` | `src/host/`, with the rest of the `auto` reviewer, as host policy |
 | `src/core/session_manager/` | the log format, schema and fold to `src/libfx/session/`; storage (`storage.zig`, with its locks, hard links and renames) to `src/host/` |
 | `src/mcp/` | `core/` and `protocol/` to `src/libfx/mcp/`; `io/` (HTTP, TLS, processes) to `src/host/power/` |
@@ -77,6 +77,6 @@ A path that is not in the table stays where it is until a later change decides i
 
 ## How the move is guarded
 
-- `scripts/check-architecture-lane.sh` fails a pull request without the `architecture` label when it creates `src/host/`, `src/libfx/`, `src/frontend/`, `src/bindings/`, or a folder inside them, moves a file into or out of them, or moves a file on the move map. Edits, and new files in folders that already exist, pass.
+- `ci/arch-v2/run.py` runs `scripts/check-architecture-lane.sh` on every pull request without the `architecture` label. The check fails when the pull request creates `src/host/`, `src/libfx/`, `src/frontend/`, `src/bindings/`, or a folder inside them, renames a file into or out of them, or renames a file on the move map. It sees a move only when git finds the rename, so it does not count a file that is deleted and added again with changes as a move. Edits, and new files in folders that already exist, pass.
 - `scripts/check-architecture-ratchet.sh` counts the imports that point the wrong way, from the TUI to the engine and from the engine to the TUI and `src/core/app/`, and fails when a file's count goes up. Its baseline is `scripts/architecture_ratchet_baseline.json`.
 - Code changes in place first, with the same behavior. A part moves only after nothing imports it the wrong way, and the move is a pure move made by `scripts/arch-move.py`, which also rewrites every path that names a moved file.
