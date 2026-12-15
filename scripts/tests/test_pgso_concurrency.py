@@ -5,7 +5,7 @@ import re
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import trigger_blocks
+from scripts.tests.workflow_text import top_level_block, trigger_blocks
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -19,11 +19,12 @@ def workflow_name(workflow: str) -> str:
 
 
 def concurrency(workflow: str) -> tuple[str, str]:
-    block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
-    if block is None:
-        raise AssertionError("the workflow has no top-level concurrency")
-    group = re.search(r"group: (.*)", block.group(1)).group(1).strip()
-    cancel = re.search(r"cancel-in-progress: (.*)", block.group(1)).group(1).strip()
+    """The group and cancel-in-progress of the workflow's top-level
+    `concurrency:` block, read with top_level_block, so a header with a
+    comment after it is read as one."""
+    block = top_level_block(workflow, "concurrency")
+    group = re.search(r"group: (.*)", block).group(1).strip()
+    cancel = re.search(r"cancel-in-progress: (.*)", block).group(1).strip()
     return group, cancel
 
 
@@ -134,6 +135,15 @@ class PgsoConcurrencyTests(unittest.TestCase):
         self.assertEqual({"schedule": "    - cron: '1 2 * * *'\n", "workflow_call": ""}, top_level_triggers(commented))
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             top_level_triggers("on:\n  workflow_call:#note\n  workflow_dispatch:\njobs:\n")
+
+    def test_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so a workflow GitHub reads well failed.
+        commented = "on:\n  workflow_call:\nconcurrency: # one\n  group: g\n\n  cancel-in-progress: true\njobs:\n"
+        self.assertEqual(("g", "true"), concurrency(commented))
+        for bad in ("concurrency:#one\n  group: g\n  cancel-in-progress: true\n", "jobs:\n  concurrency:\n    group: g\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+                concurrency(bad)
 
     def test_each_platform_keeps_its_own_group(self) -> None:
         context = {"workflow": "Release", "ref": "refs/heads/main"}

@@ -4003,6 +4003,56 @@ describe("fx ask web_fetch URLs", () => {
       }
     }
   }, TIMEOUT * 2);
+
+  // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
+  // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
+  // toolbox keeps, and a run of toolbox that carries the fetch.
+  const httpUrl = "http://alice:hunter2@example.com/a";
+  const toolboxRuns = [
+    { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+    { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+    { id: "run_nested_url", input: { run: "web_fetch", extra: { url: httpUrl } } },
+    { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+    { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    { id: "run_nested_refused", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } }, note: 1 } },
+  ];
+
+  test("fx ask --json and --stream-events name no credential of a toolbox run of web_fetch, carried or refused", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...toolboxRuns.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FXC4706_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      for (const secret of ["hunter2", "alice:"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of toolboxRuns) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          expect(JSON.stringify(record?.arguments), call.id).toContain("http://[redacted]@example.com/a");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of toolboxRuns) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start, call.id).toBeDefined();
+      }
+    }
+  }, TIMEOUT * 2);
 });
 
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux

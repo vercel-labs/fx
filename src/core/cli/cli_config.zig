@@ -730,9 +730,9 @@ const files_only_keys = [_][]const u8{
     "$schema",                    "additional_directories", "codex_model",
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "gateway_endpoint",       "grok_model",
-    "model",                      "models",                 "permission",
-    "fast_talker",                "providers",              "shortcuts",
+    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
+    "grok_model",                 "model",                  "models",
+    "permission",                 "providers",              "shortcuts",
     "skill_symlink_authorities",  "tool_placement",         "workspaces",
     "yolo_acknowledged",
 };

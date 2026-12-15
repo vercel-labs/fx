@@ -126,15 +126,20 @@ const crcTable = (() => {
 })();
 
 /// CRC32C, the checksum every log line ends with.
-function crc32c(bytes: Uint8Array): number {
+export function crc32c(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-/// Seals one log or index line as fx writes it: the payload, its CRC32C, a newline.
-function sealLine(head: string): string {
+/// Ends `head`, a log line's text before its checksum, with its CRC32C.
+function sealLogHead(head: string): string {
   return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+}
+
+/// `line` as one log line of fx's: its JSON, sealed with its CRC32C.
+export function sealLogLine(line: object): string {
+  return sealLogHead(JSON.stringify(line).slice(0, -1));
 }
 
 /// Writes `count` saved sessions straight into `home`'s store, each with one
@@ -154,8 +159,8 @@ export function writeListedSessions(home: string, count: number, workspaceOf: (i
     `{"v":1,"seq":7,"ts":${ts},"kind":"item","turn":1,"type":"assistant","data":{"text":"done","provider_replay":null,"standalone_response":false}`,
     `{"v":1,"seq":8,"ts":${ts},"kind":"item","turn":1,"type":"turn_end","data":{"files":[],"turn_summary":{"started_at_ms":${ts},"completed_at_ms":${ts},"thinking_duration_ms":0,"turn_duration_ms":0,"token_progress":{"input_tokens":1,"output_tokens":1,"input_exact":false,"output_exact":true}}}`,
     `{"v":1,"seq":9,"ts":${ts},"kind":"turn_committed","turn":1`,
-  ].map(sealLine).join("");
-  const closed = sealLine(`{"v":1,"seq":11,"ts":${ts},"kind":"closed"`);
+  ].map(sealLogHead).join("");
+  const closed = sealLogHead(`{"v":1,"seq":11,"ts":${ts},"kind":"closed"`);
   const index: string[] = [];
   for (let i = 0; i < count; i++) {
     const id = `l${String(i).padStart(11, "0")}`;
@@ -164,14 +169,14 @@ export function writeListedSessions(home: string, count: number, workspaceOf: (i
     const folder = join(store, id);
     mkdirSync(join(folder, "blobs"), { recursive: true, mode: 0o700 });
     const log = join(folder, "log.jsonl");
-    const first = sealLine(`{"v":1,"seq":1,"ts":${ts},"kind":"session_created","id":"${id}","workspace":${workspace},"role":"root","host":"app"`);
-    const title = sealLine(`{"v":1,"seq":10,"ts":${ts},"kind":"set","key":"title","value":"${titlePrefix}${i}"`);
+    const first = sealLogHead(`{"v":1,"seq":1,"ts":${ts},"kind":"session_created","id":"${id}","workspace":${workspace},"role":"root","host":"app"`);
+    const title = sealLogHead(`{"v":1,"seq":10,"ts":${ts},"kind":"set","key":"title","value":"${titlePrefix}${i}"`);
     writeFileSync(log, first + middle + title + closed, { mode: 0o600 });
     writeFileSync(join(folder, "lock"), "", { mode: 0o600 });
     // Whole seconds, so the stamp the index keeps reads back the same.
     const mtimeS = Math.floor(updatedMs / 1000);
     utimesSync(log, mtimeS, mtimeS);
-    index.push(sealLine(
+    index.push(sealLogHead(
       `{"op":"put","id":"${id}","role":"root","host":"app","workspace":${workspace},"origin":${workspace},` +
         `"title":"${titlePrefix}${i}","language":"und-Latn","created":${updatedMs - 1},"updated":${updatedMs},"turns":1,` +
         `"opened":[${updatedMs},0,0,0,0],"log":${statSync(log).size},"log_mtime":${mtimeS * 1000},"updated_key":"message","turns_key":"ended"`,
@@ -192,7 +197,7 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
     const before = text.slice(0, text.lastIndexOf(marker));
     const head = edit(before);
     expect(Buffer.byteLength(head)).toBe(Buffer.byteLength(before));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+    return sealLogHead(head);
   });
   writeFileSync(path, sealed.join(""));
 }
@@ -228,10 +233,7 @@ export function rebuildLog(home: string, id: string, edit: (line: any) => any | 
     const edited = edit(line);
     return edited === null ? [] : Array.isArray(edited) ? edited : [edited];
   });
-  const sealed = kept.map((line, index) => {
-    const head = JSON.stringify({ ...line, seq: index + 1 }).slice(0, -1);
-    return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
+  const sealed = kept.map((line, index) => sealLogLine({ ...line, seq: index + 1 }));
   writeFileSync(path, sealed.join(""));
 }
 

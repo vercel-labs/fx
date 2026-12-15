@@ -23,7 +23,7 @@ import unittest
 from collections.abc import Callable
 from unittest import mock
 
-from scripts import check_architecture_ratchet, check_boundaries, zig_facts, zig_imports, zig_text
+from scripts import check_architecture_lane, check_architecture_ratchet, check_boundaries, zig_facts, zig_imports, zig_text
 from scripts.tests.git_env import PlainGitModule, run_git
 from scripts.tests.sigterm import default_sigterm
 
@@ -99,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -146,7 +146,12 @@ class ShellScriptTests(unittest.TestCase):
                 for folder in rule.sources + rule.targets:
                     (repo / folder).mkdir(parents=True, exist_ok=True)
             (repo / check_architecture_ratchet.BASELINE).write_text("{}\n")
+            # The lane check reads the change from origin/main to HEAD, and
+            # the move map from both.
+            (repo / check_architecture_lane.MOVE_MAP).write_text("src/old/\n")
             git(repo, "add", "-A")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
                 with self.subTest(check=check):

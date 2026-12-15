@@ -3243,6 +3243,11 @@ fn maybeStartAcpTitleTask(
     if (comptime @import("builtin").is_test) return;
     if (comptime host_target.is_wasm) return;
     if (!state.session_titles or recovery) return;
+    // A prompt cancelled while its MCP tools loaded goes on only to end
+    // cancelled, and sends no model request
+    // (`tests/e2e/acp.test.ts` "ACP session/cancel ends a prompt as cancelled
+    // while it waits on an always-loaded server's tools/list that never answers").
+    if (session.cancel_flag.load(.seq_cst)) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;

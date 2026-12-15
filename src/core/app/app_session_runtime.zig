@@ -3042,7 +3042,7 @@ pub fn Runtime(comptime App: type) type {
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
                 if (resumedEditsOf(agent)) |tracker| tracker.adoptResumedPaths(std.heap.c_allocator, &held.resumed_edits);
-                setResumedArchiveBoundary(agent, task.holds_previous_cycle);
+                setResumedArchiveBoundary(agent, .{ .holds_previous_cycle = task.holds_previous_cycle, .cut = task.cycle_cut });
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
                     task.cycle.items.len,
@@ -4072,12 +4072,12 @@ pub fn Runtime(comptime App: type) type {
                     .agent = agent,
                     .resumed_edits = resumedEditsOf(agent),
                 };
-                const holds_previous = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
+                const visit = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
-                try app.installResumeProjection(agent, &projection, holds_previous);
-                setResumedArchiveBoundary(agent, holds_previous);
+                try app.installResumeProjection(agent, &projection, visit.holds_previous_cycle);
+                setResumedArchiveBoundary(agent, visit);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -6846,12 +6846,15 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn setResumedArchiveBoundary(agent: *AppAgent, holds_previous: bool) void {
+        fn setResumedArchiveBoundary(agent: *AppAgent, visit: session_adapter.Session.CycleVisit) void {
             agent.session_persistence.resumed_archive_boundary = null;
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            // A cut cycle's older turns stay in the log, and Ctrl+O starts at
+            // the cut as the screen does.
+            if (visit.cut) return;
             const v2 = agent.session_persistence.v2 orelse return;
             const newest = v2.previousCompactionCursor(null) catch return;
-            const boundary = if (!holds_previous)
+            const boundary = if (!visit.holds_previous_cycle)
                 newest.cursor
             else if (newest.cursor) |cursor|
                 (v2.previousCompactionCursor(cursor) catch return).cursor
@@ -6890,7 +6893,7 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &labels,
                 .agent = agent,
             };
-            const holds_previous = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
+            const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
             try projection.finalize();
             var scratch: transcript_runtime.TranscriptRuntime = .{};
             defer scratch.deinit(app.alloc);
@@ -6900,24 +6903,25 @@ pub fn Runtime(comptime App: type) type {
             // The scratch transcript runs the agent's window before the
             // replay is installed, as main's resume does.
             try scratch.setTranscriptWindowSaved(app.alloc, agent.session_persistence.v2 != null);
-            try app.installResumeProjectionInto(agent, &projection, &scratch, holds_previous);
+            try app.installResumeProjectionInto(agent, &projection, &scratch, visit.holds_previous_cycle);
             var slot: transcript_runtime.TranscriptSlot = .{};
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
-            setResumedArchiveBoundary(agent, holds_previous);
+            setResumedArchiveBoundary(agent, visit);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
-        /// True when the replayed turns are the cycle before the newest
-        /// compaction, because no turn finished after it.
+        /// Whether the replayed turns are the cycle before the newest
+        /// compaction, because no turn finished after it, and whether the
+        /// cycle was cut (`session_adapter.Session.CycleVisit`).
         fn replayResumedHistoryToSink(
             app: *App,
             agent: *AppAgent,
             sink: anytype,
             context_history: []const types.HistoryTurn,
             labels: *HistoricalSessionLabels,
-        ) !bool {
+        ) !session_adapter.Session.CycleVisit {
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 // The screen holds the newest compaction cycle; Ctrl+O reads
                 // the older ones from the log.
@@ -6932,13 +6936,18 @@ pub fn Runtime(comptime App: type) type {
                         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
                             return replayHistoryToSinkIncremental(self.app, self.agent, self.sink, &.{turn}, &self.has_prior_turns, self.labels);
                         }
+
+                        /// The notice goes where the cut cycle's turns start.
+                        pub fn cycleCut(self: *@This()) !void {
+                            try self.sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
+                        }
                     };
                     var visitor = Visitor{ .app = app, .agent = agent, .sink = sink, .labels = labels };
                     return v2.visitHistorySinceCompaction(app.alloc, &visitor);
                 }
             }
             try replayHistoryToSink(app, agent, sink, context_history, labels);
-            return false;
+            return .{};
         }
 
         /// Replays `history` to `sink` with the resume notice. A fork's notice
@@ -6954,15 +6963,15 @@ pub fn Runtime(comptime App: type) type {
             notice: ResumeNotice,
             history: []const types.HistoryTurn,
             labels: *HistoricalSessionLabels,
-        ) !bool {
+        ) !session_adapter.Session.CycleVisit {
             // Only a real title enters the cache: the fallback placeholder must
             // not count as an existing title, or background title generation
             // would consider the session already named and never run.
             if (display.present) try setCachedSessionTitle(app, agent, display.title);
             if (notice != .fork) try writeResumeNotice(app, sink, display, notice);
-            const holds_previous = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
             if (notice == .fork) try writeResumeNotice(app, sink, display, notice);
-            return holds_previous;
+            return visit;
         }
 
         fn writeResumeNotice(
