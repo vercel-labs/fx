@@ -21,6 +21,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   hasEmptyComposer,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -32,10 +33,14 @@ import {
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { writtenBytesHolding } from "./tape-writes";
+import { shownFileState } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const TIMEOUT = 90_000;
+// Half the test's timeout, so a wait that never ends fails with what it
+// waited for while the test can still report it.
+const WAIT_TIMEOUT_MS = TIMEOUT / 2;
 const COMPOSER_LIMIT_PASTE_TIMEOUT = TIMEOUT * 3;
 const COMPOSER_BYTE_LIMIT = 8 * 1024 * 1024;
 const PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
@@ -58,14 +63,13 @@ let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
 let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
 let keyCheck: ReturnType<typeof startHeldKeyCheck> | null = null;
-// The trace of a test that holds a key save, and the watchers that wait on it.
+// The trace of a test that holds a key save.
 let keySaveTraceDir: string | null = null;
-const traceWatchers: Array<ReturnType<typeof watch>> = [];
-let exitWatcher: FSWatcher | null = null;
+// The watchers of `watchUntil`, which a test can end while they still wait.
+const watchers: FSWatcher[] = [];
 
 afterEach(async () => {
-  exitWatcher?.close();
-  exitWatcher = null;
+  for (const watcher of watchers.splice(0)) watcher.close();
   await session?.kill();
   session = null;
   ptyFx?.kill();
@@ -74,7 +78,6 @@ afterEach(async () => {
   keyCheck?.release();
   keyCheck?.stop();
   keyCheck = null;
-  for (const watcher of traceWatchers.splice(0)) watcher.close();
   if (keySaveTraceDir) rmSync(keySaveTraceDir, { recursive: true, force: true });
   keySaveTraceDir = null;
   gateway?.stop();
@@ -607,20 +610,54 @@ function exitRecordingLaunch(exitPath: string, blockSighup: boolean): string {
   return `python3 -c 'import signal, subprocess, sys; ${block}status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))' ${shellQuote(exitPath)}`;
 }
 
-/// Resolves once `path` exists. The test's own timeout bounds the wait.
-function fileAppears(path: string): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      exitWatcher?.close();
-      exitWatcher = null;
-      resolve();
+/// Resolves once `ready` holds. It checks at once and on each change to
+/// `watched`, not on a clock. After `timeoutMs` it fails with `label` and
+/// what `shown` holds (`shownFileState`).
+function watchUntil(watched: string, ready: () => boolean, label: string, shown: string, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const settle = (failure?: Error) => {
+      clearTimeout(deadline);
+      watcher.close();
+      if (failure) reject(failure);
+      else resolve();
     };
-    exitWatcher = watch(dirname(path), () => {
-      if (existsSync(path)) done();
+    // The watcher comes first: when `watch` throws, no deadline is left to fire.
+    const watcher = watch(watched, () => {
+      if (ready()) settle();
     });
-    if (existsSync(path)) done();
+    watchers.push(watcher);
+    const deadline = setTimeout(
+      () => settle(new Error(`waited ${timeoutMs} ms for ${label}; ${shown} holds:\n${shownFileState(shown)}`)),
+      timeoutMs,
+    );
+    if (ready()) settle();
   });
 }
+
+/// Resolves once `path` exists.
+function fileAppears(path: string, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
+  return watchUntil(dirname(path), () => existsSync(path), path, dirname(path), timeoutMs);
+}
+
+// FXC-4711: this wait had no deadline of its own, so an exit that never came
+// hung until the test's timeout and named nothing.
+test("fileAppears gives up at its deadline and names the file and what its folder holds", async () => {
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "fx-file-appears-")));
+  try {
+    writeFileSync(join(folder, "other"), "line\n\x1b[0m");
+    const status = join(folder, "status");
+    const failure = await fileAppears(status, 50).then(
+      () => null,
+      (error: Error) => error,
+    );
+    expect(failure?.message.split("\n")).toEqual([
+      `waited 50 ms for ${status}; ${folder} holds:`,
+      `other (9 characters): ${JSON.stringify("line\n\x1b[0m")}`,
+    ]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5_000);
 
 for (const quit of ["ctrl_c", "hang_up"] as const) {
   test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
@@ -1830,10 +1867,9 @@ for (
       // the file fx captured it into is never read again (D84).
       scenario.damage(historyImageSnapshotPath(before));
       await active.sendKeys("Up");
-      await active.waitForPane(
-        (pane) => composerContains(pane, "remember image") && composerContains(pane, "[Image 1]"),
-        TIMEOUT,
-      );
+      // The sent prompt stays in the transcript as "┃ [Image 1] remember image",
+      // so only the composer's own row proves the recall, under a fresh id.
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ [Image 2] remember image", TIMEOUT);
 
       expect(active.isAlive()).toBe(true);
       expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -1869,8 +1905,7 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForPane(
       (pane) =>
-        composerContains(pane, "history skill") &&
-        composerContains(pane, "review") &&
+        lastComposerLine(pane) === "┃ review history skill" &&
         !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
@@ -2186,10 +2221,6 @@ function visibleText(output: string): string {
 test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
   expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b]0;title\x07pa04")).toBe("pa01pa02pa03pa04");
 });
-
-// Half the test's timeout, so a wait that never ends fails with what it
-// waited for while the test can still report it.
-const WAIT_TIMEOUT_MS = TIMEOUT / 2;
 
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
 async function waitForOutput(
@@ -2779,21 +2810,31 @@ function keySaveTrace(from = 0): string {
   return readFileSync(keySaveTracePath(), "latin1").slice(from);
 }
 
-// Resolves once fx's trace holds `text` after byte `from`. It wakes on each
-// write to the file, not on a clock; the test's own timeout bounds it.
-function keySaveTraceHolds(text: string, from: number): Promise<void> {
-  return new Promise((resolve) => {
-    const watcher = watch(keySaveTracePath(), () => {
-      if (keySaveTrace(from).includes(text)) done();
-    });
-    traceWatchers.push(watcher);
-    const done = () => {
-      watcher.close();
-      resolve();
-    };
-    if (keySaveTrace(from).includes(text)) done();
-  });
+// Resolves once fx's trace holds `text` after byte `from`.
+function keySaveTraceHolds(text: string, from: number, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
+  const trace = keySaveTracePath();
+  const label = `${JSON.stringify(text)} in fx's trace after byte ${from}`;
+  return watchUntil(trace, () => keySaveTrace(from).includes(text), label, trace, timeoutMs);
 }
+
+// FXC-4711: this wait had no deadline of its own, so a trace line that never
+// came hung until the test's timeout and named nothing.
+test("keySaveTraceHolds gives up at its deadline and names the text and the end of fx's trace", async () => {
+  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
+  const before = "paste begin owner=composer\n";
+  const after = `${"y".repeat(2100)}\n\x1b[0mend`;
+  writeFileSync(keySaveTracePath(), before + after);
+  const failure = await keySaveTraceHolds("paste begin owner=composer", before.length, 50).then(
+    () => null,
+    (error: Error) => error,
+  );
+  const lines = failure?.message.split("\n") ?? [];
+  expect(lines).toEqual([
+    `waited 50 ms for "paste begin owner=composer" in fx's trace after byte ${before.length}; ${keySaveTracePath()} holds:`,
+    `...${JSON.stringify(after.slice(-2000))}`,
+  ]);
+  expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+}, 5_000);
 
 // What fx's trace must never hold, and what the test must find in it.
 function expectKeySaveTrace(from: number, line: string): void {

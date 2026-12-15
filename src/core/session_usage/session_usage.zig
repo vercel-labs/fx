@@ -68,6 +68,31 @@ pub const Usage = struct {
             }
         }
     }
+
+    /// One request's counts after newer evidence: each count `newer`
+    /// reports replaces the known one, and a count it does not report keeps
+    /// the known one, since a confirmation that leaves a count out has not
+    /// unlearned it.
+    fn updatedBy(self: Usage, newer: Usage) Usage {
+        var updated = self;
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+            if (@field(newer, name)) |amount| @field(updated, name) = amount;
+        }
+        return updated;
+    }
+
+    /// Moves a sum from one request's `before` counts to its `after` counts,
+    /// saturating, so the sum counts the request once at its newest counts.
+    /// Each count `after` holds, `updatedBy` kept or set, so a count `after`
+    /// lacks is one neither side has.
+    fn move(self: *Usage, before: Usage, after: Usage) void {
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+            if (@field(after, name)) |amount| {
+                const others = (@field(self, name) orelse 0) -| (@field(before, name) orelse 0);
+                @field(self, name) = others +| amount;
+            }
+        }
+    }
 };
 
 /// The unit of an amount. Amounts of different units never add.
@@ -248,7 +273,7 @@ pub const Ledger = struct {
         /// A new request: the caller counts it in the D92 totals too.
         added,
         /// The same request again: its newest evidence replaced the older,
-        /// and the D92 totals already count it.
+        /// and the D92 totals count it once at its newest counts.
         replaced,
         /// No row could take it; it counts in the D92 totals only.
         unattributed,
@@ -256,23 +281,35 @@ pub const Ledger = struct {
 
     /// Counts one billed request. Pure and allocation-free.
     pub fn record(self: *Ledger, usage: Usage, source: Source) Outcome {
-        if (!validProvider(source.provider)) return .unattributed;
+        return self.recordCounts(usage, source).outcome;
+    }
+
+    /// What `record` did, and the request's counts before and after it.
+    const Recorded = struct {
+        outcome: Outcome,
+        before: Usage = .{},
+        after: Usage,
+    };
+
+    fn recordCounts(self: *Ledger, usage: Usage, source: Source) Recorded {
+        if (!validProvider(source.provider)) return .{ .outcome = .unattributed, .after = usage };
         const request_id: ?[]const u8 = if (source.request_id) |id| (if (validText(id, max_request_id_bytes)) id else null) else null;
         // The request keeps the billing mode it was first recorded under.
         if (request_id) |id| if (self.findOpen(source.provider, id)) |open| {
-            open.usage = usage;
+            const before = open.usage;
+            open.usage = before.updatedBy(usage);
             open.price = source.price;
-            return .replaced;
+            return .{ .outcome = .replaced, .before = before, .after = open.usage };
         };
-        const row = self.rowFor(source.provider, source.billing) orelse return .unattributed;
+        const row = self.rowFor(source.provider, source.billing) orelse return .{ .outcome = .unattributed, .after = usage };
         const id = request_id orelse {
             self.row_buffer[row].settled.add(.ofRequest(usage, source.price));
-            return .added;
+            return .{ .outcome = .added, .after = usage };
         };
         if (self.open_count == max_open) self.settleOldest();
         self.open_buffer[self.open_count] = .{ .row = row, .id = .of(id), .usage = usage, .price = source.price };
         self.open_count += 1;
-        return .added;
+        return .{ .outcome = .added, .after = usage };
     }
 
     pub fn rows(self: *const Ledger) []const Row {
@@ -342,16 +379,18 @@ fn validText(text: []const u8, max_bytes: usize) bool {
 
 /// Records one reply into the session's D92 totals and its providers
 /// record, as the session writer does before it saves both in one line:
-/// the request goes into the ledger, and the totals count it unless the
-/// ledger already counts it (`tests/tla/session_usage/SessionUsage.tla`
+/// the request goes into the ledger, and the totals move by the same change
+/// to its counts, so a request the ledger already counts is counted once at
+/// its newest counts (`tests/tla/session_usage/SessionUsage.tla`
 /// TotalsMatch). A record this fx cannot read, or none, takes nothing.
 pub fn recordReply(totals: *Usage, saved: *Saved, reply: Reply) Ledger.Outcome {
-    const outcome: Ledger.Outcome = switch (saved.*) {
-        .ledger => |*ledger| if (reply.source) |source| ledger.record(reply.usage, source) else .unattributed,
-        .absent, .foreign => .unattributed,
+    const unattributed: Ledger.Recorded = .{ .outcome = .unattributed, .after = reply.usage };
+    const recorded = switch (saved.*) {
+        .ledger => |*ledger| if (reply.source) |source| ledger.recordCounts(reply.usage, source) else unattributed,
+        .absent, .foreign => unattributed,
     };
-    if (outcome != .replaced) totals.add(reply.usage);
-    return outcome;
+    totals.move(recorded.before, recorded.after);
+    return recorded.outcome;
 }
 
 /// The providers' record a `set usage` value holds.
@@ -360,27 +399,54 @@ pub const Saved = union(enum) {
     /// D92 totals stay unattributed.
     absent,
     ledger: Ledger,
-    /// A record this fx cannot read, such as a newer fx's, kept as JSON of
-    /// the same meaning so a later write saves it back unchanged (R3.5).
+    /// A record this fx cannot read, such as a newer fx's, kept byte for
+    /// byte so a later write saves it back unchanged (R3.5).
     foreign: []const u8,
 };
 
 /// Reads the providers' record of a `set usage` value. Never fails on bad
 /// bytes: a value that is not a JSON object has no record, and a record this
-/// fx cannot read is `foreign`. Slices point into `arena`.
+/// fx cannot read is `foreign`. Slices point into `raw` or `arena`.
 pub fn decode(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!Saved {
-    const Fields = struct { providers: ?std.json.Value = null };
-    const value = std.json.parseFromSliceLeaky(Fields, arena, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .absent,
-    };
-    const providers = value.providers orelse return .absent;
-    const providers_raw = try std.json.Stringify.valueAlloc(arena, providers, .{});
+    const providers_raw = try providersText(arena, raw) orelse return .absent;
     const wire = std.json.parseFromSliceLeaky(Wire, arena, providers_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .foreign = providers_raw },
     };
     return if (ledgerOf(wire)) |ledger| .{ .ledger = ledger } else .{ .foreign = providers_raw };
+}
+
+/// The exact text of a value's `providers` field, or null when the value is
+/// not one JSON object, names the field twice, or holds null in it. Only the
+/// scanner reads it, at any depth: `std.json.Stringify` stops past 256
+/// levels in safe builds, so a record this fx keeps as `foreign` is never
+/// written back through it. Points into `raw`.
+fn providersText(arena: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    return scanProviders(arena, raw) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+fn scanProviders(arena: std.mem.Allocator, raw: []const u8) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(arena, raw);
+    if (try scanner.next() != .object_begin) return null;
+    var providers: ?[]const u8 = null;
+    while (true) {
+        const name = switch (try scanner.nextAlloc(arena, .alloc_if_needed)) {
+            .object_end => break,
+            .string, .allocated_string => |text| text,
+            else => return error.UnexpectedToken,
+        };
+        const start = scanner.cursor;
+        try scanner.skipValue();
+        if (!std.mem.eql(u8, name, "providers")) continue;
+        if (providers != null) return null;
+        providers = std.mem.trimStart(u8, raw[start..scanner.cursor], ": \t\r\n");
+    }
+    if (try scanner.next() != .end_of_document) return null;
+    const text = providers orelse return null;
+    return if (std.mem.eql(u8, text, "null")) null else text;
 }
 
 /// The `set usage` value: the D92 totals, then the providers' record unless
@@ -779,6 +845,54 @@ test "a record this fx cannot read is kept as it is" {
     for (broken) |raw| try std.testing.expect(try decode(a, raw) == .foreign);
 }
 
+/// One level past the depth `std.json.Stringify` writes in safe builds.
+const past_stringify_depth = 257;
+const deep_providers_value = "{\"input_tokens\":3,\"providers\":" ++ @as([past_stringify_depth]u8, @splat('[')) ++ @as([past_stringify_depth]u8, @splat(']')) ++ "}";
+
+test "a providers record nested past the depth Stringify writes is kept byte for byte" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try decode(a, deep_providers_value);
+    try std.testing.expect(read == .foreign);
+    const written = try encode(a, .{ .input_tokens = 4 }, &read);
+    try std.testing.expect(std.mem.endsWith(u8, written, deep_providers_value["{\"input_tokens\":3".len..]));
+    try std.testing.expect(try decode(a, written) == .foreign);
+}
+
+test "a foreign record keeps its own spacing and escapes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try decode(a, "{ \"provid\\u0065rs\" : {\"v\": 2,\t\"x\":\"\\u00e9\"} , \"input_tokens\":3}");
+    try std.testing.expectEqualStrings("{\"v\": 2,\t\"x\":\"\\u00e9\"}", read.foreign);
+    try std.testing.expectEqualStrings("-1.5e3", (try decode(a, "{\"providers\":-1.5e3 }")).foreign);
+    for ([_][]const u8{ "{\"providers\":null}", "{\"providers\":{\"v\":2},\"providers\":{\"v\":2}}", "{\"providers\":{\"v\":2}} x", "{\"providers\":{\"v\":2}" }) |raw| {
+        try std.testing.expect(try decode(a, raw) == .absent);
+    }
+}
+
+test "a repeated request's newer counts replace its older ones in the ledger and the totals alike" {
+    var totals: Usage = .{ .input_tokens = 7 };
+    var saved: Saved = .{ .ledger = .{} };
+    const first = withId(gateway, "gen_1", .pending);
+    try std.testing.expectEqual(Ledger.Outcome.added, recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100 }, .source = first }));
+    const refined = withId(gateway, "gen_1", .{ .reported = usd("0.01") });
+    try std.testing.expectEqual(Ledger.Outcome.replaced, recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 120, .output_tokens = 25 }, .source = refined }));
+    try std.testing.expectEqual(Usage{ .input_tokens = 127, .output_tokens = 25 }, totals);
+    try std.testing.expectEqual(Usage{ .input_tokens = 120, .output_tokens = 25 }, saved.ledger.total(0).usage);
+
+    // A confirmation that reports no counts keeps the ones already known.
+    try std.testing.expectEqual(Ledger.Outcome.replaced, recordReply(&totals, &saved, .{ .usage = .{}, .source = refined }));
+    try std.testing.expectEqual(Usage{ .input_tokens = 127, .output_tokens = 25 }, totals);
+    try std.testing.expectEqual(Usage{ .input_tokens = 120, .output_tokens = 25 }, saved.ledger.total(0).usage);
+
+    // A lower count replaces a higher one in both.
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 90 }, .source = refined });
+    try std.testing.expectEqual(Usage{ .input_tokens = 97, .output_tokens = 25 }, totals);
+    try std.testing.expectEqual(Usage{ .input_tokens = 90, .output_tokens = 25 }, saved.ledger.total(0).usage);
+}
+
 /// The most bytes the fuzz test reads as one saved value.
 const fuzz_value_bytes = 4096;
 
@@ -789,6 +903,7 @@ test "a saved usage value's providers record reads or is kept on fuzzed bytes, a
             "{\"providers\":{\"v\":1,\"rows\":[{\"provider\":\"gateway\",\"billing\":\"metered\",\"settled\":{\"requests\":1,\"usd\":\"0.004\"}}],\"open\":[{\"provider\":\"gateway\",\"billing\":\"metered\",\"id\":\"gen_1\",\"usage\":{\"input_tokens\":5},\"price\":{\"reported\":{\"unit\":\"usd\",\"value\":\"0.004\"}}}]}}",
             "{\"providers\":{\"v\":2}}",
             "{\"providers\":{\"v\":1,\"rows\":[{\"provider\":\"g\",\"settled\":{\"requests\":4294967295,\"usd\":\"340282366920938463463374607.431768211455\"}}]}}",
+            deep_providers_value,
         }) ++ @import("fuzz_corpus").session_usage_value.*),
     });
 }

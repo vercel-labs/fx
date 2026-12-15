@@ -24,6 +24,7 @@
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const secret = @import("../../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1061,7 +1062,14 @@ pub const Reader = struct {
         const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failRequest(alloc, .malformed, now_ms);
         if (size > self.max_payload_bytes - self.payload.items.len) return self.failRequest(alloc, .too_large, now_ms);
-        self.payload.ensureUnusedCapacity(alloc, size) catch {
+        // Copied text may be a key (`RULES.md` R4.8), so its buffer grows
+        // through `secret.Wiping`: each block the growth gives back is wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        const grow_alloc = switch (self.request_kind) {
+            .text => wiping.allocator(),
+            .image => alloc,
+        };
+        self.payload.ensureUnusedCapacity(grow_alloc, size) catch {
             debug_trace.logf(
                 "clipboard",
                 "clipboard payload buffer unavailable bytes={d} kind={s} reason=out_of_memory",
@@ -2260,6 +2268,37 @@ test "reader reports busy paste event without disturbing an open Ctrl+V request"
         try testing.expectEqualStrings(test_png, outcome.image.items);
         try testing.expect(!reader.pending());
     }
+}
+
+test "a chunked text reply gives back no block that still holds the copied key" {
+    const key = "sk-OSC5522-CHUNKED-4697";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = key };
+    const alloc = scan.allocator();
+    var reader: Reader = .{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 64 * 1024, .text);
+    reader.beginPacket(alloc, 0);
+    for ("type=read:status=OK\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 0);
+
+    const filler: [3 * 1024]u8 = @splat('x');
+    const chunks = [_][]const u8{ key, &filler, &filler, &filler };
+    for (chunks, 1..) |chunk, now_ms| {
+        const payload = try encodeBase64Alloc(testing.allocator, chunk);
+        defer testing.allocator.free(payload);
+        const body = try testing.allocator.print("type=read:status=DATA:mime={s};{s}", .{ text_mime_base64, payload });
+        defer testing.allocator.free(body);
+        reader.beginPacket(alloc, @intCast(now_ms));
+        for (body) |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+        for ("\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+    }
+    reader.beginPacket(alloc, 10);
+    for ("type=read:status=DONE\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 10);
+
+    var outcome = reader.takeTextOutcome().?;
+    try testing.expect(std.mem.startsWith(u8, outcome.text.items, key));
+    try testing.expectEqual(key.len + 3 * filler.len, outcome.text.items.len);
+    outcome.deinit(alloc);
+    try scan.expectWiped();
 }
 
 test "reader assembles chunked text replies, skips non-matching mimes, enforces cap, and handles EPERM" {
