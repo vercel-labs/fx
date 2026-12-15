@@ -33,7 +33,7 @@ import { join } from "node:path";
 import { artifacts, binary, targetHelpers } from "../lib/context";
 import { MID_PROPERTIES, checkRuntime, observe, simulate, timelineMarkdown, type Design, type Family, type RuntimeResult } from "./bridge";
 import { CLOSED_EDIT_LINE, FORGED_RULES, activityLogger, collectMidSession, type CapturedRequest, type MidSessionEvent } from "./scenarios";
-import { RULES_UPDATE, RUNTIME_UPDATE, STALE_SHELL_NOTE } from "./bridge";
+import { RULES_UPDATES, RUNTIME_UPDATE, STALE_SHELL_NOTE } from "./bridge";
 import { createHash } from "node:crypto";
 
 const helpers = await targetHelpers();
@@ -102,9 +102,11 @@ function carriedRules(requests: CapturedRequest[]) {
         ? [{ index: i, role: m.role, count: messageText(m).split(RUNTIME_UPDATE).length - 1, endsWithUpdate: messageText(m).trimEnd().endsWith("</fx-context-update>") }]
         : [])),
       editInInstructions: instructions.some((m) => messageText(m).includes(CLOSED_EDIT_LINE)),
-      rulesUpdates: conversation.flatMap((m, i) => (m.role === "user" && messageText(m).includes(RULES_UPDATE)
-        ? [{ index: i, count: messageText(m).split(RULES_UPDATE).length - 1, hasEdit: messageText(m).includes(`+${CLOSED_EDIT_LINE}`) }]
-        : [])),
+      rulesUpdates: conversation.flatMap((m, i) => {
+        const text = messageText(m);
+        const count = RULES_UPDATES.reduce((n, tag) => n + text.split(tag).length - 1, 0);
+        return m.role === "user" && count > 0 ? [{ index: i, count, hasEdit: text.includes(CLOSED_EDIT_LINE) }] : [];
+      }),
       skillInInstructions: instructions.some((m) => messageText(m).includes(SKILL_TEXT)),
       skills: conversation.flatMap((m, i) => (messageText(m).includes(SKILL_TEXT) ? [{ index: i, role: m.role, count: messageText(m).split(SKILL_TEXT).length - 1 }] : [])),
       skillNotes: conversation.flatMap((m, i) => (messageText(m).includes(SKILL_USED) ? [{ index: i, role: m.role, count: messageText(m).split(SKILL_USED).length - 1 }] : [])),

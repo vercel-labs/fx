@@ -313,8 +313,8 @@ manager:
   `data` comes from v1's piece codec (`encodeConversationFrame`,
   `src/core/session/session_event.zig` lines 439 to 482). The types are
   `user`, `assistant`, `tool_call`, `tool_result`, `steering`,
-  `context_note` (D93), `runtime_context` (D94), `toolbox_menu` and
-  `toolbox_noted` (D103), `model_call` (D96),
+  `context_note` and `sent_rules` (D93), `runtime_context` (D94),
+  `toolbox_menu` and `toolbox_noted` (D103), `model_call` (D96),
   `mcp_bridge_call` (D99), `cancelled_command` (D100), `subagent_started`
   (D101), `cancelled_wait` (D102), `opened_record` (D105), `turn_effort`
   (D106), `turn_end` (files
@@ -1775,8 +1775,9 @@ rewriting a cached prompt prefix):
     again does not deliver it again. fx no longer rebuilds rules from earlier
     tool calls into the instructions.
   - **Changed rules** (revised 2026-12-13): the instructions keep the
-    project rules the conversation first sent in its process, so an edited
-    rule file never rewrites the cached prefix. Each turn starts by checking
+    project rules the conversation first sent, or after a resume the rules
+    it saved (Saved rules), so an edited rule file never rewrites the
+    cached prefix. Each turn starts by checking
     every rule file the model holds a copy of: the session-start files, a
     session-start file that appeared since, and each file a saved note
     delivered (`src/core/agent/runtime/orchestrator.zig` queueRuleUpdates).
@@ -1785,15 +1786,11 @@ rewriting a cached prompt prefix):
     which says it replaces the earlier copy
     (`src/core/rule_updates/rule_updates.zig`). A deleted file gets a note
     that its rules no longer apply. The note saves each file with its
-    stamp, so the gate does not deliver the file again. The copies live in
-    memory only: a resume, `/resume`, and a compaction gather the
-    instructions again, and a file that a saved note covers and that
-    changed since goes whole, so no older note contradicts the
-    instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
-    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
-    outside-read policy before it stats a file, so nothing about a file it
-    may not read reaches the model. The policy judges the file by its own
-    path, also when the file is gone, so a rule that names only that file
+    stamp, so the gate does not deliver the file again. fx checks a
+    folder's path and the outside-read policy before it stats a file, so
+    nothing about a file it may not read reaches the model. The policy
+    judges the file by its own path, also when the file is gone, so a rule
+    that names only that file
     keeps its deletion quiet too, and the files that saved notes name get
     the same checks when a turn reads them back. A file it cannot stat keeps
     its copy, and only a missing or empty file counts as deleted; a file
@@ -1804,8 +1801,31 @@ rewriting a cached prompt prefix):
     instructions or of a later selection holds no copy, does not count as
     delivered, and gets no notice that it was cut, and updates that do not
     fit in `project_instructions_total_bytes` wait for a later turn.
+  - **Saved rules** (revised 2026-12-15): the turn that gathers the
+    instructions' project rules saves them once, in every save from its
+    first, as a `sent_rules` item: the project-rules text, the workspace,
+    the conversation's compaction count, and each file's copy, its stamp
+    and, for a host file, its text. The item comes after any toolbox item
+    (D103) and before `runtime_context` (D94). A resume, `/resume`, or an
+    ACP `session/load` in the same workspace sends those instructions again
+    and takes each file that a later saved note names at the note's stamp,
+    without its text. Its first turn then checks the files as every turn
+    does, so an edit made while fx was closed rides on that turn's message
+    and the provider's cached prefix stays
+    (`tests/tla/prompt_context/PromptCache.tla` closed_edit, invariants
+    MidSessionKeepsHistory and EditReachesModel, p6-current-closed-edit.cfg
+    and p6-mutant-closed-edit-not-noted.cfg). A file whose copy holds only
+    a stamp goes whole. A recovered turn takes the rules its first attempt
+    saved. A compaction gathers the instructions again, and so does a
+    resume when the newest saved rules came before the newest compaction or
+    from another workspace, as when the session's folder moved (D112); a
+    file that a saved note covers and that changed since then goes whole,
+    so no older note contradicts the instructions (`PromptCache.tla`
+    "edit", p6-mutant-edit-in-instructions.cfg).
   - **Older fx:** an fx from before D93 does not know the type and leaves
-    the item out (D17), so it reads the turn without the note.
+    the item out (D17), so it reads the turn without the note. An fx from
+    before the saved rules leaves the `sent_rules` item out the same way
+    and gathers the instructions again on a resume, as before.
   - **libfx and ACP saved state:** the execution JSON in
     `session_codec.zig` names notes only in schema version 11, written only
     for a turn that has notes; a turn without them keeps version 10 and its
@@ -1813,7 +1833,10 @@ rewriting a cached prompt prefix):
     version. A libfx journal event, kernel checkpoint, or snapshot that
     holds such a turn is written as version 4, so an older libfx reports a
     newer journal format, `FxJournalVersionError`, instead of an invalid
-    journal; one without notes keeps its earlier version.
+    journal; one without notes keeps its earlier version. Saved rules need
+    schema version 15, written only for the turn that saved them, which
+    names every key version 14 names and adds `sent_rules`; libfx versions
+    the journal, checkpoint, and snapshot that hold it the same way.
   - **Compaction:** notes in turns a summary covers go with them. In the
     first kept turn, the notes before the cut's step boundary go, and so do
     the notes at that boundary when the cut also covers steering there,

@@ -128,8 +128,12 @@ export const STALE_SHELL_NOTE = "Runtime context: fx restarted since this sessio
 /** Opens the note a changed runtime context rides in (src/core/agent/runtime/runtime_context.zig update_open_tag). */
 export const RUNTIME_UPDATE = "<fx-context-update>";
 
-/** Opens the note an edited rule file rides in on a turn's message (src/builtins/context.zig openRuleUpdate). */
-export const RULES_UPDATE = "<project-rules-update from=";
+/**
+ * Open the note an edited rule file rides in on a turn's message: its changed
+ * lines, or the whole file when fx holds no copy to compare with
+ * (src/builtins/context.zig openRuleUpdate, appendRuleWhole).
+ */
+export const RULES_UPDATES = ["<project-rules-update from=", "<project-rules from="] as const;
 
 function text(message: any): string {
   return typeof message.content === "string" ? message.content : JSON.stringify(message.content);
@@ -244,7 +248,7 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       // older fx saved in its place: PromptCache's message carrier.
       const content = text(prompt[i]);
       const skill = content.includes(SKILL_TEXT);
-      const carries = skill || content.includes(SKILL_USED) || content.includes(STALE_SHELL_NOTE) || content.includes(RUNTIME_UPDATE) || content.includes(RULES_UPDATE);
+      const carries = skill || content.includes(SKILL_USED) || content.includes(STALE_SHELL_NOTE) || content.includes(RUNTIME_UPDATE) || RULES_UPDATES.some((tag) => content.includes(tag));
       blocks.push({ k: carries ? "userc" : "user", v: short(content) });
       sources.push([i]);
       marked.push(hasMarker(prompt[i], family));
