@@ -102,7 +102,6 @@ else
 const builtin_tools = @import("../../builtins/tools.zig");
 const bash_tools = @import("../../builtins/bash_tools.zig");
 const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 
 const shell_projection = @import("../../builtins/shell_projection.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
