@@ -8920,8 +8920,10 @@ test "a question's result is the user's answer, also when toolbox ran it" {
         // A note is never the user's answer, though the tool returns it as a success.
         .{ .call = direct, .output = cancelled, .user_answer = false },
         .{ .call = carried, .output = cancelled, .user_answer = false },
-        .{ .call = direct, .output = ask_user_question.not_available_sentinel, .user_answer = false },
-        .{ .call = carried, .output = ask_user_question.not_available_sentinel, .user_answer = false },
+        .{ .call = direct, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        .{ .call = carried, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        // fx before FXC-4154 saved its note for no one to answer as a success.
+        .{ .call = direct, .output = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)", .user_answer = false },
         .{ .call = direct, .output = invalid, .user_answer = false },
         .{ .call = carried, .output = invalid, .user_answer = false },
     };

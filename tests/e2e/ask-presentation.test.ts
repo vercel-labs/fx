@@ -3433,7 +3433,7 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
+    "fx ask in a terminal offers no ask_user_question, answers a call to it as unavailable, and opens no choice prompt",
     async () => {
       const root = createRoot();
       const gateway = startFakeGateway([
@@ -3464,7 +3464,8 @@ describe("fx ask presentation", () => {
       const screen = await session.captureFullScrollback();
       expect(screen).not.toContain("Choose a number or enter a value:");
       expect(screen).not.toContain("Pick one");
-      expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
+      expect(gateway.requests[0]?.body).not.toContain('"name":"ask_user_question"');
+      expect(gateway.requests[1]?.body).toContain("ask_user_question is not available in this run: no person or parent can answer a question here.");
     },
     TIMEOUT,
   );

@@ -352,6 +352,8 @@ fn runAskChild(
             .permission_mode = admission.permission_mode,
             .permission_rules = admission.rules,
             .subagent_available = true,
+            // Its questions go to its parent, the run's own agent.
+            .questions_answerable = true,
             .behind_toolbox = ctx.toolbox_behind.slice(),
         },
         .{ .runner = ctx.sandbox_policy != null },
@@ -2816,6 +2818,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .permission_rules = ctx.permission_rules,
         .subagent_available = ctx.subagent_host != null,
+        // No person and no parent answers a question in an fx ask run; the
+        // run's instructions ask for a plain-text question instead.
+        .questions_answerable = false,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;

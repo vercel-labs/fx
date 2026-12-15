@@ -1602,10 +1602,10 @@ describe("gateway stream lifecycle", () => {
       expect(serializedToolNames(oracleRequest)).toEqual(
         AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
       );
-      expect(request.tools).toHaveLength(12);
+      expect(request.tools).toHaveLength(11);
       expect(findUnavailableCapabilityReferences(oracleRequest)).toEqual([]);
       expect(customProviderGuidanceState(oracleRequest)).toEqual({
-        providerToolIndices: [9],
+        providerToolIndices: [8],
         guidanceMessageIndices: [1],
       });
       expect(request.prompt[0]?.role).toBe("system");
@@ -1618,9 +1618,7 @@ describe("gateway stream lifecycle", () => {
       expect(toolByName(oracleRequest, "toolbox")?.description).toContain(
         "Pass exactly one of open, run, or search.",
       );
-      expect(toolByName(oracleRequest, "ask_user_question")?.description).toContain(
-        "when a decision blocks you",
-      );
+      expect(toolByName(oracleRequest, "ask_user_question")).toBeUndefined();
       expect(gateway.requests[0]!.body).not.toContain(
         "Treat it as interrupting any previous tool plan.",
       );
