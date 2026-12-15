@@ -53,10 +53,12 @@ pub fn initViewportWithReservedRows(self: anytype, metrics: *Metrics, requested_
     if (start_row > self.layout.rows) start_row = self.layout.rows;
 
     const reserve_rows = @min(min_body_rows, self.layout.content_bottom);
-    const max_start_row = @max(@as(u16, 1), if (reserve_rows > 0)
+    // Until the first frame scrolls, every row above the launch cursor
+    // still belongs to the shell, even inside the future footer.
+    const max_start_row = if (reserve_rows > 0)
         self.layout.content_bottom - reserve_rows + 1
     else
-        self.layout.content_bottom);
+        self.layout.rows;
     debug_trace.logf("render", "initViewport requested={d} clamped={d} reserve_rows={d} target_start={d} layout={d}x{d} content_bottom={d} has_painted={s}", .{ requested_start_row, start_row, reserve_rows, max_start_row, self.layout.cols, self.layout.rows, self.layout.content_bottom, if (self.has_painted_transcript) "true" else "false" });
     if (start_row > max_start_row) {
         debug_trace.logf("render", "initViewport clamp_to_frame start={d} target={d}", .{ start_row, max_start_row });
