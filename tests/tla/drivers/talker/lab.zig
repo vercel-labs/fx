@@ -109,13 +109,7 @@ const Lab = struct {
         self.rev = 0;
         self.inputs = @splat(.{});
         self.n = n;
-        self.attempts = try talker.Attempts.create(self.alloc, self.io, .{
-            .provider = self.transport.provider(),
-            .provider_id = .gateway,
-            .credential = .{ .direct = .{ .secret_bytes = "test-key", .source = .ai_gateway_api_key } },
-            .provider_order = &strict_order,
-            .provider_strict = true,
-        }, self.collector.sink());
+        self.attempts = try talker.Attempts.create(self.alloc, self.io, self.collector.sink());
         for (1..n + 1) |input| {
             const decision = self.state.step(.{ .turn = turn, .input = input, .payload = .{ .accept = .{ .text = 100 + input, .bytes = 21 } } });
             if (decision.@"error") |err| return fail("accept {d}: {t}", .{ input, err });
@@ -195,6 +189,13 @@ const Lab = struct {
             .attempt = consult_effect.attempt,
             .revision = consult_effect.revision,
             .text = "Use Postgres instead.",
+            .connection = .{
+                .provider = self.transport.provider(),
+                .provider_id = .gateway,
+                .credential = .{ .direct = .{ .secret_bytes = "test-key", .source = .ai_gateway_api_key } },
+                .provider_order = &strict_order,
+                .provider_strict = true,
+            },
             .route = if (self.route_ok) .{ .ready = .{ .model = talker_model, .effort = null } } else .fallback,
         };
         if (try self.attempts.?.start(ask)) |immediate| {
