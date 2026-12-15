@@ -13253,13 +13253,16 @@ pub const TranscriptRuntime = struct {
         // The state at `start` comes from a feed of the flow since the last
         // kept state: all of it right after a resume, until the history
         // catch-up reaches the view and keeps a state there. A frame feeds
-        // at most `proof_feed_bytes`, and a frame that shows input less; a key
-        // that comes stops the feed. A frame that does not feed proves
+        // at most `proof_feed_bytes`, a catch-up frame one slice budget, so
+        // it stays short, and a frame that shows input less; a key that
+        // comes stops the feed. A frame that does not feed proves
         // nothing and paints the view (`tests/tla/screen_proof/ScreenProof.tla`
         // Trust), as a catch-up frame does anyway.
         const feed_bytes = start - if (cached) |boundary| boundary.offset else 0;
         const feed_budget = if (self.render_requests.input_awaits_frame)
             proof_feed_bytes_with_input
+        else if (self.historyCatchupPending())
+            history_bytes_per_frame
         else
             proof_feed_bytes;
         if (feed_bytes > feed_budget) return null;
