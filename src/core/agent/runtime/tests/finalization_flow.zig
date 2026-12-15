@@ -23,7 +23,6 @@ const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 const agent_frame = @import("../../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../../shared/recovery_prompt.zig");
 const continuation = @import("../../../continuation/continuation.zig");
-const session_codec = @import("../../../session/session_codec.zig");
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
