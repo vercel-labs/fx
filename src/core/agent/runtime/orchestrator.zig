@@ -8973,7 +8973,8 @@ fn providerFailureNotice(arena: Allocator, completion: types.ModelCompletion, fa
     const room = provider_failure_notice_max_bytes - provider_failure_notice_cut_marker.len;
     // A detail as long as the Gateway client keeps was cut there, maybe
     // inside a word, however short masking made it: its last word goes too.
-    const client_cut = raw.len >= types.provider_failure_detail_max_bytes;
+    // Its cut between whole characters can stop up to 3 bytes short.
+    const client_cut = raw.len + 3 >= types.provider_failure_detail_max_bytes;
     const kept = wholeWordsPrefix(masked, if (client_cut) @min(room, masked.len -| 1) else room);
     // `kept` already fits in source bytes; an escape that makes a control
     // byte visible may lengthen it, and must not cut it again.
@@ -9055,6 +9056,9 @@ test "a provider failure message longer than the notice is cut between words, ne
     try std.testing.expect(cut_notice.len < provider_failure_notice_max_bytes);
     try std.testing.expectEqualStrings(see_tail, cut_notice[cut_notice.len -| see_tail.len..]);
     try std.testing.expect(std.mem.find(u8, cut_notice, "https://") == null);
+    // The client's cut between whole characters can stop a few bytes short.
+    const short_cut_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = client_cut[0 .. client_cut.len - 2] }, "provider_error");
+    try std.testing.expectEqualStrings(see_tail, short_cut_notice[short_cut_notice.len -| see_tail.len..]);
 
     // A long run with no spaces keeps the room's worth of its words, cut
     // between whole characters, not only the code before it.
