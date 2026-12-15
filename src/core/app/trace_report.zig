@@ -24,6 +24,14 @@
 //!   "masked": obvious secrets in it are replaced with `[redacted]`. A byte that
 //!   is not valid UTF-8 in any string is written as the text `\xNN`.
 //! - Internal search tool names are written as `web_search`.
+//! - A trace covers the chat it was taken in. With several instances open
+//!   (`current_state.instances`), the records of model calls, tool calls,
+//!   subagent turns, compaction events, output limit stops, and auto reviews,
+//!   and their totals, are only that chat's. A record that names no chat,
+//!   such as the safety reviewer's own model call, is in every chat's trace
+//!   and totals. When fx keeps totals for more than 32 chats, a chat without
+//!   its own totals writes its `session` object as {`status`: `unavailable`,
+//!   `reason`: `too_many_chats`}.
 //!
 //! A reader skips record types and fields it does not know. Adding a type or a
 //! field keeps `format_version`; removing or renaming one, or changing what a
@@ -45,7 +53,8 @@
 //! - `summary`: `os`, `arch`, `build` (`Debug`, `ReleaseSafe`, `ReleaseFast`,
 //!   or `ReleaseSmall`), `model`, `fast_mode`, `permission_mode`, `workspace`.
 //! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
-//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`; `auth`
+//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`,
+//!   `instances` (the open instances, each a chat); `auth`
 //!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
