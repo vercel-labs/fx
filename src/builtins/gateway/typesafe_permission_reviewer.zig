@@ -17,7 +17,6 @@ const testing_listener = @import("../../core/shared/testing_listener.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const refusal_reason = @import("refusal_reason.zig");
@@ -379,12 +378,36 @@ fn answerTooLarge() permission_auto_classifier.TransportOutcome {
     return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_too_large" } };
 }
 
+/// How a review whose answer ended short of its Content-Length ends: fx drops
+/// the part that came, as it drops a garbled answer, and sends it again.
+fn answerCutOff() permission_auto_classifier.TransportOutcome {
+    debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=jev_answer_cut_off", .{});
+    return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_cut_off" } };
+}
+
+/// The status of a review request; its body is in the room `sendReview` owns.
+const FetchStatus = struct {
+    status: std.http.Status,
+
+    pub fn deinit(_: *FetchStatus, _: Allocator) void {}
+};
+
+/// One review request, run by `gateway_client.runBoundedHttpOperation`.
+const FetchOperation = struct {
+    options: std.http.Client.FetchOptions,
+
+    pub fn run(self: *FetchOperation) !FetchStatus {
+        const result = try gateway_client.fetchWholeBodyOnOpenJob(self.options);
+        return .{ .status = result.status };
+    }
+};
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
     model: []const u8,
     payload: []const u8,
-    _: std.Io.Clock.Timestamp,
+    deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) anyerror!permission_auto_classifier.TransportOutcome {
     const config: *Config = @ptrCast(@alignCast(raw_ctx));
@@ -408,11 +431,10 @@ fn sendReview(
         }
     }
 
-    // The client's connection holds the Authorization head, and a refusal's
-    // body can quote the key, so the blocks of both go back wiped.
+    // A refusal's body can quote the key, so the answer's blocks go back
+    // wiped. The request runs on a client of its own, which wipes its blocks
+    // too, the Authorization head among them (`fetchWholeBodyOnOpenJob`).
     var wiping: secret.Wiping = .init(alloc);
-    var client = net_proxy.newClient(wiping.allocator());
-    defer client.deinit();
     // The room is one byte larger than the cap. An answer that ends when its
     // server closes the connection, with no Content-Length and no chunks,
     // asks the room for one more byte before it reads that end, so a room of
@@ -424,7 +446,7 @@ fn sendReview(
     var out: std.Io.Writer = .fixed(answer_buffer);
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
-    const result = gateway_client.fetchWithClient(&client, .{
+    var operation: FetchOperation = .{ .options = .{
         .location = .{ .url = config.endpoint },
         .method = .POST,
         .payload = payload,
@@ -436,11 +458,15 @@ fn sendReview(
         .extra_headers = extra_buf[0..extra_len],
         .response_writer = &out,
         .redirect_behavior = .unhandled,
-    }) catch |err| {
+    } };
+    // The deadline and the cancel flag end the wait at once, also while the
+    // server holds the request or its lookup hangs (`RULES.md` R2.3, R2.4).
+    const result = gateway_client.runBoundedHttpOperation(FetchStatus, alloc, cancel_flag, deadline, &operation) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // The full room refused the answer's next byte; a write that failed
         // with room left was the request's own.
         if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
+        if (err == error.HttpBodyCutOff) return answerCutOff();
         const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
             @tagName(outcome),
@@ -727,6 +753,59 @@ test "a refused jev answer past its cap is refused by the cap, and one at the ca
     };
 }
 
+test "a jev review its server never answers ends at its deadline, on both routes" {
+    for ([_]bool{ false, true }) |via_gateway| {
+        errdefer std.debug.print("via_gateway: {}\n", .{via_gateway});
+        var server = try FakeJevServer.init(.stalled);
+        defer server.deinit();
+        try server.start();
+        var cancel = std.atomic.Value(bool).init(false);
+        var config = Config{ .api_key = "test-key", .endpoint = server.url, .via_gateway = via_gateway };
+        const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(200) });
+        const outcome = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", deadline, &cancel);
+        // The server still held the request: the deadline ended it, not the server's close.
+        try std.testing.expect(!server.hold_expired.load(.seq_cst));
+        try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.timed_out, outcome.failed.kind);
+    }
+}
+
+test "a jev review its server never answers ends on cancel" {
+    var server = try FakeJevServer.init(.stalled);
+    defer server.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    // The server sets the flag once it holds the whole request.
+    server.cancel_on_request = &cancel;
+    try server.start();
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(60_000) });
+    const outcome = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expect(!server.hold_expired.load(.seq_cst));
+    try std.testing.expectEqual(permission_auto_classifier.TransportOutcome.cancelled, outcome);
+}
+
+test "a jev answer cut short of its Content-Length is a dropped send, not a decision" {
+    // The part that came is a whole clear decision, which must not be read.
+    var server = try FakeJevServer.init(.cut_ok);
+    defer server.deinit();
+    try server.start();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    const outcome = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", deadline, &cancel);
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        .completion => |owned| {
+            var held = owned;
+            held.deinit(std.testing.allocator);
+            return error.TestUnexpectedResult;
+        },
+        .cancelled => return error.TestUnexpectedResult,
+    };
+    // Dropped, as a garbled answer is, so the review sends it again.
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+    try std.testing.expect(failure.temporary());
+}
+
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
     const Kind = permission_auto_classifier.TransportFailure.Kind;
     const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
@@ -829,7 +908,14 @@ test "the fake jev server stops when no client connects" {
 const FakeJevServer = struct {
     /// `padded_ok` and `padded_internal_error`: the mode's body and then
     /// padding, `padded_len` bytes in all, framed as `framing` says.
-    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, padded_internal_error, budget_refused };
+    /// `stalled`: reads the request and never answers; it closes the
+    /// connection once the test ends or `stalled_hold_ms` passes.
+    /// `cut_ok`: names a Content-Length `cut_bytes` past the body it sends.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, padded_internal_error, budget_refused, stalled, cut_ok };
+    const cut_bytes = 64;
+    /// How long a `stalled` server holds the request. A client that waits it
+    /// out has no bound of its own.
+    const stalled_hold_ms = 10_000;
     /// How the answer says where its body ends: by its Content-Length, by its
     /// last chunk, or by the server closing the connection after it.
     const Framing = enum { content_length, chunked, close_delimited };
@@ -857,6 +943,12 @@ const FakeJevServer = struct {
     failure: ?anyerror = null,
     captured_head: [4096]u8 = undefined,
     captured_len: usize = 0,
+    /// Set by the test's end; a `stalled` server closes the connection then.
+    release: std.Io.Event = .unset,
+    /// Set when a `stalled` server held the request for `stalled_hold_ms`.
+    hold_expired: std.atomic.Value(bool) = .init(false),
+    /// Set to true by a `stalled` server once it holds the whole request.
+    cancel_on_request: ?*std.atomic.Value(bool) = null,
 
     fn init(mode: Mode) !FakeJevServer {
         return initWithPath(mode, "/v1/systemone");
@@ -891,6 +983,7 @@ const FakeJevServer = struct {
 
     fn deinit(self: *FakeJevServer) void {
         const zio = self.io_backend.io();
+        self.release.set(io_mod.getIo());
         self.stop(5_000) catch |err| {
             if (self.failure == null) self.failure = err;
         };
@@ -952,25 +1045,36 @@ const FakeJevServer = struct {
             error.EndOfStream => {},
             else => return err,
         };
+        if (self.mode == .stalled) {
+            if (self.cancel_on_request) |flag| flag.store(true, .seq_cst);
+            self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(stalled_hold_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => self.hold_expired.store(true, .seq_cst),
+                error.Canceled => return err,
+            };
+            return;
+        }
         const body: []const u8 = switch (self.mode) {
-            .ok, .padded_ok => ok_body,
+            .ok, .padded_ok, .cut_ok => ok_body,
             .internal_error, .padded_internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
             .budget_refused => budget_body,
+            .stalled => unreachable,
         };
         const status: []const u8 = switch (self.mode) {
-            .ok, .padded_ok => "200 OK",
+            .ok, .padded_ok, .cut_ok => "200 OK",
             .internal_error, .padded_internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
             .budget_refused => "402 Payment Required",
+            .stalled => unreachable,
         };
         // The echoing body is long, so the client's buffer grows while it reads it.
         const pad: usize = switch (self.mode) {
             .echoing_unauthorized => echoing_body_pad,
             .padded_ok, .padded_internal_error => self.padded_len - body.len,
-            .ok, .internal_error, .budget_refused => 0,
+            .ok, .internal_error, .budget_refused, .stalled, .cut_ok => 0,
         };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
+        const missing: usize = if (self.mode == .cut_ok) cut_bytes else 0;
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
         if (self.framing == .chunked) {
@@ -990,7 +1094,7 @@ const FakeJevServer = struct {
         try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\n", .{status});
         // Without a Content-Length, the body ends where the server closes the
         // connection, after this function returns.
-        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len});
+        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len + missing});
         try writer.interface.print("connection: close\r\n\r\n{s}", .{body});
         try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
         try writer.interface.writeAll(body_end);

@@ -19,6 +19,7 @@ const types = @import("../shared/types.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const model_provider = @import("model_provider.zig");
 const model_capabilities = @import("model_capabilities.zig");
+const model_preferences = @import("model_preferences.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,11 +27,14 @@ const Allocator = std.mem.Allocator;
 pub const key = "fast_talker";
 
 /// The most entries the map holds: one for each provider fx can name, as the
-/// `models` map allows (`model_preferences.max_preferences`).
-pub const max_entries = 35;
+/// `models` map allows.
+pub const max_entries = model_preferences.max_preferences;
 
 /// The most problems kept for `fx doctor`; the rest are counted.
 pub const max_problems = 8;
+
+/// The most bytes of a key the person wrote that a problem path keeps.
+const max_key_bytes = 64;
 
 /// What an entry's `model` asks for.
 pub const ModelChoice = union(enum) {
@@ -101,9 +105,9 @@ pub const Settings = struct {
         return .{};
     }
 
-    fn find(self: *Settings, provider: model_provider.ProviderId) ?*Item {
-        for (self.entries.items) |*item| {
-            if (item.provider.eqlProvider(provider)) return item;
+    fn indexOf(self: *const Settings, provider: model_provider.ProviderId) ?usize {
+        for (self.entries.items, 0..) |*item, index| {
+            if (item.provider.eqlProvider(provider)) return index;
         }
         return null;
     }
@@ -143,25 +147,46 @@ pub fn parse(alloc: Allocator, value: std.json.Value) Allocator.Error!Settings {
     while (iterator.next()) |member| {
         const name = member.key_ptr.*;
         const provider = model_provider.parse(name) orelse {
-            try settings.addProblem(alloc, .not_a_provider_name, key ++ ".{f}", .{std.json.fmt(name, .{})});
+            var buffer: KeyBuffer = undefined;
+            try settings.addProblem(alloc, .not_a_provider_name, key ++ ".{f}", .{std.json.fmt(boundedKey(&buffer, name), .{})});
             continue;
         };
-        if (member.value_ptr.* == .null) continue;
-        const earlier = settings.find(provider);
-        if (earlier == null and settings.entries.items.len == max_entries) {
-            try settings.addProblem(alloc, .too_many_entries, key, .{});
-            break;
-        }
-        try settings.entries.ensureUnusedCapacity(alloc, 1);
-        const entry = try parseEntry(alloc, &settings, provider.label(), member.value_ptr.*);
         // A name written twice, such as `Codex` and `codex`: the later wins,
-        // as in the `models` map.
-        if (earlier) |item| {
+        // as in the `models` map, and a later null unsets the earlier one.
+        const earlier = settings.indexOf(provider);
+        if (member.value_ptr.* == .null) {
+            if (earlier) |index| freeEntry(alloc, settings.entries.orderedRemove(index).entry);
+            continue;
+        }
+        if (earlier == null) {
+            if (settings.entries.items.len == max_entries) {
+                try settings.addProblem(alloc, .too_many_entries, key, .{});
+                break;
+            }
+            try settings.entries.ensureUnusedCapacity(alloc, 1);
+        }
+        const entry = try parseEntry(alloc, &settings, provider.label(), member.value_ptr.*);
+        if (earlier) |index| {
+            const item = &settings.entries.items[index];
             freeEntry(alloc, item.entry);
             item.entry = entry;
         } else settings.entries.appendAssumeCapacity(.{ .provider = .fromProvider(provider), .entry = entry });
     }
     return settings;
+}
+
+const ellipsis = "…";
+const KeyBuffer = [max_key_bytes + ellipsis.len]u8;
+
+/// `name`, or its first `max_key_bytes` bytes cut before a character and
+/// followed by an ellipsis, so a long key cannot make a long problem path.
+fn boundedKey(buffer: *KeyBuffer, name: []const u8) []const u8 {
+    if (name.len <= max_key_bytes) return name;
+    var cut: usize = max_key_bytes;
+    while (cut > 0 and name[cut] & 0xC0 == 0x80) cut -= 1;
+    @memcpy(buffer[0..cut], name[0..cut]);
+    @memcpy(buffer[cut..][0..ellipsis.len], ellipsis);
+    return buffer[0 .. cut + ellipsis.len];
 }
 
 fn freeEntry(alloc: Allocator, entry: Entry) void {
@@ -191,7 +216,8 @@ fn parseEntry(alloc: Allocator, settings: *Settings, provider: []const u8, value
             entry.effort = parseEffort(field_value);
             if (entry.effort == .invalid) try settings.addProblem(alloc, .not_an_effort_name, key ++ ".{s}.effort", .{provider});
         } else {
-            try settings.addProblem(alloc, .unknown_field, key ++ ".{s}.{f}", .{ provider, std.json.fmt(name, .{}) });
+            var buffer: KeyBuffer = undefined;
+            try settings.addProblem(alloc, .unknown_field, key ++ ".{s}.{f}", .{ provider, std.json.fmt(boundedKey(&buffer, name), .{}) });
         }
     }
     return entry;
@@ -471,4 +497,130 @@ test "a provider named twice keeps the later entry" {
     defer settings.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), settings.entries.items.len);
     try testing.expectEqualStrings("second", settings.entryFor(.codex).model.id);
+}
+
+test "a provider named twice keeps the later entry when the list grows between them" {
+    for (1..17) |earlier_count| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        try text.append(testing.allocator, '{');
+        for (0..earlier_count) |index| try text.print(testing.allocator, "\"p{d}\":{{\"model\":\"m{d}\"}},", .{ index, index });
+        try text.appendSlice(testing.allocator,
+            \\"Codex":{"model":"first"},"codex":{"model":"second","effort":"low"}}
+        );
+        var settings = try parseText(text.items);
+        defer settings.deinit(testing.allocator);
+        try testing.expectEqual(earlier_count + 1, settings.entries.items.len);
+        const codex = settings.entryFor(.codex);
+        try testing.expectEqualStrings("second", codex.model.id);
+        try testing.expectEqualStrings("low", codex.effort.named.label());
+        try testing.expectEqualStrings("m0", settings.entryFor(model_provider.parse("p0").?).model.id);
+    }
+}
+
+test "a later null unsets the earlier entry of the same provider" {
+    var settings = try parseText(
+        \\{"Codex":{"model":"first","effort":"low"},"google":{"effort":"low"},"codex":null}
+    );
+    defer settings.deinit(testing.allocator);
+    const codex = settings.entryFor(.codex);
+    try testing.expect(codex.model == .main and codex.effort == .lowest);
+    try testing.expectEqual(@as(usize, 1), settings.entries.items.len);
+    try testing.expectEqualStrings("low", settings.entryFor(.google).effort.named.label());
+}
+
+test "a problem path keeps a bounded part of a long key" {
+    const long = try testing.allocator.alloc(u8, 40_000);
+    defer testing.allocator.free(long);
+    @memset(long, 'x');
+    // A two-byte character across the cut is kept whole or left out whole.
+    @memcpy(long[max_key_bytes - 1 ..][0.."é".len], "é");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.print(testing.allocator, "{{\"{s}!\":{{}},\"codex\":{{\"{s}\":1}}}}", .{ long, long });
+    var settings = try parseText(text.items);
+    defer settings.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), settings.problems.items.len);
+    const kept = long[0 .. max_key_bytes - 1];
+    const provider_path = try testing.allocator.print("fast_talker.\"{s}…\"", .{kept});
+    defer testing.allocator.free(provider_path);
+    try testing.expectEqualStrings(provider_path, settings.problems.items[0].path);
+    const field_path = try testing.allocator.print("fast_talker.codex.\"{s}…\"", .{kept});
+    defer testing.allocator.free(field_path);
+    try testing.expectEqualStrings(field_path, settings.problems.items[1].path);
+}
+
+test "the fast_talker map keeps its laws on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzParse, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"codex\":{\"model\":\"gpt-5.4-mini\",\"effort\":\"low\"},\"local\":{\"model\":\"small/chat\"}}",
+            "{\"Codex\":{\"model\":\"first\"},\"codex\":{\"model\":\"second\",\"effort\":\"low\"}}",
+            "{\"p0\":{\"model\":\"m0\"},\"Codex\":{\"model\":\"first\"},\"codex\":{\"model\":\"second\"}}",
+            "{\"Codex\":{\"model\":\"first\",\"effort\":\"low\"},\"codex\":null}",
+            "{\"codex\":\"x\",\"grok\":{\"model\":7,\"effort\":\"lo w\",\"modle\":1},\"bad name!\":{}}",
+            "null",
+            "[1]",
+            "{}",
+        }) ++ @import("fuzz_corpus").fast_talker.*),
+    });
+}
+
+test "every saved input of the fast_talker fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").fast_talker, fast_talker_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const fast_talker_buffer_bytes = 4096;
+
+/// The longest problem path: a provider name and a bounded key, each byte of
+/// it escaped to at most six.
+const max_problem_path_bytes = key.len + ".".len + configured_provider.max_id_bytes + ".\"\"".len + 6 * (max_key_bytes + ellipsis.len);
+
+const configured_provider = @import("configured_provider.zig");
+
+/// Whatever the profile holds, the map stays within its bounds, holds each
+/// provider once, and, while it has room, holds exactly the providers whose
+/// last value is not null, each with the last value's model.
+fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [fast_talker_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, bytes, .{}) catch return;
+    defer parsed.deinit();
+    var settings = try parse(testing.allocator, parsed.value);
+    defer settings.deinit(testing.allocator);
+
+    try testing.expect(settings.entries.items.len <= max_entries);
+    try testing.expect(settings.problems.items.len <= max_problems);
+    for (settings.problems.items) |problem| try testing.expect(problem.path.len <= max_problem_path_bytes);
+    for (settings.entries.items, 0..) |*item, index| {
+        for (settings.entries.items[index + 1 ..]) |*other| {
+            try testing.expect(!std.mem.eql(u8, item.provider.label(), other.provider.label()));
+        }
+        if (item.entry.model == .id) try durable_model.validate(item.entry.model.id);
+    }
+
+    if (parsed.value != .object or settings.entries.items.len == max_entries) return;
+    var members = parsed.value.object.iterator();
+    while (members.next()) |member| {
+        const provider = model_provider.parse(member.key_ptr.*) orelse continue;
+        const last = lastValueOf(parsed.value.object, provider);
+        const index = settings.indexOf(provider);
+        try testing.expectEqual(last != .null, index != null);
+        const model = if (last == .object) last.object.get("model") else null;
+        const id = if (model) |value| if (value == .string) value.string else null else null;
+        if (id) |text| if (durable_model.validate(text)) {
+            try testing.expectEqualStrings(text, settings.entries.items[index.?].entry.model.id);
+        } else |_| {};
+    }
+}
+
+fn lastValueOf(object: std.json.ObjectMap, provider: model_provider.ProviderId) std.json.Value {
+    var last: std.json.Value = .null;
+    var members = object.iterator();
+    while (members.next()) |member| {
+        const named = model_provider.parse(member.key_ptr.*) orelse continue;
+        if (std.mem.eql(u8, named.label(), provider.label())) last = member.value_ptr.*;
+    }
+    return last;
 }
