@@ -6691,7 +6691,7 @@ describe("fx mcp call", () => {
     expect(seen).toContain("info=0");
     expect(seen).toContain("exit=0");
     const info = JSON.parse(readFileSync(join(root.workspace, "info.json"), "utf8"));
-    expect(info.ops).toEqual(["hello", "info", "call", "list", "search", "help"]);
+    expect(info.ops).toEqual(["hello", "info", "status", "call", "list", "search", "help"]);
     // `fx ask --no-save` runs with no chat.
     expect(info.session_id).toBeNull();
     expect(info.agent).toBeNull();

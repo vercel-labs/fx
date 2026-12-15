@@ -168,9 +168,10 @@ const config_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `current` and `info` stay last, and only their rows name them: while the
-/// `child_cooperation` experiment is off, the registry leaves them out
-/// (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace of them.
+/// `current`, `info`, and `status` stay last, and only their rows name them:
+/// while the `child_cooperation` experiment is off, the registry leaves them
+/// out (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace
+/// of them.
 const session_subcommands_base = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
@@ -180,6 +181,7 @@ const session_subcommands_base = [_]command_specs.SubcommandDoc{
 const session_subcommands_experimental = [_]command_specs.SubcommandDoc{
     .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT" },
     .{ .usage = "info [--json]", .description = "Ask the live fx session what this command runs in and what it may ask", .options = &session_info_option_docs },
+    .{ .usage = "status TEXT", .description = "Show TEXT as this command's status line in the live fx session; an empty TEXT clears it" },
 };
 const session_subcommands = if (experiment_build.included)
     session_subcommands_base ++ session_subcommands_experimental
