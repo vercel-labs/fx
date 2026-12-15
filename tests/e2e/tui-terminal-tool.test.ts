@@ -2648,7 +2648,7 @@ describe("TUI bash ask", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI bash ask: a subagent child's ask is lent to the main screen under the child's name, and its answer reaches the child",
+    "TUI bash ask: a subagent child's ask goes to its parent, not to the user, and the child's program reads that fx sent it",
     async () => {
       const fixture = createFixture("fx-tui-bash-ask-child-", { experimental: { bash_tool: true } });
       mkdirSync(join(fixture.home, ".fx", "agents", "helper"), { recursive: true });
@@ -2674,16 +2674,15 @@ describe("TUI bash ask", () => {
       const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
 
       await active.sendText("Ask the helper to pick a path.");
-      await active.waitForPane((pane) => pane.includes("helper asks") && pane.includes("1) CHILD_PATH"), TIMEOUT);
-      await active.sendLiteralText("1");
       await active.waitForText("CHILD_TUI_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
 
       const childRequest = gateway.requests.find((request) => request.body.includes('"toolCallId":"child_ask"'));
       expect(childRequest).toBeDefined();
       const output = toolResultText(childRequest!.body, "child_ask");
-      expect(output).toContain("CHILD_PATH");
-      expect(output).not.toContain("CHILD_OTHER");
+      expect(output).toContain("exit=0");
+      expect(output).toContain("fx sent your question to your parent, not to the user");
+      expect(gateway.requests.some((request) => request.body.includes("Pick a child path?"))).toBe(true);
     },
     60_000,
   );

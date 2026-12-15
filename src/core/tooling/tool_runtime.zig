@@ -1385,7 +1385,8 @@ fn bridgeRequestRefusal(
         },
         .ask => {
             // The same host rule the direct question tool applies: no question context, no question.
-            if (dispatch_ctx.ask_question_batch == null) return ask_no_question_ui_text;
+            // A subagent's questions go to its parent, which needs no question box here.
+            if (!dispatch_ctx.questions_go_to_parent and dispatch_ctx.ask_question_batch == null) return ask_no_question_ui_text;
             const decoded = try ask_user_question_tool.decode(dispatch_ctx, call.arguments_json);
             var tool_input = switch (decoded) {
                 .failure => |reason| return reason,
@@ -2114,6 +2115,8 @@ fn runBridgeAsk(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    // A subagent's questions go to its parent, as its native `ask_user_question` sends them.
+    if (dispatch_ctx.questions_go_to_parent) return runBridgeAskThroughParent(ctx, arena, tool_call, cancel);
     const request = dispatch_ctx.ask_question_batch orelse return .{ .status = .tool_error, .bytes = ask_no_question_ui_text };
     const io = io_mod.getIo();
     const use_worker_ticket = request == requestQuestionBatchWithWorker and dispatch_ctx.ask_question_ctx == @as(?*anyopaque, ctx.worker);
@@ -2409,6 +2412,36 @@ fn runBridgeSkillOpen(
 
 /// Runs a bridged `agent` operation through `tool_dispatch`, enforcing the
 /// session's `subagent` registry entry.
+/// Runs a bridged `ask` from a subagent as its native `ask_user_question` runs there: the
+/// questions go to the parent as the child's message, and the call's output says so.
+fn runBridgeAskThroughParent(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var completion_sink: ?types.SubagentStatus = null;
+    var subagent_provider = SubagentProviderState{
+        .runtime = ctx,
+        .call = tool_call,
+        .completion_sink = &completion_sink,
+        .cancel_flag = cancel,
+        .emit_progress = false,
+    };
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    dispatch_ctx.subagent_provider = .{
+        .context = @ptrCast(&subagent_provider),
+        .execute_fn = executeSubagentProvider,
+    };
+    const registry = if (ctx.tool_registry.lookup(tool_call.name) != null) ctx.tool_registry else ctx.nested_tool_registry orelse ctx.tool_registry;
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, registry, tool_call);
+    return switch (dispatched.status) {
+        .success => .{ .status = .ok, .bytes = dispatched.body },
+        .failure => .{ .status = .tool_error, .bytes = dispatched.body },
+    };
+}
+
 fn runBridgeAgentCall(
     ctx: Context,
     arena: Allocator,
