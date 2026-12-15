@@ -1099,7 +1099,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or bash_program) {
         mcp_call_bridge.file_ops = bash_program;
         mcp_call_bridge.usage = &bridge_usage;
-        if (bash_program) mcp_call_bridge.images = &bridge_images;
+        if (bash_program) dispatch_ctx.mcp_call_images = bridge_images.imageSink();
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
     // A command reaches the bridge when the session has MCP tools, and with
@@ -1206,7 +1206,7 @@ const McpCallBridgeState = struct {
     /// The bash call's usage total, set for the bash tool's bridge only.
     usage: ?*BridgeUsage = null,
     /// The images the bash call's `fx tool view` requests attach to its result, set for the bash tool's bridge only.
-    images: ?*BridgeImages = null,
+    images: ?mcp_call_capability.ImageSink = null,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
@@ -1250,6 +1250,16 @@ const BridgeImages = struct {
 
     fn deinit(self: *BridgeImages) void {
         self.images.deinit();
+    }
+
+    /// The sink the bridge gets for this call's requests: each add goes to `self`, under its lock.
+    fn imageSink(self: *BridgeImages) mcp_call_capability.ImageSink {
+        return .{ .context = self, .add_fn = addThroughSink };
+    }
+
+    fn addThroughSink(context: *anyopaque, data: []const u8, mime_type: []const u8) anyerror!void {
+        const self: *BridgeImages = @ptrCast(@alignCast(context));
+        try self.add(data, mime_type);
     }
 };
 
@@ -1436,7 +1446,7 @@ const BridgeAuthority = union(enum) {
         /// The bash call's usage total, which a bridged search adds to. Null for a refused call.
         usage: ?*BridgeUsage = null,
         /// The bash call's images, which a bridged view adds to. Null for a refused call.
-        images: ?*BridgeImages = null,
+        images: ?mcp_call_capability.ImageSink = null,
     },
 };
 
@@ -1457,7 +1467,7 @@ pub const BridgeContext = struct {
 /// surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
     const state = try arena.create(McpCallBridgeState);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage, .images = opening.images };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
@@ -1883,7 +1893,7 @@ fn runBridgeBashToolCall(
     tool_call: ToolCall,
     refusal: ?[]const u8,
     usage: ?*BridgeUsage,
-    images: ?*BridgeImages,
+    images: ?mcp_call_capability.ImageSink,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const info = try bashToolRowInfo(arena, ctx.nested_tool_registry orelse ctx.tool_registry, operation);
@@ -2032,7 +2042,7 @@ fn executeBridgeBashToolOperation(
     operation: mcp_call_capability.BashToolRequest,
     tool_call: ToolCall,
     usage: ?*BridgeUsage,
-    images: ?*BridgeImages,
+    images: ?mcp_call_capability.ImageSink,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
@@ -2140,7 +2150,7 @@ fn runBridgeView(
     arena: Allocator,
     tool_call: ToolCall,
     path: []const u8,
-    images: ?*BridgeImages,
+    images: ?mcp_call_capability.ImageSink,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const sink = images orelse return .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text };
@@ -2191,6 +2201,7 @@ fn runBridgeView(
             .bytes = try arena.print("a bash call can show at most {d} images. Run the rest in a later bash call.", .{image_data.max_tool_images}),
         },
         error.InvalidImage, error.UnsupportedImageType => .{ .status = .tool_error, .bytes = view_not_image_text },
+        else => |other| return other,
     };
     const size = try std.base64.standard.Decoder.calcSizeForSlice(image.data);
     return .{
@@ -3560,7 +3571,7 @@ test "a bridged view attaches the image it reads, and answers with its type and 
     defer rt.deinit(alloc);
     var images = BridgeImages{ .images = .{ .alloc = alloc } };
     defer images.deinit();
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
 
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-70", .{ .view = .{ .path = "img.png" } })) {
         .allow => |value| value,
@@ -3591,7 +3602,7 @@ test "a bridged view of a text file is a tool error with the next step, and atta
     defer rt.deinit(alloc);
     var images = BridgeImages{ .images = .{ .alloc = alloc } };
     defer images.deinit();
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
 
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-71", .{ .view = .{ .path = "notes.txt" } })) {
         .allow => |value| value,
@@ -3621,7 +3632,7 @@ test "a bridged view past the eighth image of one bash call is a tool error, and
     defer rt.deinit(alloc);
     var images = BridgeImages{ .images = .{ .alloc = alloc } };
     defer images.deinit();
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
     var encoded: [std.base64.standard.Encoder.calcSize(24)]u8 = undefined;
     const png = std.base64.standard.Encoder.encode(&encoded, &image_data.testPngHeader(4, 4));
     for (0..image_data.max_tool_images) |_| try images.images.append(png, "image/png");
@@ -3665,7 +3676,7 @@ test "a bridged view under a read_file deny rule is refused before it reads the 
     defer rt.deinit(alloc);
     var images = BridgeImages{ .images = .{ .alloc = alloc } };
     defer images.deinit();
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
 
     const authorization = try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-73", .{ .view = .{ .path = "img.png" } });
     try std.testing.expect(authorization == .deny);
@@ -3707,7 +3718,7 @@ test "a bridged view of a missing file answers Path not found before its permiss
     defer rt.deinit(alloc);
     var images = BridgeImages{ .images = .{ .alloc = alloc } };
     defer images.deinit();
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = &images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
 
     // The refusal comes before the permission check, so the call is not a deny.
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .view = .{ .path = "missing.png" } })) {
@@ -3736,7 +3747,7 @@ fn runBridgeViewOfPath(
     var cancel: std.atomic.Value(bool) = .init(false);
     var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
     defer rt.deinit(alloc);
-    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images };
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-80", .{ .view = .{ .path = path } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,

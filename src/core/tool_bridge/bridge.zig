@@ -123,6 +123,8 @@ pub const Facts = struct {
     /// Whether the command is a bash tool program, which may change files through
     /// `fx tool`. Only such a program's requests get the file handler.
     file_ops: bool = false,
+    /// Where a bash tool program's `fx tool view` images go, set with `file_ops`.
+    images: ?capability_mod.ImageSink = null,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1553,6 +1555,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
+            .images = registration.facts.images,
             .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,

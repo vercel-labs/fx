@@ -39,6 +39,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .fx_version = fx_version,
         .mcp_tools = ctx.mcp_call_capability != null,
         .file_ops = ctx.captured_command_host == .bash_session,
+        .images = ctx.mcp_call_images,
     }) catch |err| {
         traceError("bash call not registered with the bridge", err);
         return null;
