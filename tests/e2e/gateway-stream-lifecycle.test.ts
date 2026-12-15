@@ -19752,3 +19752,142 @@ test("symlink retarget mid-step explains why read_file did not run and lets the 
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 20_000);
+
+describe("confirmed Gateway charges", () => {
+  // AI Gateway's generation ids, and the price fx saves for each request in
+  // the session's providers record (D121, `src/gateway/gateway_charge.zig`).
+  const generation = (n: number) => `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
+  const finish = (reason: "stop" | "tool-calls", id: string | null, gateway: Record<string, unknown>) => ({
+    type: "finish",
+    finishReason: { unified: reason, raw: reason },
+    usage: { inputTokens: { total: 100 }, outputTokens: { total: 7 } },
+    providerMetadata: { gateway: { ...(id ? { generationId: id } : {}), ...gateway } },
+  });
+  const shellCall = (callId: string) => ({
+    type: "tool-call",
+    toolCallId: callId,
+    toolName: "shell",
+    input: { request: { action: "run", command: "true", yield_time_ms: 60_000 } },
+  });
+  // A $0.011 base and a $0.001 surcharge: the Gateway debits $0.012.
+  const receipt = { cost: "0.011", marketCost: "0.011", surchargeCost: "0.001", gatewayCost: "0.012" };
+
+  type SavedPrice = Record<string, { unit: string; value: string } | Record<string, never>>;
+  type SavedRecord = {
+    input_tokens: number | null;
+    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string } }> };
+  };
+  function savedRecord(home: string, id: string): SavedRecord | undefined {
+    return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedRecord }>)
+      .filter((line) => line.kind === "set" && line.key === "usage")
+      .map((line) => line.value)
+      .at(-1);
+  }
+  /// Each open request's price as `reported 0.012`, `pending`, or `unavailable`.
+  function prices(record: SavedRecord | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const entry of record?.providers?.open ?? []) {
+      const [kind] = Object.keys(entry.price);
+      const amount = (entry.price as Record<string, { value?: string }>)[kind!]?.value;
+      out[entry.id] = amount === undefined ? kind! : `${kind} ${amount}`;
+    }
+    return out;
+  }
+
+  function chargeFixture(label: string, experiment: boolean) {
+    const root = createFixtureRoot(label);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(experiment ? { experimental: { provider_usage: true } } : {}));
+    let replies: Array<Response | (() => Promise<Response>)> = [];
+    const gateway = startDynamicFakeGateway(() => {
+      const next = replies.shift();
+      if (next === undefined) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? next() : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const env = fixtureEnv(root, gateway, join(root.root, "trace.log"));
+    return { root, gateway, env, setReplies: (next: typeof replies) => { replies = next; }, left: () => replies.length };
+  }
+
+  test("each request saves the Gateway's confirmed debit once, never a base or malformed cost, and keeps a pending one's generation id", async () => {
+    const { root, gateway, env, setReplies, left } = chargeFixture("charges", true);
+    try {
+      setReplies([
+        // The receipt, then a second finish frame that names another debit.
+        fakeGatewaySse([shellCall("charge_1"), finish("tool-calls", generation(1), receipt), finish("tool-calls", generation(1), { gatewayCost: "0.5" })]),
+        // No final debit: the generation id keeps it pending.
+        fakeGatewaySse([shellCall("charge_2"), finish("tool-calls", generation(2), { cost: "0.011", marketCost: "0.011" })]),
+        // A malformed debit is never zero.
+        fakeGatewaySse([shellCall("charge_3"), finish("tool-calls", generation(3), { cost: "0.011", gatewayCost: 0.012 })]),
+        // BYOK: the provider bills the inference; the Gateway debits its surcharge.
+        fakeGatewaySse([shellCall("charge_4"), finish("tool-calls", generation(4), { cost: "0.011", upstreamInferenceCost: "0.011", surchargeCost: "0.001", gatewayCost: "0.001" })]),
+        // A confirmed zero is a price.
+        fakeGatewaySse([{ type: "text-delta", id: "a", delta: "The project needs pnpm 10." }, finish("stop", generation(5), { cost: "0", gatewayCost: "0" })]),
+      ]);
+      const run = await runFx(["ask", "--yolo", "--json", "--", "Why did the install fail?"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(run.code).toBe(0);
+      expect(left()).toBe(0);
+      const result = parseAskJson(run.stdout);
+      expect(result.final_output).toBe("The project needs pnpm 10.");
+      const saved = savedRecord(root.home, result.session_id);
+      expect(prices(saved)).toEqual({
+        [generation(1)]: "reported 0.012",
+        [generation(2)]: "pending",
+        [generation(3)]: "pending",
+        [generation(4)]: "reported 0.001",
+        [generation(5)]: "reported 0",
+      });
+      // Five requests, each once; the D92 totals count each once too.
+      expect(saved?.providers?.open).toHaveLength(5);
+      expect(saved?.input_tokens).toBe(500);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a request that a kill ends after its receipt keeps its confirmed price, and with the experiment off fx saves the totals as before", async () => {
+    const off = chargeFixture("charges-off", false);
+    try {
+      off.setReplies([fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(9), receipt)])]);
+      const run = await runFx(["ask", "--yolo", "--json", "--", "Check README.md."], { cwd: off.root.workspace, env: off.env, timeoutMs: 30_000 });
+      expect(run.code).toBe(0);
+      const saved = savedRecord(off.root.home, parseAskJson(run.stdout).session_id);
+      expect(saved?.providers).toBeUndefined();
+      expect(saved?.input_tokens).toBe(100);
+    } finally {
+      off.gateway.stop();
+      rmSync(off.root.root, { recursive: true, force: true });
+    }
+
+    const { root, gateway, env, setReplies } = chargeFixture("charges-kill", true);
+    let releaseHeld = (_reply: Response) => {};
+    try {
+      let secondArrived = () => {};
+      const second = new Promise<void>((resolve) => { secondArrived = resolve; });
+      const held = new Promise<Response>((resolve) => { releaseHeld = resolve; });
+      setReplies([
+        fakeGatewaySse([shellCall("charge_kill"), finish("tool-calls", generation(7), receipt)]),
+        () => { secondArrived(); return held; },
+      ]);
+      const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--", "Run the check."], {
+        cwd: root.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      try {
+        await second;
+        stopped.kill("SIGKILL");
+        await stopped.exited;
+      } finally {
+        if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      }
+      const id = onlySessionId(root.home);
+      expect(prices(savedRecord(root.home, id))).toEqual({ [generation(7)]: "reported 0.012" });
+    } finally {
+      releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+});

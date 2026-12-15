@@ -202,8 +202,8 @@ test {
     _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
-    _ = @import("core/cli/decision_line.zig");
     _ = @import("core/cli/decision_exit_fuzz.zig");
+    _ = @import("core/cli/decision_line.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/cli/doctor_probes.zig");
@@ -386,6 +386,7 @@ test {
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/mcp/workspace_config.zig");
+    _ = @import("core/mcp_host/command_check.zig");
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -407,7 +408,6 @@ test {
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/saved_tool_names.zig");
-    _ = @import("core/mcp_host/command_check.zig");
     _ = @import("core/mcp_host/share_key.zig");
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
@@ -764,6 +764,7 @@ test {
     _ = @import("gateway/configured_responses.zig");
     _ = @import("gateway/configured_transport.zig");
     _ = @import("gateway/function_tools.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/google_gemini.zig");

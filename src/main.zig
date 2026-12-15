@@ -8828,6 +8828,7 @@ test {
     _ = @import("ui/transcript/painter.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/host_stream_provider.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");
