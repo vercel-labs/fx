@@ -11356,7 +11356,7 @@ test "collapsed tool groups render only the summary header" {
 
 test "tool relationship grouping retries cleanly after cancellation" {
     const alloc = std.testing.allocator;
-    const entries = try alloc.alloc(TranscriptEntry, 5_000);
+    const entries = try alloc.alloc(TranscriptEntry, 2 * build_checkpoint.work_quota);
     defer alloc.free(entries);
     for (entries, 0..) |*entry, index| {
         entry.* = .{ .raw_bytes = .{

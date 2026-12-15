@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import pathlib
 import re
-import subprocess
 import unittest
 
 from scripts import zig_text
+from scripts.tests.git_env import run_git
 from scripts.tests.workflow_text import has_line, header_line, top_level_block
 
 
@@ -85,12 +85,7 @@ class VersionFileTests(unittest.TestCase):
 
     @staticmethod
     def main_zig_version_lines() -> list[tuple[str, int, str]]:
-        listed = subprocess.run(
-            ["git", "ls-files", "-z", "--", *READER_PATHS],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-        ).stdout.decode().split("\0")
+        listed = run_git(REPO_ROOT, "ls-files", "-z", "--", *READER_PATHS).split("\0")
         this_file = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT).as_posix()
         found = []
         for rel in filter(None, listed):

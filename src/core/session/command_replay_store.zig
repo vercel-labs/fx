@@ -1193,7 +1193,10 @@ pub const Reader = struct {
             self.byte_buffer_index = 0;
             self.byte_buffer_len = 0;
 
-            if (self.frame_remaining == 0) {
+            var stream = self.byte_stream;
+            var read_offset = self.offset;
+            var remaining = self.frame_remaining;
+            if (remaining == 0) {
                 if (self.offset == self.size) return null;
                 if (self.size - self.offset < frame_header_bytes) {
                     return error.TruncatedReplayFrame;
@@ -1208,19 +1211,20 @@ pub const Reader = struct {
                     decoded.payload_len,
                 );
                 if (payload_end > self.size) return error.TruncatedReplayFrame;
-                self.byte_stream = decoded.stream;
-                self.offset = payload_start;
-                self.frame_remaining = decoded.payload_len;
+                stream = decoded.stream;
+                read_offset = payload_start;
+                remaining = decoded.payload_len;
             }
 
-            const read_len = @min(self.byte_buffer.len, self.frame_remaining);
+            const read_len = @min(self.byte_buffer.len, remaining);
             try readExactInto(
                 &self.file,
-                self.offset,
+                read_offset,
                 self.byte_buffer[0..read_len],
             );
-            self.offset = try std.math.add(usize, self.offset, read_len);
-            self.frame_remaining -= read_len;
+            self.byte_stream = stream;
+            self.offset = try std.math.add(usize, read_offset, read_len);
+            self.frame_remaining = remaining - read_len;
             self.byte_buffer_len = read_len;
         }
     }
@@ -2430,6 +2434,42 @@ test "failed ephemeral replay reader construction leaves its backing reusable" {
         error.InvalidReplayHeader,
         Reader.openEphemeralHandle(alloc, &store, spool.handle),
     );
+}
+
+test "a replay cut short after the reader opened it leaves the reader where the last whole frame ended" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+
+    var spool = try store.createSpoolWithStem(alloc, "fx-command-replay-cut-after-open");
+    defer {
+        spool.file.deinit();
+        store.delete(spool.handle);
+        alloc.free(spool.handle);
+    }
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const second_frame = "\x00\x0a\x00\x00\x00\x00\x00\x00\x000123456789";
+    try spool.file.writeAll(replay_magic ++ whole_frame ++ second_frame);
+    try spool.file.sync();
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, spool.handle);
+    defer reader.deinit();
+    const run = (try reader.peekRun()) orelse return error.TestExpectedFrame;
+    reader.takeRun(run.bytes.len);
+    const offset = reader.offset;
+
+    // The header still reads, so the frame passes the size check and the
+    // payload read is what fails.
+    try spool.file.ephemeral.setLength(io_mod.getIo(), offset + frame_header_bytes + 3);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.peekRun());
+    try std.testing.expectEqual(offset, reader.offset);
+    try std.testing.expectEqual(Stream.stderr, reader.byte_stream);
+    try std.testing.expectEqual(@as(usize, 0), reader.frame_remaining);
+    try std.testing.expectError(error.UnexpectedEndOfReplay, reader.next(alloc));
 }
 
 test "command replay reader storage does not grow" {
