@@ -38,6 +38,17 @@ pub const debug = struct {
     pub const handleSegfault = if (builtin.is_test) std.debug.defaultHandleSegfault else crash_panic.handleSegfault;
 };
 
+/// Each thread's alternate signal stack, where that segfault handler runs.
+/// Zig keeps it in thread-local storage, which the C library writes when a
+/// thread starts, so all of it is resident in every thread. A stripped build
+/// prints no stack trace, and its crash path writes about 8 KiB of the stack,
+/// so it keeps 64 KiB; macOS refuses less than 32 KiB. A build with debug info
+/// walks the stack there, about 130 KiB in a Debug build, and keeps Zig's
+/// 256 KiB. `scripts/check_static_tls.py` holds the release binary to it.
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (builtin.strip_debug_info) 64 * 1024 else 256 * 1024,
+};
+
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
@@ -3179,6 +3190,9 @@ const App = struct {
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
             .monitor_available = self.runsMonitors(agent),
+            // main asks the person in its question box, and a child asks its
+            // parent (`tests/tla/subagent/QuestionRoute.tla`).
+            .questions_answerable = true,
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
@@ -8220,6 +8234,39 @@ test "deferred resumed diff builds once and degrades to its preview" {
     try std.testing.expect(app.screenAgent().diff_entries.items[0].full == null);
 }
 
+test "a new session releases old diff markers only after the transcript handoff" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const agent = app.screenAgent();
+    const alloc = std.heap.c_allocator;
+    defer {
+        for (agent.diff_entries.items) |*entry| entry.deinit(alloc);
+        agent.diff_entries.deinit(alloc);
+        agent.session.deinit(app.alloc);
+        agent.change_tracker.deinit(alloc);
+    }
+    const marker = agent.next_diff_id;
+    try app.registerAndEmitDiffBlock(agent, .{
+        .preview = try alloc.dupe(u8, "edit preview"),
+        .full = .{
+            .content = try alloc.dupe(u8, "full review"),
+            .lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "edit") },
+        },
+    });
+    app.terminal.alternate_screen_owner = .full_transcript;
+    try app.newSession(agent);
+    try std.testing.expectEqualStrings("full review", App.fullDiffForMarker(app, marker).?);
+    try App.SessionAppRuntime.cancelPendingLiveSessionForTimeout(app, agent);
+    app.terminal.alternate_screen_owner = .none;
+    try std.testing.expectEqualStrings("full review", App.fullDiffForMarker(app, marker).?);
+    try app.newSession(agent);
+    try std.testing.expect(App.fullDiffForMarker(app, marker) == null);
+    try std.testing.expectEqual(@as(usize, 0), agent.diff_entries.capacity);
+    try std.testing.expect(agent.next_diff_id > marker);
+}
+
 test "prompt card wraps image badges in OSC 8 hyperlinks" {
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -12075,7 +12122,10 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    // The pacer reads the screen's size, so the shell has one: a layout left
+    // undefined held whatever an earlier test left, and a narrow one shows
+    // the whole backlog at once.
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     const agent = &app.main_agent;

@@ -52,5 +52,11 @@
     "old": "Gate(p, a, t) == IF a = \"child\" /\\ p = \"run\" THEN t \\in Integrations(childMode) ELSE TRUE",
     "new": "Gate(p, a, t) == IF a = \"child\" /\\ p = \"run\" THEN t \\in Integrations(mode) ELSE TRUE",
     "invariant": "FullAccessIgnoresRules"
+  },
+  {
+    "description": "A subagent's first menu reads its host's mode, not the mode it runs in: a child in full access under a host in auto hides a denied tool, and one in auto under a host in full access names it",
+    "old": "Shown(p, a, t) == Access(a, t) /\\ t \\notin RulesFor(p, ModeOf(a)) /\\ Gate(p, a, t)",
+    "new": "Shown(p, a, t) == Access(a, t) /\\ t \\notin RulesFor(p, IF p = \"menu\" THEN mode ELSE ModeOf(a)) /\\ Gate(p, a, t)",
+    "invariant": "FullAccessIgnoresRules"
   }
 ]

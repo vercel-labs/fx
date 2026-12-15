@@ -587,6 +587,44 @@ pub const SignInSnapshot = struct {
 
 pub const max_manual_code_bytes: usize = 4096;
 
+/// While a command holds bracketed paste mode for its whole run on a
+/// terminal (`decision_line.OneShot.beginSpan`), what a sign-in reads from
+/// stdin goes through the command's paste tracker too, so the command's end
+/// finishes a paste or line the read took part of before the terminal goes
+/// back (vercel-labs/fx/206, FXC-4585). The command sets it, on the thread
+/// that reads, and clears it at its end.
+pub const StdinWatch = struct {
+    ctx: *anyopaque,
+    note: *const fn (*anyopaque, []const u8) void,
+};
+pub var stdin_watch: ?StdinWatch = null;
+
+/// Every byte a sign-in reads from stdin, for `stdin_watch`.
+pub fn noteStdinBytes(bytes: []const u8) void {
+    const watch = stdin_watch orelse return;
+    watch.note(watch.ctx, bytes);
+}
+
+/// `code` without bracketed paste markers, in `buffer`: a code pasted while
+/// paste mode is on comes between `ESC [ 200 ~` and `ESC [ 201 ~`, which are
+/// no part of it (FXC-4585). A code longer than `buffer` is returned as is.
+fn withoutPasteMarkers(buffer: []u8, code: []const u8) []const u8 {
+    if (code.len > buffer.len) return code;
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < code.len) {
+        const rest = code[index..];
+        if (std.mem.startsWith(u8, rest, "\x1b[200~") or std.mem.startsWith(u8, rest, "\x1b[201~")) {
+            index += 6;
+            continue;
+        }
+        buffer[kept] = code[index];
+        kept += 1;
+        index += 1;
+    }
+    return buffer[0..kept];
+}
+
 pub const SignInCompletion = union(enum) {
     vercel: TeamSelection,
     chatgpt: chatgpt_session.Session,
@@ -1312,7 +1350,9 @@ pub const SignInRuntime = struct {
         if (self.state != .polling) return false;
         const attempt = self.attempt orelse return false;
         const submit = attempt.deps.submit_manual_code orelse return false;
-        try submit(attempt.deps.ctx, alloc, code);
+        var plain_buffer: [max_manual_code_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &plain_buffer);
+        try submit(attempt.deps.ctx, alloc, withoutPasteMarkers(&plain_buffer, code));
         return true;
     }
 
@@ -5849,4 +5889,13 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
 
     try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
     try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
+}
+
+test "a pasted code loses its bracketed paste markers, and other bytes stay" {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("4/abc", withoutPasteMarkers(&buffer, "\x1b[200~4/abc\x1b[201~"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:1/cb?code=x", withoutPasteMarkers(&buffer, "\x1b[200~http://127.0.0.1:1/cb?code=x"));
+    try std.testing.expectEqualStrings("plain\x1b[2Jcode", withoutPasteMarkers(&buffer, "plain\x1b[2Jcode"));
+    const long: [65]u8 = @splat('a');
+    try std.testing.expectEqual(@as(usize, 65), withoutPasteMarkers(&buffer, &long).len);
 }
