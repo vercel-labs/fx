@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("build_checkpoint.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -1803,10 +1804,11 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, chec
 /// layouts start a new line of the cell there. So a cell draws the same
 /// whatever built it.
 fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+    var escape_ends: EscapeEnds = .{};
     var start: usize = 0;
     var index: usize = 0;
     while (index < cell.len) {
-        const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index) else null;
+        const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index, escape_ends.at(cell, index)) else null;
         if (cell[index] != '\t' and cell[index] != line_break and kept_escape_end == null) {
             index += 1;
             continue;
@@ -1824,7 +1826,25 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
     try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..])});
 }
 
-/// Where the style or link that starts at `index` ends. A style is an SGR
+/// Where each escape in one text ends (`display_width.ansiSequenceEnd`),
+/// with no byte read twice to find an OSC's end. An OSC ends at the first BEL
+/// or ST after its `ESC ]`, or at the end of the text, so every OSC that
+/// starts before the end of the last one read ends there too (R2.1).
+const EscapeEnds = struct {
+    osc_end: usize = 0,
+
+    fn at(self: *EscapeEnds, text: []const u8, index: usize) usize {
+        const osc = index + 1 < text.len and text[index + 1] == ']';
+        if (osc and index < self.osc_end) return self.osc_end;
+        const end = display_width.ansiSequenceEnd(text, index);
+        if (builtin.is_test) test_escape_read_bytes += end - index;
+        if (osc) self.osc_end = end;
+        return end;
+    }
+};
+
+/// Where the style or link that starts at `index` and ends at `end`
+/// (`display_width.ansiSequenceEnd`) ends. A style is an SGR
 /// whose bytes between `ESC [` and `m` are parameter or intermediate bytes.
 /// A link is an OSC 8 that ends at its first BEL or `ESC \`, with text before
 /// it that the markdown parser takes for a link's address
@@ -1833,8 +1853,7 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 /// only ever a link's own terminator, no control inside an escape reaches the
 /// terminal, and a table keeps only a link that prose would make. Null for
 /// any other escape, which then draws as text.
-fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
-    const end = display_width.ansiSequenceEnd(text, index);
+fn styleEscapeEnd(text: []const u8, index: usize, end: usize) ?usize {
     const sequence = text[index..end];
     if (isCompleteSgr(sequence)) {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
@@ -1849,11 +1868,45 @@ fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
 // From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
 // the terminal reads as no link.
 test "a table cell keeps an OSC 8 only when it opens or closes a link" {
-    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    const no_link = "\x1b]8;https://example.com\x1b\\";
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd(no_link, 0, no_link.len));
     for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
-        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0, sequence.len));
     }
 }
+
+// From #6516's deep review (FXC-4757): each OSC that no BEL or ST ends read
+// on to the end of the cell, and each OSC inside a longer one read on to that
+// one's end, so many of them took quadratic time. Twice the escapes read at
+// most twice the bytes.
+test "a table cell reads its escapes in linear time" {
+    const patterns = [_]struct { name: []const u8, opener: []const u8, tail: []const u8 }{
+        .{ .name = "unended OSC 8", .opener = link_rows.osc8_prefix ++ ";x", .tail = "" },
+        .{ .name = "OSCs inside one", .opener = "\x1b]x", .tail = "\x07" },
+        .{ .name = "OSCs inside one with ST", .opener = "\x1b]8;x", .tail = "\x1b\\" },
+        .{ .name = "unended CSI", .opener = "\x1b[1", .tail = "" },
+    };
+    for (patterns) |pattern| {
+        var read: [2]usize = undefined;
+        for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+            var cell: std.ArrayList(u8) = .empty;
+            defer cell.deinit(std.testing.allocator);
+            for (0..openers) |_| try cell.appendSlice(std.testing.allocator, pattern.opener);
+            try cell.appendSlice(std.testing.allocator, pattern.tail);
+            var drawn: std.ArrayList(u8) = .empty;
+            defer drawn.deinit(std.testing.allocator);
+            const before = test_escape_read_bytes;
+            try appendDrawnCell(std.testing.allocator, &drawn, cell.items);
+            read[index] = test_escape_read_bytes - before;
+            try std.testing.expect(std.mem.findScalar(u8, drawn.items, 0x1b) == null);
+        }
+        errdefer std.debug.print("{s}: {d} bytes read for 2048 escapes, {d} for 4096\n", .{ pattern.name, read[0], read[1] });
+        try std.testing.expect(read[1] <= 2 * read[0] + 64);
+    }
+}
+
+/// How many bytes `appendDrawnCell` read to find where each escape ends.
+threadlocal var test_escape_read_bytes: usize = 0;
 
 const line_break = assistant_presentation.table_cell_line_break;
 
