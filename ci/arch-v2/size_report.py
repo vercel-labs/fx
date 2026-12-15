@@ -60,10 +60,10 @@ def read_report(target: str, path: pathlib.Path, first_parent_of: Callable[[str]
         raw_sizes = [report[side]["size_bytes"] for side in ("base", "head", "delta")]
         base_sha = str(report["base"]["source_sha"])
         head_sha = str(report["head"]["source_sha"])
-        # JSON true and false read as Python's 1 and 0.
-        if any(isinstance(size, bool) for size in raw_sizes):
+        # JSON true and false read as Python's True and False, which are ints.
+        if not all(isinstance(size, int) and not isinstance(size, bool) for size in raw_sizes):
             return TargetSize(target, None, None, None, "report.json has a size that is not a number of bytes")
-        base, head, delta = (int(size) for size in raw_sizes)
+        base, head, delta = raw_sizes
     except (ValueError, KeyError, TypeError) as error:
         return TargetSize(target, None, None, None, f"report.json cannot be read: {error!r}")
     if COMMIT.fullmatch(base_sha) is None or COMMIT.fullmatch(head_sha) is None:
@@ -89,7 +89,9 @@ def first_parent(repo: str, sha: str) -> str | None:
 
 
 def gh_json(timeout_seconds: float, *args: str) -> object:
-    done = subprocess.run(["gh", *args], check=True, capture_output=True, text=True, timeout=timeout_seconds)
+    done = subprocess.run(
+        ["gh", *args], check=True, capture_output=True, text=True, errors="replace", timeout=timeout_seconds
+    )
     return json.loads(done.stdout)
 
 

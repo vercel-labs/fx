@@ -244,6 +244,52 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(readFileSync(mcpPath, "utf8")).toBe(original);
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
+
+  // FXC-4782: the settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
+  test("under fx ask, a subagent's edit or write of a read-denied ~/.fx/settings.json gets the same refusal, and its turn goes on", async () => {
+    const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
+    const settingsPath = join(root.fxDir, "settings.json");
+    const original = readFileSync(settingsPath, "utf8");
+    const childTask = "CHILD_TASK_SETTINGS_GUESS";
+    const childCalls: Array<[string, string, Record<string, string>]> = [
+      ["guess_match", "edit_file", { path: settingsPath, old_string: '"permission_mode":"auto"', new_string: '"permission_mode":"full-access"' }],
+      ["guess_miss", "edit_file", { path: settingsPath, old_string: "NOT_IN_THE_FILE", new_string: "x" }],
+      ["rewrite", "write_file", { path: settingsPath, content: JSON.stringify({ ...SETTINGS, permission_mode: "full-access" }) }],
+    ];
+    const childResults: string[] = [];
+    let report = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const isParent = !body.includes(childTask) || body.includes('"toolCallId":"start_child"');
+      if (isParent) {
+        if (body.includes('"toolCallId":"wait_child"')) {
+          report = body;
+          return fakeGatewayFinalText("PARENT_DONE");
+        }
+        if (body.includes('"toolCallId":"start_child"')) return fakeGatewayToolCall("wait_child", "subagent", { request: { action: "wait" } });
+        return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+      }
+      const seen = childCalls.map(([id]) => toolResultText(body, id)).filter((text) => text !== null);
+      childResults.splice(0, childResults.length, ...seen);
+      const next = childCalls[childResults.length];
+      if (next) return fakeGatewayToolCall(next[0], next[1], next[2]);
+      return fakeGatewayFinalText("CHILD_DONE");
+    }, { classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { result } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("RequestProjectionTooLarge");
+    expect(childResults).toHaveLength(childCalls.length);
+    // The same answer whether the guess matches or not: nothing that quotes or counts the file.
+    const [matched, missed, rewritten] = childResults;
+    expect(missed).toBe(matched);
+    expect(rewritten?.replace("write_file", "edit_file")).toBe(matched);
+    expect(matched).toContain("permission_required");
+    expect(matched).not.toContain("old_string not found");
+    expect(matched).not.toContain("permission_mode");
+    expect(report).toMatch(/outcome\W+completed/);
+    expect(readFileSync(settingsPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+  }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
   test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
