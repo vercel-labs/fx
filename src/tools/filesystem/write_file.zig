@@ -32,7 +32,8 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "write_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
-    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
+    // Every wrong field is named at once, so one corrected call can pass.
+    args.checkFields(parsed.value.object, &fields, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const content = args.requiredString(parsed.value.object, "content") catch |err| return .{ .failure = try args.takeFailure(err) };
 
@@ -135,6 +136,12 @@ test "write_file decodes invalid argument shapes as failures" {
         .{ .json = "{\"path\":1,\"content\":\"x\"}", .reason = "write_file field \"path\" must be a string" },
         .{ .json = "{\"path\":\"/tmp/x\"}", .reason = "write_file requires string field \"content\"" },
         .{ .json = "{\"path\":\"/tmp/x\",\"content\":1}", .reason = "write_file field \"content\" must be a string" },
+        // FXC-4152: every wrong field at once.
+        .{ .json = "{}", .reason = "write_file requires string fields \"path\", \"content\"" },
+        .{
+            .json = "{\"file_path\":\"/tmp/x\",\"text\":\"x\"}",
+            .reason = "write_file has no fields \"file_path\", \"text\"; requires string fields \"path\", \"content\"; its fields are path, content",
+        },
     };
 
     for (cases) |case| {

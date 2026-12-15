@@ -79,7 +79,7 @@ test "interruptible full projection checks inside one oversized assistant entry"
         .segments = .{},
     } }};
     defer entries[0].assistant_turn.segments.deinit(alloc);
-    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 4 * build_checkpoint.work_quota);
 
     var probe = PendingInputProbe{};
     var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
@@ -148,7 +148,7 @@ test "interruptible full projection measurement checks inside one static segment
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
 
@@ -179,7 +179,7 @@ test "interruptible stored result measurement preserves projection state" {
     );
     defer capability.deinit();
 
-    const content = try alloc.alloc(u8, 16 * 1024);
+    const content = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(content);
     @memset(content, 'x');
     const handle = try result_store.storeLargeResultManaged(
@@ -245,7 +245,7 @@ test "interruptible full projection rendering retries after cancellation" {
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
     _ = try measureProjection(alloc, &projection, null, 80);
@@ -1850,10 +1850,11 @@ test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
 test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls.
-    const long = try alloc.alloc(u8, 6_000);
+    const run_len = build_checkpoint.work_quota * 3 / 2;
+    const long = try alloc.alloc(u8, run_len);
     defer alloc.free(long);
     @memset(long, 'a');
-    const params = try alloc.alloc(u8, 6_000);
+    const params = try alloc.alloc(u8, run_len);
     defer alloc.free(params);
     for (0..params.len / 2) |index| @memcpy(params[2 * index ..][0..2], "1;");
     const Case = struct { name: []const u8, parts: []const []const u8, tabs: usize = 0, cols: u16 = 80 };
@@ -1862,7 +1863,7 @@ test "a pending key stops the Ctrl+O rows in a long escape sequence or run of ta
         .{ .name = "link closed by BEL", .parts = &.{ "\x1b]8;;https://example.com/", long, "\x07link\x1b]8;;\x07" } },
         .{ .name = "style with many parameters", .parts = &.{ "\x1b[", params, "1mx" } },
         // At one column the `x` fills the row, so each tab moves nowhere.
-        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = 6_000, .cols = 1 },
+        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = run_len, .cols = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
@@ -3324,9 +3325,10 @@ const MergedCommandResultFixture = struct {
         var content: std.ArrayList(u8) = .empty;
         defer content.deinit(alloc);
         try content.appendSlice(alloc, "exit_code=0\n");
+        const line_count = build_checkpoint.work_quota * 3 / 2 / "stdout line 0000\n".len;
         for ([_][]const u8{ "stdout", "stderr" }) |stream| {
             try content.print(alloc, "<{s}>\n", .{stream});
-            for (0..400) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
+            for (0..line_count) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
             try content.print(alloc, "</{s}>\n", .{stream});
         }
         const handle = try result_store.storeLargeResultManaged(
@@ -7975,7 +7977,8 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
         _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored, null);
         const steps = test_command_byte_reader_steps - before;
         errdefer std.debug.print("{d} reader steps for {d} bytes\n", .{ steps, text.items.len });
-        // Five readers, each a piece of up to 4 KiB at a time.
+        // Five readers, each a piece of up to `command_record_piece_bytes`
+        // at a time.
         try std.testing.expect(steps < text.items.len / 100);
     }
 }
@@ -7988,7 +7991,7 @@ test "the Ctrl+O command readers poll for input once for each checkpoint quota t
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    try text.appendNTimes(alloc, 'x', 256 * 1024);
+    try text.appendNTimes(alloc, 'x', 64 * build_checkpoint.work_quota);
     try text.append(alloc, '\n');
     const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
     defer fixture.deinit(alloc);
@@ -8022,7 +8025,7 @@ test "a pending key stops a Ctrl+O command reader while it skips the other strea
     };
     // More of the other stream than the work between two polls, written in
     // chunks of 4 KiB, and a short record of the reader's own stream.
-    const long = try alloc.alloc(u8, 256 * 1024);
+    const long = try alloc.alloc(u8, 64 * build_checkpoint.work_quota);
     defer alloc.free(long);
     @memset(long, 'x');
     long[long.len - 1] = '\n';
