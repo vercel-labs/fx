@@ -401,12 +401,16 @@ _cold_alias = _cold_internal
             tool.chmod(0o755)
             return tool
 
-        seen: dict[str, list[str]] = {}
+        stub_seen_path = self.root / "stub_argv.json"
         probe_seen_path = self.root / "probe_argv.json"
         ld_seen_path = self.root / "ld_argv.json"
         zig = write_tool(
             "zig-mock",
             f"import json, pathlib, sys\n"
+            f"if '-c' in sys.argv:\n"
+            f"    pathlib.Path({str(stub_seen_path)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+            f"    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'stub-obj')\n"
+            f"    sys.exit(0)\n"
             f"pathlib.Path({str(probe_seen_path)!r}).write_text(json.dumps(sys.argv[1:]))\n"
             f"if {str(paths.profile_use_object)!r} in sys.argv:\n"
             f"    sys.stderr.write('error: ARM64_RELOC_ADDEND followed by ARM64_RELOC_BRANCH26\\n')\n"
@@ -452,10 +456,15 @@ _cold_alias = _cold_internal
         )
         self.assertNotIn(str(paths.profile_use_object), macos.candidate_runtime_probe_argv(tc, paths))
         macos._link_temporal_candidate(tc, paths)
+        stub_argv = json.loads(stub_seen_path.read_text(encoding="utf-8"))
         probe_argv = json.loads(probe_seen_path.read_text(encoding="utf-8"))
         ld_argv = json.loads(ld_seen_path.read_text(encoding="utf-8"))
+        self.assertIn("-c", stub_argv)
+        self.assertIn(str(paths.candidate / "runtime-probe.c"), stub_argv)
+        self.assertIn(str(paths.candidate / "runtime-probe.o"), stub_argv)
         self.assertNotIn(str(paths.profile_use_object), probe_argv)
         self.assertIn(str(paths.profile_use_object), ld_argv)
+        self.assertFalse((paths.candidate / "runtime-probe.c").exists())
         self.assertFalse((paths.candidate / "runtime-probe.o").exists())
 
     def test_macos_link_path_accepts_addend_branch26_object_without_fallback(self) -> None:
@@ -580,6 +589,7 @@ _OUTLINED_FUNCTION_1:
         # Must succeed through real `zig cc -###` without raising or falling back.
         macos._link_temporal_candidate(tc, paths)
         self.assertTrue(paths.candidate_binary.is_file())
+        self.assertFalse((paths.candidate / "runtime-probe.c").exists())
         self.assertFalse((paths.candidate / "runtime-probe.o").exists())
 
     def test_discovery_never_uses_shared_temp_folder(self) -> None:

@@ -1565,10 +1565,13 @@ with pathlib.Path({str(actions)!r}).open('a') as stream:
         zig = self.write_executable(
             "zig-probe",
             f"""import pathlib,sys
-assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
 with pathlib.Path({str(actions)!r}).open('a') as stream:
-    stream.write('probe ' + ' '.join(sys.argv[1:]) + '\\n')
-print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
+    stream.write(('probe-stub ' if '-c' in sys.argv else 'probe ') + ' '.join(sys.argv[1:]) + '\\n')
+if '-c' in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'stub-obj')
+else:
+    assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
+    print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
         )
         otool = self.write_executable("otool", f"print({self.good_candidate_metadata().load_commands!r})")
         ar = self.write_executable(
@@ -1633,6 +1636,9 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
+                "probe-stub cc -c -target aarch64-macos -O2 "
+                f"{self.paths.candidate / 'runtime-probe.c'} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
                 f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",

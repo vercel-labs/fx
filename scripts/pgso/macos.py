@@ -12,7 +12,6 @@ import pathlib
 import platform
 import posixpath
 import re
-import struct
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso.model import (
@@ -264,19 +263,6 @@ def candidate_link_argv(
         str(paths.candidate_binary),
         "-lc",
     )
-
-
-# Minimal 236-byte 64-bit Mach-O arm64 MH_OBJECT defining `_main: ret` so `zig cc -###`
-# resolves `libcompiler_rt.a` and `-platform_version` without `zld` parsing `fx.o`.
-_MACHO_ARM64_MAIN_STUB = (
-    struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 2, 176, 0x2000, 0)
-    + struct.pack("<II16sQQQQIIII", 0x19, 152, b"", 0, 4, 208, 4, 7, 7, 1, 0)
-    + struct.pack("<16s16sQQIIIIIIII", b"__text", b"__TEXT", 0, 4, 208, 2, 0, 0, 0x80000400, 0, 0, 0)
-    + struct.pack("<IIIIII", 2, 24, 212, 1, 228, 8)
-    + struct.pack("<I", 0xD65F03C0)
-    + struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
-    + b"\x00_main\x00\x00"
-)
 
 
 def candidate_runtime_probe_argv(
@@ -631,14 +617,27 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     if _version_tuple(toolchain.tools.zig_sdk_version) != _version_tuple(contract.sdk_version):
         raise PgsoError("control SDK does not match the pinned Zig SDK")
+    probe_source = paths.candidate / "runtime-probe.c"
     probe_object = paths.candidate / "runtime-probe.o"
     try:
-        try:
-            probe_object.write_bytes(_MACHO_ARM64_MAIN_STUB)
-        except OSError as error:
-            raise PgsoError(
-                f"could not write runtime probe object: {path_error(probe_object, error)}"
-            ) from error
+        write_text(probe_source, "int main(void) { return 0; }\n", "runtime probe stub source")
+        run_checked(
+            (
+                str(toolchain.zig),
+                "cc",
+                "-c",
+                "-target",
+                toolchain.target,
+                "-O2",
+                str(probe_source),
+                "-o",
+                str(probe_object),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=paths.logs / "candidate-runtime-probe-stub.json",
+        )
         probe = run_checked(
             candidate_runtime_probe_argv(toolchain, paths),
             cwd=paths.root,
@@ -647,6 +646,7 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
             log_path=paths.logs / "candidate-runtime-probe.json",
         )
     finally:
+        remove_file(probe_source, "runtime probe stub source", missing_ok=True)
         remove_file(probe_object, "runtime probe object", missing_ok=True)
     runtime = parse_compiler_runtime(probe.stdout + "\n" + probe.stderr)
     platform = re.findall(
