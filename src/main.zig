@@ -8826,6 +8826,85 @@ test "the run of a subagent on screen works while its launched instance paces a 
     std.mem.swap(@TypeOf(app.pacer), &app.pacer, &beta.screen.pacer);
 }
 
+test "the run of a subagent on screen works while it paces a reply, also while a visit puts main or a sibling on the screen" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var main_host = quietTestHost();
+    app.main_agent.session_persistence.subagent_host = &main_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+    // Alpha and beta are main's subagents.
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    alpha.parent_host = &main_host;
+    beta.parent_host = &main_host;
+    defer {
+        alpha.parent_host = null;
+        beta.parent_host = null;
+    }
+    defer showForTest(&app, null);
+
+    for ([_]?*app_agents_runtime.ChildAgent{ null, beta }) |visited| {
+        const visited_agent = if (visited) |child| &child.agent else &app.main_agent;
+        const visited_screen = if (visited) |child| &child.screen else &app.main_screen;
+        errdefer std.debug.print("visited: {s}\n", .{if (visited) |child| child.id else "main"});
+        // Alpha on screen paces its reply out, and a visit puts the visited
+        // agent's slot on the screen: alpha's pacer waits in that slot.
+        showForTest(&app, alpha);
+        try app.pacer.enqueue(alloc, "Alpha's reply");
+        std.mem.swap(@TypeOf(app.pacer), &app.pacer, &visited_screen.pacer);
+        app.screen_owner = visited_agent;
+        try std.testing.expect(app.runWorkBesidesScreen());
+        visited_screen.pacer.clear(alloc);
+        try std.testing.expect(!app.runWorkBesidesScreen());
+        std.mem.swap(@TypeOf(app.pacer), &app.pacer, &visited_screen.pacer);
+    }
+}
+
+/// Checks each subagent's state as `/trace` and the agent list name it, in
+/// the order the subagents started.
+fn expectSubagentStates(app: *App, expected: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
+    defer rows.deinit(alloc);
+    try App.AgentsAppRuntime.traceRows(app, alloc, &rows);
+    defer for (rows.items) |row| if (row.status.len > 0) alloc.free(row.status);
+    try std.testing.expectEqual(expected.len, rows.items.len);
+    for (expected, rows.items) |state, row| try std.testing.expectEqualStrings(state, row.state);
+}
+
+test "a subagent whose reply still paces out is working, on screen and while a visit puts it on the screen" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    defer showForTest(&app, null);
+
+    showForTest(&app, alpha);
+    try expectSubagentStates(&app, &.{ "idle", "idle" });
+    try app.pacer.enqueue(alloc, "Alpha's reply");
+    try expectSubagentStates(&app, &.{ "working", "idle" });
+    app.pacer.clear(alloc);
+    try expectSubagentStates(&app, &.{ "idle", "idle" });
+
+    // A visit puts beta's slot on the screen, so beta's reply paces out in
+    // the app's pacer while alpha stays on screen.
+    std.mem.swap(@TypeOf(app.pacer), &app.pacer, &beta.screen.pacer);
+    app.screen_owner = &beta.agent;
+    try app.pacer.enqueue(alloc, "Beta's reply");
+    try expectSubagentStates(&app, &.{ "idle", "working" });
+    app.pacer.clear(alloc);
+    try expectSubagentStates(&app, &.{ "idle", "idle" });
+    std.mem.swap(@TypeOf(app.pacer), &app.pacer, &beta.screen.pacer);
+}
+
 test "the turn-end sound waits for events the agent on screen has not applied" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
