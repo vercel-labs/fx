@@ -683,6 +683,73 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+  for (const reasoning of [false, true]) {
+    test(
+      `parallel search results precede the next assistant message live and on resume (${reasoning ? "reasoning" : "plain text"})`,
+      async () => {
+        const model = "meta/muse-ember-1.1";
+        const root = createIsolatedRoot(null);
+        const searches = ["first", "second"];
+        const gateway = startFakeGateway([
+          sse([
+            { type: "text-start", id: "1" },
+            { type: "text-delta", id: "1", delta: "Checking sources. " },
+            { type: "text-end", id: "1" },
+            ...searches.map((id) => ({
+              type: "tool-call", toolCallId: id, toolName: "exa_search", input: { query: id }, providerExecuted: true,
+            })),
+            ...[...searches].reverse().map((id) => ({
+              type: "tool-result", toolCallId: id, result: { results: [{ title: id, url: `${SOURCE_URL}${id}` }] },
+            })),
+            ...(reasoning ? [
+              { type: "reasoning-start", id: "r" },
+              { type: "reasoning-end", id: "r", providerMetadata: { openai: { itemId: "rs_after" } } },
+            ] : []),
+            { type: "text-start", id: "1" },
+            { type: "text-delta", id: "1", delta: "Comparing with local notes." },
+            { type: "text-end", id: "1" },
+            { type: "tool-call", toolCallId: "local", toolName: "read_file", input: { path: "notes.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          outerText("Compared."),
+          outerText("Still available."),
+        ], model);
+        const options = { cwd: root.workspace, env: fakeGatewayEnv(root, gateway, { FX_MODEL: model }), timeoutMs: TIMEOUT };
+        try {
+          writeFileSync(join(root.workspace, "notes.txt"), "original notes");
+          const first = await runFx(["ask", "--auto", "--json", "Compare the sources with my notes."], options);
+          expect(first.code).toBe(0);
+          const saved = JSON.parse(first.stdout);
+          expect(saved.final_output).toContain("Compared.");
+          writeFileSync(join(root.workspace, "notes.txt"), "changed notes");
+          const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "Summarize."], options);
+          expect(resumed.code).toBe(0);
+          expect(JSON.parse(resumed.stdout).final_output).toBe("Still available.");
+          expect(gateway.requests).toHaveLength(3);
+          for (const { body } of gateway.requests.slice(1)) {
+            const prompt = JSON.parse(body).prompt as Array<{ role: string; content: Array<Record<string, any>> }>;
+            const start = prompt.findIndex((message) => message.role === "assistant");
+            const steps = prompt.slice(start, start + 4);
+            expect(steps.map((message) => message.role)).toEqual(["assistant", "tool", "assistant", "tool"]);
+            const [lookup, results, next, local] = steps.map((message) => message.content);
+            expect(lookup.map((part) => part.text ?? part.toolCallId)).toEqual(["Checking sources. ", ...searches]);
+            expect(results.map((part) => part.toolCallId)).toEqual(searches);
+            expect(next.map((part) => part.text || part.toolCallId || part.providerOptions.openai.itemId)).toEqual([
+              ...(reasoning ? ["rs_after"] : []), "Comparing with local notes.", "local",
+            ]);
+            expect(local.map((part) => part.toolCallId)).toEqual(["local"]);
+            for (const id of searches) expect(toolResultText(body, id)).toContain(`${SOURCE_URL}${id}`);
+            expect(toolResultText(body, "local")).toContain("original notes");
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
   test(
     "saved search replays restarted segments with their own metadata",
     async () => {
