@@ -24,7 +24,8 @@
 (* helper about it; the helper ends a server it was told about once the    *)
 (* child is gone, and nothing ends a server it was not told about. One     *)
 (* waiter task per child reads the pipe to its end, or until it is         *)
-(* cancelled, then reaps the child and kills what is left in its group.    *)
+(* cancelled, then kills what is left in its group once the child has      *)
+(* exited, and then reaps the child.                                       *)
 (*                                                                         *)
 (* Any probe, child, grandchild, server, or process that left the group    *)
 (* can hang at any step: their steps have no fairness, except that a       *)
@@ -51,7 +52,7 @@
 (* UseKill:         the main thread kills every child whose waiter is not  *)
 (*                  done.                                                  *)
 (* UseGroupKill:    each child runs in its own process group, and each     *)
-(*                  kill, also the waiter's after the reap, reaches the    *)
+(*                  kill, also the waiter's before the reap, reaches the   *)
 (*                  whole group, grandchild included.                      *)
 (* UseSweep:        a kill of a running child also kills what it started   *)
 (*                  in groups of their own, its server; otherwise only the *)
@@ -214,8 +215,9 @@ HelperStop(c) ==
 \* No process holds the child's pipe, so its waiter reads to the end.
 PipeClosed(c) == child[c] # "running" /\ grand[c] # "running" /\ held[c] # "holding"
 
-\* The waiter reads to the end of the pipe, or stops when cancelled, then
-\* reaps the child, which has ended, and kills what is left in its group.
+\* The waiter reads to the end of the pipe, or stops when cancelled, then,
+\* in one step, kills what is left in its group once the child has ended,
+\* and reaps the child.
 WaiterEnd(c) ==
     /\ waiter[c] = "reading"
     /\ child[c] \in {"exited", "killed"}

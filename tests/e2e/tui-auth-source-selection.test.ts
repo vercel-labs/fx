@@ -16734,6 +16734,72 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
   }
 }, 60_000);
 
+// A request's expired login opens the Vercel sign-in, which ends on the team
+// list; then a subagent's report queues behind the request. A SAML team's
+// sign-in would change the login under that queued work, so its pick waits, as
+// a pick of any other team does.
+tmuxTest("choosing a SAML team after a sign-in waits while queued work waits", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-team-sso-queued-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const childReplies = Promise.withResolvers<void>();
+  let mainRequests = 0;
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes("TEAM_QUEUED_USER")) {
+      await childReplies.promise;
+      return fakeGatewayFinalText("CHILD_DONE");
+    }
+    mainRequests += 1;
+    if (mainRequests === 1) {
+      return fakeGatewayToolCall("main_child", "subagent", { request: { action: "message", agent: "child", message: "CHILD_TASK answer at once" } });
+    }
+    return new Response(JSON.stringify({ error: { message: "token expired" } }), { status: 401, headers: { "content-type": "application/json" } });
+  }, {
+    models: (req) => {
+      const team = new URL(req.url).searchParams.get("teamId");
+      if (team === PLAYGROUND.id) return new Response(JSON.stringify({ error: { message: "refused" } }), { status: 401 });
+      return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+    },
+  });
+  // The refresh token is refused, so the 401 opens a sign-in.
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    rejectRefreshGrant: true,
+    teams: [{ ...PLAYGROUND, limited: true, limitedBy: ["scope"], saml: { enforced: true } }, LABS],
+  });
+  writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, LABS.id);
+  const tracePath = join(home, "trace.log");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_TRACE_SCOPES: "host,ui",
+    FX_PERMISSION_MODE: "full-access",
+    FX_TEST_GATEWAY_MODELS_URL: undefined,
+  });
+  try {
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TEAM_QUEUED_USER start the child");
+    await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    await session.waitForPane((pane) => /Internal Playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+    // fx queues the report on main before it traces the delivery.
+    childReplies.resolve();
+    await session.waitForPane(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("child_delivery_posted"), TIMEOUT);
+
+    await session.sendKeys("Up");
+    await session.sendKeys("Enter");
+    // The sign-in wait's row covers the status note, so read it from the trace.
+    await session.waitForPane(() => readFileSync(tracePath, "utf8").includes(
+      "status note topic=provider tone=neutral body=Provider switching is unavailable until active and queued work finishes.",
+    ), TIMEOUT);
+    const pane = await session.capturePane();
+    expect(pane).toMatch(/› Internal Playground.*needs SSO sign-in/);
+    expect(collapsedText(await session.captureFullScrollback())).not.toContain("uses SAML single sign-on");
+    // The one device sign-in is the one the expired login opened.
+    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    childReplies.resolve();
+  }
+}, 60_000);
+
 tmuxTest("an SSO sign-in that leaves the team limited keeps the old login and says so", async () => {
   const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(false);
   try {

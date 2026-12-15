@@ -1520,6 +1520,14 @@ pub const WorkerRuntime = struct {
         return &self.request_waits_to_resend;
     }
 
+    /// Whether this worker was asked to stop (`requestStop`,
+    /// `requestShutdown`): it takes no more work.
+    pub fn stopRequested(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_stop_requested;
+    }
+
     /// Set once fx exits (`requestShutdown`). A turn whose request waits to
     /// be sent again then leaves its turn open for the next launch rather
     /// than ending it as cancelled (`Config.exit_flag`,
