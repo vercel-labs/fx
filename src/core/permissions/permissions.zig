@@ -335,7 +335,13 @@ pub fn missingPathTargetForCallInScope(
         call.name,
         path_arg,
         .create,
-    );
+    ) catch |err| {
+        // A file under a path part that is not a folder is gone as surely as
+        // a deleted one, so it is judged by its own path too.
+        const absolute = std.mem.trim(u8, path_arg, " \t\r\n");
+        if (err != error.NotDir or !allowsExternalPath(call.name) or !std.Io.Dir.path.isAbsolute(absolute)) return err;
+        return pathing.resolveBelowNonFolder(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{absolute}));
+    };
 }
 
 /// Returns a normalized scope-checked identity for an existing-path request

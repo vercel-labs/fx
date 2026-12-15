@@ -569,10 +569,16 @@ test "tunnels kept and taken from several threads at once each reach their own t
     const io = testing.io;
     var failures: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, i| {
-        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // count they add to goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, i| {
+            thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     for (tunnel_slots) |slot| try testing.expect(slot == null);
 }
