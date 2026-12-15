@@ -1252,8 +1252,12 @@ fn finishCommandOutputBlock(
     created_at_ms: ?i64,
 ) !void {
     const Shell = @TypeOf(shell.*);
-    noteBlock(shell, block_index);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+        // The decoder's finish changes the block as it goes, with no undo,
+        // so the note comes before it.
+        if (streamHasSomethingToFinish(&shell.notebook.command_output_blocks.items[block_index], stream)) {
+            noteBlock(shell, block_index);
+        }
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
             .alloc = alloc,
@@ -1278,7 +1282,6 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
-        noteBlock(shell, block_index);
         var block = &shell.notebook.command_output_blocks.items[block_index];
         block.open_line_indices[stream_index] = null;
         if (block.overflow_open_records[stream_index] and
@@ -1291,17 +1294,27 @@ fn finishCommandOutputBlock(
     }
 }
 
+/// True when finishing `stream` changes `block`: its decoder holds bytes, or
+/// one of its records is still open.
+fn streamHasSomethingToFinish(block: *const CommandOutputBlock, stream: command_output_content.Stream) bool {
+    const index = commandStreamIndex(stream);
+    return !block.decoders[streamIndex(stream)].isIdle() or
+        block.open_line_indices[index] != null or
+        block.overflow_open_records[index] or
+        block.overflow_record_visible[index];
+}
+
 fn discardEmptyProvisionalRecord(
     shell: anytype,
     alloc: Allocator,
     block_index: usize,
     stream_index: usize,
 ) !void {
-    noteBlock(shell, block_index);
     var block = &shell.notebook.command_output_blocks.items[block_index];
     const line_index = block.open_line_indices[stream_index] orelse return;
     const line = block.lines.items[line_index];
     if (line.visible or line.terminated or line.text.len > 0) return;
+    noteBlock(shell, block_index);
 
     if (line.entry_id) |entry_id| {
         const ids = [_]u32{entry_id};
@@ -1349,7 +1362,6 @@ pub fn trimRetainedCommandOutputLine(
     for (block.open_line_indices) |open_index| {
         if (open_index == line_index) return false;
     }
-    noteBlock(shell, block_index);
     const line = block.lines.items[line_index];
     const entry_id = line.entry_id;
     var empty_anchor_bytes: ?[]u8 = null;
@@ -1358,6 +1370,7 @@ pub fn trimRetainedCommandOutputLine(
         try block.pruned_ranges.ensureUnusedCapacity(alloc, 1);
         empty_anchor_bytes = try alloc.alloc(u8, 0);
     }
+    noteBlock(shell, block_index);
 
     std.debug.assert(block.retained_text_bytes >= line.text.len);
     block.retained_text_bytes -= line.text.len;
@@ -1796,9 +1809,9 @@ fn sealCommandOutputBlock(
     alloc: Allocator,
     index: usize,
 ) !void {
-    noteBlock(shell, index);
     var block = &shell.notebook.command_output_blocks.items[index];
     try block.source_entry_ids.appendSlice(alloc, block.live_entry_ids.items);
+    noteBlock(shell, index);
     block.live_entry_ids.clearRetainingCapacity();
     var entry_id: ?u32 = null;
     for (block.source_entry_ids.items) |source_entry_id| {
@@ -2802,7 +2815,6 @@ test "compact process row names timeout and output capture causes" {
 
 pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) !bool {
     if (index >= shell.notebook.command_output_blocks.items.len) return false;
-    noteBlock(shell, index);
     var block = &shell.notebook.command_output_blocks.items[index];
     var visible_seen: usize = 0;
     var keep_end: usize = block.lines.items.len;
@@ -2831,6 +2843,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
         tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
     }
 
+    noteBlock(shell, index);
     for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
         std.debug.assert(block.retained_text_bytes >= line.text.len);
         block.retained_text_bytes -= line.text.len;
@@ -3118,4 +3131,154 @@ test "command output admission tracks new descriptors and replaced text in a sin
     try std.testing.expect(sink.canRetain(2));
     try std.testing.expect(!sink.canRetain(3));
     try std.testing.expectEqual(commandOutputBlockRetainedBytes(block.*), sink.descriptor_bytes_held.? + block.retained_text_bytes);
+}
+
+/// A shell with derived state, for the tests that check what a block's
+/// change notes (`derived/derived.zig`).
+const NoteTestShell = struct {
+    notebook: struct {
+        entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+        command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+        derived: derived.Derived = .{},
+        replaceable_last_line: bool = false,
+        replaceable_start: usize = 0,
+    } = .{},
+    layout: struct { cols: u16 = 80 } = .{},
+    command_output_render: CommandOutputRenderPolicy = .{},
+    transcript_band_dirty: bool = false,
+
+    fn deinit(self: *NoteTestShell, alloc: Allocator) void {
+        for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
+        self.notebook.entries.deinit(alloc);
+        for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        self.notebook.command_output_blocks.deinit(alloc);
+        self.notebook.derived.deinit();
+    }
+
+    pub fn rebuildTranscriptCacheFromEntries(_: *NoteTestShell, _: Allocator, _: []const u8) !void {}
+
+    pub fn recomputeCursorFromTranscript(_: *NoteTestShell) void {}
+
+    pub fn appendRawBytesEntryClassified(_: *NoteTestShell, _: Allocator, _: []u8, _: anytype) !u32 {
+        unreachable;
+    }
+
+    pub fn appendRawBytesEntryClassifiedAt(_: *NoteTestShell, _: Allocator, _: []u8, _: anytype, _: i64) !u32 {
+        unreachable;
+    }
+
+    /// Adds a finished, unsealed block of `line_count` shown lines, each on
+    /// an entry of its own with ids from 1, with no spare room in its lists,
+    /// and settles the dirty floor.
+    fn addFinishedBlock(self: *NoteTestShell, alloc: Allocator, line_count: usize) !void {
+        try self.notebook.command_output_blocks.append(alloc, .{ .total_lines = line_count });
+        const block = &self.notebook.command_output_blocks.items[0];
+        try block.lines.ensureTotalCapacityPrecise(alloc, line_count);
+        try block.live_entry_ids.ensureTotalCapacityPrecise(alloc, line_count);
+        for (0..line_count) |line_index| {
+            const entry_id: u32 = @intCast(line_index + 1);
+            const text = try alloc.dupe(u8, "line");
+            block.retained_text_bytes += text.len;
+            block.lines.appendAssumeCapacity(.{ .stream = .stdout, .text = text, .record_ordinal = line_index, .entry_id = entry_id, .terminated = true });
+            block.live_entry_ids.appendAssumeCapacity(entry_id);
+            const bytes = try alloc.dupe(u8, "line\n");
+            self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .bytes = bytes, .class = .command_output } }) catch |err| {
+                alloc.free(bytes);
+                return err;
+            };
+        }
+        self.notebook.derived.settle();
+    }
+};
+
+test "a finished block's trim that keeps every line notes nothing" {
+    // #6571's deep review: the trim noted the block before it found that it
+    // keeps every line.
+    const alloc = std.testing.allocator;
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, 1);
+
+    try std.testing.expect(!try trimFinishedCommandOutputBlock(&shell, alloc, 0));
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+}
+
+test "a finished block's trim that fails an allocation leaves the block and the dirty floor as they were" {
+    // #6571's deep review: the trim noted the block before the allocations
+    // that can fail. The first two come before it changes the block.
+    const alloc = testing_allocator.no_resize;
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var shell: NoteTestShell = .{};
+        defer shell.deinit(alloc);
+        try shell.addFinishedBlock(alloc, compact_output_row_limit + 3);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, trimFinishedCommandOutputBlock(&shell, failing.allocator(), 0));
+        try std.testing.expectEqual(compact_output_row_limit + 3, shell.notebook.command_output_blocks.items[0].lines.items.len);
+        try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+    }
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, compact_output_row_limit + 3);
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&shell, alloc, 0));
+    try std.testing.expectEqual(@as(usize, 0), shell.notebook.derived.floor());
+}
+
+test "a retained line's trim that fails an allocation leaves the block and the dirty floor as they were" {
+    // #6571's deep review: the trim noted the block before the reservation
+    // that can fail.
+    const alloc = testing_allocator.no_resize;
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, 2);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, trimRetainedCommandOutputLine(&shell, failing.allocator(), 0, 0));
+    try std.testing.expectEqual(@as(usize, 2), shell.notebook.command_output_blocks.items[0].lines.items.len);
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+}
+
+test "a block's seal that fails an allocation leaves the block and the dirty floor as they were" {
+    // #6571's deep review: the seal noted the block before the append that
+    // can fail.
+    const alloc = testing_allocator.no_resize;
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, 2);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, sealCommandOutputBlock(&shell, failing.allocator(), 0));
+    const block = shell.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, 2), block.live_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 0), block.source_entry_ids.items.len);
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+}
+
+test "a provisional record's discard with no open record notes nothing" {
+    // #6571's deep review: the discard noted the block before it found no
+    // record to discard.
+    const alloc = std.testing.allocator;
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, 1);
+
+    try discardEmptyProvisionalRecord(&shell, alloc, 0, commandStreamIndex(.stdout));
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+}
+
+test "a block's finish notes the block only when a stream has something to finish" {
+    // #6571's deep review: the finish noted the block also when every
+    // stream had finished already.
+    const alloc = std.testing.allocator;
+    var shell: NoteTestShell = .{};
+    defer shell.deinit(alloc);
+    try shell.addFinishedBlock(alloc, 1);
+
+    try finishCommandOutputBlock(&shell, alloc, 0, false, null);
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
+
+    shell.notebook.command_output_blocks.items[0].open_line_indices[commandStreamIndex(.stdout)] = 0;
+    try finishCommandOutputBlock(&shell, alloc, 0, false, null);
+    try std.testing.expectEqual(@as(usize, 0), shell.notebook.derived.floor());
+    try std.testing.expectEqual(@as(?usize, null), shell.notebook.command_output_blocks.items[0].open_line_indices[commandStreamIndex(.stdout)]);
 }

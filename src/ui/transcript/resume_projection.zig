@@ -145,10 +145,7 @@ pub const ResumeProjection = struct {
 
     pub fn appendAssistantText(self: *ResumeProjection, text: []const u8) !void {
         if (text.len == 0) return;
-        if (self.runtime.tailAssistantSegments()) |segments| {
-            try segments.text.appendSlice(self.alloc, text);
-            return;
-        }
+        if (try transcript_store.appendTailReplyText(&self.runtime, self.alloc, text) != null) return;
         var segments: transcript_runtime.AssistantTurnSegments = .{};
         errdefer segments.deinit(self.alloc);
         try segments.text.appendSlice(self.alloc, text);
@@ -932,4 +929,26 @@ test "live resume projection releases every failed detached build" {
         checkLiveResumeProjectionAllocationFailures,
         .{},
     );
+}
+
+test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
+    // #6571's deep review: the projection noted the reply as changed before
+    // the append that can fail.
+    const derived = @import("derived/derived.zig");
+    const alloc = testing_allocator.no_resize;
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(alloc);
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    var projection = try ResumeProjection.initEmpty(failing.allocator(), &source, 42, 1);
+    defer projection.deinit();
+    try projection.appendAssistantText("one");
+    const segments = &projection.runtime.notebook.entries.items[0].assistant_turn.segments;
+    segments.text.shrinkAndFree(failing.allocator(), segments.text.items.len);
+    projection.runtime.notebook.derived.settle();
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, projection.appendAssistantText(" two"));
+    try std.testing.expectEqualStrings("one", segments.text.items);
+    try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floor());
 }
