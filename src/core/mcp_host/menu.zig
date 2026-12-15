@@ -6,8 +6,10 @@
 //! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
 const status_words = @import("status_words.zig");
@@ -357,7 +359,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
             buf[n] = r;
             n += 1;
         }
-        std.sort.insertion(Row, buf[group_start..n], {}, byName);
+        sort_utils.sort(Row, buf[group_start..n], {}, byName);
     }
     var v: View = .{ .rows = buf[0..n], .attention_len = attention_len, .open = open_row };
     if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
@@ -366,8 +368,12 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
 
 /// Alphabetical, ignoring case, like a directory listing.
 fn byName(_: void, a: Row, b: Row) bool {
+    if (builtin.is_test) test_name_compares += 1;
     return std.ascii.lessThanIgnoreCase(a.status.name, b.status.name);
 }
+
+/// Test builds only: how many times `byName` compared two servers.
+var test_name_compares: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 /// A new tool filter on a server's screen selects the first tool it keeps,
 /// so Enter can't run a choice by surprise; with no filter, or no tool
@@ -521,13 +527,14 @@ pub const max_sign_in_text_bytes: usize = 16 * 1024;
 pub const startup_quiet_ms: i64 = 10_000;
 
 /// Whether servers started `since_start_ms` ago are done starting: none is
-/// still idle, connecting, or retrying, or `startup_quiet_ms` passed. Until
+/// still connecting or retrying, or `startup_quiet_ms` passed. An idle server
+/// waits until something needs it, so it holds nothing back. Until
 /// then the count of servers that need the user would climb while they
 /// report in, so the status line waits and shows the total once.
 pub fn startupSettled(statuses: []const runtime.Status, since_start_ms: i64) bool {
     if (since_start_ms >= startup_quiet_ms) return true;
     for (statuses) |s| switch (s.state) {
-        .idle, .connecting, .retrying => if (!needsAttention(s)) return false,
+        .connecting, .retrying => if (!needsAttention(s)) return false,
         else => {},
     };
     return true;
@@ -721,10 +728,11 @@ test "the status line waits for servers to finish starting, at most startup_quie
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
-    const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    const waits_for_need: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
     // A server still starting holds the line back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
-    try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
+    // One that waits until something needs it does not.
+    try testing.expect(startupSettled(&.{ ready, waits_for_need }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
     // A slow server doesn't hold it back for long.
@@ -879,6 +887,26 @@ test "the list shows the servers that need attention first, then the ones that w
     try testing.expectEqualStrings("context7", s.selectedName());
     // A filter that keeps no server needing attention has no such group.
     try testing.expectEqual(@as(usize, 0), viewOf(&s, &rows, "doc", .loading, &buf).attention_len);
+}
+
+test "the list sorts thousands of servers by name in n log n comparisons" {
+    // In config order s4999 down to s0000, the worst order for an insertion sort.
+    const count: usize = 5000;
+    const rows = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(rows);
+    const names = try testing.allocator.alloc([5]u8, count);
+    defer testing.allocator.free(names);
+    for (rows, names, 0..) |*r, *n, i| r.* = testRow(try std.mem.print(n, "s{d:0>4}", .{count - 1 - i}), .ready, .{});
+    const buf = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(buf);
+    var s: State = .{};
+    open(&s);
+    test_name_compares = 0;
+    const v = viewOf(&s, rows, "", .loading, buf);
+    const compares = test_name_compares;
+    try testing.expectEqual(count, v.rows.len);
+    for (v.rows[0 .. count - 1], v.rows[1..]) |a, b| try testing.expect(byName({}, a, b));
+    try testing.expect(compares <= 2 * count * std.math.log2_int_ceil(usize, count));
 }
 
 test "the list opens on the first server that needs attention, and Enter, Enter logs it in" {

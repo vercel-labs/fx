@@ -7,6 +7,7 @@
 const std = @import("std");
 const settings = @import("../config/auto_compact_percent.zig");
 const history_range = @import("../shared/history_range.zig");
+const checkpoint = @import("checkpoint.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -277,7 +278,8 @@ fn executionStepTokens(step: types.ToolExecutionStep, provider: ?model_provider.
 }
 
 pub const Window = struct {
-    /// The newest checkpoint before `older`.
+    /// The summary where the context before `older` starts
+    /// (`checkpoint.contextStart`).
     earlier: ?[]const u8,
     /// Raw turns to compact, oldest first.
     older: []HistoryTurn,
@@ -405,12 +407,8 @@ fn fromCut(
     kept_tokens: usize,
     kept_used: usize,
 ) !Window {
-    var earlier: ?[]const u8 = null;
-    for (history) |turn| {
-        if (turn == .compacted_summary) earlier = turn.compacted_summary.summary;
-    }
     return .{
-        .earlier = earlier,
+        .earlier = if (checkpoint.contextStart(history)) |index| history[index].compacted_summary.summary else null,
         .older = try history_range.contextHistoryRange(arena, combined, .{}, cut),
         .retained_history = try history_range.contextHistoryRange(arena, history, cut, null),
         .kept = try history_range.contextHistoryRange(arena, combined, cut, null),

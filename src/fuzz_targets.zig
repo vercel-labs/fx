@@ -21,6 +21,7 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/session_usage/session_usage.zig");
+    _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
@@ -109,6 +110,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/lexical_relevance.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/provider_order.zig");
@@ -134,6 +136,7 @@ test {
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/google_gemini.zig");

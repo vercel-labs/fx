@@ -148,12 +148,11 @@ pub fn dupeCompletedPersistedToolCalls(
     return copy.toOwnedSlice(alloc);
 }
 
-/// Display-only projection: masks secret-shaped spans and returns an owned
-/// copy. Persisted history must use verbatim copies instead.
+/// Display-only projection: masks secret-shaped spans, whole or ended by a
+/// cut marker, and returns an owned copy. Persisted history must use
+/// verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, text);
-    if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
-    return @constCast(masked);
+    return text_utils.maskSecretsCutShortOwned(alloc, text);
 }
 
 fn dupeCommittedFilePresentation(
@@ -893,8 +892,8 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = try text_utils.maskSecrets(alloc, text);
-    defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
+    const masked = try text_utils.maskSecretsCutShortOwned(alloc, text);
+    defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
 
@@ -1144,6 +1143,18 @@ test "durable execution memory persists token-shaped values verbatim" {
         "plain",
         parsed.value.object.get("nested").?.object.get("values").?.array.items[2].string,
     );
+}
+
+test "display masking and masked arguments hide a key that a cut marker ends" {
+    const alloc = std.testing.allocator;
+    const shown = try maskTextForDisplay(alloc, "Running ghp_SplitValue123456...");
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("Running [redacted]...", shown);
+
+    const arguments = try redactToolArgumentsJson(alloc, "toolbox", "{\"run\":\"ghp_SplitValue123456...\",\"q\":\"\\u001b(0sk-proj-abc...\"}");
+    defer alloc.free(arguments);
+    try std.testing.expect(std.mem.find(u8, arguments, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, arguments, "sk-proj") == null);
 }
 
 test "display masking preserves benign secret-like words" {

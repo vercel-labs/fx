@@ -1301,7 +1301,15 @@ test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and e
     const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
-    expect(JSON.parse(result.stdout).output).toBe("DANGLING_ANSWER");
+    const answer = JSON.parse(result.stdout);
+    expect(answer.output).toBe("DANGLING_ANSWER");
+    // A script reads the warning in `notices` too, and has no session to resume.
+    expect(answer.session_id).toBe("");
+    expect(answer.notices).toContainEqual({
+      topic: "session",
+      tone: "warning",
+      text: "session persistence unavailable; error=NotDir; continuing without saving",
+    });
     expect(existsSync(join(fixture.root, "missing"))).toBe(false);
   } finally {
     gateway.stop();
