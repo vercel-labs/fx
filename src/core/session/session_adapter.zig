@@ -10479,6 +10479,8 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
 }
 /// What the model reads for a call that was running when its turn ended.
 pub const unfinished_tool_output = continuation_rule.unfinished_call_output;
+/// Whether a result is that answer, in today's words or an earlier fx's.
+pub const isUnfinishedToolOutput = continuation_rule.isUnfinishedCallOutput;
 const blob_ref_key = "$blob";
 const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
 

@@ -871,7 +871,7 @@ pub fn answeredResult(call_id: []const u8, call_name: []const u8, recorded: ?Rec
 /// (D118). Allocates in `scratch`.
 pub fn isStoppedQuestion(scratch: Allocator, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!bool {
     if (!std.mem.eql(u8, call.id, result.tool_call_id)) return false;
-    if (result.status != .failure or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) return false;
+    if (result.status != .failure or !continuation.isUnfinishedCallOutput(result.output)) return false;
     const carried = try toolbox.carriedCall(scratch, call.name, call.arguments_json);
     const ran = if (carried) |run| run.name else call.name;
     return std.mem.eql(u8, ran, types.user_question_tool_name);
@@ -916,6 +916,10 @@ test "a question a stop left open is found by the call that ran, and only in the
     // A recorded answer, or another call's result, is no open question.
     try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", .{ .failed = false, .output = "[]" })));
     try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q2", "ask_user_question", null)));
+    // A turn an earlier fx wrote again holds that fx's words for the answer.
+    const earlier_words = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
+    try std.testing.expect(try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", .{ .failed = true, .output = earlier_words })));
+    try std.testing.expect(!try isStoppedQuestion(arena, direct, answeredResult("q1", "ask_user_question", .{ .failed = true, .output = "no terminal to ask in" })));
 
     var open_calls = [_]types.ToolCall{direct};
     var open_results = [_]types.PersistedToolResult{answeredResult("q1", "ask_user_question", null)};

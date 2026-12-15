@@ -16989,8 +16989,12 @@ test.skipIf(!tmuxAvailable())(
       const resumed = gateway.requests.slice(before).find((request) => request.body.includes(RESUME_NOTE));
       expect(resumed).toBeTruthy();
       // The call that was running is answered as possibly run, so the model
-      // decides whether running it again is safe.
+      // decides whether running it again is safe. The answer says how to
+      // check, and that a call whose effect is there must not run again
+      // (FXC-4218).
       expect(resumed!.body).toContain("fx stopped while this tool was running");
+      expect(resumed!.body).toContain("Check its effect before you do anything else");
+      expect(resumed!.body).toContain("If the effect is there, the call already ran: do not call it again");
       // The answer to the running call comes before the notice, which is last.
       expect(requestMessages(resumed!.body).at(-1)).toBe(RESUME_NOTE);
       expect(resumed!.body.indexOf("fx stopped while this tool was running")).toBeLessThan(resumed!.body.lastIndexOf(RESUME_NOTE));
