@@ -13925,6 +13925,49 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expect(!picker.active);
 }
 
+test "a picked session too large to read whole says so once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    var prompts = std.heap.ArenaAllocator.init(alloc);
+    defer prompts.deinit();
+    var history: [40]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, index| turn.* = .{ .assistant = .{
+        .user = .{ .text = try prompts.allocator().print("prompt {d}", .{index}) },
+        .assistant = @constCast("answer"),
+    } };
+    const saved_session_id = try writeSessionFixture(&app, &history);
+    defer alloc.free(saved_session_id);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    session_adapter.test_max_open_cycle_bytes = 4096;
+    defer session_adapter.test_max_open_cycle_bytes = null;
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
+    var cut_notices: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, session_adapter.open_cut_notice) != null) cut_notices += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), cut_notices);
+}
+
 test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

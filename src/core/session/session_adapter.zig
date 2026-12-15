@@ -190,8 +190,9 @@ fn tellCycleCut(visitor: anytype) !void {
     if (comptime @hasDecl(Visitor, "cycleCut")) try visitor.cycleCut();
 }
 
-/// Tests set a small bound to cut a small log.
-var test_max_open_cycle_bytes: ?u64 = null;
+/// Tests set a small bound to cut a small log. Set it before an open starts,
+/// and reset it once the open ended, since the open may run on another thread.
+pub var test_max_open_cycle_bytes: ?u64 = null;
 
 fn maxOpenCycleBytes() u64 {
     if (builtin.is_test) if (test_max_open_cycle_bytes) |bytes| return bytes;
@@ -20230,6 +20231,182 @@ test "a cut after a compaction keeps its summary and adds the note" {
     const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
     try testing.expect(visit.cut);
     try testing.expectEqual(restored.history.len - 2, visitor.prompts.items.len);
+}
+
+test "a cut among the turns a compaction kept counts the kept turns it loaded" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        // The compaction keeps turns 2 to 39 raw, more than the bound.
+        var summary = "turns zero and one".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
+        try commitNumberedTurns(s, 40, 1);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("turns zero and one", restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[1].compacted_summary.summary);
+    try testing.expectEqualStrings("prompt 40", restored.history[restored.history.len - 1].assistant.user.text);
+    // The cut falls among the kept turns: the loaded ones before the
+    // compaction's line are its kept turns, and the turn after it is not.
+    const loaded_kept = restored.history.len - 3;
+    try testing.expect(loaded_kept > 0 and loaded_kept < 38);
+    try testing.expectEqual(loaded_kept, restored.history[0].compacted_summary.kept_turns);
+}
+
+test "an open that cuts a cycle refuses a damaged line among the turns it reads, as a whole open does (D39)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitNumberedTurns(s, 0, 600);
+        try commitPlainTurn(s, "DAMAGE_ME");
+        // A turn longer than `snapshot_every_bytes` writes a snapshot after
+        // the damaged line, so the open folds past it (D37).
+        const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+        defer testing.allocator.free(long);
+        @memset(long, 'x');
+        try commitPlainTurn(s, long);
+        try commitNumberedTurns(s, 600, 3);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    // The damaged line is well inside the newest 100 KiB.
+    test_max_open_cycle_bytes = 100 << 10;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+
+    try testing.expectError(error.InvalidSessionFormat, r.restore(testing.allocator));
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expectError(error.InvalidSessionFormat, r.visitHistorySinceCompaction(testing.allocator, &visitor));
+}
+
+test "an open of a cycle whose newest turn alone passes the bound reads that turn, and a cycle of one turn whole" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const big = try testing.allocator.alloc(u8, 8 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const many_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitNumberedTurns(s, 0, 3);
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(many_id);
+    const one_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(one_id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    const many = try Session.resumeSession(testing.allocator, &t.store, .{ .id = many_id }, "/w", .ask);
+    defer many.close();
+    var restored = try many.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(big, restored.history[1].assistant.user.text);
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect((try many.visitHistorySinceCompaction(testing.allocator, &visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expectEqual(@as(usize, 1), visitor.prompts.items.len);
+
+    // Its only turn is the whole cycle: nothing is left out.
+    const one = try Session.resumeSession(testing.allocator, &t.store, .{ .id = one_id }, "/w", .ask);
+    defer one.close();
+    var whole = try one.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), whole.history.len);
+    try testing.expectEqualStrings(big, whole.history[0].assistant.user.text);
+    var one_visitor: CutVisitor = .{};
+    defer one_visitor.deinit();
+    try testing.expect(!(try one.visitHistorySinceCompaction(testing.allocator, &one_visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), one_visitor.prompts.items.len);
+}
+
+test "a resume right after a compaction shows only the newest turns of the cycle before it when that cycle is too large" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        var summary = "turns zero to thirty-nine".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.holds_previous_cycle);
+    try testing.expect(visit.cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+}
+
+test "Ctrl+O reads only the newest turns of an older cycle that failed to compact, and says so" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try commitNumberedTurns(s, 0, 40);
+    var summary = "turns zero to thirty-nine".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+    try commitNumberedTurns(s, 40, 2);
+    const newest = (try s.previousCompactionCursor(null)).cursor.?;
+    var cycles = try s.cycleReader(testing.allocator);
+    defer cycles.deinit();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+
+    // The newest cycle is small: it reads whole, with no notice.
+    var newest_visitor: CutVisitor = .{};
+    defer newest_visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, newest, &newest_visitor));
+    try testing.expectEqual(@as(usize, 0), newest_visitor.cuts);
+    try testing.expectEqual(@as(usize, 2), newest_visitor.prompts.items.len);
 }
 
 test "the history splits into compaction cycles that Ctrl+O reads one at a time" {

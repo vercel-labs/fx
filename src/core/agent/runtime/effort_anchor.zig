@@ -158,6 +158,13 @@ test "a provider block keeps the anchor its compaction was sent with, over the e
     try expectAnchor("xhigh", &.{summaryTurn(block_with_anchor)});
 }
 
+test "a note beside a provider block, as an open that cut a cycle adds, keeps the block's anchor" {
+    const note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+    try expectAnchor("xhigh", &.{ summaryTurn(block_with_anchor), summaryTurn(note), turnAt(effort("low")) });
+    // A note with no summary before it starts no anchor of its own.
+    try expectAnchor("low", &.{ summaryTurn(note), turnAt(effort("low")), turnAt(effort("high")) });
+}
+
 test "fx's own summary, or a block without a readable anchor, starts the anchor again" {
     try expectAnchor("low", &.{ turnAt(effort("high")), summaryTurn("Turn 1\nIn between: none"), turnAt(effort("low")), turnAt(effort("high")) });
     try expectAnchor(null, &.{ turnAt(effort("high")), summaryTurn("Turn 1\nIn between: none") });

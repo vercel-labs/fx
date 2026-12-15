@@ -409,6 +409,18 @@ test "a later turn sends the runtime context fx's own summary saved" {
     try std.testing.expect(state.captured == null);
 }
 
+test "a note beside fx's own summary, as an open that cut a cycle adds, keeps the runtime context the summary saved" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude = systemMessages(&.{"<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>"});
+    const note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+    const history = [_]types.HistoryTurn{ summaryTurn(claude_summary), summaryTurn(note), assistantTurn(.{}) };
+
+    var state = try State.init(arena, &history, null);
+    try std.testing.expectEqualStrings(claude[0].content.?, state.messages()[0].content.?);
+}
+
 test "fx's own summary in a turn that sent an earlier turn's copy sends the copy it saved and forgets the update it cut" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
