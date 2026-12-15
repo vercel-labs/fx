@@ -6686,6 +6686,11 @@ test "a reply to an alias keeps the model the gateway routed it to, and every ot
 
 const stream_fuzz = @import("stream_fuzz_testing.zig");
 
+/// The model a fuzzed stream's request names: an alias, whose routed model
+/// fx keeps; a Claude that writes progress updates, whose reasoning is reply
+/// text; or none.
+const fuzzed_stream_models = [_]?[]const u8{ "router/coding", "anthropic/claude-opus-5.5", null };
+
 fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -6695,6 +6700,10 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     try reasoning.generate(arena, smith, "", "", false);
     var content: stream_fuzz.Text = .{};
     try content.generate(arena, smith, "", "", false);
+    // A second reasoning block after the text, as a model writes a note
+    // after its first words.
+    var late_reasoning: stream_fuzz.Text = .{};
+    try late_reasoning.generate(arena, smith, "", "", false);
     const with_tool = smith.boolWeighted(1, 1);
     var arguments: stream_fuzz.Text = .{};
     try arguments.generate(arena, smith, "{\"path\":\"", "\"}", true);
@@ -6702,7 +6711,8 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     // whether the request named an alias, which is when fx keeps it.
     var routed_slug: stream_fuzz.Text = .{};
     try routed_slug.generate(arena, smith, "", "", false);
-    const requested: ?[]const u8 = if (smith.boolWeighted(1, 1)) "router/coding" else null;
+    const requested = fuzzed_stream_models[smith.index(fuzzed_stream_models.len)];
+    const writes_updates = if (requested) |model| vercel_model_policy.writesProgressUpdates(model) else false;
 
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
     const wire = &wire_buffer.writer;
@@ -6714,6 +6724,11 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     if (content.text.items.len > 0) {
         for (try content.pieces(arena)) |piece| {
             try stream_fuzz.appendEvent(wire, smith, "{{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":{f}}}", piece);
+        }
+    }
+    if (late_reasoning.text.items.len > 0) {
+        for (try late_reasoning.pieces(arena)) |piece| {
+            try stream_fuzz.appendEvent(wire, smith, "{{\"type\":\"reasoning-delta\",\"id\":\"r2\",\"delta\":{f}}}", piece);
         }
     }
     if (with_tool) {
@@ -6736,17 +6751,68 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var completion = try consumeSseStreamTraced(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, stream_fuzz.held_key, requested);
     defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
-    try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
-    try deltas.expectEqual(content.text.items, reasoning.text.items);
+    const streamed = try std.mem.concat(arena, u8, &.{ reasoning.text.items, content.text.items, late_reasoning.text.items });
+    if (writes_updates) {
+        try std.testing.expectEqualStrings(streamed, completion.content orelse "");
+        try deltas.expectEqual(streamed, "");
+    } else {
+        try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
+        try deltas.expectEqual(content.text.items, try std.mem.concat(arena, u8, &.{ reasoning.text.items, late_reasoning.text.items }));
+    }
     try stream_fuzz.expectToolCall(completion.tool_calls, with_tool, "c1", arguments.text.items);
+    try expectNextRequestSendsEachByteOnce(arena, completion, streamed, writes_updates);
     // A routed model is kept for an alias only, whole, as safe text that names another model.
     const slug = routed_slug.text.items;
-    const kept = requested != null and types.validModelCallText(slug) and served_model.differs(requested.?, slug);
+    const kept = requested != null and vercel_model_policy.namesAlias(requested.?) and types.validModelCallText(slug) and served_model.differs(requested.?, slug);
     if (kept) {
         try std.testing.expectEqualStrings(slug, completion.routed_model orelse return error.TestExpectedRoutedModel);
     } else {
         try std.testing.expect(completion.routed_model == null);
     }
+}
+
+/// The request after a fuzzed stream sends each byte the stream showed, its
+/// reasoning and its text, once and in stream order. Without its reasoning,
+/// a model's progress updates go back as the reply's own text.
+fn expectNextRequestSendsEachByteOnce(arena: std.mem.Allocator, completion: types.ModelCompletion, streamed: []const u8, writes_updates: bool) !void {
+    const vercel_protocol = @import("vercel_protocol.zig");
+    const replay: ?types.ProviderReplay = if (completion.provider_state_json) |parts|
+        .{ .source = .{ .provider = .gateway, .model = "fuzzed/model" }, .parts_json = parts }
+    else
+        null;
+    try std.testing.expectEqualStrings(streamed, try sentAssistantText(arena, completion, replay));
+    if (!writes_updates) return;
+    const without_reasoning = try vercel_protocol.selectReplayParts(arena, replay, completion.tool_calls, true, false);
+    try std.testing.expectEqualStrings(completion.content orelse "", try sentAssistantText(arena, completion, without_reasoning));
+}
+
+/// The text and reasoning that the request after `completion` sends for its
+/// reply, joined in the order sent. Allocated in `arena`.
+fn sentAssistantText(arena: std.mem.Allocator, completion: types.ModelCompletion, replay: ?types.ProviderReplay) ![]const u8 {
+    const vercel_protocol = @import("vercel_protocol.zig");
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "go" });
+    try messages.append(arena, .{ .role = .assistant, .content = completion.content orelse "", .tool_calls = completion.tool_calls, .provider_replay = replay });
+    for (completion.tool_calls) |call| {
+        try messages.append(arena, .{ .role = .tool, .tool_call_id = call.id, .tool_name = call.name, .content = "result" });
+    }
+    const body = try vercel_protocol.buildGatewayRequestBody(arena, "[]", messages.items);
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const prompt = sent.object.get("prompt").?.array.items;
+    var text: std.ArrayList(u8) = .empty;
+    if (prompt.len < 2 or !std.mem.eql(u8, prompt[1].object.get("role").?.string, "assistant")) return text.items;
+    const content = prompt[1].object.get("content").?;
+    if (content == .string) {
+        try text.appendSlice(arena, content.string);
+        return text.items;
+    }
+    for (content.array.items) |part| {
+        const kind = part.object.get("type").?.string;
+        if (std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "reasoning")) {
+            try text.appendSlice(arena, part.object.get("text").?.string);
+        }
+    }
+    return text.items;
 }
 
 /// One Gateway event's data from fuzzed bytes: raw bytes, a valid event cut

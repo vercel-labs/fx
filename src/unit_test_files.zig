@@ -659,6 +659,9 @@ test {
     _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/subagent/tool_provider.zig");
     _ = @import("core/subagent/usage_ledger.zig");
+    _ = @import("core/talker/reply.zig");
+    _ = @import("core/talker/request.zig");
+    _ = @import("core/talker/talker.zig");
     _ = @import("core/task_snapshot/task_snapshot.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
     _ = @import("core/terminal/action_executor.zig");
