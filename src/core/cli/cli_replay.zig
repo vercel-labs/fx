@@ -21,6 +21,7 @@ pub const Options = struct {
     path: []const u8 = "",
     frames: bool = false,
     json: bool = false,
+    cells: bool = false,
     golden_path: ?[]const u8 = null,
     frames_dir: ?[]const u8 = null,
 };
@@ -31,9 +32,10 @@ pub const Error = error{
     UnknownFlag,
     MissingGoldenPath,
     MissingFramesDirPath,
+    CellsWithoutFinalScreen,
 } || std.mem.Allocator.Error;
 
-const ReplayFlag = enum { frames, golden, frames_dir, json };
+const ReplayFlag = enum { frames, golden, frames_dir, json, cells };
 const replay_flag_ids = cli_flags.idTable(ReplayFlag, builtin_commands.replay_options);
 
 pub fn parseArgs(args: []const [:0]const u8) Error!Options {
@@ -49,11 +51,15 @@ pub fn parseArgs(args: []const [:0]const u8) Error!Options {
         .option => |match| switch (replay_flag_ids[match.index].?) {
             .frames => opts.frames = true,
             .json => opts.json = true,
+            .cells => opts.cells = true,
             .golden => opts.golden_path = match.value.?,
             .frames_dir => opts.frames_dir = match.value.?,
         },
     };
     if (!positional_seen) return Error.MissingTapePath;
+    // `--cells` formats the final screen, which `--frames` and `--json` do
+    // not print.
+    if (opts.cells and (opts.frames or opts.json)) return Error.CellsWithoutFinalScreen;
     return opts;
 }
 
@@ -261,23 +267,136 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
         };
     }
 
-    var final: std.ArrayList(u8) = .empty;
-    defer final.deinit(alloc);
-    try grid.snapshot(&final);
+    var snapshot: std.ArrayList(u8) = .empty;
+    defer snapshot.deinit(alloc);
+    var cells: std.Io.Writer.Allocating = .init(alloc);
+    defer cells.deinit();
+    if (opts.cells) try writeCells(grid, &cells.writer) else try grid.snapshot(&snapshot);
+    const final = if (opts.cells) cells.written() else snapshot.items;
 
     if (opts.golden_path) |out_path| {
         var out_file = std.Io.Dir.cwd().createFile(io_mod.getIo(), out_path, .{ .truncate = true }) catch |err| {
             return replyFormattedError(alloc, output, opts.json, @errorName(err), 256, "fx replay: cannot write {s}: {s}\n", .{ out_path, @errorName(err) }, "fx replay: write failed\n");
         };
         defer out_file.close(io_mod.getIo());
-        try out_file.writeStreamingAll(io_mod.getIo(), final.items);
+        try out_file.writeStreamingAll(io_mod.getIo(), final);
         return 0;
     }
 
     if (!opts.frames and !opts.json) {
-        try output.writeStdout(final.items);
+        try output.writeStdout(final);
     }
     return 0;
+}
+
+/// Writes the final screen for `--cells` as one JSON line: its size, the
+/// cursor, the terminal modes, and each row's text with the runs of cells
+/// that carry a style or a link. Rows and columns count from 0; a run's `col`
+/// and `width` count cells, so a wide character takes two.
+fn writeCells(grid: vt_emulator.Grid, out: *std.Io.Writer) !void {
+    try out.print(
+        "{{\"cols\":{d},\"rows\":{d},\"cursor\":{{\"row\":{d},\"col\":{d},\"visible\":{}}}",
+        .{ grid.cols, grid.rows, grid.cursor_row - 1, grid.cursor_col - 1, grid.cursor_visible },
+    );
+    try out.print(
+        ",\"modes\":{{\"alternate_screen\":{},\"autowrap\":{},\"bracketed_paste\":{},\"mouse_tracking\":{},\"focus_tracking\":{},\"application_cursor_keys\":{},\"keyboard_protocol\":{},\"synchronized_updates\":{}}}",
+        .{
+            grid.saved_normal_screen != null,
+            grid.autowrap,
+            grid.bracketed_paste,
+            grid.mouse_modes != 0,
+            grid.focus_tracking,
+            grid.application_cursor_keys,
+            grid.keyboard_protocol,
+            grid.sync_active,
+        },
+    );
+    try out.writeAll(",\"lines\":[");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(grid.alloc);
+    var row: u16 = 1;
+    while (row <= grid.rows) : (row += 1) {
+        if (row > 1) try out.writeByte(',');
+        text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &text);
+        try out.writeAll("{\"text\":");
+        try text_utils.writeJsonCompact(text.items, out);
+        try out.writeAll(",\"runs\":[");
+        try writeStyledRuns(grid, row, out);
+        try out.writeAll("]}");
+    }
+    try out.writeAll("]}\n");
+}
+
+/// Writes the runs of `row` whose cells carry a style or a link, each with
+/// the text its cells show.
+fn writeStyledRuns(grid: vt_emulator.Grid, row: u16, out: *std.Io.Writer) !void {
+    var styled: StyledRun = .{ .grid = grid, .out = out };
+    defer styled.text.deinit(grid.alloc);
+    var col: u16 = 1;
+    while (col <= grid.cols) : (col += 1) {
+        const cell = grid.cellAt(row, col).?;
+        if (cell.width == 0) continue;
+        if (styled.width > 0 and !styled.style.eql(cell.style)) try styled.flush();
+        if (cell.style.eql(.{})) continue;
+        try styled.add(col - 1, cell);
+    }
+    if (styled.width > 0) try styled.flush();
+}
+
+/// One run of cells with the same style that `writeStyledRuns` is building.
+const StyledRun = struct {
+    grid: vt_emulator.Grid,
+    out: *std.Io.Writer,
+    style: vt_emulator.Style = .{},
+    col: u16 = 0,
+    width: u16 = 0,
+    text: std.ArrayList(u8) = .empty,
+    written: usize = 0,
+
+    fn add(self: *StyledRun, col: u16, cell: vt_emulator.Cell) !void {
+        if (self.width == 0) {
+            self.style = cell.style;
+            self.col = col;
+        }
+        self.width += cell.width;
+        var buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(if (cell.codepoint == 0) ' ' else cell.codepoint, &buf) catch 1;
+        try self.text.appendSlice(self.grid.alloc, buf[0..len]);
+        if (self.grid.combiningSuffix(cell.combining_suffix_id)) |suffix| try self.text.appendSlice(self.grid.alloc, suffix);
+    }
+
+    fn flush(self: *StyledRun) !void {
+        if (self.written > 0) try self.out.writeByte(',');
+        self.written += 1;
+        try writeRun(self.grid, self.col, self.width, self.text.items, self.style, self.out);
+        self.width = 0;
+        self.text.clearRetainingCapacity();
+    }
+};
+
+fn writeRun(grid: vt_emulator.Grid, col: u16, width: u16, text: []const u8, style: vt_emulator.Style, out: *std.Io.Writer) !void {
+    try out.print("{{\"col\":{d},\"width\":{d},\"text\":", .{ col, width });
+    try text_utils.writeJsonCompact(text, out);
+    try writeColor(out, "fg", style.fg);
+    try writeColor(out, "bg", style.bg);
+    const flags = style.flags;
+    inline for (.{ .{ "bold", flags.bold }, .{ "faint", flags.dim }, .{ "italic", flags.italic }, .{ "underline", flags.underline }, .{ "inverse", flags.reverse }, .{ "strikethrough", flags.strike } }) |flag| {
+        if (flag[1]) try out.writeAll(",\"" ++ flag[0] ++ "\":true");
+    }
+    if (grid.hyperlinkUrl(style.hyperlink_id)) |url| {
+        try out.writeAll(",\"link\":");
+        try text_utils.writeJsonCompact(url, out);
+    }
+    try out.writeByte('}');
+}
+
+fn writeColor(out: *std.Io.Writer, comptime name: []const u8, color: vt_emulator.Color) !void {
+    switch (color) {
+        .default => {},
+        .indexed => |index| try out.print(",\"" ++ name ++ "\":{d}", .{index}),
+        .rgb => |rgb| try out.print(",\"" ++ name ++ "\":\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ rgb.r, rgb.g, rgb.b }),
+    }
 }
 
 fn frameKindName(kind: record_tape.Kind) []const u8 {
@@ -526,11 +645,12 @@ fn replyParseError(
     json: bool,
 ) !u8 {
     const msg = switch (err) {
-        Error.MissingTapePath => "fx replay: missing tape path\nusage: fx replay <tape> [--frames] [--json] [--golden <path>] [--frames-dir <path>]\n",
+        Error.MissingTapePath => "fx replay: missing tape path\nusage: fx replay <tape> [--frames] [--json] [--cells] [--golden <path>] [--frames-dir <path>]\n",
         Error.TooManyArgs => "fx replay: too many positional arguments\n",
         Error.UnknownFlag => "fx replay: unknown flag\n",
         Error.MissingGoldenPath => "fx replay: --golden requires a path\n",
         Error.MissingFramesDirPath => "fx replay: --frames-dir requires a path\n",
+        Error.CellsWithoutFinalScreen => "fx replay: --cells formats the final screen, which --frames and --json do not print\n",
         else => "fx replay: argument error\n",
     };
     _ = try replyError(alloc, output, json, @errorName(err), msg);
@@ -667,6 +787,65 @@ test "parseArgs accepts supported flags" {
     try testing.expect(opts.json);
     try testing.expectEqualStrings("out.txt", opts.golden_path.?);
     try testing.expectEqualStrings("frames-out", opts.frames_dir.?);
+}
+
+test "parseArgs takes --cells only where the final screen prints" {
+    try testing.expect((try parseArgs(&.{ "t.fxtape", "--cells" })).cells);
+    try testing.expect((try parseArgs(&.{ "t.fxtape", "--cells", "--golden", "out.json" })).cells);
+    try testing.expectError(Error.CellsWithoutFinalScreen, parseArgs(&.{ "t.fxtape", "--cells", "--json" }));
+    try testing.expectError(Error.CellsWithoutFinalScreen, parseArgs(&.{ "t.fxtape", "--frames", "--cells" }));
+}
+
+test "cells mode prints the final screen's text, style runs, links, cursor, and modes" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "cells.fxtape");
+    defer alloc.free(tape_path);
+    const tape = try buildTape(alloc, 8, 3, "vtest", &.{
+        .{ .delta_ms = 0, .kind = .stdout, .payload = "a\x1b[1;31mbc\x1b[0m \x1b]8;;https://x.example\x1b\\li\x1b]8;;\x1b\\" },
+        .{ .delta_ms = 0, .kind = .stdout, .payload = "\r\n\x1b[48;2;1;2;255m\xe4\xb8\x96\x1b[0m e\xcc\x81 \x1b[?2004h\x1b[?25l" },
+    });
+    defer alloc.free(tape);
+    try writeTestFile(tape_path, tape);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    try testing.expectEqual(@as(u8, 0), try runCaptured(alloc, &.{ tape_arg, "--cells" }, &capture));
+    try testing.expectEqualStrings(
+        "{\"cols\":8,\"rows\":3,\"cursor\":{\"row\":1,\"col\":5,\"visible\":false}," ++
+            "\"modes\":{\"alternate_screen\":false,\"autowrap\":true,\"bracketed_paste\":true,\"mouse_tracking\":false,\"focus_tracking\":false,\"application_cursor_keys\":false,\"keyboard_protocol\":false,\"synchronized_updates\":false}," ++
+            "\"lines\":[" ++
+            "{\"text\":\"abc li\",\"runs\":[{\"col\":1,\"width\":2,\"text\":\"bc\",\"fg\":1,\"bold\":true},{\"col\":4,\"width\":2,\"text\":\"li\",\"link\":\"https://x.example\"}]}," ++
+            "{\"text\":\"\xe4\xb8\x96 e\xcc\x81\",\"runs\":[{\"col\":0,\"width\":2,\"text\":\"\xe4\xb8\x96\",\"bg\":\"#0102ff\"}]}," ++
+            "{\"text\":\"\",\"runs\":[]}]}\n",
+        capture.stdout.written(),
+    );
+    try testing.expectEqualStrings("", capture.stderr.written());
+}
+
+test "cells mode reads a styled cell in the last column of the widest row a grid holds" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "wide.fxtape");
+    defer alloc.free(tape_path);
+    const cols = terminal_contracts.max_grid_side;
+    const tape = try buildTape(alloc, cols, 1, "vtest", &.{
+        .{ .delta_ms = 0, .kind = .stdout, .payload = std.fmt.comptimePrint("\x1b[{d}G\x1b[4mz\x1b[0m", .{cols}) },
+    });
+    defer alloc.free(tape);
+    try writeTestFile(tape_path, tape);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    try testing.expectEqual(@as(u8, 0), try runCaptured(alloc, &.{ tape_arg, "--cells" }, &capture));
+    const expected_run = std.fmt.comptimePrint("\"runs\":[{{\"col\":{d},\"width\":1,\"text\":\"z\",\"underline\":true}}]", .{cols - 1});
+    try testing.expect(std.mem.find(u8, capture.stdout.written(), expected_run) != null);
 }
 
 test "parseArgs rejects invalid forms" {

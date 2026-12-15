@@ -174,6 +174,9 @@ class DetectSessionCompatNeedTests(unittest.TestCase):
     def test_every_file_a_job_of_the_workflow_runs_starts_the_check(self) -> None:
         runs = files_each_job_runs()
         self.assertIn("scripts/ci-diff-base.sh", runs["detect"])
+        # run.sh moves to tests/e2e/, then runs bun test ./session-compat/.
+        self.assertIn("tests/e2e/session-compat/session-compat.test.ts", runs["corpus"])
+        self.assertIn("tests/e2e/saved-sessions.ts", runs["corpus"])
         for job, paths in sorted(runs.items()):
             for path in sorted(paths):
                 with self.subTest(job=job, path=path):
