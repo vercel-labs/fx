@@ -22,11 +22,23 @@
 // close's `feedback_forgotten` count against what the model holds for that
 // subagent (SteerQueue.tla EntriesFromThisWork and ClosedHoldsNothing).
 //
+// Main's messages may name the subagent's report rule (`report`). A work's
+// end is observed from main's saved log: its finish line owes a report or
+// not, as the rule it ended under says. A restart ends `fx ask` while no
+// subagent works and continues the session with `fx ask --resume`, which
+// reads each rule back from the log (SteerQueue.tla Restart).
+//
 // The first walk, "lifetime", is fixed: 64 messages, read, then one more,
 // which fx before the fix refused; a second subagent filled to exactly 64
-// unread, one more refused, read, then one more accepted. The rest are seeded
-// random walks. --self-check also replays the lifetime walk through the model
-// of fx before the fix (Bug = "today"), which must reject it.
+// unread, one more refused, read, then one more accepted. Two more are fixed:
+// "rule-refusal", a message past the limit that asks for another report
+// rule, which fx before FXC-4561 still applied, and "rule-restart", a rule
+// changed while the subagent worked, then a restart, after which fx before
+// FXC-4564 had the old rule. The rest are seeded random walks. --self-check
+// also replays the lifetime walk through the model of fx before the fix (Bug
+// = "today"), and the rule walks through the models of fx before the report
+// rule fixes (Bug = "rule_first" and "rule_spawn_only"); each must reject
+// its walk.
 //
 // --stress N starts --children subagents (20 by default in this mode) and
 // sends each 30 messages per round for N rounds, reading after each round;
@@ -52,15 +64,19 @@ import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
 const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 const CAP = 64;
+const RULES = ["final", "every_turn", "never"] as const;
+type Rule = (typeof RULES)[number];
+// What a message asks of the report rule: a rule, or "keep" for none.
+type Ask = Rule | "keep";
 const MAIN_MARK = "DRIVER_MAIN";
 // A long walk fills main's context, and fx compacts it mid-turn. That
 // request is not one of main's steps; it gets plain notes, as the E2E tests'
 // fake gateways give.
 const COMPACTION_MARK = "You write compaction notes";
 
-type Op = "start" | "steer" | "read" | "end" | "cancel" | "close";
-type Planned = { op: Op; child: string };
-type Event = { op: Op; child: string; predicted: string; result: string };
+type Op = "start" | "steer" | "read" | "end" | "cancel" | "close" | "restart";
+type Planned = { op: Op; child: string; req: Ask };
+type Event = { op: Op; child: string; req: Ask; predicted: string; result: string };
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 type Call = { id: string; planned: Planned; predicted: string; text: string; input: object; kept?: number };
 
@@ -109,6 +125,8 @@ class Model {
   closed = new Map<string, boolean>();
   waiting = new Map<string, number>();
   settled = new Map<string, number>();
+  rule = new Map<string, Rule>();
+  logged = new Map<string, Rule>();
   constructor(public children: string[]) {
     for (const c of children) {
       this.spawned.set(c, false);
@@ -116,9 +134,15 @@ class Model {
       this.closed.set(c, false);
       this.waiting.set(c, 0);
       this.settled.set(c, 0);
+      this.rule.set(c, "final");
+      this.logged.set(c, "final");
     }
   }
+  asked(c: string, req: Ask): Rule {
+    return req === "keep" ? this.rule.get(c)! : req;
+  }
   enabled(op: Op, c: string): boolean {
+    if (op === "restart") return this.children.every((child) => !this.running.get(child));
     const running = this.running.get(c)!;
     const closed = this.closed.get(c)!;
     const waiting = this.waiting.get(c)!;
@@ -131,8 +155,15 @@ class Model {
       case "close": return this.spawned.get(c)! && !running && !closed;
     }
   }
-  apply(op: Op, c: string): string {
+  apply(op: Op, c: string, req: Ask = "keep"): string {
     if (!this.enabled(op, c)) throw new Error(`${op} ${c} is not enabled`);
+    if (op === "restart") {
+      for (const child of this.children) {
+        this.rule.set(child, this.logged.get(child)!);
+        this.settled.set(child, 0);
+      }
+      return "restarted";
+    }
     const w = this.waiting.get(c)!;
     const s = this.settled.get(c)!;
     switch (op) {
@@ -140,10 +171,13 @@ class Model {
         this.spawned.set(c, true);
         this.running.set(c, true);
         this.settled.set(c, 0);
+        this.rule.set(c, this.asked(c, req));
+        this.logged.set(c, this.rule.get(c)!);
         return "started";
       case "steer":
         if (w >= CAP) return "refused";
         this.waiting.set(c, w + 1);
+        this.rule.set(c, this.asked(c, req));
         return "accepted";
       case "read":
         this.settled.set(c, s + w);
@@ -151,11 +185,13 @@ class Model {
         return "read";
       case "end":
         this.running.set(c, false);
-        return "ended";
+        this.logged.set(c, this.rule.get(c)!);
+        return this.rule.get(c) === "never" ? "ended_silent" : "ended";
       case "cancel":
         this.running.set(c, false);
         this.settled.set(c, s + w);
         this.waiting.set(c, 0);
+        this.logged.set(c, this.rule.get(c)!);
         return "cancelled";
       case "close":
         this.closed.set(c, true);
@@ -173,21 +209,51 @@ function names(count: number): string[] {
 function finish(model: Model, plan: Planned[]) {
   for (const c of model.children) {
     if (!model.running.get(c)) continue;
-    if (model.waiting.get(c)! > 0) { model.apply("read", c); plan.push({ op: "read", child: c }); }
+    if (model.waiting.get(c)! > 0) { model.apply("read", c); plan.push({ op: "read", child: c, req: "keep" }); }
     model.apply("end", c);
-    plan.push({ op: "end", child: c });
+    plan.push({ op: "end", child: c, req: "keep" });
   }
 }
 
 function lifetimePlan(): { children: string[]; plan: Planned[] } {
   const children = names(2);
   const plan: Planned[] = [];
-  const add = (op: Op, child: string, times = 1) => { for (let i = 0; i < times; i += 1) plan.push({ op, child }); };
+  const add = (op: Op, child: string, times = 1) => { for (let i = 0; i < times; i += 1) plan.push({ op, child, req: "keep" }); };
   add("start", "c1"); add("steer", "c1", CAP); add("read", "c1");
   add("steer", "c1"); add("read", "c1"); add("end", "c1"); add("close", "c1");
   add("start", "c2"); add("steer", "c2", CAP + 1); add("read", "c2");
   add("steer", "c2"); add("read", "c2"); add("end", "c2");
   return { children, plan };
+}
+
+type Plan = { children: string[]; plan: Planned[] };
+
+function fixedPlan(steps: (add: (op: Op, child: string, req?: Ask, times?: number) => void) => void): Plan {
+  const plan: Planned[] = [];
+  steps((op, child, req = "keep", times = 1) => { for (let i = 0; i < times; i += 1) plan.push({ op, child, req }); });
+  return { children: names(2), plan };
+}
+
+// A message past the limit asks for another rule and is refused, so the
+// work it would have joined ends under the rule it had (FXC-4561), for a
+// subagent that reports and one that does not.
+function ruleRefusalPlan(): Plan {
+  return fixedPlan((add) => {
+    add("start", "c1"); add("steer", "c1", "keep", CAP); add("steer", "c1", "never"); add("read", "c1"); add("end", "c1");
+    add("start", "c2", "never"); add("steer", "c2", "keep", CAP); add("steer", "c2", "final"); add("read", "c2"); add("end", "c2");
+  });
+}
+
+// A rule a message changes while the subagent works holds for that work's
+// end, and after a restart (FXC-4564).
+function ruleRestartPlan(): Plan {
+  return fixedPlan((add) => {
+    add("start", "c1"); add("steer", "c1", "never"); add("read", "c1"); add("end", "c1");
+    add("start", "c2", "never"); add("steer", "c2", "every_turn"); add("read", "c2"); add("end", "c2");
+    add("restart", "none");
+    add("start", "c1"); add("end", "c1");
+    add("start", "c2"); add("end", "c2");
+  });
 }
 
 function randomPlan(seed: number, count: number, ops: number): { children: string[]; plan: Planned[] } {
@@ -196,23 +262,35 @@ function randomPlan(seed: number, count: number, ops: number): { children: strin
   const model = new Model(children);
   const plan: Planned[] = [];
   const pick = <T>(items: T[]): T => items[Math.floor(random() * items.length)]!;
+  // Most messages leave the rule alone; the rest ask for one.
+  const ask = (): Ask => pick<Ask>(["keep", "keep", "keep", ...RULES]);
+  let restarts = 0;
   while (plan.length < ops) {
     const choices: Planned[] = [];
     for (const c of children) {
       for (const op of ["start", "steer", "steer", "steer", "read", "end", "cancel", "close"] as Op[]) {
-        if (model.enabled(op, c)) choices.push({ op, child: c });
+        if (model.enabled(op, c)) choices.push({ op, child: c, req: "keep" });
       }
     }
+    // Each restart starts another fx, so a walk takes at most two.
+    if (restarts < 2 && plan.length > 0 && model.enabled("restart", "none")) choices.push({ op: "restart", child: "none", req: "keep" });
     if (choices.length === 0) break;
     const next = pick(choices);
     if (next.op === "steer") {
-      // Bursts that stop short of the limit, reach it, or go past it.
+      // Bursts that stop short of the limit, reach it, or go past it, and
+      // the last one may ask for a rule.
       const room = CAP - model.waiting.get(next.child)!;
       const burst = pick([1, 2, 5, Math.max(1, room - 1), room, room + 1, room + 2]);
-      for (let i = 0; i < burst; i += 1) { model.apply("steer", next.child); plan.push(next); }
+      for (let i = 0; i < burst; i += 1) {
+        const step: Planned = { ...next, req: i === burst - 1 ? ask() : "keep" };
+        model.apply("steer", step.child, step.req);
+        plan.push(step);
+      }
     } else {
-      model.apply(next.op, next.child);
-      plan.push(next);
+      const step: Planned = next.op === "start" ? { ...next, req: ask() } : next;
+      if (step.op === "restart") restarts += 1;
+      model.apply(step.op, step.child, step.req);
+      plan.push(step);
     }
   }
   finish(model, plan);
@@ -223,7 +301,7 @@ function stressPlan(count: number, rounds: number): { children: string[]; plan: 
   const children = names(count);
   const model = new Model(children);
   const plan: Planned[] = [];
-  const add = (op: Op, c: string) => { model.apply(op, c); plan.push({ op, child: c }); };
+  const add = (op: Op, c: string) => { model.apply(op, c); plan.push({ op, child: c, req: "keep" }); };
   for (const c of children) add("start", c);
   for (let r = 0; r < rounds; r += 1) {
     for (const c of children) for (let i = 0; i < 30; i += 1) add("steer", c);
@@ -328,6 +406,21 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     }
     return count;
   };
+  // Whether the newest finished work of subagent `c` owes main a report, as
+  // its finish line in main's saved log says.
+  const lastFinishOwes = (c: string): boolean => {
+    const root = join(home, ".fx", "sessions", "v2");
+    let owes = false;
+    for (const id of readdirSync(root)) {
+      const log = join(root, id, "log.jsonl");
+      if (!existsSync(log)) continue;
+      const records = parseCompleteJsonlLines(readFileSync(log, "utf8"));
+      const ids = new Set<string>();
+      for (const r of records) if (r.kind === "child_spawned" && r.data?.agent === c) ids.add(r.child);
+      for (const r of records) if (r.kind === "child_finished" && ids.has(r.child)) owes = r.data?.report === true;
+    }
+    return owes;
+  };
   // fx's ids for subagent `c`, from main's saved log.
   const childIds = (c: string): Set<string> => {
     const ids = new Set<string>();
@@ -376,7 +469,7 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     finishedSeen.set(c, before + 1);
   };
   const record = (planned: Planned, predicted: string, result: string) => {
-    const event = { op: planned.op, child: planned.child, predicted, result };
+    const event = { op: planned.op, child: planned.child, req: planned.req, predicted, result };
     events.push(event);
     if (!mismatch && predicted !== result) {
       mismatch = event;
@@ -398,7 +491,7 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
   // Child-side events run here, while main's request waits.
   const runChildEvent = async (planned: Planned) => {
     const c = planned.child;
-    const predicted = model.apply(planned.op, c);
+    const predicted = model.apply(planned.op, c, planned.req);
     if (planned.op === "read") {
       release(c, readCall(c));
       const body = await nextArrival(c);
@@ -408,7 +501,7 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     } else {
       release(c, final(`DONE ${c}`));
       await awaitFinished(c);
-      record(planned, predicted, "ended");
+      record(planned, predicted, lastFinishOwes(c) ? "ended" : "ended_silent");
     }
   };
 
@@ -450,17 +543,18 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
       const g = (generation.get(c) ?? 0) + 1;
       generation.set(c, g);
       text = `TASK-${c}-${g} keep working until told`;
-      input = { request: { action: "message", agent: c, message: text } };
+      input = { request: { action: "message", agent: c, message: text, ...report(planned.req) } };
     } else if (planned.op === "steer") {
       const n = (sent.get(c) ?? 0) + 1;
       sent.set(c, n);
       text = marker(c, n);
-      input = { request: { action: "message", agent: c, message: `${text} note` } };
+      input = { request: { action: "message", agent: c, message: `${text} note`, ...report(planned.req) } };
     } else {
       input = { request: { action: planned.op === "cancel" ? "stop" : "close", agent: c } };
     }
     return { id: `call_${++callSeq}`, planned, predicted, text, input };
   };
+  const report = (req: Ask) => (req === "keep" ? {} : { report: req });
   const send = (batch: Call[]) => {
     pendingBatch = batch;
     return tools(batch.map((call) => ({ id: call.id, name: "subagent", input: call.input })));
@@ -471,13 +565,13 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
   const raceStep = async (): Promise<Response> => {
     if (raceRound === 0) {
       raceRound = 1;
-      return send(children.map((c) => toolCall({ op: "start", child: c }, model.apply("start", c))));
+      return send(children.map((c) => toolCall({ op: "start", child: c, req: "keep" }, model.apply("start", c))));
     }
     if (raceRound <= race) {
       raceRound += 1;
       // Each subagent takes a step now, while the next messages go in.
       const reads = children.map((c) => { release(c, readCall(c)); return nextArrival(c); });
-      const batch = children.flatMap((c) => Array.from({ length: 8 }, () => toolCall({ op: "steer", child: c }, "accepted")));
+      const batch = children.flatMap((c) => Array.from({ length: 8 }, () => toolCall({ op: "steer", child: c, req: "keep" }, "accepted")));
       await Promise.all(reads);
       return send(batch);
     }
@@ -503,6 +597,8 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
       if (race > 0) return await raceStep();
       while (index < plan.length && !mismatch) {
         const planned = plan[index]!;
+        // This fx's part of the walk ends here; the next fx goes on.
+        if (planned.op === "restart") return final("DRIVER_DONE");
         if (planned.op === "read" || planned.op === "end") {
           index += 1;
           await runChildEvent(planned);
@@ -513,9 +609,9 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
         const batch: Call[] = [];
         while (index < plan.length) {
           const next = plan[index]!;
-          if (next.op === "read" || next.op === "end") break;
+          if (next.op === "read" || next.op === "end" || next.op === "restart") break;
           const kept = model.waiting.get(next.child)! + model.settled.get(next.child)!;
-          const predicted = model.apply(next.op, next.child);
+          const predicted = model.apply(next.op, next.child, next.req);
           batch.push({ ...toolCall(next, predicted), kept });
           index += 1;
           if (!(next.op === "steer" && predicted === "accepted")) break;
@@ -530,7 +626,7 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
       return final("DRIVER_DONE");
     } catch (error) {
       if (!mismatch) {
-        mismatch = { op: "end", child: "harness", predicted: "", result: String(error) };
+        mismatch = { op: "end", child: "harness", req: "keep", predicted: "", result: String(error) };
         console.error(`${label}: ${String(error)}`);
       }
       releaseAll();
@@ -557,37 +653,58 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
 
   const root = mkdtempSync(join(scratch, `${label}-`));
   home = join(root, "home");
-  tracePath = join(root, "trace.log");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), "{}");
   writeFileSync(join(workspace, "notes.txt"), "fixture\n");
   const started = performance.now();
-  const child = Bun.spawn([binary, "ask", "--json", "--full-access", `${MAIN_MARK} run the walk`], {
-    cwd: workspace,
-    env: testEnvironment({
-      HOME: home,
-      AI_GATEWAY_API_KEY: "fake-steer-queue-driver-key",
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-      FX_MODEL: fakeModel,
-      FX_MAX_AGENT_STEPS: "0",
-      FX_TRACE_LOG: tracePath,
-    }),
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const timer = setTimeout(() => child.kill(9), 900_000);
-  const [, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  clearTimeout(timer);
+  let sessionId = "";
+  let stderr = "";
+  let exit: number | null = null;
+  let maxRss: number | null = null;
+  // One fx per part of the walk: a restart ends one and resumes the session
+  // in the next, each with a trace of its own.
+  for (let part = 0; ; part += 1) {
+    tracePath = join(root, `trace-${part}.log`);
+    traceSeen.clear();
+    const resume = part === 0 ? [] : ["--resume", sessionId];
+    const child = Bun.spawn([binary, "ask", "--json", "--full-access", ...resume, `${MAIN_MARK} ${part === 0 ? "run" : "go on with"} the walk`], {
+      cwd: workspace,
+      env: testEnvironment({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-steer-queue-driver-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: fakeModel,
+        FX_MAX_AGENT_STEPS: "0",
+        FX_TRACE_LOG: tracePath,
+      }),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const timer = setTimeout(() => child.kill(9), 900_000);
+    const [stdout, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    clearTimeout(timer);
+    stderr = err;
+    exit = code;
+    maxRss = Math.max(maxRss ?? 0, child.resourceUsage()?.maxRSS ?? 0) || null;
+    if (part === 0) sessionId = askSessionId(stdout);
+    if (mismatch || code !== 0 || index >= plan.length || plan[index]!.op !== "restart") break;
+    if (!sessionId) {
+      mismatch = { op: "restart", child: "none", req: "keep", predicted: "restarted", result: "fx ask --json named no session" };
+      break;
+    }
+    const restart = plan[index]!;
+    index += 1;
+    record(restart, model.apply("restart", "none"), "restarted");
+  }
   for (const resolve of held.values()) resolve(final("closing"));
   gateway.stop();
   const seconds = Number(((performance.now() - started) / 1000).toFixed(2));
-  const maxRss = child.resourceUsage()?.maxRSS ?? null;
   // Race mode: each accepted message reaches its subagent exactly once.
   const delivery: string[] = [];
   if (race > 0) {
@@ -606,8 +723,19 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
 
 const str = (value: string) => JSON.stringify(value);
 
+// The session id in `fx ask --json` output, or "" when none is there.
+function askSessionId(stdout: string): string {
+  for (const line of stdout.split("\n").reverse()) {
+    try {
+      const value = JSON.parse(line);
+      if (typeof value?.session_id === "string") return value.session_id;
+    } catch {}
+  }
+  return "";
+}
+
 function observedModule(events: Event[]): string {
-  const rows = events.map((e) => `[op |-> ${str(e.op)}, child |-> ${str(e.child)}, result |-> ${str(e.result)}]`);
+  const rows = events.map((e) => `[op |-> ${str(e.op)}, child |-> ${str(e.child)}, req |-> ${str(e.req)}, result |-> ${str(e.result)}]`);
   return ["---- MODULE SteerQueueObserved ----", "EXTENDS Sequences", `Observed == <<${rows.join(",\n  ")}>>`, "====", ""].join("\n");
 }
 
@@ -623,6 +751,8 @@ async function runTrace(events: Event[], children: string[], bug: string, parent
     `  Children = {${children.map(str).join(", ")}}`,
     `  Cap = ${CAP}`,
     `  MaxSends = ${steers + 1}`,
+    `  Rules = {${RULES.map(str).join(", ")}}`,
+    `  Asks = {${["keep", ...RULES].map(str).join(", ")}}`,
     `  Bug = ${str(bug)}`,
     "INVARIANT NotAllMatched",
     "CHECK_DEADLOCK FALSE",
@@ -653,7 +783,11 @@ async function main() {
 
   type Walk = { label: string; children: string[]; plan: Planned[]; race: number };
   const walks: Walk[] = [];
-  if (options.stress === 0 && options.race === 0) walks.push({ label: "lifetime", ...lifetimePlan(), race: 0 });
+  if (options.stress === 0 && options.race === 0) {
+    walks.push({ label: "lifetime", ...lifetimePlan(), race: 0 });
+    walks.push({ label: "rule-refusal", ...ruleRefusalPlan(), race: 0 });
+    walks.push({ label: "rule-restart", ...ruleRestartPlan(), race: 0 });
+  }
   for (let i = 0; i < options.random; i += 1) {
     const seed = options.seed + i;
     walks.push({ label: `seed-${seed}`, ...randomPlan(seed, options.children || 2, options.ops), race: 0 });
@@ -699,6 +833,13 @@ async function main() {
     const today = await runTrace(life.events, life.children, "today", out);
     console.log(`self-check: the model of fx before the fix ${today === "REJECTED" ? "rejects" : "accepts"} the lifetime walk`);
     if (today !== "REJECTED") bad = true;
+    for (const [label, bug] of [["rule-refusal", "rule_first"], ["rule-restart", "rule_spawn_only"]] as const) {
+      const walk = results.find((r) => r.label === label);
+      if (!walk || walk.mismatch) fail(2, `--self-check needs a matched ${label} walk`);
+      const verdict = await runTrace(walk.events, walk.children, bug, out);
+      console.log(`self-check: the model of fx with ${bug} ${verdict === "REJECTED" ? "rejects" : "accepts"} the ${label} walk`);
+      if (verdict !== "REJECTED") bad = true;
+    }
   }
   process.exit(bad ? 1 : 0);
 }
