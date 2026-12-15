@@ -839,7 +839,7 @@ fn expectSameOperation(want: Operation, got: Operation) !void {
             try std.testing.expectEqualStrings(w.path, got.write.path);
             try std.testing.expectEqualStrings(w.content, got.write.content);
         },
-        .skill_list, .agent_wait => {},
+        .skill_list, .agent_wait, .hello, .info => {},
         .skill_open => |w| {
             try std.testing.expectEqualStrings(w.name, got.skill_open.name);
             try expectOptionalStrings(w.resource, got.skill_open.resource);

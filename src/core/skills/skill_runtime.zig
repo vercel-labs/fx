@@ -7295,7 +7295,7 @@ test "loadVisibleSkills and openValidatedSkillCandidate refuse FIFO entries with
         .name = "direct-fifo",
         .description = "",
         .path = direct_fifo_path,
-        .source = .workspace_codex,
+        .source = .workspace_agents,
         .read_authority = workspace_root,
     });
     try std.testing.expect(open_res == .skipped and open_res.skipped == .unreadable);
@@ -7304,7 +7304,7 @@ test "loadVisibleSkills and openValidatedSkillCandidate refuse FIFO entries with
     defer alloc.free(fifo_target_path);
     try std.testing.expectError(
         error.NotDir,
-        openSkillRoot(alloc, .{ .path = fifo_target_path, .source = .workspace_codex, .read_authority = workspace_root }, .{}),
+        openSkillRoot(alloc, .{ .path = fifo_target_path, .source = .workspace_agents, .read_authority = workspace_root }, .{}),
     );
     try std.testing.expectError(
         error.NotDir,

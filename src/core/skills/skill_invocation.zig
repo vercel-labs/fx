@@ -1723,7 +1723,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
         .name = "demo",
         .description = "demo",
         .path = demo_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const demo_catalog: Catalog = .{ .skills = &demo_skills };
 
@@ -1754,7 +1754,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
         .name = "fifo-main",
         .description = "fifo",
         .path = fifo_main_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const fifo_catalog: Catalog = .{ .skills = &fifo_skills };
 
@@ -1818,7 +1818,7 @@ test "skill resource read preserves regular files and symlink rejection" {
         .name = "demo",
         .description = "demo",
         .path = demo_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const catalog: Catalog = .{ .skills = &demo_skills };
 

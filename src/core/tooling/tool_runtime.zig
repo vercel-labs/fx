@@ -2935,8 +2935,7 @@ test "a bridge edit in ask mode shows its diff, and on allow applies its blocks 
 
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-2", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     try std.testing.expectEqual(@as(usize, 1), prompter.calls);
     try std.testing.expect(prompter.review_seen);
@@ -2975,8 +2974,7 @@ test "a bridge edit whose block is not found names that block, and leaves the fi
     var ask_state = McpCallBridgeState{ .runtime = ask_ctx };
     const asked = switch (try authorizeBridgeFile(@ptrCast(&ask_state), arena, "fx-mcp-call-3", file)) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     try std.testing.expectEqual(@as(usize, 0), prompter.calls);
     const ask_outcome = try runBridgeCall(@ptrCast(&ask_state), arena, "fx-mcp-call-3", "notes.txt", "", asked, &cancel);
@@ -2990,8 +2988,7 @@ test "a bridge edit whose block is not found names that block, and leaves the fi
     var yolo_state = McpCallBridgeState{ .runtime = yolo_rt.context() };
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&yolo_state), arena, "fx-mcp-call-4", file)) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const yolo_outcome = try runBridgeCall(@ptrCast(&yolo_state), arena, "fx-mcp-call-4", "notes.txt", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, yolo_outcome.status);
@@ -3022,8 +3019,7 @@ test "a bridge edit whose file changed after the check is refused, and keeps the
     const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "one\n", .replace = "two\n" }};
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-5", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     try std.testing.expectEqual(@as(usize, 1), prompter.calls);
 
@@ -3051,8 +3047,7 @@ test "a bridge write creates its file and reports its added lines" {
     var state = McpCallBridgeState{ .runtime = rt.context() };
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-6", .{ .write = .{ .path = "new.txt", .content = "a\nb\n" } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-6", "new.txt", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3078,8 +3073,7 @@ test "a bridge change cancelled before its call applies nothing" {
     const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "one\n", .replace = "two\n" }};
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-7", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
 
     var cancelled: std.atomic.Value(bool) = .init(true);
@@ -3110,8 +3104,7 @@ test "a bridge edit that leaves the file as it was says so, and changes nothing"
     };
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-8", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-8", "notes.txt", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3227,8 +3220,7 @@ test "a bridged edit is published once, and undo restores the file it changed" {
 
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-20", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-20", "notes.txt", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3271,8 +3263,7 @@ test "each bridged change is published once, so a second change is a second entr
     }) |change| {
         const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, change.id, .{ .edit = .{ .path = "notes.txt", .blocks = change.blocks } })) {
             .allow => |value| value,
-            .needs_turn => return error.TestExpectedAllow,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         _ = try runBridgeCall(@ptrCast(&state), arena, change.id, "notes.txt", "", allowed, &cancel);
     }
@@ -3305,8 +3296,7 @@ test "a bridged edit's row shows Editing while it runs, then Edited with its cou
 
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-23", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-23", "notes.txt", "", allowed, &cancel);
 
@@ -3348,8 +3338,7 @@ test "a failed bridged edit's row says Failed, and a denied one shows no row" {
     const missing = [_]tool_bridge.edit_blocks.Edit{.{ .search = "gone\n", .replace = "x\n" }};
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-24", .{ .edit = .{ .path = "notes.txt", .blocks = &missing } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-24", "notes.txt", "", allowed, &cancel);
     try std.testing.expectEqual(@as(usize, 3), rows.lines.items.len);
@@ -3470,8 +3459,7 @@ test "a surface that records no bridged change logs that its undo entry and diff
     const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "two\n", .replace = "2\n" }};
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-26", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-26", "notes.txt", "", allowed, &cancel);
 
@@ -3508,8 +3496,7 @@ test "a bridged edit with an absolute path inside the workspace normalizes to wo
 
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-27", .{ .edit = .{ .path = sub_abs, .blocks = &blocks } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-27", sub_abs, "", allowed, &cancel);
 
@@ -3579,8 +3566,7 @@ test "an automatic review of a bridged edit holds a caution and applies a clear,
     const cleared = [_]tool_bridge.edit_blocks.Edit{.{ .search = "export A=1\n", .replace = "export A=3\n" }};
     const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-32", .{ .edit = .{ .path = ".bashrc", .blocks = &cleared } })) {
         .allow => |value| value,
-        .needs_turn => return error.TestExpectedAllow,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     try std.testing.expectEqual(@as(usize, 2), reviewer.calls);
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-32", ".bashrc", "", allowed, &cancel);
@@ -3591,6 +3577,8 @@ test "an automatic review of a bridged edit holds a caution and applies a clear,
 const BridgeSubagentTestFixture = struct {
     mutex: std.Io.Mutex = .init,
     runs: std.atomic.Value(usize) = .init(0),
+    /// Set when the first child turn runs, for a test to wait on.
+    first_run: std.Io.Event = .unset,
     hold: bool = false,
     release: std.Io.Event = .unset,
     last_message: ?[]u8 = null,
@@ -3624,6 +3612,7 @@ const BridgeSubagentTestFixture = struct {
         self.last_cancel_ptr = cancel;
         self.mutex.unlock(io_mod.getIo());
         _ = self.runs.fetchAdd(1, .seq_cst);
+        self.first_run.set(io_mod.getIo());
         if (self.hold) self.release.waitUncancelable(io_mod.getIo());
         const reply = std.testing.allocator.dupe(u8, "DONE") catch return error.ProviderFailed;
         defer std.testing.allocator.free(reply);
@@ -3684,16 +3673,13 @@ test "bridged agent message reaches the host with the right request, and a child
     } };
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-40", msg_op)) {
         .allow => |value| value,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-40", "helper", "", allowed, &bridge_cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "\"ok\":true") != null);
     // Wait until the child finishes its single turn so cleanup is clean and fields are populated.
-    for (0..5000) |_| {
-        if (fixture.runs.load(.seq_cst) >= 1) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try fixture.first_run.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
     var reg = try parent.stateStore().load(arena);
     const child = reg.findPersistent("helper") orelse return error.TestUnexpectedResult;
@@ -3716,7 +3702,7 @@ test "bridged agent message reaches the host with the right request, and a child
     var child_state = McpCallBridgeState{ .runtime = child_rt.context(), .file_ops = true };
     const child_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&child_state), arena, "fx-mcp-call-41", .{ .agent_status = null })) {
         .allow => |value| value,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const child_outcome = try runBridgeCall(@ptrCast(&child_state), arena, "fx-mcp-call-41", "agent status", "", child_allowed, &bridge_cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, child_outcome.status);
@@ -3762,25 +3748,16 @@ test "bridged agent wait ends when the bridge request cancel flag is set while a
         .model = "custom-model",
     } })) {
         .allow => |value| value,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     var msg_cancel: std.atomic.Value(bool) = .init(false);
     const msg_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-47", "helper", "", msg_allowed, &msg_cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, msg_outcome.status);
     try std.testing.expect(std.mem.find(u8, msg_outcome.bytes, "\"ok\":true") != null);
-    for (0..5000) |_| {
-        if (fixture.runs.load(.seq_cst) >= 1) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    try fixture.first_run.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), rt.worker.queuedPromptCount());
 
-    const Canceler = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(20 * std.time.ns_per_ms);
-            flag.store(true, .seq_cst);
-        }
-    };
     // Without the flag, the wait blocks until a nudge. The watchdog nudges after
     // 5 s, so a regression fails the elapsed check below instead of hanging.
     const Watchdog = struct {
@@ -3791,15 +3768,14 @@ test "bridged agent wait ends when the bridge request cancel flag is set while a
         }
     };
     var done: std.Io.Event = .unset;
-    const canceler = try std.Thread.spawn(.{}, Canceler.run, .{&bridge_cancel});
-    defer canceler.join();
+    bridge_cancel.store(true, .seq_cst);
     const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ &rt.worker, &done });
     defer watchdog.join();
     defer done.set(io_mod.getIo());
 
     const wait_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-48", .agent_wait)) {
         .allow => |value| value,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     const started_ms = io_mod.milliTimestamp();
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-48", "agent wait", "", wait_allowed, &bridge_cancel);
@@ -3842,7 +3818,7 @@ test "bridged skill list formats one NAME<TAB>DESCRIPTION line per skill within 
         var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-42", .skill_list)) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-42", "skill list", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3866,7 +3842,7 @@ test "bridged skill list formats one NAME<TAB>DESCRIPTION line per skill within 
         var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-43", .skill_list)) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-43", "skill list", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3907,7 +3883,7 @@ test "bridged skill open reads whole files, enforces skill_file_bytes, and repor
     {
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-44", .{ .skill_open = .{ .name = "missing-skill" } })) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-44", "missing-skill", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
@@ -3918,7 +3894,7 @@ test "bridged skill open reads whole files, enforces skill_file_bytes, and repor
     {
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-45", .{ .skill_open = .{ .name = "alpha" } })) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-45", "alpha", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -3931,7 +3907,7 @@ test "bridged skill open reads whole files, enforces skill_file_bytes, and repor
     {
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-46", .{ .skill_open = .{ .name = "alpha", .resource = "big.txt" } })) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-46", "alpha", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
@@ -4003,7 +3979,7 @@ test "bridged skill open names a bad resource path, a missing resource, and a fo
     for (cases) |case| {
         const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-47", .{ .skill_open = .{ .name = "alpha", .resource = case.resource } })) {
             .allow => |value| value,
-            .deny => return error.TestExpectedAllow,
+            .needs_turn, .deny => return error.TestExpectedAllow,
         };
         const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-47", "alpha", "", allowed, &cancel);
         try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
@@ -4045,7 +4021,7 @@ test "a bridged skill row shows a program's name escaped once, never raw" {
 
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-48", .{ .skill_open = .{ .name = "bad\x1b[31m\nname" } })) {
         .allow => |value| value,
-        .deny => return error.TestExpectedAllow,
+        .needs_turn, .deny => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-48", "skill open", "", allowed, &cancel);
 

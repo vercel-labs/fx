@@ -681,6 +681,7 @@ test {
     _ = @import("core/tool_bridge/tool_command.zig");
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
+    _ = @import("core/tooling/bash_tool_requests.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
     _ = @import("core/tooling/captured_command.zig");
     _ = @import("core/tooling/command_output_content.zig");

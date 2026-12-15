@@ -490,6 +490,7 @@ const FakeBridge = struct {
         switch (operation) {
             .edit => |edit| self.edit_blocks = edit.blocks.len,
             .write => |write| self.written = write.content,
+            else => return error.UnexpectedOperation,
         }
         return self.reply;
     }
