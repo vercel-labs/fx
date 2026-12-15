@@ -165,8 +165,7 @@ pub const ChildAgent = struct {
     }
 
     /// Whether it has events for the loop to handle or assistant text left to
-    /// pace out in `pacer`, the pacer that holds its text: its own slot's
-    /// while it is hidden, the app's while it is on screen (`pacerOf`).
+    /// pace out in `pacer`, the pacer that holds its text (`pacerOf`).
     fn hasUnapplied(self: *ChildAgent, pacer: *AssistantPacer, worker: WorkerRead) bool {
         return worker.eventsPending(&self.agent) or pacer.hasPending() or pacer.hasTail();
     }
@@ -1364,14 +1363,15 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, null) or
                     mcpCallWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
+                const lent_to = if (app.approval_lender == child) subagentApproval(app, child) else null;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, lent_to) and !mcpCallWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1515,17 +1515,25 @@ pub fn Runtime(comptime App: type) type {
             return agent.mcp_call.hasPending();
         }
 
-        /// Whether `agent`'s approval prompt no longer matches its worker: the
-        /// worker waits on a decision the prompt doesn't show, or the prompt
-        /// shows one the worker stopped waiting on. A waiting worker queues no
-        /// event, so a hidden agent is visited for this too. `lent` counts
-        /// its prompt as shown while main's screen holds it. A
-        /// `/permissions remember` prompt isn't the worker's, so it doesn't
-        /// count.
-        fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
+        /// Whether `agent`'s approval prompt no longer shows the request its
+        /// worker waits on: the worker waits on one the prompt doesn't show,
+        /// the prompt shows one the worker stopped waiting on, or a new
+        /// request took the place of the one shown with no event between
+        /// them. A waiting worker queues no event, so a hidden agent is
+        /// visited for this too. `lent_to` is the prompt that holds its
+        /// request while main's screen shows it; once answered there it is
+        /// empty and must go back, so it is out of date whatever the worker
+        /// waits on. A `/permissions remember` prompt isn't the worker's, so
+        /// it doesn't count.
+        fn approvalOutOfDate(agent: *agents.Agent, lent_to: ?*approval_prompt.ApprovalPrompt) bool {
+            const awaited = agent.worker.awaitedPermissionRequestId();
+            if (lent_to) |borrowed| {
+                const lent = borrowed.request orelse return true;
+                return awaited != lent.id;
+            }
             const prompt = &agent.approval_prompt;
-            const shown = lent or (prompt.isActive() and prompt.rule_management == null);
-            return agent.worker.awaitsPermissionDecision() != shown;
+            const shown: ?u64 = if (prompt.rule_management != null) null else if (prompt.request) |request| request.id else null;
+            return awaited != shown;
         }
 
         /// Readies the subagent on screen for a turn the user starts there, as
@@ -2719,7 +2727,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn runWorkBesidesScreen(app: *App) bool {
             const screen = agents.screenAgentOf(app);
             const root = screenRunRoot(app);
-            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents() or hiddenPacerOf(app, root).hasPending())) return true;
+            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents() or pacerOf(app, root, screenOf(app, hostedOf(app, root))).hasPending())) return true;
             if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(root))) return true;
             for (app.child_agents.items) |child| {
                 // The cheap checks go first: the tree walk runs only for busy ones.
@@ -3806,7 +3814,7 @@ pub fn Runtime(comptime App: type) type {
         /// turn reads the run installed on the agent until its last event is
         /// applied, so nothing replaces that run before then.
         fn turnGoing(app: *App, child: *ChildAgent) bool {
-            return child.workGoing() or pacerOf(app, child).hasPending();
+            return child.workGoing() or pacerOf(app, &child.agent, &child.screen).hasPending();
         }
 
         /// Why a run handed to `child` waits for a later pass, or null when
@@ -3817,19 +3825,16 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// The pacer that holds `child`'s assistant text: the app's while the
-        /// child is on screen, its own slot's otherwise.
-        fn pacerOf(app: *App, child: *ChildAgent) *AssistantPacer {
-            return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
-        }
-
-        /// The pacer that holds the text of `agent`, which is not the screen
-        /// agent: its own slot's, or, while it is on screen and a visit puts
-        /// another agent's slot on the screen, that slot's (`visitScreen`).
-        fn hiddenPacerOf(app: *App, agent: *AppAgent) *AssistantPacer {
+        /// The pacer that holds the assistant text of `agent`, whose own slot
+        /// is `own`: the app's while `agent` is the screen agent, the visited
+        /// agent's slot while a visit puts that slot on the screen and
+        /// `agent` is on screen (`visitScreen`), and `own`'s otherwise.
+        fn pacerOf(app: *App, agent: *AppAgent, own: *ScreenSlot) *AssistantPacer {
+            const screen = agents.screenAgentOf(app);
+            if (agent == screen) return &app.pacer;
             const on_screen: *AppAgent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
-            const holder = if (agent == on_screen) agents.screenAgentOf(app) else agent;
-            return &screenOf(app, hostedOf(app, holder)).pacer;
+            if (agent == on_screen) return &screenOf(app, hostedOf(app, screen)).pacer;
+            return &own.pacer;
         }
 
         /// The app's subagents in the order they started, for `/trace` and a
@@ -3915,7 +3920,7 @@ pub fn Runtime(comptime App: type) type {
         /// finish while the reply is shown. Its reply reaches the history
         /// only after that.
         fn resultPending(app: *App, child: *ChildAgent) bool {
-            return child.hasUnapplied(pacerOf(app, child), .live);
+            return child.hasUnapplied(pacerOf(app, &child.agent, &child.screen), .live);
         }
 
         /// What agent `target`, null for the first instance, waits for or
@@ -3949,7 +3954,7 @@ pub fn Runtime(comptime App: type) type {
             const child = target orelse return state;
             if (child.agent.role != .subagent) return state;
             return switch (state) {
-                .idle, .finished, .failed, .stopped => if (child.hasUnapplied(pacerOf(app, child), worker)) .working else state,
+                .idle, .finished, .failed, .stopped => if (child.hasUnapplied(pacerOf(app, &child.agent, &child.screen), worker)) .working else state,
                 .working, .waiting, .needs_approval, .has_question, .needs_you => state,
             };
         }

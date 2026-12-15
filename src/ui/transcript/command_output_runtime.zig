@@ -299,11 +299,13 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 
 /// Notes that the block at `index` changes, and with it the entries it shows
 /// (`derived/derived.zig`). A block's entries go in in the order of their
-/// ids, so its lowest id is the first of them. A block changes only the
-/// overrides of the entries it shows, never an action (`derived/floors.zig`).
+/// ids, so its lowest id is the first of them. The store keeps an entry's id
+/// in a block after it drops the entry, so the lowest id may be gone. A
+/// block changes only the overrides of the entries it shows, never an action
+/// (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsEntryId(&shell.notebook, id);
+    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsFromLowestEntryId(&shell.notebook, id);
 }
 
 /// Every entry id a block's compact render can show a line on: its first
@@ -1878,24 +1880,15 @@ pub fn isPrunedRangeAnchor(block: CommandOutputBlock, entry_id: u32) bool {
 }
 
 pub fn commandBlockOwnsEntry(block: CommandOutputBlock, entry_id: u32) bool {
-    return block.entry_id == entry_id or
-        isPrunedRangeAnchor(block, entry_id) or
-        containsEntryId(block.live_entry_ids.items, entry_id) or
-        containsEntryId(block.source_entry_ids.items, entry_id);
+    var ids: ShownEntryIds = .{ .block = &block };
+    while (ids.next()) |id| if (id == entry_id) return true;
+    return false;
 }
 
 /// Whether `detail` names one of `block`'s entries as its command output.
 pub fn commandBlockOwnsDetailOutput(block: CommandOutputBlock, detail: transcript_blocks.ToolDetailRecord) bool {
     const entry_id = detail.command_output_entry_id orelse return false;
     return commandBlockOwnsEntry(block, entry_id);
-}
-
-fn commandBlockOwnsSourcePosition(block: CommandOutputBlock, entry_id: u32) bool {
-    if (commandBlockOwnsEntry(block, entry_id)) return true;
-    for (block.lines.items) |line| {
-        if (line.entry_id == entry_id) return true;
-    }
-    return false;
 }
 
 fn commandEntriesShareRun(
@@ -1909,7 +1902,7 @@ fn commandEntriesShareRun(
     const start = @min(lhs_index, rhs_index);
     const end = @max(lhs_index, rhs_index);
     for (shell.notebook.entries.items[start + 1 .. end]) |entry| {
-        if (!commandBlockOwnsSourcePosition(block, entry.id())) return false;
+        if (!commandBlockOwnsEntry(block, entry.id())) return false;
     }
     return true;
 }
@@ -2984,6 +2977,55 @@ test "a block's change notes the first entry it shows, also one only its line or
         shell.notebook.derived.settle();
         noteBlock(&shell, index);
         try std.testing.expectEqual(first, shell.notebook.derived.floor());
+    }
+}
+
+test "a block owns every entry it shows, also one only its line shows" {
+    const alloc = std.testing.allocator;
+    var block: CommandOutputBlock = .{ .entry_id = 1 };
+    defer block.deinit(alloc);
+    try block.live_entry_ids.append(alloc, 2);
+    try block.source_entry_ids.append(alloc, 3);
+    try block.lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 4 });
+    try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = 5, .start_record = 0, .end_record = 1 });
+    for ([_]u32{ 1, 2, 3, 4, 5 }) |id| try std.testing.expect(commandBlockOwnsEntry(block, id));
+    try std.testing.expect(!commandBlockOwnsEntry(block, 6));
+}
+
+test "a block's change notes its first kept entry when the notebook dropped the one it showed first" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            derived: derived.Derived = .{},
+        } = .{},
+    } = .{};
+    defer {
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+    // Entry 2 went, and the blocks still name it before the entries they
+    // keep: a running one in its live entries and lines, a finished one,
+    // whose first entry the store moved to entry 3, in its source entries.
+    for ([_]u32{ 1, 3, 4 }) |id| {
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
+    }
+    try shell.notebook.command_output_blocks.appendNTimes(alloc, .{}, 2);
+    const blocks = shell.notebook.command_output_blocks.items;
+    for ([_]u32{ 2, 3, 4 }) |id| {
+        try blocks[0].live_entry_ids.append(alloc, id);
+        try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = id });
+        try blocks[1].source_entry_ids.append(alloc, id);
+    }
+    blocks[1].entry_id = 3;
+
+    for (0..blocks.len) |index| {
+        shell.notebook.derived.settle();
+        noteBlock(&shell, index);
+        try std.testing.expectEqual(@as(usize, 1), shell.notebook.derived.floor());
     }
 }
 
