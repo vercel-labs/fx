@@ -135,6 +135,36 @@ pub const Reply = struct {
     source: ?Source = null,
 };
 
+/// One request's usage and price, with its id copied in, so it outlives the
+/// reply it came from: a transport that a stop ends after the reply's finish
+/// frees the reply and keeps this, and fx still records the request
+/// (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
+pub const Receipt = struct {
+    usage: Usage = .{},
+    price: Price = .unavailable,
+    id: RequestId = .{},
+
+    /// An id longer than a record keeps is left out, as `Ledger.record`
+    /// leaves it out.
+    pub fn init(usage: Usage, price: Price, request_id: ?[]const u8) Receipt {
+        var receipt: Receipt = .{ .usage = usage, .price = price };
+        if (request_id) |id| if (id.len <= max_request_id_bytes) {
+            receipt.id = .of(id);
+        };
+        return receipt;
+    }
+
+    /// The reply that records the request; it borrows the receipt's id.
+    pub fn reply(self: *const Receipt, provider: []const u8, billing: ?Billing) Reply {
+        return .{ .usage = self.usage, .source = .{
+            .provider = provider,
+            .billing = billing,
+            .request_id = if (self.id.len > 0) self.id.slice() else null,
+            .price = self.price,
+        } };
+    }
+};
+
 /// The sum of some requests. Counts no request reported stay null.
 pub const Tally = struct {
     requests: u32 = 0,
@@ -600,6 +630,26 @@ test "a later confirmation replaces a pending charge, and the same confirmation 
     try std.testing.expectEqual(@as(?u64, 64_000), sum.usage.input_tokens);
     try std.testing.expectEqual(CostStatus.reported, sum.costStatus());
     try expectAmount("0.95", sum.usd);
+}
+
+test "a receipt outlives its reply's id and records the request once" {
+    var id_buffer = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV".*;
+    const receipt = Receipt.init(.{ .input_tokens = 7 }, .{ .reported = usd("0.012") }, &id_buffer);
+    @memset(&id_buffer, 'x');
+    const reply = receipt.reply("gateway", .metered);
+    try std.testing.expectEqualStrings("gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", reply.source.?.request_id.?);
+
+    var totals: Usage = .{};
+    var saved: Saved = .{ .ledger = .{} };
+    try std.testing.expectEqual(Ledger.Outcome.added, recordReply(&totals, &saved, reply));
+    try std.testing.expectEqual(Ledger.Outcome.replaced, recordReply(&totals, &saved, reply));
+    try std.testing.expectEqual(@as(u32, 1), saved.ledger.total(0).requests);
+    try expectAmount("0.012", saved.ledger.total(0).usd);
+    try std.testing.expectEqual(@as(?u64, 7), totals.input_tokens);
+
+    const too_long: [max_request_id_bytes + 1]u8 = @splat('a');
+    try std.testing.expect(Receipt.init(.{}, .pending, &too_long).reply("gateway", null).source.?.request_id == null);
+    try std.testing.expect(Receipt.init(.{}, .pending, null).reply("gateway", null).source.?.request_id == null);
 }
 
 test "distinct requests count separately, with or without an id" {
