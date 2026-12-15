@@ -6253,18 +6253,6 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    var listener = try loopback.Listener.open(testing.io, null);
-    defer listener.close(testing.io);
-    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
-    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
-    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
-    const stream = try address.connect(testing.io, .{ .mode = .stream });
-    defer stream.close(testing.io);
-    var out: [256]u8 = undefined;
-    var writer = stream.writer(testing.io, &out);
-    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
-    try writer.interface.flush();
-
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -6273,11 +6261,23 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     r.stopping = stopping;
     r.queue = .empty;
     defer r.queue.deinit(r.gpa);
-    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    // The login owns the listener, which `awaitBrowser` closes once it takes the return.
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = try loopback.Listener.open(testing.io, null), .deadline_ms = 0, .open_browser = false };
+    defer login.listener.close(testing.io);
+    login.listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", login.listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
     try Runtime.awaitBrowser(&login);
     try testing.expectEqual(@as(usize, 0), r.queue.items.len);
 
-    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ login.listener.port, callback_code });
     defer testing.allocator.free(url);
     const trace = try readTrace(trace_path);
     errdefer testing.allocator.free(trace);

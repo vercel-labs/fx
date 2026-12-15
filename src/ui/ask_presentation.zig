@@ -279,6 +279,20 @@ pub fn clearStopWaiting() void {
     giveback.stop_waiting.store(false, .release);
 }
 
+/// Where the live area's next frame goes (`Runtime.live_place`).
+const LivePlace = enum {
+    /// Where the shadow says.
+    known,
+    /// Below a command's request prompt, which owns the screen
+    /// (`beginRequestPrompt`): the run's pushes go on into the live area,
+    /// which is drawn once the prompt's end finds the cursor.
+    below_request_prompt,
+    /// Below a prompt that ended after a Ctrl+C. Only the terminal knows
+    /// where, and fx ask asks it nothing more (R2.5), so what is pushed stays
+    /// pending until `finish` drops it.
+    unknown_after_cancel,
+};
+
 /// The room task's life (`Runtime.room`).
 const RoomLife = enum {
     /// No task, or one awaited.
@@ -312,10 +326,9 @@ pub const Runtime = struct {
     /// What names a started command's row as the TUI does (R1.4); `fx ask`
     /// sets it once its tools are known. Null leaves core's status line.
     command_rows: ?CommandRows = null,
-    /// True while a command's request prompt owns the screen
-    /// (`beginRequestPrompt`): pushes go on into the live area, which is drawn
-    /// below the prompt once it ends.
-    request_prompt_open: bool = false,
+    /// Where the live area's next frame goes. Only at a known place does a
+    /// frame go out; elsewhere pushes stay pending.
+    live_place: LivePlace = .known,
     // Who owns the terminal's output, all under `mutex`: the takers, which
     // wait for the terminal themselves, and the room task's life
     // (`tests/tla/ask_presentation/RoomOwner.tla`). Only one record says it,
@@ -623,7 +636,7 @@ pub const Runtime = struct {
         if (self.finished) return;
         // `fx ask` ends its commands' requests, and so their prompts, before
         // it finishes; a prompt still open here loses the rows pushed since.
-        if (self.request_prompt_open) debug_trace.logf("ask", "the presentation finished while a request prompt was open; the rows pushed since it began are dropped", .{});
+        if (self.live_place == .below_request_prompt) debug_trace.logf("ask", "the presentation finished while a request prompt was open; the rows pushed since it began are dropped", .{});
         if (giveback.stop_waiting.load(.acquire)) return self.finishAfterCancel();
         self.activity_row = .hidden;
         self.markTurnEnd() catch |err| return self.failWith(err);
@@ -705,8 +718,18 @@ pub const Runtime = struct {
     /// starts with the rows the terminal never got whole, so each row of the
     /// reply shows once (FXC-3850).
     fn restartAfterResume(self: *Runtime) void {
-        // A request prompt's end finds the cursor and starts the area anyway.
-        if (self.finished or !self.terminal_prepared or self.request_prompt_open) return;
+        if (self.finished or !self.terminal_prepared) return;
+        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
+        // The suspend gave the terminal its own colors back, wherever the
+        // live area is (`tests/tla/theme/TerminalColors.tla` ForgetOnSuspend).
+        if (self.shell.shadow_vt) |shadow| {
+            shadow.default_foreground = null;
+            shadow.default_background = null;
+        }
+        self.publishColors(false);
+        // A request prompt's end finds the cursor and starts the area anyway;
+        // after a Ctrl+C nothing asks the terminal.
+        if (self.live_place != .known) return;
         const layout = self.shell.layout;
         // Read before the owed bytes go: they say which rows the terminal lacks.
         const lacked = self.shell.lackedRows(self.alloc, &self.metrics) catch |err| blk: {
@@ -720,7 +743,6 @@ pub const Runtime = struct {
         const cut_open = self.shell.terminal_owed.dropAll("resume");
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
         debug_trace.logf("ask", "presentation restarts at the screen's top after a suspend cursor={d},{d} first_row_lacked={d} bytes={d}", .{ cursor.row, cursor.col, lacked.first_row, seed.len });
         self.restartAtTop(layout, cursor, .{}, cut_open) catch |err| return self.rememberFailure(err);
         if (seed.len == 0) return;
@@ -989,8 +1011,9 @@ pub const Runtime = struct {
     }
     fn render(self: *Runtime) !void {
         if (!self.shell.render_requests.hasPending()) self.shell.render_requests.request(.transcript);
-        // The request stays pending for the draw at the prompt's end.
-        if (self.request_prompt_open) return;
+        // The request stays pending for the draw at the prompt's end, or for
+        // `finish` to drop after a Ctrl+C.
+        if (self.live_place != .known) return;
         // The TUI's rule (`transcript_io.frameMayGoOut`): owed bytes first,
         // and no new frame while a busy terminal holds the last one back,
         // or takes no byte at all (`transcript_io.terminalHasRoom`). The
@@ -1166,7 +1189,7 @@ pub const Runtime = struct {
         errdefer self.releaseTerminal();
         try self.checkPendingError();
         // `fx ask` lets one prompt at a time own the rows below (`cli_prompt_mutex`).
-        if (self.request_prompt_open) debug_trace.logf("ask", "an outside prompt began while a request prompt was open; the rows pushed since it began are dropped at its end", .{});
+        if (self.live_place == .below_request_prompt) debug_trace.logf("ask", "an outside prompt began while a request prompt was open; the rows pushed since it began are dropped at its end", .{});
         if (self.finished or !self.terminal_prepared) return;
         if (self.activity_row != .hidden) {
             self.activity_row = .hidden;
@@ -1191,11 +1214,15 @@ pub const Runtime = struct {
     /// Called after a prompt has read its answers. The rows the prompt wrote
     /// stay as they are: the presentation starts a new live area at the
     /// screen's top once they went to the scrollback (`restartAtTop`), so it
-    /// never paints over them. Releases the lock that `beginOutsidePrompt`
-    /// took.
+    /// never paints over them; after a Ctrl+C what is pushed stays pending.
+    /// Releases the lock that `beginOutsidePrompt` took.
     pub fn endOutsidePrompt(self: *Runtime) void {
         defer self.releaseTerminal();
         if (self.finished or !self.terminal_prepared) return;
+        if (giveback.stop_waiting.load(.acquire)) {
+            self.live_place = .unknown_after_cancel;
+            return;
+        }
         // The presentation never saw the rows the prompt wrote or the echoed answer,
         // so the cursor comes from the terminal. The layout is the one the presentation
         // last drew with: a resize during the prompt is applied at the next draw.
@@ -1220,7 +1247,7 @@ pub const Runtime = struct {
         self.takeOverTerminal();
         defer self.releaseTerminal();
         try self.checkPendingError();
-        if (self.finished or !self.terminal_prepared or self.request_prompt_open) return;
+        if (self.finished or !self.terminal_prepared or self.live_place != .known) return;
         if (self.activity_row != .hidden) {
             self.activity_row = .hidden;
             self.render() catch |err| return self.failWith(err);
@@ -1241,18 +1268,23 @@ pub const Runtime = struct {
         // The prompt prints right after them, so a busy terminal takes the
         // fresh row and autowrap first, as for an outside prompt.
         self.waitForTerminal() catch |err| return self.failWith(err);
-        self.request_prompt_open = true;
+        self.live_place = .below_request_prompt;
     }
 
     /// Called after a command's request prompt has read its answer or was
     /// cancelled. The live area that the pushes since `beginRequestPrompt`
     /// went to starts at the screen's top once the rows down to the cursor,
-    /// which comes from the terminal, went to the scrollback, and is drawn.
+    /// which comes from the terminal, went to the scrollback, and is drawn;
+    /// after a Ctrl+C it stays pending.
     pub fn endRequestPrompt(self: *Runtime) void {
         self.takeOverTerminal();
         defer self.releaseTerminal();
-        if (!self.request_prompt_open) return;
-        self.request_prompt_open = false;
+        if (self.live_place != .below_request_prompt) return;
+        if (giveback.stop_waiting.load(.acquire)) {
+            self.live_place = .unknown_after_cancel;
+            return;
+        }
+        self.live_place = .known;
         if (self.finished or !self.terminal_prepared) return;
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
@@ -2649,6 +2681,139 @@ test "a request prompt lets the run's pushes go on, and draws them below the pro
     try std.testing.expect(std.mem.find(u8, below, prepare_terminal_sequence) != null);
     try std.testing.expect(std.mem.find(u8, below, "gamma line") != null);
     try std.testing.expect(std.mem.find(u8, below, "alpha line") == null);
+}
+
+test "a Ctrl+Z and fg while a request prompt is open set the theme's colors again below the prompt" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var themed = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    ui_render.applyTheme(themed, null);
+    defer giveback.resumed.store(false, .release);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-request-prompt-resume.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\n");
+
+    try runtime.beginRequestPrompt();
+    try output.writeStreamingAll(io_mod.getIo(), "Approve? [y/N] \n");
+    // The suspend gave the terminal its own colors back, and fg resumed fx
+    // ask (`giveback.suspendHandler`); the run's next push sees the resume.
+    giveback.resumed.store(true, .release);
+    try runtime.pushText("gamma line\n");
+    try std.testing.expect(!giveback.resumed.load(.acquire));
+    const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
+    runtime.endRequestPrompt();
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    const below = bytes[after_prompt..];
+    try std.testing.expect(std.mem.find(u8, below, "gamma line") != null);
+    try std.testing.expect(std.mem.find(u8, below, "\x1b]10;#c80df5\x1b\\") != null);
+    try std.testing.expect(std.mem.find(u8, below, "\x1b]11;#0b3d0b\x1b\\") != null);
+}
+
+test "after a Ctrl+C, a prompt's end asks the terminal nothing and draws nothing, and finish drops what waited" {
+    const alloc = std.testing.allocator;
+    for ([_]enum { outside, request }{ .outside, .request }) |prompt| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-prompt-cancel.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+        defer runtime.deinit();
+        defer clearStopWaiting();
+        try runtime.pushText("alpha line\n");
+
+        switch (prompt) {
+            .outside => try runtime.beginOutsidePrompt(),
+            .request => try runtime.beginRequestPrompt(),
+        }
+        try output.writeStreamingAll(io_mod.getIo(), "Approve? [y/N] \n");
+        // The request prompt lets the run push while it waits.
+        if (prompt == .request) try runtime.pushText("gamma line\n");
+        giveback.stop_waiting.store(true, .release);
+        const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
+        switch (prompt) {
+            .outside => runtime.endOutsidePrompt(),
+            .request => runtime.endRequestPrompt(),
+        }
+        try std.testing.expectEqual(after_prompt, @as(usize, @intCast(try output.length(io_mod.getIo()))));
+        // Where the area would go below the prompt is unknown, so a later
+        // push does not draw over the prompt either.
+        try runtime.pushText("delta line\n");
+        try std.testing.expectEqual(after_prompt, @as(usize, @intCast(try output.length(io_mod.getIo()))));
+        try runtime.finish();
+
+        const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+        defer alloc.free(bytes);
+        const below = bytes[after_prompt..];
+        try std.testing.expect(std.mem.endsWith(u8, below, restore_terminal_sequence));
+        try std.testing.expect(std.mem.find(u8, below, "gamma line") == null);
+        try std.testing.expect(std.mem.find(u8, below, "delta line") == null);
+    }
+}
+
+test "a prompt waits until a busy terminal took the whole screen before it begins" {
+    const alloc = std.testing.allocator;
+    for ([_]enum { outside, request }{ .outside, .request }) |prompt| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-prompt-busy.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+        defer runtime.deinit();
+        var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+        runtime.shell.test_tty = &tty;
+        keepRoomTasksOff(&runtime);
+
+        const Room = struct {
+            var tty_ptr: *transcript_io.TestTty = undefined;
+            var wakes: usize = 0;
+
+            // The terminal reads again only once the prompt's wait woke.
+            fn atWoken(_: *Runtime) void {
+                wakes += 1;
+                tty_ptr.budget = std.math.maxInt(usize);
+            }
+        };
+        Room.tty_ptr = &tty;
+        Room.wakes = 0;
+        test_at_wait_woken = Room.atWoken;
+        defer test_at_wait_woken = null;
+
+        try runtime.pushText("reply row 001\n");
+        try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+        // The wake waits in the pipe, so the prompt's wait for the terminal
+        // ends on it.
+        runtime.wake();
+        switch (prompt) {
+            .outside => try runtime.beginOutsidePrompt(),
+            .request => try runtime.beginRequestPrompt(),
+        }
+        // An outside prompt holds the lock until its end, which teardown waits for.
+        defer switch (prompt) {
+            .outside => runtime.endOutsidePrompt(),
+            .request => runtime.endRequestPrompt(),
+        };
+        try std.testing.expectEqual(@as(usize, 1), Room.wakes);
+        // The prompt writes to stderr, past this queue, so nothing waits in it
+        // once the prompt may print.
+        try std.testing.expect(!runtime.shell.hasOwedBytes());
+        var buf: [16 * 1024]u8 = undefined;
+        const n = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
+        const row = std.mem.find(u8, buf[0..n], "reply row 001") orelse return error.TestExpectedReplyRow;
+        const autowrap = std.mem.findLast(u8, buf[0..n], outside_prompt_terminal_sequence) orelse return error.TestExpectedPromptMode;
+        try std.testing.expect(autowrap > row);
+    }
 }
 
 fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
