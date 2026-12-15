@@ -873,13 +873,13 @@ fn executeWorkspaceToolCallInner(
         }
     }
     const spec = registeredToolSpec(ctx, call.name) orelse
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     if (ctx.tool_registry.tools.len != 1 or
         !std.mem.eql(u8, spec.name, "shell") or
         spec.executor_kind != .run_command or
         spec.runtime_provider != .run_command)
     {
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
@@ -934,7 +934,7 @@ fn resolveToolDispatchPrelude(
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
-                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
+                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name)
             else
                 try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },

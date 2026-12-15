@@ -3674,34 +3674,19 @@ const App = struct {
         return capabilities;
     }
 
+    /// The turn keeps its own row while the read waits for the model list
+    /// (`tests/e2e/tui-effort-menu.test.ts` "a first prompt that waits for a
+    /// catalog still loading keeps the turn's Working row and is sent once").
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        {
-            const hold = holdModelListWait(agent, self.model_cache.fetchPending());
-            defer agent.worker.releaseTurnWait(hold);
-            _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
-        }
+        _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         return self.resolvedModelCapabilitiesOf(agent, model);
-    }
-
-    /// While a read of the model list `waits` for it, the turn's wait for
-    /// the list shows over the turn's row (`WorkerRuntime.holdTurnWait`)
-    /// until the caller gives back the hold it returns. Each read passes its
-    /// own wait's condition. A subagent's model check on a tool's thread
-    /// holds it too, and holds given back in any order leave no wait behind.
-    /// A read that does not wait holds nothing.
-    fn holdModelListWait(agent: *agents.Agent, waits: bool) ?wait.TurnWait.Hold {
-        if (!waits) return null;
-        return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
-        const catalog_read = launchEffortReadsCatalog(self, agent) and catalog: {
-            const hold = holdModelListWait(agent, launchEffortWaitsForCatalog(self, agent));
-            defer agent.worker.releaseTurnWait(hold);
-            break :catalog try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
-        };
+        const catalog_read = launchEffortReadsCatalog(self, agent) and
+            try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
@@ -3709,13 +3694,6 @@ const App = struct {
     /// provider's catalog. Without one it waits for nothing.
     fn launchEffortReadsCatalog(self: *App, agent: *agents.Agent) bool {
         return self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
-    }
-
-    /// Whether a turn that checks a launch effort waits for the model list
-    /// now, so it says Loading models: its provider has a catalog, and the
-    /// load is due or running (`waitForLaunchEffort`).
-    fn launchEffortWaitsForCatalog(self: *App, agent: *agents.Agent) bool {
-        return launchEffortReadsCatalog(self, agent) and self.model_cache.launchEffortWaitPending();
     }
 
     /// Must be called after init() returns so the loader thread captures
@@ -7695,7 +7673,7 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(!app.screenAgent().worker.session_transition_held);
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "» status:") == null);
 }
 
 /// Fills the native clear probe with `/exit` and a tail, so the next byte
@@ -8860,27 +8838,6 @@ test {
     _ = @import("gateway/host_chat_completions.zig");
 }
 
-test "a turn that checks a launch effort says Loading models while its catalog's load is due, as its wait waits for it" {
-    const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer app.model_cache.deinit();
-    const agent = &app.main_agent;
-    try std.testing.expect(app.launchEffortReadsCatalog(agent));
-
-    // No load has started yet: the launch effort's wait waits for it, while
-    // a request's read would not.
-    app.model_cache.state = .idle;
-    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
-    try std.testing.expect(!app.model_cache.fetchPending());
-    app.model_cache.state = .loading;
-    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
-    app.model_cache.state = .ready;
-    try std.testing.expect(!app.launchEffortWaitsForCatalog(agent));
-    app.model_cache.state = .idle;
-}
-
 test "the busiest agent wins herdr's state: an approval over work, work over idle, and a closed first instance not at all" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -9573,6 +9530,7 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 /// Records `status` as `child`'s live wait: the row the card reads, the turn
 /// the wait belongs to, and the stamp that orders it.
 fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
+    child.agent.worker.noteRecoveryStatusShown();
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
     // A running turn has an id, which a cancel of it names.
@@ -10230,8 +10188,8 @@ test "a close does not count the prompts the off-screen pass already queued as n
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -10266,7 +10224,7 @@ test "/new does not count the prompts the off-screen pass already queued for a s
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -10733,7 +10691,7 @@ test "closing the first instance stops its worker before it joins its subagents,
     try std.testing.expect(Join.started == null);
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 1 queued prompt was not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts its session could not save" {
@@ -10750,8 +10708,8 @@ test "closing an instance counts the queued prompts its session could not save" 
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts whose accepted-input write failed" {
@@ -10785,8 +10743,8 @@ test "closing an instance counts the queued prompts whose accepted-input write f
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {
@@ -10806,8 +10764,8 @@ test "/new says which of the main agent's queued prompts come back and which wer
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. " ++
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. " ++
         "1 queued prompt was not sent. It comes back when you reopen the session you left. " ++
         "2 more queued prompts were not sent. They were not saved, so they cannot come back. " ++
         "1 queued subagent prompt was not sent.") != null);
@@ -10827,7 +10785,7 @@ test "closing an instance says in one notice how many of its prompts had not sta
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "queued prompt"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
@@ -10885,7 +10843,7 @@ test "a batch close of subagents says once how many prompts the whole batch drop
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.") != null);
 }
@@ -10905,8 +10863,8 @@ test "/new says in the new session how many prompts its subagents' workers had q
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     // A subagent's session does not come back, and its prompts are named as its own.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "come back") == null);
 }
 
@@ -10926,8 +10884,8 @@ test "/new says in one notice the prompts that had not started, the root's queue
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
 }
 
 test "/new with only the root's queued prompts says they come back" {
@@ -10943,8 +10901,8 @@ test "/new with only the root's queued prompts says they come back" {
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "subagent") == null);
 }
 
@@ -11027,7 +10985,7 @@ test "a batch close says the exact total of the prompts it dropped when an alloc
             var queued_buf: [64]u8 = undefined;
             const prompts_text = try std.mem.print(&prompts_buf, "prompts={d} ", .{unsent});
             const queued_text = try std.mem.print(&queued_buf, " queued={d} err=OutOfMemory", .{queued});
-            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "* session:") == 1;
+            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "» session:") == 1;
             const traced = std.mem.find(u8, trace, "unstarted prompt notice dropped") != null and
                 std.mem.find(u8, trace, prompts_text) != null and std.mem.find(u8, trace, queued_text) != null;
             if (!said and !traced) {
@@ -24399,6 +24357,46 @@ test "a subagent's wait still continues with the model a pick chose for it" {
         const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
         try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
     }
+}
+
+test "an answered subagent wait card is not lent again before the worker's next status drains" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const helper = try addTestChildAgent(app, "helper");
+    try giveTestPreferences(alloc, helper, "openai/gpt-5");
+    const refused = testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    testLiveWait(app, helper, refused);
+
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == helper);
+    _ = try App.AgentsAppRuntime.answerWaitCard(app, .change_model);
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+    App.AgentsAppRuntime.settleModelChoiceTarget(app);
+
+    // Before the worker's retry status drains, the status row still holds the
+    // old wait, but the answered card must not be lent back onto the screen.
+    try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+
+    // Once the worker's retry status drains and a later request fails again,
+    // the new wait lends its card normally.
+    helper.agent.worker.noteRecoveryStatusShown();
+    testLiveWait(app, helper, refused);
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == helper);
+
+    // Retry on the card hides it the same way until the worker's next status drains.
+    _ = try App.AgentsAppRuntime.answerWaitCard(app, .retry);
+    try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
