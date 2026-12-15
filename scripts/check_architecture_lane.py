@@ -6,7 +6,8 @@ its way, so this check fails a change that:
 
 - creates one of NEW_FOLDERS, or a folder inside one, that the base commit
   does not have;
-- moves a file into or out of one of NEW_FOLDERS;
+- moves a file into or out of one of NEW_FOLDERS, or a folder inside one (a
+  rename that keeps its folder passes);
 - moves a file on the move map, scripts/architecture_move_map.txt.
 
 Edits, deletions, and new files in folders that exist pass. A move is a
@@ -124,11 +125,20 @@ def move_map(root: pathlib.Path, base: str, head: str) -> list[str]:
 
 
 def on_move_map(path: str, entries: list[str]) -> bool:
-    return any(path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in entries)
+    """Whether `path` is on the map: named by an entry, or under one. An
+    entry for a folder covers it with or without its closing `/`."""
+    return any(path == entry or path.startswith(f"{entry.rstrip('/')}/") for entry in entries)
 
 
 def in_new_folder(path: str) -> bool:
     return path.startswith(NEW_FOLDERS)
+
+
+def crosses_new_folder(old_path: str, new_path: str) -> bool:
+    """Whether moving `old_path` to `new_path` takes a file into or out of a
+    new folder, or a folder inside one."""
+    changes_folder = old_path.rpartition("/")[0] != new_path.rpartition("/")[0]
+    return changes_folder and (in_new_folder(old_path) or in_new_folder(new_path))
 
 
 def created_folder(path: str, folders: set[str]) -> str | None:
@@ -152,9 +162,9 @@ def problems(root: pathlib.Path, base: str, head: str) -> list[str]:
     created: dict[str, str] = {}
     for change in found:
         moved = f"{change.old_path} -> {change.new_path}"
-        if change.status == "R" and (in_new_folder(change.old_path) or in_new_folder(change.new_path)):
+        if change.status == "R" and crosses_new_folder(change.old_path, change.new_path):
             lines.append(f"{moved}: moves a file into or out of {', '.join(NEW_FOLDERS)}")
-        elif change.status == "R" and on_move_map(change.old_path, entries):
+        if change.status == "R" and on_move_map(change.old_path, entries):
             lines.append(f"{moved}: moves a file on the move map, {MOVE_MAP}")
         if change.status in ("A", "R"):
             folder = created_folder(change.new_path, folders)

@@ -149,6 +149,40 @@ class PlantedPullRequestTests(unittest.TestCase):
             self.problems(),
         )
 
+    def test_a_rename_that_keeps_its_folder_inside_a_new_folder_passes(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/host/keep.zig", "const k = 1;\n" * 20)
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.move("src/host/keep.zig", "src/host/kept.zig")
+        self.assertEqual([], self.problems())
+
+    def test_planted_move_of_a_map_file_into_a_new_folder_names_both_reasons(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/host/host.zig")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.move("src/one_file.zig", "src/host/one_file.zig")
+        self.assertEqual(
+            [
+                "src/one_file.zig -> src/host/one_file.zig: moves a file into or out of src/host/, src/libfx/, src/frontend/, src/bindings/",
+                "src/one_file.zig -> src/host/one_file.zig: moves a file on the move map, scripts/architecture_move_map.txt",
+            ],
+            self.problems(),
+        )
+
+    def test_a_folder_on_the_map_without_its_slash_still_covers_its_files(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write(lane.MOVE_MAP, "src/old\n")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.move("src/old/a.zig", "src/kept/a.zig")
+        self.repo.move("src/one_file.zig", "src/old_file.zig")
+        self.assertEqual(["src/old/a.zig -> src/kept/a.zig: moves a file on the move map, scripts/architecture_move_map.txt"], self.problems())
+
     def test_planted_move_of_a_file_on_the_move_map_fails(self) -> None:
         self.repo.move("src/old/a.zig", "src/old/renamed.zig")
         self.repo.move("src/one_file.zig", "src/kept/one_file.zig")
