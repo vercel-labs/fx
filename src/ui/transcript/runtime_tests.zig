@@ -8644,27 +8644,28 @@ test "recorded user prompt card admission is atomic across allocation failures" 
     );
 }
 
-test "tailAssistantSegments returns trailing assistant or null" {
+test "appendTailReplyText adds to the trailing reply only" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
     defer runtime.deinit(alloc);
 
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
 
     const bytes = try alloc.dupe(u8, "banner");
     _ = try runtime.appendRawBytesEntry(alloc, bytes);
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
 
     const assistant_id = try runtime.appendAssistantTurnEntry(alloc);
     const segs = runtime.lookupAssistantSegments(assistant_id) orelse unreachable;
     try segs.text.appendSlice(alloc, "tok1");
-    const tail = runtime.tailAssistantSegments();
-    try std.testing.expect(tail != null);
-    try std.testing.expectEqualStrings("tok1", tail.?.text.items);
+    try std.testing.expectEqual(@as(?u32, assistant_id), try transcript_store.appendTailReplyText(&runtime, alloc, "tok2"));
+    try std.testing.expectEqualStrings("tok1tok2", segs.text.items);
 
     const trailing = try alloc.dupe(u8, "later");
     _ = try runtime.appendRawBytesEntry(alloc, trailing);
-    try std.testing.expect(runtime.tailAssistantSegments() == null);
+    try std.testing.expect(try transcript_store.appendTailReplyText(&runtime, alloc, "none") == null);
+    const reply = runtime.lookupAssistantSegments(assistant_id) orelse unreachable;
+    try std.testing.expectEqualStrings("tok1tok2", reply.text.items);
 }
 
 test "lookupAssistantSegments resolves assistant ids and rejects others" {
@@ -10018,6 +10019,38 @@ test "visible recorded command output survives consolidation" {
         runtime.layout.cols,
         null,
     )).anchor_row != null);
+}
+
+test "a window drop retargets a finished command to the first entry it still shows a line on" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(48, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    const dropped = try runtime.appendRawTranscriptEntryClassified(alloc, "│ dropped\n", .command_output);
+    const kept = try runtime.appendRawTranscriptEntryClassified(alloc, "│ kept\n", .command_output);
+    const later = try runtime.appendRawTranscriptEntryClassified(alloc, "│ later\n", .command_output);
+    try runtime.notebook.command_output_blocks.append(alloc, .{ .entry_id = dropped, .total_lines = 3 });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    // Only the lines name the kept entries.
+    try block.source_entry_ids.append(alloc, dropped);
+    try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = later, .start_record = 2, .end_record = 3 });
+    for ([_]u32{ dropped, kept }, 0..) |id, record| {
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "line"),
+            .record_ordinal = record,
+            .entry_id = id,
+        });
+    }
+    block.retained_text_bytes = 2 * "line".len;
+    runtime.notebook.derived.settle();
+
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{dropped}));
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqual(kept, runtime.notebook.command_output_blocks.items[0].entry_id.?);
 }
 
 test "retention capped command output retargets a missing source anchor" {
@@ -12245,10 +12278,13 @@ test "active tool cancellation is presented immediately without closing lifecycl
     try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
     try std.testing.expectEqual(@as(usize, 2), runtime.activeToolActivityCount());
 
+    // Both rows show the cancel at once, and the one cancel asks once.
     var rendered = try runtime.prepareTranscriptSource(alloc, null);
     defer rendered.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "├ Cancelled") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "└ Cancelled") != null);
     try std.testing.expectEqual(
-        @as(usize, 2),
+        @as(usize, 1),
         std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
     );
     try std.testing.expect(std.mem.find(u8, rendered.bytes, "System:") == null);
@@ -12259,6 +12295,64 @@ test "active tool cancellation is presented immediately without closing lifecycl
         .outcome = .{ .kind = .cancelled, .summary = "Cancelled sleep 30" },
     } });
     try std.testing.expectEqual(@as(usize, 1), runtime.activeToolActivityCount());
+}
+
+test "one cancel over three running commands asks what fx can do differently once" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |terminals_before_finish| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+
+        const ids = [_]types.ToolLifecycleId{
+            lifecycleId(1, "first"),
+            lifecycleId(1, "second"),
+            lifecycleId(1, "third"),
+        };
+        const commands = [_][]const u8{ "sleep 71", "sleep 72", "sleep 73" };
+        for (ids, commands) |id, command| {
+            const arguments = try alloc.print("{{\"request\":{{\"action\":\"run\",\"command\":\"{s}\"}}}}", .{command});
+            defer alloc.free(arguments);
+            const cancelled_summary = try alloc.print("Cancelled {s}", .{command});
+            defer alloc.free(cancelled_summary);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = arguments,
+                .cancelled_summary = cancelled_summary,
+            } });
+        }
+        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+        if (terminals_before_finish) {
+            for (ids) |id| {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled" },
+                } });
+            }
+        }
+        _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
+            .turn_id = 1,
+            .outcome = .interrupted,
+        } });
+
+        // Each command keeps its own cancelled row, and the one cancel
+        // shows one notice.
+        var rendered = try runtime.prepareTranscriptSource(alloc, null);
+        defer rendered.deinit(alloc);
+        const plain = try plainTextForTest(alloc, rendered.bytes);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(
+            "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+                "├ Cancelled sleep 71\n" ++
+                "├ Cancelled sleep 72\n" ++
+                "└ Cancelled sleep 73\n" ++
+                "\n" ++
+                "▪ Cancelled · What can fx do differently?",
+            std.mem.trim(u8, plain, "\n"),
+        );
+    }
 }
 
 test "a row the cancel key showed cancelled names its call and never changes" {
@@ -12615,13 +12709,20 @@ test "post-cancel sibling settlement keeps the cancelled row and closes the sibl
         } });
 
         // The first row keeps the cancelled end it showed; the sibling,
-        // started after the cancel, shows its own cancelled end.
+        // started after the cancel, shows its own cancelled end. The one
+        // cancel asks once.
         var rendered = try runtime.prepareTranscriptSource(alloc, null);
         defer rendered.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "├ Cancelled") != null);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, if (sibling_reports_terminal) "└ Search cancelled" else "└ Tool cancelled") != null);
         try std.testing.expectEqual(
-            @as(usize, 2),
+            @as(usize, 1),
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
+        // The notice reads as the turn's own, not as the sibling's words.
+        const plain = try plainTextForTest(alloc, rendered.bytes);
+        defer alloc.free(plain);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, plain, "\n"), "\n\n▪ Cancelled · What can fx do differently?"));
         try std.testing.expectEqual(
             @as(usize, 0),
             std.mem.count(u8, rendered.bytes, "Read first"),
@@ -15559,4 +15660,34 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
     try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
     try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
     try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());
+}
+
+test "the first frame after a commit lends the source prepared before it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(24, 10, 6),
+        .owned_top_row = 1,
+        .notebook = .{ .max_transcript_bytes = 1024 },
+    };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "fx welcome banner line one\nfx welcome banner line two\n", .welcome);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-0\nrow-1\nrow-2\n", .unknown_raw);
+
+    var before = try runtime.cachedTranscriptSource(alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(before.welcome_cut_line != null);
+
+    runtime.has_committed_frame = true;
+    var after = try runtime.cachedTranscriptSource(alloc);
+    defer after.deinit(alloc);
+    var prepared = try runtime.prepareTranscriptSource(alloc, null);
+    defer prepared.deinit(alloc);
+    try prepared.ensureLineIndex(alloc);
+
+    try std.testing.expectEqual(before.bytes.ptr, after.bytes.ptr);
+    try std.testing.expectEqualStrings(prepared.bytes, after.bytes);
+    try std.testing.expectEqual(@as(?usize, null), prepared.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_cut_line, after.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_boundary, after.welcome_boundary);
+    try std.testing.expectEqualSlices(usize, prepared.hard_line_starts, after.hard_line_starts);
 }

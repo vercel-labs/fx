@@ -385,6 +385,17 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The mode chosen on subagent `agent`'s own screen, if any. `setMode`
+        /// writes it on the UI thread under the authority lock while the
+        /// subagent's worker reads it, so this read takes the lock too. Never
+        /// call it while holding the lock.
+        pub fn screenModeOf(app: *App, agent: *AppAgent) ?types.PermissionMode {
+            if (comptime !agents.hasAgentField(App, "permission_mode")) return null;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return agent.permission_mode;
+        }
+
         /// The permission rules, copied under the authority lock: an
         /// `/allowlist` reload frees the live rules on the UI thread while a
         /// worker's tool call reads them. The caller owns the copy, in `alloc`.

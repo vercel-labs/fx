@@ -58,7 +58,7 @@ pub const Access = struct {
 const TokenSet = oauth.BrowserTokenSet;
 
 const BrowserLoginContext = struct {
-    listener: std.Io.net.Server,
+    listener: ?std.Io.net.Server,
     redirect_uri: []u8,
     code_verifier: []u8,
     state: []u8,
@@ -68,12 +68,20 @@ const BrowserLoginContext = struct {
 
     fn deinit(self: *BrowserLoginContext, alloc: Allocator) void {
         self.finishCallback(alloc, false);
-        self.listener.deinit(io_mod.getIo());
+        self.closeListener();
         alloc.free(self.redirect_uri);
         secret.zeroAndFree(alloc, self.code_verifier);
         secret.zeroAndFree(alloc, self.state);
         if (self.manual_code) |code| secret.zeroAndFree(alloc, code);
         self.* = undefined;
+    }
+
+    /// Once the sign-in has its code, nothing more may reach its port.
+    fn closeListener(self: *BrowserLoginContext) void {
+        if (self.listener) |*listener| {
+            listener.deinit(io_mod.getIo());
+            self.listener = null;
+        }
     }
 
     fn finishCallback(self: *BrowserLoginContext, alloc: Allocator, saved: bool) void {
@@ -240,14 +248,16 @@ fn pollBrowserToken(
         callback.deinit();
     };
     const code = manual_code orelse code: {
+        const listener = if (context.listener) |*server| server else return error.GrokOAuthCallbackListenerFailed;
         accepted = (try awaitBrowserCallback(
             alloc,
-            &context.listener,
+            listener,
             context.state,
             cancel_flag,
         )) orelse return .pending;
         break :code accepted.?.callback.code;
     };
+    context.closeListener();
 
     var token = exchangeAuthorizationCodeForRedirectWithBounds(
         alloc,
@@ -440,6 +450,9 @@ const StdinManualCodeReader = struct {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
+        // The command's paste tracker sees every byte read, also those after
+        // the line's end that this read drops.
+        login_flow.noteStdinBytes(chunk[0..read_len]);
         const line_end = std.mem.findScalar(u8, chunk[0..read_len], '\n') orelse read_len;
         if (line_end > self.buffer.len - self.len) return error.GrokAuthorizationCodeTooLong;
         @memcpy(self.buffer[self.len..][0..line_end], chunk[0..line_end]);
@@ -1956,4 +1969,106 @@ test "a Grok refresh that xAI refuses with invalid_grant deletes the saved login
     try expectGrokRefreshError(&xai, error.CredentialRefreshRejected);
     try std.testing.expectEqual(@as(usize, 0), xai.userinfo_calls);
     try std.testing.expect((try login.saved()) == null);
+}
+
+/// The token endpoint for a Grok browser sign-in test: it notes whether the
+/// callback port still took connections while the code was exchanged.
+const TestGrokIssuer = struct {
+    callback_port: u16,
+    exchanges: usize = 0,
+    callback_port_open: bool = true,
+
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *TestGrokIssuer = @ptrCast(@alignCast(raw.?));
+        self.exchanges += 1;
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", self.callback_port);
+        if (address.connect(io_mod.getIo(), .{ .mode = .stream })) |stream| {
+            stream.close(io_mod.getIo());
+            self.callback_port_open = true;
+        } else |err| switch (err) {
+            error.ConnectionRefused => self.callback_port_open = false,
+            else => return err,
+        }
+        return .{
+            .disposition = .accepted,
+            .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
+        };
+    }
+};
+
+/// Polls a Grok sign-in until it gets its tokens or 5 s pass, and checks that
+/// the code was exchanged once with the callback port closed.
+fn expectGrokExchangeAfterListenerClosed(context: *BrowserLoginContext, port: u16) !void {
+    const alloc = std.testing.allocator;
+    var issuer: TestGrokIssuer = .{ .callback_port = port };
+    var issuer_url_buffer = "http://127.0.0.1:1".*;
+    var token_endpoint_buffer = "http://127.0.0.1:1/oauth2/token".*;
+    const metadata: oauth.Metadata = .{
+        .issuer = &issuer_url_buffer,
+        .device_authorization_endpoint = &issuer_url_buffer,
+        .token_endpoint = &token_endpoint_buffer,
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) });
+    var result: oauth.PollResult = .pending;
+    while (result == .pending) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
+        result = try pollBrowserToken(context, alloc, .{ .context = &issuer, .execute_fn = TestGrokIssuer.execute }, metadata, client_id, "", &cancel_flag, deadline);
+    }
+    switch (result) {
+        .success => |token| {
+            var owned = token;
+            owned.deinit(alloc);
+        },
+        else => return error.ExpectedTokens,
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(!issuer.callback_port_open);
+}
+
+fn testGrokLoginContext(alloc: Allocator, listener: std.Io.net.Server) !BrowserLoginContext {
+    const redirect_uri = try alloc.dupe(u8, "http://127.0.0.1:1/callback");
+    errdefer alloc.free(redirect_uri);
+    const code_verifier = try alloc.dupe(u8, "test-verifier");
+    errdefer alloc.free(code_verifier);
+    const state = try alloc.dupe(u8, "test-state");
+    return .{ .listener = listener, .redirect_uri = redirect_uri, .code_verifier = code_verifier, .state = state };
+}
+
+test "a Grok sign-in stops listening for the browser once it accepts the callback, before the code exchange" {
+    const alloc = std.testing.allocator;
+    var listener = try bindBrowserCallback();
+    const port = listener.socket.address.getPort();
+    var context = testGrokLoginContext(alloc, listener) catch |err| {
+        listener.deinit(io_mod.getIo());
+        return err;
+    };
+    defer context.deinit(alloc);
+
+    // The browser's request waits in the listener's queue until the poll accepts it.
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var browser = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    defer browser.close(io_mod.getIo());
+    var write_buffer: [256]u8 = undefined;
+    var writer = browser.writer(io_mod.getIo(), &write_buffer);
+    try writer.interface.writeAll("GET /callback?code=test-code&state=test-state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+
+    try expectGrokExchangeAfterListenerClosed(&context, port);
+}
+
+test "a Grok sign-in stops listening for the browser once it takes a pasted code, before the code exchange" {
+    const alloc = std.testing.allocator;
+    var listener = try bindBrowserCallback();
+    const port = listener.socket.address.getPort();
+    var context = testGrokLoginContext(alloc, listener) catch |err| {
+        listener.deinit(io_mod.getIo());
+        return err;
+    };
+    defer context.deinit(alloc);
+
+    try context.submitManualCode(alloc, "pasted-code");
+    try expectGrokExchangeAfterListenerClosed(&context, port);
 }
