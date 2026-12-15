@@ -44,8 +44,10 @@ pub const NetworkCall = struct {
     duration_ms: u32 = 0,
     status: u16 = 0,
     response_bytes: u32 = 0,
-    input_tokens: u32 = 0,
-    output_tokens: u32 = 0,
+    /// The input and output tokens the reply reported; null when it reported
+    /// none, so a reply without usage is not read as one that used no tokens.
+    input_tokens: ?u32 = null,
+    output_tokens: ?u32 = null,
     /// Input tokens the provider read from its prompt cache and wrote to it;
     /// null when the reply reported none.
     cache_read_tokens: ?u32 = null,
