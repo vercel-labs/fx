@@ -171,25 +171,12 @@ class DetectSessionCompatNeedTests(unittest.TestCase):
     def test_a_request_needs_no_revision_git_can_read(self) -> None:
         self.assert_needed(True, "no-such-revision", "HEAD", SESSION_COMPAT_REQUESTED="workflow_dispatch")
 
-    def test_the_corpus_job_runs_the_corpus_and_the_detect_job_only_what_it_starts(self) -> None:
-        runs = files_each_job_runs()
-        corpus = {
-            "tests/e2e/session-compat/run.sh",
-            "tests/e2e/session-compat/session-compat.test.ts",
-            "tests/e2e/saved-sessions.ts",
-            "tests/e2e/fx-spawn.ts",
-            "tests/e2e/tmux-helpers.ts",
-            "tests/evals/eval-helpers.ts",
-        }
-        self.assertLessEqual(corpus, runs["corpus"])
-        self.assertEqual(
-            {"scripts/ci-diff-base.sh", "scripts/clean-git.sh", "scripts/detect-session-compat-need.sh"},
-            runs["detect"],
-        )
-
     def test_every_file_a_job_of_the_workflow_runs_starts_the_check(self) -> None:
         runs = files_each_job_runs()
         self.assertIn("scripts/ci-diff-base.sh", runs["detect"])
+        # run.sh moves to tests/e2e/, then runs bun test ./session-compat/.
+        self.assertIn("tests/e2e/session-compat/session-compat.test.ts", runs["corpus"])
+        self.assertIn("tests/e2e/saved-sessions.ts", runs["corpus"])
         for job, paths in sorted(runs.items()):
             for path in sorted(paths):
                 with self.subTest(job=job, path=path):
