@@ -44,10 +44,10 @@ pub fn search(
     }
     defer if (skill_result) |*result| result.deinit(scratch);
 
-    var mcp_result: tool_mcp_runtime.SearchResult = if (searches_mcp)
-        try searchMcp(scratch_ctx, request, domain_cap)
-    else
-        .{ .model_output = try scratch.dupe(u8, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}") };
+    var mcp_result: tool_mcp_runtime.SearchResult = if (searches_mcp) switch (try searchMcp(scratch_ctx, request, domain_cap)) {
+        .page => |page| page,
+        .refused => |why| return .{ .failure = try ctx.allocator.dupe(u8, why) },
+    } else .{ .model_output = try scratch.dupe(u8, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}") };
     defer mcp_result.deinit(scratch);
     if (mcp_result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
 
@@ -76,20 +76,32 @@ fn executionFailure(
     ) };
 }
 
+/// An MCP search's page, or why its cursor gives none and what to do instead.
+const McpSearch = union(enum) {
+    page: tool_mcp_runtime.SearchResult,
+    refused: []const u8,
+};
+
+/// For a cursor that is not one this search gave: another search's, or text
+/// that is no cursor at all.
+const foreign_cursor = "That cursor is not one this search gave. Pass a next_cursor only with the same search and server that returned it, or leave cursor out to start from the first page.";
+/// For a cursor from a page of the server's tools as they were before.
+const stale_cursor = "The server's tools changed after the page that gave this cursor. Search again without cursor.";
+
 fn searchMcp(
     ctx: tool_dispatch.DispatchContext,
     request: capability_retrieval.Request,
     max_bytes: usize,
-) tool_dispatch.DispatchError!tool_mcp_runtime.SearchResult {
+) tool_dispatch.DispatchError!McpSearch {
     const runtime_context = ctx.mcp_ctx orelse
-        return .{ .model_output = try ctx.allocator.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
+        return .{ .page = .{ .model_output = try ctx.allocator.dupe(u8, tool_mcp_runtime.unavailable_search_output) } };
     const search_tools = ctx.mcp_search_tools orelse
-        return .{ .model_output = try ctx.allocator.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
+        return .{ .page = .{ .model_output = try ctx.allocator.dupe(u8, tool_mcp_runtime.unavailable_search_output) } };
     var limits = ctx.context_limits;
     if (max_bytes < limits.mcp_search_result_bytes.effectiveBytes()) {
         limits.mcp_search_result_bytes.value = .{ .bytes = max_bytes };
     }
-    return search_tools(
+    const page = search_tools(
         runtime_context,
         ctx.allocator,
         request,
@@ -100,8 +112,11 @@ fn searchMcp(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) },
+        error.InvalidCursor => return .{ .refused = foreign_cursor },
+        error.StaleCursor => return .{ .refused = stale_cursor },
+        else => return .{ .page = .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "{{\"tools\":[],\"count\":0,\"error\":\"{s}\"}}", .{@errorName(err)}) } },
     };
+    return .{ .page = page };
 }
 
 fn combineProjected(
@@ -347,6 +362,51 @@ test "capability search reads a padded MCP result in the scratch allocator and l
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+fn CursorFailure(comptime failure: anyerror) type {
+    return struct {
+        fn searchTools(
+            _: *anyopaque,
+            _: Allocator,
+            _: capability_retrieval.Request,
+            _: types.PermissionRuleSet,
+            _: context_limits.Values,
+            _: tool_mcp_runtime.Access,
+            _: ?*std.atomic.Value(bool),
+        ) anyerror!tool_mcp_runtime.SearchResult {
+            return failure;
+        }
+    };
+}
+
+test "a cursor from another search, or from before the tools changed, fails with what to do instead" {
+    const query = try lexical_relevance.prepare("echo");
+    var runtime_marker: u8 = 0;
+    const cases = [_]struct { search: tool_mcp_runtime.SearchToolsFn, says: []const u8 }{
+        .{ .search = CursorFailure(error.InvalidCursor).searchTools, .says = "That cursor is not one this search gave." },
+        .{ .search = CursorFailure(error.StaleCursor).searchTools, .says = "The server's tools changed after the page that gave this cursor." },
+    };
+    for (cases) |case| {
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = std.testing.allocator,
+            .scratch_allocator = std.testing.allocator,
+            .mcp_ctx = &runtime_marker,
+            .mcp_search_tools = case.search,
+        };
+        const result = try search(ctx, .{ .query = &query, .kind = .mcp, .server = "srv", .cursor = "c1:m:1:1:1" });
+        switch (result) {
+            .failure => |text| {
+                defer std.testing.allocator.free(text);
+                try std.testing.expect(std.mem.startsWith(u8, text, case.says));
+            },
+            .success => |text| {
+                std.testing.allocator.free(text);
+                return error.TestUnexpectedResult;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 test "capability search reads a skill with a 62 KiB description in the scratch allocator and leaves only its output in the turn" {

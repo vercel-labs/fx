@@ -1014,9 +1014,15 @@ test("a prompt's signal cancels its own turn, whether it runs or waits, and neve
   await sleep(landMs);
   later.release();
   assert.equal((await mu.result).stopReason, "end_turn");
-  // A signal that had already aborted runs nothing.
-  assert.equal((await session.prompt("nu", { messageId: "turn-nu", signal: AbortSignal.abort() }).result).stopReason, "cancelled");
+  // A signal that had already aborted runs nothing and stores nothing, yet its `accepted` resolves with its ids.
+  const nu = session.prompt("nu", { messageId: "turn-nu", signal: AbortSignal.abort() });
+  assert.deepEqual(await nu.accepted, { messageId: "turn-nu", sessionId: session.id });
+  assert.equal((await nu.result).stopReason, "cancelled");
   assert.deepEqual(ran.slice(before).filter((step) => /iota|nu/.test(step)), [], "the cancelled prompts ran no step");
+  // Nothing named the id, so a prompt with it runs as a new turn.
+  const nuAgain = session.prompt("nu again", { messageId: "turn-nu" });
+  assert.equal((await nuAgain.result).stopReason, "end_turn");
+  assert.notEqual((await nuAgain.result).repeated, true, "the aborted prompt left no turn to repeat");
   await agent.close();
 });
 
