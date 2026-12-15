@@ -21,6 +21,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   hasEmptyComposer,
+  heldFakeGatewayFinalText,
   lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -97,6 +98,8 @@ async function startFx(
   extraEnv: Record<string, string> = {},
   /// Words that run fx, such as a wrapper that blocks a signal.
   launchPrefix = "",
+  /// The model's first reply, which the test holds, so its turn runs.
+  heldReply?: ReturnType<typeof heldFakeGatewayFinalText>,
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -181,7 +184,9 @@ async function startFx(
     gateway = startFakeGateway(
       Array.from(
         { length: responseCount },
-        (_, index) => fakeGatewayFinalText(`edit contract complete ${index + 1}`),
+        (_, index) => index === 0 && heldReply
+          ? () => heldReply.response
+          : fakeGatewayFinalText(`edit contract complete ${index + 1}`),
       ),
       {
         models: [{
@@ -659,14 +664,20 @@ test("fileAppears gives up at its deadline and names the file and what its folde
   }
 }, 5_000);
 
-for (const quit of ["ctrl_c", "hang_up"] as const) {
+// A hang-up while a turn runs ends fx at once, past its usual exit.
+for (const quit of ["ctrl_c", "hang_up", "hang_up_mid_turn"] as const) {
   test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
     `fx's exit by ${quit} traces the late rest of a stalled paste that it was dropping`,
     async () => {
       const exitDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-exit-")));
+      const reply = quit === "hang_up_mid_turn" ? heldFakeGatewayFinalText() : undefined;
       try {
         const exitPath = join(exitDir, "status");
-        const active = await startFx(true, 1, false, "input", undefined, {}, exitRecordingLaunch(exitPath, quit === "hang_up"));
+        const active = await startFx(true, 1, false, "input", undefined, {}, exitRecordingLaunch(exitPath, quit !== "ctrl_c"), reply);
+        if (reply) {
+          await active.sendText("start a turn");
+          await waitForGatewayRequest();
+        }
         await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
         await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
         // The late rest, and the exit within a stall of it, so the drop goes on.
@@ -683,14 +694,44 @@ for (const quit of ["ctrl_c", "hang_up"] as const) {
         expect(trace).toContain("composer paste late input dropped bytes=4 reason=shutdown");
         expect(trace).not.toContain("LATE");
         expect(trace).not.toContain("late input dropped bytes=4 reason=stalled");
-        expect(gateway!.requests).toHaveLength(0);
+        expect(gateway!.requests).toHaveLength(reply ? 1 : 0);
       } finally {
+        reply?.dispose();
         rmSync(exitDir, { recursive: true, force: true });
       }
     },
     TIMEOUT,
   );
 }
+
+// A stalled paste's next block can come with its start marker cut across two
+// reads, longer apart than the escape timeout but shorter than a stall. The
+// block is the paste's, so none of it lands as typed keys.
+tmuxTest(
+  "the next block of a stalled paste, its start marker cut across two reads, types nothing",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    await active.sendLiteralText("keep");
+    await active.waitForPane((pane) => composerContains(pane, "keep"), TIMEOUT);
+    await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
+    await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+
+    await active.sendHexBytes([...textHex("tail1"), ...PASTE_END, ...PASTE_START.slice(0, 4)]);
+    // The gap is the input: longer than the escape timeout, shorter than a stall.
+    await Bun.sleep(200);
+    await active.sendHexBytes([...PASTE_START.slice(4), ...textHex("SECRET_BLOCK2"), ...PASTE_END]);
+    await waitForTraceOrExit(active, "composer paste late input dropped bytes=18 reason=late_end_marker");
+    expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain("SECRET");
+
+    // The next key is the person's.
+    await active.sendLiteralText("x");
+    const pane = await active.waitForPane((pane) => composerContains(pane, "keepx"), TIMEOUT);
+    expect(pane).not.toContain("SECRET");
+    expect(gateway!.requests).toHaveLength(0);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
 
 tmuxTest(
   "a paste whose rest waits unread while fx is stopped lands whole and sends nothing",
