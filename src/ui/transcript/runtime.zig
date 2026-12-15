@@ -13257,7 +13257,7 @@ pub const TranscriptRuntime = struct {
         const feed_budget = if (self.render_requests.input_awaits_frame)
             proof_feed_bytes_with_input
         else
-            self.history_slice_bytes orelse history_bytes_per_frame;
+            history_bytes_per_frame;
         if (feed_bytes > feed_budget) return null;
         var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, self.frame_checkpoint) catch |err| switch (err) {
             error.InputPending => return null,
