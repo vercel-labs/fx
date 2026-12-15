@@ -2400,9 +2400,10 @@ cached prompt prefix):
   conversation the toolbox changed saves what the note told.
   - **Save:** the turn that kept the menu saves its bytes, the lead and the
     menu as sent, with the hash of the entries it lists, as a
-    `toolbox_menu` item. A turn that adds a toolbox change note saves a
-    `toolbox_noted` item with the hash of what the toolbox held and the
-    conversation's compaction count then. Both come right after the user
+    `toolbox_menu` item. A turn that adds a toolbox note, or that starts
+    when the conversation was told the toolbox holds something other than
+    the menu lists, saves a `toolbox_noted` item with the hash of what the
+    toolbox held and the conversation's compaction count then. Both come right after the user
     item, before `runtime_context` (D94): the turn has them before its
     first step captures the runtime context, and every save of the turn
     carries them, so a streamed turn keeps its prefix. In the execution JSON
@@ -2413,15 +2414,34 @@ cached prompt prefix):
   - **Compaction:** a compaction checkpoint keeps the menu in its payload's
     `toolbox_menu`, for fx's own summary and a provider's block alike, so a
     resume of a compacted session, which reads no turn before the
-    checkpoint, still has it.
+    checkpoint, still has it. A compaction runs inside a turn. What the
+    turn's own notes that it kept told stands; the notes it folded went
+    with the summary, so fx adds the notes the conversation needs after the
+    turn's other notes, before its next request. The turn's saved items stay
+    as the turn first wrote them, so every save of the turn only adds to
+    what it wrote. One process forgets what the conversation was told by
+    the newest checkpoint's compaction count, not when a host commits the
+    compaction (`tests/tla/toolbox/Toolbox.tla` Compact).
+  - **Descriptions:** a turn reads each skill's description when it starts.
+    When a skill the menu describes says other words than the conversation
+    was last told, the turn adds one description note with each such skill's
+    menu line as written now, within 4 KiB, or, when each skill says what
+    the menu says again, a note that says so. The note is one of the turn's
+    context notes, so a resume reads what it told from the note's own text:
+    the newest description note in the turns after the newest checkpoint,
+    which hold the notes a compaction kept and none it cut (D87). The saved
+    format does not change (`Toolbox.tla` DescribedNow, DescNotedOnce).
   - **Restore:** before a resumed conversation's first request, fx reads its
     history oldest to newest: a checkpoint sets the menu it kept, or none,
     and counts the conversation as told only what the menu lists, since the
     notes before it went with its summary, as one process does after a
     compaction; a turn that saved a menu sets it when none is set; and a
     turn's `toolbox_noted` sets what the conversation was told, unless its
-    compaction count is older than the newest checkpoint's, as for a turn
-    the compaction kept or cut. A recovered turn's first attempt counts as
+    compaction count is older than the newest checkpoint's and the turn
+    holds no change note, as for a turn the compaction kept or cut that held
+    none or lost it. A turn that still holds one, kept or added after a
+    compaction inside it, told the hash it saved, since a turn reads the
+    toolbox once. A recovered turn's first attempt counts as
     the newest turn. Without a saved menu, as in a session from before
     D103 or after a checkpoint without the field, the next request renders
     a menu and saves it. Clearing the conversation renders a new one, and

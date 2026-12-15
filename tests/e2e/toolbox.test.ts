@@ -39,6 +39,12 @@ const NO_SAVE_TOOLS = [
 const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
 // How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
+// How a toolbox description note opens (src/core/tooling/toolbox.zig
+// renderDescriptionNote), and demo-release's menu line before and after the
+// tests reword it.
+const DESCRIPTION_NOTE = "These toolbox entries now say something other than the toolbox menu above:";
+const RELEASE_LINE = "- demo-release: Cut a release from the changelog to the public download.";
+const REWORDED_RELEASE_LINE = "- demo-release: Write the notes for one version from the merged pull requests.";
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };
 
@@ -1315,6 +1321,94 @@ describe("toolbox", () => {
     // Nothing changed before the third turn, so it adds no note.
     expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
   }, 120_000);
+
+  test("fx ask --resume after a skill's words change ends with one note of its new words, and the menu keeps the old ones", async () => {
+    const root = createRoot();
+    const answers = ["WORDS_FIRST", "WORDS_SECOND", "WORDS_THIRD"];
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(answers[turn]!), {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const ask = async (args: string[]) => {
+      const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: root.workspace, env: env(root, gateway!), timeoutMs: 30_000 });
+      expect(result.code).toBe(0);
+      const answer = JSON.parse(result.stdout);
+      expect(answer.output).toBe(answers[turn]);
+      return answer;
+    };
+    const first = await ask(["Say hi."]);
+    writeSkill(root.home, "demo-release", "Write the notes for one version from the merged pull requests.", "Release steps.");
+    turn = 1;
+    await ask(["--resume", first.session_id, "Say hi again."]);
+    turn = 2;
+    await ask(["--resume", first.session_id, "Once more."]);
+
+    const raws = modelRequests(gateway);
+    expect(raws.length).toBe(3);
+    expectEveryRequestExtendsThePrevious(raws);
+    // The menu keeps the words it showed first.
+    for (const raw of raws) expect(systemTexts(body(raw)).join("\n")).toContain(RELEASE_LINE);
+    const noted = contentText(body(raws[1]!).prompt.at(-1)!.content);
+    expect(noted).toContain(DESCRIPTION_NOTE);
+    expect(noted).toContain(REWORDED_RELEASE_LINE);
+    // Only the skill whose words changed is in it, and nothing else changed.
+    expect(noted).not.toContain("demo-review");
+    expect(noted).not.toContain(TOOLBOX_CHANGE_NOTE);
+    // A resume reads the note back from the saved turn: the third turn adds
+    // none.
+    expect(JSON.stringify(body(raws[2]!).prompt).split(DESCRIPTION_NOTE).length - 1).toBe(1);
+  }, 120_000);
+
+  test("the request right after a compaction that folded the toolbox notes tells the model again what the toolbox holds and what its skills say", async () => {
+    const root = createRoot();
+    // About 238 KB of words, sent without usage: past 25% of the window, so
+    // the turn after it compacts before its request.
+    const replies = ["NOTES_FIRST", "alpha beta gamma ".repeat(14_000), "NOTES_THIRD", "NOTES_FOURTH"];
+    let turn = 0;
+    gateway = startDynamicFakeGateway(
+      () =>
+        fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: replies[turn]! },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+      { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8_192 }] },
+    );
+    const ask = async (args: string[]) => {
+      const result = await runFx(["ask", "--json", "--auto", ...args], {
+        cwd: root.workspace,
+        env: { ...env(root, gateway!), FX_AUTO_COMPACT_PERCENT: "25" },
+        timeoutMs: 60_000,
+      });
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    const first = await ask(["Say hi."]);
+    // A server added and a skill reworded since the menu: the second turn
+    // notes both, and the third compacts that turn away.
+    const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8"));
+    config.mcp.fixture_b = { ...config.mcp.fixture, environment: { FX_MCP_MODE: "normal" } };
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+    writeSkill(root.home, "demo-release", "Write the notes for one version from the merged pull requests.", "Release steps.");
+    for (turn = 1; turn < replies.length; turn++) await ask(["--resume", first.session_id, `Turn ${turn}.`]);
+
+    const raws = modelRequests(gateway);
+    expect(raws.length).toBe(4);
+    const turnMessage = (raw: string) => JSON.stringify(body(raw).prompt.at(-1));
+    expect(turnMessage(raws[1]!)).toContain(TOOLBOX_CHANGE_NOTE);
+    expect(turnMessage(raws[1]!)).toContain(DESCRIPTION_NOTE);
+    const compacted = body(raws[2]!).prompt;
+    expect(JSON.stringify(compacted)).toContain("<compacted_conversation>");
+    // The turn's own message carries both notes again, and the menu stays.
+    expect(turnMessage(raws[2]!)).toContain(TOOLBOX_CHANGE_NOTE);
+    expect(turnMessage(raws[2]!)).toContain("fixture_b");
+    expect(turnMessage(raws[2]!)).toContain(DESCRIPTION_NOTE);
+    expect(turnMessage(raws[2]!)).toContain(REWORDED_RELEASE_LINE);
+    expect(systemTexts(body(raws[2]!)).join("\n")).toContain(RELEASE_LINE);
+    // A resume after the compaction counts those notes as told.
+    expectEveryRequestExtendsThePrevious(raws.slice(2));
+    expect(turnMessage(raws[3]!)).not.toContain(TOOLBOX_CHANGE_NOTE);
+    expect(turnMessage(raws[3]!)).not.toContain(DESCRIPTION_NOTE);
+  }, 240_000);
 });
 
 // fx names an MCP tool `mcp_<server>_<tool>` only when that name needs no
