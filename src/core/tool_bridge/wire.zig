@@ -29,6 +29,7 @@ const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const mcp_call = @import("core.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const child_env = @import("../child_env/child_env.zig");
@@ -153,7 +154,8 @@ pub const Operation = union(enum) {
         };
     }
 
-    /// What the request names, for logs and messages.
+    /// What the request names, as sent. A web page's URL can hold credentials,
+    /// so a message or a log line names the request by `shownSubject`.
     pub fn subject(self: Operation) []const u8 {
         return switch (self) {
             .call => |value| value.tool,
@@ -170,6 +172,17 @@ pub const Operation = union(enum) {
             .web_search => |value| value.query,
             .list, .search, .help => |text| text,
             .hello, .info => "",
+        };
+    }
+
+    /// What the request names, for a message or a log line: a web page's URL
+    /// as its row shows it, without user info or credential values (RULES.md
+    /// R4.8), and every other subject as sent. The caller makes it
+    /// terminal-safe. The result is in `arena`, or is the request's own bytes.
+    pub fn shownSubject(self: Operation, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        return switch (self) {
+            .web_fetch => |value| url_reader.displayAlloc(arena, value.url),
+            else => self.subject(),
         };
     }
 };

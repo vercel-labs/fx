@@ -1613,7 +1613,15 @@ fn gatedCheck(
         .web_search => |value| capability.authorizeBashTool(arena, request_id, .{ .web_search = value }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
-    return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
+    return checked catch |err| .{ .deny = checkFailedText(arena, operation, err) };
+}
+
+/// Why the permission check of `operation` failed, for the calling command,
+/// which prints it where the model reads it.
+fn checkFailedText(arena: Allocator, operation: wire.Operation, err: anyerror) []const u8 {
+    const fallback = "The permission check failed.";
+    const shown = operation.shownSubject(arena) catch return fallback;
+    return arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(shown), @errorName(err) }) catch fallback;
 }
 
 const KeptOutcome = struct {
@@ -2016,6 +2024,38 @@ test "a failed permission check names the tool as visible escapes, not raw bytes
     const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_\x1b]0;x\x07\x00t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.denied, reply.header.status);
     try std.testing.expectEqualStrings("The permission check for mcp_s_\\x1b]0;x\\x07\\x00t failed: PermissionCheckFailed", reply.bytes);
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "a failed permission check names a web page without its credentials or signed query values" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{ .fail = true };
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const variables = registration.environment();
+    const token = wire.parseToken(variables[1].value).?;
+    // A program can read the URL from a variable the model never saw, and its
+    // output goes back to the model and into the saved session.
+    const url = "https://user:SECRET_PASS@example.com/p?X-Amz-Signature=SECRET_SIG&token=SECRET_TOK";
+    const reply = try client.call(arena, std.testing.io, variables[0].value, token, .{ .web_fetch = .{ .url = url } });
+    try std.testing.expectEqual(wire.Status.denied, reply.header.status);
+    try std.testing.expectEqualStrings("The permission check for https://[redacted]@example.com/p?X-Amz-Signature=[redacted]&token=[redacted] failed: PermissionCheckFailed", reply.bytes);
+    for ([_][]const u8{ "SECRET_PASS", "SECRET_SIG", "SECRET_TOK" }) |secret| try std.testing.expect(std.mem.find(u8, reply.bytes, secret) == null);
+
+    // Other subjects show as sent, with their control bytes as visible escapes.
+    const named = [_]struct { operation: wire.Operation, text: []const u8 }{
+        .{ .operation = .{ .write = .{ .path = "a\x1b]0;x\x07.txt", .content = "" } }, .text = "The permission check for a\\x1b]0;x\\x07.txt failed: PermissionCheckFailed" },
+        .{ .operation = .{ .skill_open = .{ .name = "sk\x1b[2Jill" } }, .text = "The permission check for sk\\x1b[2Jill failed: PermissionCheckFailed" },
+        .{ .operation = .{ .agent_stop = "ag\x07ent" }, .text = "The permission check for ag\\x07ent failed: PermissionCheckFailed" },
+    };
+    for (named) |case| {
+        const named_reply = try client.call(arena, std.testing.io, variables[0].value, token, case.operation);
+        try std.testing.expectEqual(wire.Status.denied, named_reply.header.status);
+        try std.testing.expectEqualStrings(case.text, named_reply.bytes);
+    }
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
