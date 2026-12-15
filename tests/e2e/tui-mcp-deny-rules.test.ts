@@ -53,8 +53,11 @@ function turn(n: number, final: string, got: Record<string, string>): Responder[
   ];
 }
 
-/** What a launch adds: a second server, `other`, that runs the same fixture, and a subagent profile, `limited`. */
-interface LaunchExtras { otherServer?: boolean; childProfile?: Record<string, unknown> }
+/**
+ * What a launch adds: a second server, `other`, that runs the same fixture, a server `fixture_dev`, whose name overlaps
+ * `fixture`'s, and a subagent profile, `limited`.
+ */
+interface LaunchExtras { otherServer?: boolean; overlappingServer?: boolean; childProfile?: Record<string, unknown> }
 
 async function launch(
   mode: "full-access" | "auto",
@@ -71,7 +74,7 @@ async function launch(
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
   // The TUI can show forms, so it declares elicitation to every server.
   const server = { type: "local", command: [process.execPath, FIXTURE], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } };
-  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: server, ...(extras.otherServer ? { other: server } : {}) } }));
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: server, ...(extras.otherServer ? { other: server } : {}), ...(extras.overlappingServer ? { fixture_dev: server } : {}) } }));
   if (extras.childProfile) {
     mkdirSync(join(home, ".fx", "agents", "limited"), { recursive: true });
     writeFileSync(join(home, ".fx", "agents", "limited", "profile.json"), JSON.stringify(extras.childProfile));
@@ -231,3 +234,27 @@ test.skipIf(!tmuxAvailable())("in the TUI a deny rule cannot be saved for an MCP
   expect(got.open_1).toContain(OPENED);
   expect(got.run_1).toContain(SMALL_RESULT);
 }, 240_000);
+
+// The catalog has named no tool of a list only the runtime holds, so the menu
+// reads a rule on the alias the catalog would give it, as toolbox search does:
+// `fixture_dev` overlaps `fixture`, so fixture's tool takes a hashed alias,
+// `mcp_fixture_echo_` and 16 hex digits (src/core/mcp/tool_names.zig).
+test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule names by its hashed alias", async () => {
+  await launch("auto", { permission: { "mcp_fixture_echo_*": "deny" } }, [fakeGatewayFinalText("HASHED_DENY_DONE")], { overlappingServer: true });
+  await waitForFixtureList(2);
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("HASHED_DENY_DONE", 45_000);
+  const prompt = firstPromptJson();
+  expect(prompt).toContain("- fixture\\n");
+  expect(prompt).toContain("- fixture_dev (1 tool): echo\\n");
+}, 120_000);
+
+test.skipIf(!tmuxAvailable())("in the TUI the menu names a tool an allow rule names by its hashed alias after a deny rule on its server", async () => {
+  await launch("auto", { permission: { "mcp_fixture_*": "deny", "mcp_fixture_echo_*": "allow" } }, [fakeGatewayFinalText("HASHED_ALLOW_DONE")], { overlappingServer: true });
+  await waitForFixtureList(2);
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("HASHED_ALLOW_DONE", 45_000);
+  const prompt = firstPromptJson();
+  expect(prompt).toContain("- fixture (1 tool): echo\\n");
+  expect(prompt).toContain("- fixture_dev\\n");
+}, 120_000);
