@@ -5470,8 +5470,8 @@ fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
 /// side of it, the size of a
 /// `maskSecretsInto` buffer, the length of the text before the token, and the
 /// rest as the text around it. Every byte of the token is masked; the
-/// `maskSecretsInto` output is a prefix of the `maskSecrets` output; and
-/// valid UTF-8 stays valid.
+/// `maskSecretsInto` output is a prefix of the `maskSecrets` output, and the
+/// `maskSecretsTailInto` output is its end; and valid UTF-8 stays valid.
 fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     var input_buf: [mask_input_capacity]u8 = undefined;
     var input: PieceFuzzInput = .{ .bytes = input_buf[0..smith.slice(&input_buf)] };
@@ -5500,6 +5500,7 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     const masked = try maskSecrets(arena, text);
     var into_buf: [into_size_step_bytes * 255]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(into_buf[0..into_size], text)));
+    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text));
     if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(masked));
 }
 
