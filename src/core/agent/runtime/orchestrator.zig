@@ -8959,9 +8959,8 @@ fn maskedExternalFailure(arena: Allocator, raw: []const u8, fallback: []const u8
 }
 
 /// The most of a provider's failure message that the notice ending a turn
-/// shows, in source bytes (R3.7). A provider's own words, such as a refusal
-/// that links to where to ask for access, fit whole.
-const provider_failure_notice_max_bytes: usize = 4096;
+/// shows, in source bytes; the limit the Gateway client keeps too.
+const provider_failure_notice_max_bytes: usize = types.provider_failure_message_max_bytes;
 const provider_failure_notice_cut_marker = " …";
 
 /// The notice that ends a turn on a provider's failure: the provider's whole

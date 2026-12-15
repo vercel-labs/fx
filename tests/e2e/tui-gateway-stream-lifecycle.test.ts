@@ -4682,9 +4682,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "a provider's refusal shows its whole message with a working link, and the last line names the model",
     async () => {
-      // The words an OpenAI model's policy classifier sends when it refuses a turn.
+      // The words an OpenAI model's policy classifier sends when it refuses a turn, after a lead-in that puts
+      // the link across byte 600, where the Gateway client used to cut a detail.
       const link = "https://platform.openai.com/settings/organization/status-and-access";
-      const message = `This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via ${link} before retrying.`;
+      const leadIn = "Policy note for this organization. ".repeat(9);
+      const message = `${leadIn}This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via ${link} before retrying.`;
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-provider-refusal-",
         [

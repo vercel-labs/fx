@@ -278,7 +278,7 @@ const pool_drain_budget_ms: i64 = 2_000;
 const gateway_connection_setup_timeout_ms: i64 = 30_000;
 const gateway_retry_after_max_ns: u64 = 5 * std.time.ns_per_s;
 const gateway_transfer_buffer_bytes: usize = 256 * 1024;
-const provider_failure_detail_max_bytes: usize = 600;
+const provider_failure_detail_max_bytes: usize = types.provider_failure_message_max_bytes;
 // Covers a 4 MiB string at worst-case JSON escaping plus SSE framing.
 const max_sse_event_line_bytes: usize = 32 * 1024 * 1024;
 const e2e_gateway_chat_url_env = "FX_TEST_GATEWAY_CHAT_URL";
@@ -4885,7 +4885,8 @@ fn replaceProviderFailureDetail(alloc: std.mem.Allocator, current: *FailureDetai
     defer secret.zeroAndFree(alloc, masked);
     const trimmed = std.mem.trim(u8, masked, " \r\n\t");
     if (trimmed.len == 0) return;
-    const owned = try alloc.dupe(u8, trimmed[0..@min(trimmed.len, provider_failure_detail_max_bytes)]);
+    // Whole characters only: the turn's notice shows this detail as it is.
+    const owned = try alloc.dupe(u8, text_utils.utf8PrefixByBytes(trimmed, provider_failure_detail_max_bytes));
     if (current.text) |old| alloc.free(old);
     current.text = owned;
 }
@@ -6837,7 +6838,7 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
         // The key across the detail's cut, after the code.
-        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([provider_failure_detail_max_bytes + 100]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
         // Spaces before the key, which the detail trims.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
     };
