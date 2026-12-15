@@ -16846,6 +16846,63 @@ test "while a subagent is on screen, the tick visits main and the other hidden a
     try visits.record(&app, app.screenAgent());
 }
 
+test "the tick visits a hidden subagent whose worker asks a new approval while its prompt shows the last one" {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer writer.agent.worker.deinit(gpa);
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| agent.approval_prompt.deinit(alloc);
+
+    const Visits = struct {
+        count: usize = 0,
+        fn record(self: *@This(), _: *App, _: *agents.Agent) anyerror!void {
+            self.count += 1;
+        }
+    };
+    const worker = &writer.agent.worker;
+    worker.pending_permission_any_time = true;
+    worker.pending_permission_waiting = true;
+    worker.pending_permission_request_shared = try permission_request.OwnedPermissionRequest.dupe(gpa, .{ .id = 1, .label = "shell ls" });
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 1, .label = "shell ls", .origin = .{ .subagent = "writer" } });
+
+    // The prompt shows the request the worker waits on: nothing to sync.
+    var visits: Visits = .{};
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 0), visits.count);
+
+    // Request 1 is answered and request 2, such as a command's fx mcp call,
+    // takes its place with no event and no tick between them.
+    worker.pending_permission_request_shared.?.deinit(gpa);
+    worker.pending_permission_request_shared = try permission_request.OwnedPermissionRequest.dupe(gpa, .{ .id = 2, .label = "fx mcp call docs.search" });
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 1), visits.count);
+
+    // The same holds while main's screen shows the subagent's request lent.
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 2, .label = "fx mcp call docs.search", .origin = .{ .subagent = "writer" } });
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+    visits = .{};
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 0), visits.count);
+    worker.pending_permission_request_shared.?.deinit(gpa);
+    worker.pending_permission_request_shared = try permission_request.OwnedPermissionRequest.dupe(gpa, .{ .id = 3, .label = "shell pwd" });
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 1), visits.count);
+
+    // A lent request answered on main's screen leaves that prompt empty, and
+    // the subagent is still visited so the approval goes back.
+    app.main_agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+    worker.pending_permission_waiting = false;
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 2), visits.count);
+}
+
 test "the footer notes a hidden agent waiting on an approval, never the one on screen" {
     const alloc = std.testing.allocator;
     // A switch writes the tab title, so keep it off the test runner's stdout.

@@ -1363,14 +1363,15 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, null) or
                     mcpCallWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
+                const lent_to = if (app.approval_lender == child) subagentApproval(app, child) else null;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, lent_to) and !mcpCallWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1514,17 +1515,25 @@ pub fn Runtime(comptime App: type) type {
             return agent.mcp_call.hasPending();
         }
 
-        /// Whether `agent`'s approval prompt no longer matches its worker: the
-        /// worker waits on a decision the prompt doesn't show, or the prompt
-        /// shows one the worker stopped waiting on. A waiting worker queues no
-        /// event, so a hidden agent is visited for this too. `lent` counts
-        /// its prompt as shown while main's screen holds it. A
-        /// `/permissions remember` prompt isn't the worker's, so it doesn't
-        /// count.
-        fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
+        /// Whether `agent`'s approval prompt no longer shows the request its
+        /// worker waits on: the worker waits on one the prompt doesn't show,
+        /// the prompt shows one the worker stopped waiting on, or a new
+        /// request took the place of the one shown with no event between
+        /// them. A waiting worker queues no event, so a hidden agent is
+        /// visited for this too. `lent_to` is the prompt that holds its
+        /// request while main's screen shows it; once answered there it is
+        /// empty and must go back, so it is out of date whatever the worker
+        /// waits on. A `/permissions remember` prompt isn't the worker's, so
+        /// it doesn't count.
+        fn approvalOutOfDate(agent: *agents.Agent, lent_to: ?*approval_prompt.ApprovalPrompt) bool {
+            const awaited = agent.worker.awaitedPermissionRequestId();
+            if (lent_to) |borrowed| {
+                const lent = borrowed.request orelse return true;
+                return awaited != lent.id;
+            }
             const prompt = &agent.approval_prompt;
-            const shown = lent or (prompt.isActive() and prompt.rule_management == null);
-            return agent.worker.awaitsPermissionDecision() != shown;
+            const shown: ?u64 = if (prompt.rule_management != null) null else if (prompt.request) |request| request.id else null;
+            return awaited != shown;
         }
 
         /// Readies the subagent on screen for a turn the user starts there, as
