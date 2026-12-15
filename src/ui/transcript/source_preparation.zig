@@ -217,23 +217,39 @@ fn collectFinalityNominations(
 pub const RetentionIdentity = struct {
     pub const TextExtent = struct { entry_id: u32, bytes: usize };
     lines: []const transcript_blocks.LineProvenance = &.{},
+    /// When set, `lines` are this shared source's line provenance, which the
+    /// identity releases instead of freeing.
+    lines_shared: ?*SharedSource = null,
     text_extents: []TextExtent = &.{},
     publication_entries: []u32 = &.{},
     publication_release_floor: u32 = 0,
 
     pub fn deinit(self: *RetentionIdentity, alloc: Allocator) void {
-        alloc.free(self.lines);
+        self.freeLines(alloc);
         alloc.free(self.text_extents);
         alloc.free(self.publication_entries);
         self.* = .{};
     }
 
+    fn freeLines(self: *RetentionIdentity, alloc: Allocator) void {
+        if (self.lines_shared) |shared| shared.release() else alloc.free(self.lines);
+        self.lines = &.{};
+        self.lines_shared = null;
+    }
+
     pub fn clone(self: RetentionIdentity, alloc: Allocator) !RetentionIdentity {
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, self.lines);
-        errdefer alloc.free(lines);
+        const lines = if (self.lines_shared == null) try alloc.dupe(transcript_blocks.LineProvenance, self.lines) else self.lines;
+        errdefer if (self.lines_shared == null) alloc.free(lines);
         const text_extents = try alloc.dupe(TextExtent, self.text_extents);
         errdefer alloc.free(text_extents);
-        return .{ .lines = lines, .text_extents = text_extents, .publication_entries = try alloc.dupe(u32, self.publication_entries), .publication_release_floor = self.publication_release_floor };
+        const publication_entries = try alloc.dupe(u32, self.publication_entries);
+        return .{
+            .lines = lines,
+            .lines_shared = if (self.lines_shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = self.publication_release_floor,
+        };
     }
 
     /// Restricts the receipt to the source prefix materialized by a held frame.
@@ -284,7 +300,7 @@ pub const RetentionIdentity = struct {
         const lines = try alloc.dupe(transcript_blocks.LineProvenance, identity.lines[0..line_count]);
         errdefer alloc.free(lines);
         const text_extents = try extents.toOwnedSlice(alloc);
-        alloc.free(identity.lines);
+        identity.freeLines(alloc);
         alloc.free(identity.text_extents);
         identity.lines = lines;
         identity.text_extents = text_extents;
@@ -307,12 +323,62 @@ pub const RetentionIdentity = struct {
             };
             try extents.append(alloc, .{ .entry_id = entry.id(), .bytes = bytes });
         }
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance);
-        errdefer alloc.free(lines);
         const publication_entries = try alloc.dupe(u32, source.publication_entries);
         errdefer alloc.free(publication_entries);
         const release_floor = try publicationReleaseFloor(alloc, source);
-        return .{ .lines = lines, .text_extents = try extents.toOwnedSlice(alloc), .publication_entries = publication_entries, .publication_release_floor = release_floor };
+        // A shared source lends its line provenance, so a frame copies no
+        // array as long as the transcript.
+        const lines = if (source.shared == null) try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance) else source.line_provenance;
+        errdefer if (source.shared == null) alloc.free(lines);
+        const text_extents = try extents.toOwnedSlice(alloc);
+        return .{
+            .lines = lines,
+            .lines_shared = if (source.shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = release_floor,
+        };
+    }
+};
+
+/// The text and line arrays of one prepared source, read at once by the
+/// frame cache, each frame's copy of the source, and the committed flow made
+/// from it. The last holder's `release` frees them, so a frame copies none of
+/// the transcript and its prefix checks against the committed flow compare
+/// the same memory (`src/ui/resize_tests.zig` "a frame that changes only the
+/// composer keeps the committed flow without copying it").
+pub const SharedSource = struct {
+    /// The allocator the arrays came from, which frees them.
+    alloc: Allocator,
+    /// Only the UI thread that owns the transcript holds one.
+    holders: usize,
+    bytes: []u8,
+    folded_summary_indices: []usize,
+    line_provenance: []const transcript_blocks.LineProvenance,
+    publication_entries: []u32,
+    hard_line_starts: []usize,
+    transcript_visible_lines: []viewport_selection.VisibleTranscriptLine,
+    transcript_line_visual_rows: []u16,
+    transcript_visual_row_offsets: []u32,
+
+    pub fn retain(self: *SharedSource) *SharedSource {
+        self.holders += 1;
+        return self;
+    }
+
+    pub fn release(self: *SharedSource) void {
+        self.holders -= 1;
+        if (self.holders > 0) return;
+        const alloc = self.alloc;
+        if (self.bytes.len > 0) alloc.free(self.bytes);
+        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+        alloc.free(self.publication_entries);
+        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        alloc.destroy(self);
     }
 };
 
@@ -340,18 +406,48 @@ pub const TranscriptPreparationSource = struct {
     transcript_line_visual_rows: []u16 = &.{},
     transcript_visual_row_offsets: []u32 = &.{},
     finality: transcript_release.Candidates = .{},
+    /// When set, the text and line arrays above are this storage's: the
+    /// source releases it instead of freeing them, and no holder may take
+    /// them out of the source.
+    shared: ?*SharedSource = null,
 
     pub fn deinit(self: *TranscriptPreparationSource, alloc: Allocator) void {
-        if (self.bytes.len > 0) alloc.free(self.bytes);
-        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
-        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
-        alloc.free(self.publication_entries);
-        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
-        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
-        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
-        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        if (self.shared) |shared| {
+            shared.release();
+        } else {
+            if (self.bytes.len > 0) alloc.free(self.bytes);
+            if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+            if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+            alloc.free(self.publication_entries);
+            if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+            if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+            if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+            if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        }
         self.finality.deinit(alloc);
         self.* = undefined;
+    }
+
+    /// Moves the text and line arrays into a `SharedSource`, so every later
+    /// `clone` lends them instead of copying them.
+    pub fn share(self: *TranscriptPreparationSource, alloc: Allocator) !void {
+        if (self.shared != null) return;
+        // The arrays never change once shared, so the line index is built now.
+        try self.ensureLineIndex(alloc);
+        const shared = try alloc.create(SharedSource);
+        shared.* = .{
+            .alloc = alloc,
+            .holders = 1,
+            .bytes = self.bytes,
+            .folded_summary_indices = self.folded_summary_indices,
+            .line_provenance = self.line_provenance,
+            .publication_entries = self.publication_entries,
+            .hard_line_starts = self.hard_line_starts,
+            .transcript_visible_lines = self.transcript_visible_lines,
+            .transcript_line_visual_rows = self.transcript_line_visual_rows,
+            .transcript_visual_row_offsets = self.transcript_visual_row_offsets,
+        };
+        self.shared = shared;
     }
 
     pub fn ensureLineIndex(self: *TranscriptPreparationSource, alloc: Allocator) !void {
@@ -405,6 +501,12 @@ pub const TranscriptPreparationSource = struct {
     }
 
     pub fn clone(self: *const TranscriptPreparationSource, alloc: Allocator) !TranscriptPreparationSource {
+        if (self.shared) |shared| {
+            var lent = self.*;
+            lent.finality = try self.finality.clone(alloc);
+            lent.shared = shared.retain();
+            return lent;
+        }
         const bytes = try alloc.dupe(u8, self.bytes);
         errdefer alloc.free(bytes);
         const folded_summary_indices = try alloc.dupe(usize, self.folded_summary_indices);

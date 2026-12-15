@@ -38,7 +38,7 @@ import {
 } from "./tmux-helpers";
 import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
-import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
+import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
@@ -2999,6 +2999,22 @@ describe("fx ask presentation", () => {
         expect([json, result.stderr]).toEqual([json, `fx ask: ${PROVIDER_KEY_ERROR_SHOWN}\n`]);
         if (json) expect((JSON.parse(result.stdout) as { output: string }).output).toContain(PROVIDER_KEY_ERROR_SHOWN);
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an HTTP 413 shown as its raw JSON body masks every key of fx's providers it quotes",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([providerKeyTooLargeResponse]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--no-save", "Say hi."], { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT });
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toStartWith("fx ask: HTTP 413: {");
+      expect(result.stderr).toContain("lines\\n[redacted] tab\\t[redacted] cut\\n[redacted]...;");
+      expect([result.stdout.includes(PROVIDER_KEY_MARK), result.stderr.includes(PROVIDER_KEY_MARK)]).toEqual([false, false]);
     },
     TIMEOUT,
   );

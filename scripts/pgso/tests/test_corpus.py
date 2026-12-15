@@ -140,6 +140,7 @@ VERIFICATION_E2E_TESTS = (
     "gateway-endpoint.test.ts",
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",
+    "tui-wait-wakeups.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
