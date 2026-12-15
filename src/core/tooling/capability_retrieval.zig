@@ -245,19 +245,30 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
     var ranked_count: usize = 0;
     const stats = corpusStats(documents);
     var document_frequencies: [lexical_relevance.max_query_tokens]usize = undefined;
+    // In a search of one server, a word of its name chose the server, so it
+    // counts only for a tool whose own text holds it (`tool_search.rank`
+    // leaves the server's name and the aliases out of such a search's
+    // documents), and a query of only such words lists the server's tools.
+    var server_word: [lexical_relevance.max_query_tokens]bool = undefined;
+    var other_tokens: usize = 0;
     for (0..request.query.token_count) |index| {
         const token = request.query.tokenAt(index);
         document_frequencies[index] = corpusDocumentFrequency(documents, token);
+        server_word[index] = if (request.server) |server| termFrequency(server, token) > 0 else false;
+        if (!server_word[index]) other_tokens += 1;
     }
+    const lists_all = request.query.raw.len == 0 or
+        (request.query.token_count > 0 and other_tokens == 0);
 
     for (documents, 0..) |document, document_index| {
+        // In a search of every server, a server's name selects its tools.
         const exact_identity = lexical_relevance.containsCompleteIdentity(
             request.query.raw,
             &document.identities,
-        ) or lexical_relevance.containsCompleteIdentity(
+        ) or (request.server == null and lexical_relevance.containsCompleteIdentity(
             request.query.raw,
             document.primary[0..1],
-        );
+        ));
         // A query holds up to `lexical_relevance.max_query_tokens` words, more
         // than these counters hold, so they saturate.
         var primary_hits: u8 = 0;
@@ -266,6 +277,7 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
         var score: f64 = 0;
         const primary_length = primaryLength(document);
         const secondary_length = secondaryLength(document);
+        var counted_tokens = other_tokens;
         for (0..request.query.token_count) |token_index| {
             const token = request.query.tokenAt(token_index);
             const primary_tf = primaryTermFrequency(document, token);
@@ -281,6 +293,7 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
                 secondary_hits +|= 1;
             }
             if (primary_tf == 0 and secondary_tf == 0) continue;
+            if (server_word[token_index]) counted_tokens += 1;
             held_tokens +|= 1;
 
             const idf = inverseDocumentFrequency(
@@ -299,14 +312,13 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
                 ));
         }
 
-        const inventory = request.query.raw.len == 0;
         const clear_match = clearMatch(
-            request.query.token_count,
+            counted_tokens,
             exact_identity,
             held_tokens,
             primary_hits +| secondary_hits,
         );
-        if (!inventory and !clear_match) continue;
+        if (!lists_all and !clear_match) continue;
         ranked[ranked_count] = .{
             .document_index = document_index,
             .exact_identity = exact_identity,
@@ -316,7 +328,7 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
         ranked_count += 1;
     }
 
-    if (request.query.raw.len == 0) {
+    if (lists_all) {
         sort_utils.sort(Ranked, ranked[0..ranked_count], documents, lessInventory);
     } else {
         sort_utils.sort(Ranked, ranked[0..ranked_count], documents, lessRelevance);
@@ -835,6 +847,58 @@ test "one word finds the only entry, every entry that holds it, and a short word
         defer page.deinit(alloc);
         var indexes: [both.len]usize = undefined;
         try std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page));
+    }
+}
+
+/// A document for MCP tool `name` as `tool_search.rank` builds it for a
+/// search of one server: no server field, and its alias only as an identity.
+fn scopedToolDocument(name: []const u8, alias: []const u8, description: []const u8) Document {
+    return .{
+        .identities = .{ name, alias },
+        .stable_key = alias,
+        .primary = .{ "", name, "", "" },
+        .secondary = .{ description, "", "" },
+    };
+}
+
+test "in a search of one server, a word of its name counts only for a tool whose own text holds it" {
+    const alloc = std.testing.allocator;
+    const shop = [_]Document{
+        scopedToolDocument("get_receipt", "mcp_shop_get_receipt", "Return a printable invoice for one order."),
+        scopedToolDocument("list_orders", "mcp_shop_list_orders", "List the orders of one customer."),
+        scopedToolDocument("echo", "mcp_shop_echo", "Echo shop text back."),
+    };
+    const acme = [_]Document{
+        scopedToolDocument("get_receipt", "mcp_acme-billing_get_receipt", "Return a printable invoice for one order."),
+        scopedToolDocument("billing_report", "mcp_acme-billing_billing_report", "Sum up a month."),
+    };
+    const Case = struct { server: []const u8, documents: []const Document, query: []const u8, found: []const usize };
+    const cases = [_]Case{
+        .{ .server = "shop", .documents = &shop, .query = "shop whalebone zzz", .found = &.{} },
+        .{ .server = "shop", .documents = &shop, .query = "whalebone zzz", .found = &.{} },
+        .{ .server = "shop", .documents = &shop, .query = "shop invoice", .found = &.{0} },
+        // As without the server's name: one word of evidence is too little.
+        .{ .server = "shop", .documents = &shop, .query = "SHOP invoice extra", .found = &.{} },
+        // A tool's own description holds the server's name, which counts there.
+        .{ .server = "shop", .documents = &shop, .query = "shop text", .found = &.{2} },
+        // Only its name: the server's tools, as a list.
+        .{ .server = "shop", .documents = &shop, .query = "shop", .found = &.{ 2, 0, 1 } },
+        .{ .server = "shop", .documents = &shop, .query = "mcp_shop_echo", .found = &.{2} },
+        // Every word of a longer name is the server's, and counts where a tool's name holds it.
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme billing invoice", .found = &.{0} },
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing report", .found = &.{1} },
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing", .found = &.{ 1, 0 } },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        const request: Request = .{ .query = &query, .kind = .mcp, .server = case.server, .limit = max_limit, .relevance_policy = .intent };
+        var page = try retrieve(alloc, request, .mcp, case.documents);
+        defer page.deinit(alloc);
+        var indexes: [shop.len]usize = undefined;
+        std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page)) catch |err| {
+            std.debug.print("server={s} query=\"{s}\"\n", .{ case.server, case.query });
+            return err;
+        };
     }
 }
 

@@ -1088,6 +1088,29 @@ describe("toolbox", () => {
     }
   }, 40_000);
 
+  test("in a search of one server, the server's name in the words neither matches nor ranks its tools", async () => {
+    const root = createRoot();
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["name_and_nonsense", { search: "fixture whalebone zzz", server: "fixture" }],
+      ["name_and_word", { search: "fixture modern", server: "fixture" }],
+      ["name_only", { search: "fixture", server: "fixture" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_SCOPED_NAME_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Search the fixture server."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_SCOPED_NAME_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const found = (id: string) => JSON.parse(resultValue(last, id)) as { mcp_tools: Array<{ name: string }>; state?: string };
+    expect(found("name_and_nonsense").mcp_tools).toEqual([]);
+    expect(found("name_and_nonsense").state).toBe("no_match");
+    expect(found("name_and_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    expect(found("name_only").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+  }, 40_000);
+
   test("a small MCP server opens with its tools' arguments, and a big one opens with its list and pages through search", async () => {
     const root = createRoot();
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
