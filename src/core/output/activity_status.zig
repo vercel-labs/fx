@@ -138,6 +138,17 @@ fn streamStatusVerb(stream: StreamState) []const u8 {
     };
 }
 
+/// The phase the activity row shows when `next` arrives while it shows
+/// `shown`. Each step after a step that ran tools begins as working, before
+/// its model shows anything; the row keeps Running until the model thinks,
+/// writes, or calls again, so a burst of calls never flips Running, Working,
+/// Running (`tests/tla/activity_row/ActivityRow.tla` NoWorkingInBurst).
+pub fn shownTurnPhase(shown: types.TurnPhase, next: types.TurnPhase) types.TurnPhase {
+    const shows_running = shown == .running or shown == .waiting_for_subagent;
+    if (next == .working and shows_running) return shown;
+    return next;
+}
+
 pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
     return switch (phase) {
         .working => "• Working",
@@ -718,4 +729,16 @@ test "token progress suffix abbreviates values without exactness markers" {
         .output_exact = false,
     });
     try std.testing.expectEqualStrings(" (↑50k ↓1.2k)", out.buffered());
+}
+
+test "a step after tools keeps the row's Running until its model shows what it does" {
+    try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.running, .working));
+    try std.testing.expectEqual(types.TurnPhase.waiting_for_subagent, shownTurnPhase(.waiting_for_subagent, .working));
+    try std.testing.expectEqual(types.TurnPhase.thinking, shownTurnPhase(.running, .thinking));
+    try std.testing.expectEqual(types.TurnPhase.generating, shownTurnPhase(.running, .generating));
+    try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.working, .running));
+    // Before any call the turn works, as it says.
+    try std.testing.expectEqual(types.TurnPhase.working, shownTurnPhase(.working, .working));
+    try std.testing.expectEqual(types.TurnPhase.working, shownTurnPhase(.generating, .working));
+    try std.testing.expectEqual(types.TurnPhase.working, shownTurnPhase(.thinking, .working));
 }

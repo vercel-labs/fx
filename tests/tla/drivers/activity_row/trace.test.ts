@@ -35,7 +35,7 @@ const SETTLE_MS = 800;
 const DESIGN = process.env.FX_TLA_ACTIVITY_DESIGN ?? "a";
 
 type Kind = "off" | "text" | "encrypted";
-type Action = "Enter" | "ReasonStart" | "ReasonText" | "Text" | "Finish" | "Cancel";
+type Action = "Enter" | "ReasonStart" | "ReasonText" | "Text" | "Tool" | "Finish" | "Cancel";
 type Word = "none" | "dot" | "Starting" | "Working" | "Thinking" | "Generating" | "Running" | "Retrying";
 type TraceEvent = { act: Action } | { row: Word };
 
@@ -130,6 +130,7 @@ Act(a) ==
     [] a = "ReasonStart" -> ReasonStart
     [] a = "ReasonText" -> ReasonText
     [] a = "Text" -> Text
+    [] a = "Tool" -> Tool
     [] a = "Finish" -> Finish
     [] a = "Cancel" -> Cancel
 
@@ -187,6 +188,8 @@ async function checkTrace(name: string, kind: Kind, events: TraceEvent[]) {
 type Stream = {
   send: (event: object) => void;
   close: () => void;
+  /** The held stream of the newest request. */
+  current: () => object | null;
 };
 
 async function runScenario(name: string, kind: Kind, steps: (fx: {
@@ -217,6 +220,7 @@ async function runScenario(name: string, kind: Kind, steps: (fx: {
     { headers: { "content-type": "text/event-stream" } },
   ));
   const stream: Stream = {
+    current: () => controller,
     send: (event) => controller!.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)),
     close: () => {
       if (keepAlive) clearInterval(keepAlive);
@@ -237,6 +241,7 @@ async function runScenario(name: string, kind: Kind, steps: (fx: {
       FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
+      FX_PERMISSION_MODE: "full-access",
     },
     stderrPath: join(root, "stderr.log"),
     width: 100,
@@ -304,6 +309,21 @@ test.skipIf(!canRun())("reasoning text: the start says Thinking, and the text ke
     await recorder.settle((word) => word === "Thinking");
     stream.send({ type: "reasoning-end", id: "reasoning_1" });
     await answer(stream, recorder, session, "TEXT_ANSWER");
+  });
+}, TIMEOUT * 3);
+
+test.skipIf(!canRun())("a step after a tool keeps Running until the model writes", async () => {
+  await runScenario("tool", "off", async ({ stream, recorder, session }) => {
+    recorder.act("Tool");
+    stream.send({ type: "tool-call", toolCallId: "call_1", toolName: "shell", input: JSON.stringify({ action: "run", command: "true" }) });
+    stream.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+    const first = stream.current();
+    stream.close();
+    // The next step's request comes once the tool ran; its stream holds.
+    await recorder.watch(() => stream.current() !== first, "the next step's request never came");
+    // The model decides whether the row may say Working here, not the driver.
+    await recorder.settle();
+    await answer(stream, recorder, session, "TOOL_ANSWER");
   });
 }, TIMEOUT * 3);
 

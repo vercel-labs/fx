@@ -41,6 +41,7 @@ IncrementalTranscript design-c -
 IncrementalTranscript mutant-c-status-tagged-row ShownMatchesFull
 IncrementalTranscript mutant-c-row-widens-to-group BoundedRebuild
 IncrementalTranscript mutant-c-output-notes-nothing ShownMatchesFull
+IncrementalTranscript mutant-c-skips-closed-group ShownMatchesFull
 IncrementalTranscript design-a -
 IncrementalTranscript design-b -
 IncrementalTranscript current-holds -

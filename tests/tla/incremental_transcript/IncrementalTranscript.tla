@@ -4,8 +4,10 @@
 \* and a subagent's, `TranscriptRuntime.swapSlot`): entries, each with the
 \* tool detail its row reads, in steps; only the last step is live. A row's
 \* output reads its own entry and detail, every member of its step (a tool
-\* group's header counts them), the width, and whether the turn ended (the
-\* turn's end marks unfinished rows cancelled).
+\* group's header counts them), whether a later step has a call (a group
+\* the model may still add to shows no check mark,
+\* `tool_group_projection.zig` `groupStaysOpen`), the width, and whether the
+\* turn ended (the turn's end marks unfinished rows cancelled).
 \*
 \* In the code (`src/ui/transcript/`):
 \*   notes[s]        `TranscriptNotebook.entries` and `.tool_details`
@@ -93,20 +95,37 @@ vars == <<notes, ended, steps, onScreen, cols, screen, memo, floor,
 
 Min(a, b) == IF a < b THEN a ELSE b
 GroupVals(n, st) == {n[j].val : j \in {k \in DOMAIN n : n[k].step = st /\ n[k].kind = "tool"}}
+\* A call of a later step closes step st's group. A command's output row
+\* belongs to its call and closes nothing.
+Closed(n, st) == \E k \in DOMAIN n : n[k].step > st /\ n[k].kind = "tool"
 Out(n, i, c, e) ==
     IF n[i].kind = "output" THEN <<"output", n[i].out, c>>
-    ELSE <<n[i].val, n[i].det, c, e, GroupVals(n, n[i].step)>>
+    ELSE <<n[i].val, n[i].det, c, e, GroupVals(n, n[i].step), Closed(n, n[i].step)>>
 Full(n, c, e) == [i \in 1..Len(n) |-> Out(n, i, c, e)]
 GroupStart(n, i) == CHOOSE j \in 1..i :
     /\ n[j].step = n[i].step
     /\ \A k \in 1..i : n[k].step = n[i].step => j <= k
+\* The last call before row f, past the output rows between them
+\* (`tool_group_projection.zig` `groupedCallRightBefore`); 0 when none.
+CallBefore(n, f) ==
+    LET calls == {k \in 1..(f - 1) : n[k].kind = "tool"}
+    IN IF calls = {} THEN 0 ELSE CHOOSE k \in calls : \A j \in calls : j <= k
+\* Where a rebuild from row f starts: the group of the call before f, which
+\* reads whether f's call is there (`Closed`), or f's own group when it
+\* starts first (`incrementalRebuildStart`). Mutant "skips-closed-group"
+\* starts at f's own group, so the group before it keeps its check mark
+\* held after a later call closed it.
+RebuildStart(n, f) ==
+    LET before == CallBefore(n, f) IN
+    IF before > 0 /\ Mutant # "skips-closed-group" THEN Min(GroupStart(n, before), GroupStart(n, f))
+    ELSE GroupStart(n, f)
 LiveCount(s) == Cardinality({i \in DOMAIN notes[s] : notes[s][i].step = steps[s]})
 
 \* Design b's key: every input the row reads. Mutant "key-skips-ended" leaves
 \* out the turn's end, as a key that misses a field the render reads.
 Key(n, i, c, e) ==
-    IF Mutant = "key-skips-ended" THEN <<n[i], c, GroupVals(n, n[i].step)>>
-    ELSE <<n[i], c, e, GroupVals(n, n[i].step)>>
+    IF Mutant = "key-skips-ended" THEN <<n[i], c, GroupVals(n, n[i].step), Closed(n, n[i].step)>>
+    ELSE <<n[i], c, e, GroupVals(n, n[i].step), Closed(n, n[i].step)>>
 
 \* The memo a preparation of slot s reads. Mutant "memo-on-screen" keeps one
 \* memo for the screen, not one per notebook, so it survives a slot swap.
@@ -200,11 +219,16 @@ RowFloorAfter(m) ==
 RowTouchedAfter(m) ==
     IF SameValue(m) THEN rowTouched ELSE [rowTouched EXCEPT ![m.slot] = Min(@, m.index)]
 
-\* What changed: a write that leaves its row as it was changes nothing.
+\* What changed: a write that leaves its row as it was changes nothing. The
+\* step of the call before it counts too, since that step reads whether the
+\* written row's call is there (`Closed`); the store cannot tell the write
+\* that adds a step's first call from one that edits it.
 TouchedAfter(m) ==
     LET st == IF m.index \in DOMAIN notes[m.slot] THEN notes[m.slot][m.index].step
               ELSE steps[m.slot]
-    IN IF SameValue(m) THEN touched ELSE [touched EXCEPT ![m.slot] = Min(@, st)]
+        call == CallBefore(notes[m.slot], m.index)
+        before == IF call > 0 THEN notes[m.slot][call].step ELSE st
+    IN IF SameValue(m) THEN touched ELSE [touched EXCEPT ![m.slot] = Min(@, Min(st, before))]
 
 \* The step that cannot fail: a shadow's swap, or an in-place apply whose
 \* memory was reserved.
@@ -374,7 +398,7 @@ PrepareA(s, n, c, e) ==
         \* Model text between calls can put the cache boundary inside their
         \* group. Reusing the header before that cut leaves its old members.
         start == IF f > Len(n) THEN Len(n) + 1
-                 ELSE IF Mutant = "split-group" THEN f ELSE GroupStart(n, f)
+                 ELSE IF Mutant = "split-group" THEN f ELSE RebuildStart(n, f)
         new == [i \in 1..Len(n) |-> IF i < start THEN m.outs[i] ELSE Out(n, i, c, e)]
     IN /\ screen' = new
        /\ memo' = [memo EXCEPT ![MemoSlot(s)] = [outs |-> new, keys |-> <<>>, cols |-> c, valid |-> TRUE]]
@@ -398,7 +422,7 @@ PrepareC(s, n, c, e) ==
         f == IF ok THEN Min(Min(floor[s], rowFloor[s]), Len(m.outs) + 1) ELSE 1
         start == IF f > Len(n) THEN Len(n) + 1
                  ELSE IF rowsOnly /\ Mutant # "row-widens-to-group" THEN f
-                 ELSE GroupStart(n, f)
+                 ELSE RebuildStart(n, f)
         new == [i \in 1..Len(n) |-> IF i < start THEN m.outs[i] ELSE Out(n, i, c, e)]
         rowBound == IF rowTouched[s] > Len(n) THEN 0 ELSE Len(n) + 1 - rowTouched[s]
     IN /\ screen' = new
