@@ -64,6 +64,9 @@ pub const trace_failure_capacity = trace.failure_ring_capacity;
 pub const snapshotTraceFailures = trace.snapshotFailures;
 pub const traceFailureCount = trace.failureCount;
 pub const resetTrace = trace.reset;
+pub const openTraceChat = trace.openChat;
+pub const closeTraceChat = trace.closeChat;
+pub const traceChatFailureCount = trace.chatFailureCount;
 
 // The `auto_compact_percent` setting.
 pub const default_percent = settings.default_percent;

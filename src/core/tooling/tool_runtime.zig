@@ -306,6 +306,9 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// The chat whose agent runs the tools, for their trace records
+    /// (`diagnostics.openChat`); a subagent's context keeps its instance's.
+    trace_chat: u64 = 0,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -337,6 +340,7 @@ pub const Context = struct {
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
             .permission_review_turn = self.permission_review_turn,
+            .trace_chat = self.trace_chat,
             .permission_grants = self.permission_grants,
             .permission_rules = self.permission_rules,
             .session_permission_state = self.permission_state_override,
@@ -583,6 +587,7 @@ pub fn executeToolCallAuthorized(
             .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+            .chat = execution_ctx.trace_chat,
             .call_id = request.call.id,
             .dir = call_dir,
             // The tool returned no result, so nothing shows that a command
@@ -600,6 +605,7 @@ pub fn executeToolCallAuthorized(
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+        .chat = execution_ctx.trace_chat,
         .call_id = request.call.id,
         .dir = call_dir,
         // Only a command that ran leaves a command result, which makes the call
@@ -2545,6 +2551,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .trace_chat = ctx.trace_chat,
         .program_identity = ctx.programIdentity(),
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
             .interactive, .subagent => .interactive,

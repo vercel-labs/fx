@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
@@ -45,6 +46,8 @@ pub const ToolCallMetric = struct {
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .succeeded,
     subagent_id: u64 = 0,
+    /// See `ToolCallRecord.chat`.
+    chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
@@ -200,6 +203,8 @@ pub const FailedToolCall = struct {
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .rejected,
     subagent_id: u64 = 0,
+    /// See `ToolCallRecord.chat`.
+    chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
@@ -275,6 +280,9 @@ pub const ToolCallRecord = struct {
     outcome: ToolCallOutcome,
     started_at_ms: i64,
     subagent_id: u64 = 0,
+    /// The chat whose agent made the call (`diagnostics.openChat`); 0 when
+    /// the caller named none.
+    chat: u64 = 0,
     /// The provider's ID for the call, the `call_id` of its session-log records.
     call_id: []const u8 = "",
     /// The folder the tool ran against; see `FailedToolCall.dir`.
@@ -310,10 +318,9 @@ var failures: [failure_ring_capacity]FailedToolCall = std.mem.zeroes([failure_ri
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
+/// Totals since fx started, and since each chat opened. Unlike the ring,
+/// these never evict: the /trace report must answer "did anything fail all
+/// session" even after the window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     outcome_counts: [@typeInfo(ToolCallOutcome).@"enum".field_names.len]u64 = @splat(0),
@@ -330,6 +337,8 @@ pub const LifetimeStats = struct {
 };
 
 var lifetime: LifetimeStats = .{};
+/// The same totals for each open chat, so a chat's trace counts only its own calls.
+var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 
 pub fn record(call: ToolCallMetric) void {
     const zio = io_mod.getIo();
@@ -346,9 +355,14 @@ fn recordLocked(call: ToolCallMetric) void {
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
 
-    lifetime.total_calls += 1;
-    lifetime.outcome_counts[@backingInt(stored_call.outcome)] += 1;
-    lifetime.total_duration_ms += stored_call.duration_ms;
+    addCall(&lifetime, stored_call);
+    chat_lifetimes.add(stored_call.chat, addCall, stored_call);
+}
+
+fn addCall(stats: *LifetimeStats, call: ToolCallMetric) void {
+    stats.total_calls += 1;
+    stats.outcome_counts[@backingInt(call.outcome)] += 1;
+    stats.total_duration_ms += call.duration_ms;
 }
 
 /// Writes a failed call into the failure ring, with the cuts of its
@@ -363,6 +377,7 @@ fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?Failu
     slot.duration_ms = duration_ms;
     slot.outcome = input.outcome;
     slot.subagent_id = input.subagent_id;
+    slot.chat = input.chat;
     const name_len = @min(input.name.len, max_name_len);
     @memcpy(slot.name_buf[0..name_len], input.name[0..name_len]);
     slot.name_len = @intCast(name_len);
@@ -390,6 +405,31 @@ pub fn lifetimeStats() LifetimeStats {
     return lifetime;
 }
 
+/// Starts counting the calls of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.open(chat);
+}
+
+/// Stops counting the calls of `chat`; its records stay until newer ones replace them.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.close(chat);
+}
+
+/// `chat`'s totals since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatLifetimeStats(chat: u64) ?LifetimeStats {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_lifetimes.get(chat);
+}
+
 pub fn recordResult(input: ToolCallRecord) void {
     const now_ms = io_mod.milliTimestamp();
     const elapsed = if (now_ms > input.started_at_ms) now_ms - input.started_at_ms else 0;
@@ -398,6 +438,7 @@ pub fn recordResult(input: ToolCallRecord) void {
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
         .outcome = input.outcome,
         .subagent_id = input.subagent_id,
+        .chat = input.chat,
     };
     metric.setName(input.name);
     metric.setCallId(input.call_id);
@@ -454,6 +495,7 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
+    chat_lifetimes.clear();
 }
 
 pub fn resetForTest() void {

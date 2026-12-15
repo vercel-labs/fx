@@ -100,6 +100,17 @@ pub fn assertLoopThread(caller: usize) void {
 
 /// The agent whose transcript `app`'s screen holds, for main-loop screen
 /// code only. A test app that has no screen answers with its own agent.
+/// The chat `agent`'s work belongs to for `/trace`: an instance's own, a
+/// subagent's instance's, or `unbound`'s for a subagent not yet bound to one,
+/// which runs for the first instance.
+pub fn traceChatOf(agent: *Agent, unbound: *Agent) u64 {
+    const instance = switch (agent.role) {
+        .instance => agent,
+        .subagent => agent.root_instance orelse unbound,
+    };
+    return instance.traceChat();
+}
+
 pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {
     if (comptime !@hasField(@TypeOf(app.*), "screen_owner")) return app.agent();
     assertLoopThread(@returnAddress());

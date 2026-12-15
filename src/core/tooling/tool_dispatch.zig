@@ -315,6 +315,9 @@ pub const DispatchContext = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     terminal_owner_session_id: ?[]const u8 = null,
+    /// The chat the call's work belongs to, for its trace records
+    /// (`diagnostics.openChat`); 0 when the caller names none.
+    trace_chat: u64 = 0,
     /// What the programs that a call starts get (`child_env`). Borrowed
     /// for the call.
     program_identity: child_env.Identity = .{},
