@@ -55,14 +55,15 @@
 #
 # subagent: the TLA+ subagent deep models, subagent, turn cancel, and
 # session models, and subagent and session-write drivers jobs
-# model-check the design configs of tests/tla/subagent/ and
-# tests/tla/turn_cancel/ and the session-write, live sessions, and
-# accepted-input models in tests/tla/session/, and drive a
+# model-check the design configs of tests/tla/subagent/,
+# tests/tla/turn_cancel/, and tests/tla/submit_gate/ and the session-write,
+# live sessions, and accepted-input models in tests/tla/session/, and drive a
 # built fx along them; they run in parallel and take 10 to 14 minutes. A pull
 # request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
-# src/core/app/app_session_runtime.zig, those models, their drivers in
+# src/core/app/app_session_runtime.zig, src/core/app/input_submit_runtime.zig,
+# those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
 # tests/tla/drivers/session/accepted-input.test.ts, the full-disk cancel
@@ -270,10 +271,10 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
+    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
-      require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-* | tests/tla/submit_gate/*)
+      require_subagent "$path: subagent, session-write, live sessions, accepted-input, or submit gate model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)

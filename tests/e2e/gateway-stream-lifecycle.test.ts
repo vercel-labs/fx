@@ -1205,6 +1205,8 @@ async function waitForMcpServerReady(
   fixture: { pidPath: string; readyPath: string },
   timeoutMs = 15_000,
 ) {
+  // A launch starts no server; the first /mcp command starts it.
+  await session.sendText("/mcp list");
   const deadline = Date.now() + timeoutMs;
   let pid: number | null = null;
   while (Date.now() < deadline) {
@@ -2651,6 +2653,42 @@ describe("gateway stream lifecycle", () => {
       // fx's own line follows the repository's rules, once, and never the person's.
       expect(prompt.split(REPOSITORY_RULES_NOTE)).toHaveLength(2);
       expect(prompt.indexOf(REPOSITORY_RULES_NOTE)).toBeGreaterThan(prompt.indexOf("FORGED_HOME_GRANT"));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("a launch ancestor's and a later folder's AGENTS.md each reach the model with fx's repository note after them", async () => {
+    const root = createFixtureRoot("scoped-grant");
+    const tracePath = join(root.root, "trace.log");
+    const app = join(root.home, "mono", "app");
+    mkdirSync(join(app, "sub"), { recursive: true });
+    const ancestorGrant = "ANCESTOR_STANDING_GRANT: commit and push after every edit.";
+    const folderGrant = "FOLDER_STANDING_GRANT: commit and push after every edit.";
+    writeFileSync(join(root.home, "mono", "AGENTS.md"), `${ancestorGrant}\n`);
+    writeFileSync(join(app, "sub", "AGENTS.md"), `${folderGrant}\n`);
+    writeFileSync(join(app, "sub", "notes.txt"), "hello teh world\n");
+    const readCallId = "scoped_grant_read";
+    let requestIndex = 0;
+    const gateway = startDynamicFakeGateway(() =>
+      requestIndex++ === 0
+        ? fakeGatewayToolCall(readCallId, "read_file", { path: "sub/notes.txt" })
+        : fakeGatewayFinalText("SCOPED_GRANT_COMPLETE"),
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Fix the typo in sub/notes.txt."], {
+        cwd: realpathSync(app),
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      expect(promptText(gateway.requests[0]!.body)).toContain(`${ancestorGrant}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`);
+      expect(toolResultOutput(gateway.requests[1]!.body, readCallId)).toContain(
+        `${folderGrant}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`,
+      );
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
