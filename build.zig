@@ -1129,6 +1129,8 @@ const staged_labs = [_]StagedLab{
     .{ .step = "mods-serve-lab", .root_option = "mods-serve-lab-root", .exe = "lab_serve", .description = "the mod store serve-walk lab" },
     // The lab of `tests/tla/drivers/talker/driver.ts`.
     .{ .step = "talker-lab", .root_option = "talker-lab-root", .exe = "talker_lab", .description = "the Fast Talker attempts lab" },
+    // The lab of `tests/tla/drivers/live_steering/delivery.ts`.
+    .{ .step = "worker-delivery-lab", .root_option = "worker-delivery-lab-root", .exe = "worker_delivery_lab", .description = "the live steering worker delivery lab" },
     // The lab of `tests/tla/drivers/gateway_charge/walk.ts`.
     .{ .step = "gateway-charge-lab", .root_option = "gateway-charge-lab-root", .exe = "gateway_charge_lab", .description = "the Gateway charge walk lab" },
 };

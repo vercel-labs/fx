@@ -39,6 +39,8 @@ const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const stream_provider = @import("stream_provider.zig");
 const event_queue = @import("event_queue.zig");
+const correction_delivery = @import("correction_delivery.zig");
+const live_steering = @import("../live_steering/live_steering.zig");
 
 /// The provider, effort, and speed a turn's requests use, copied from its
 /// queued prompt when the turn starts. The model is not copied: the turn context
@@ -345,11 +347,39 @@ pub const SteeringReceipt = struct {
 
 pub const MessageAuthor = types.MessageAuthor;
 
+/// A live steering v2 correction (`WorkerRuntime.postCorrection`): the input
+/// live steering names it by, and the question the Fast Talker asked about
+/// it with the person's answer, when the person answered one. Owns both
+/// texts.
+pub const Correction = struct {
+    input: live_steering.Id,
+    question: ?[]u8 = null,
+    answer: ?[]u8 = null,
+
+    pub fn dupe(self: Correction, alloc: std.mem.Allocator) std.mem.Allocator.Error!Correction {
+        const question = if (self.question) |text| try alloc.dupe(u8, text) else null;
+        errdefer if (question) |text| alloc.free(text);
+        const answer = if (self.answer) |text| try alloc.dupe(u8, text) else null;
+        return .{ .input = self.input, .question = question, .answer = answer };
+    }
+
+    pub fn deinit(self: Correction, alloc: std.mem.Allocator) void {
+        if (self.question) |text| alloc.free(text);
+        if (self.answer) |text| alloc.free(text);
+    }
+};
+
+pub const CorrectionReport = correction_delivery.Report;
+pub const max_correction_reports = correction_delivery.max_reports;
+
 /// One message a turn takes at a steering boundary, with who wrote it.
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
     input_id: ?u64 = null,
+    /// Set for a live steering v2 correction, which the turn frames with
+    /// fx's note to recheck its work (`execution_memory.appendCorrection`).
+    correction: ?Correction = null,
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
@@ -366,8 +396,26 @@ fn typedLineDropped(turn_id: u64, text: []const u8) void {
     debug_trace.eventf("worker", "typed_line_dropped", .{ .turn_id = turn_id }, "bytes={d} reason=out_of_memory", .{text.len});
 }
 
+/// Copies the messages a boundary took into `arena`, each with its correction, and frees `owned` from
+/// `owned_alloc`, which `takeSteeringBoundary` allocated them from.
+pub fn moveSteeringMessages(arena: std.mem.Allocator, owned_alloc: std.mem.Allocator, owned: []SteeringMessage) ![]SteeringMessage {
+    if (owned.len == 0) return &.{};
+    defer freeSteeringMessages(owned_alloc, owned);
+    const result = try arena.alloc(SteeringMessage, owned.len);
+    for (owned, result) |message, *dest| dest.* = .{
+        .text = try arena.dupe(u8, message.text),
+        .author = message.author,
+        .input_id = message.input_id,
+        .correction = if (message.correction) |correction| try correction.dupe(arena) else null,
+    };
+    return result;
+}
+
 pub fn freeSteeringMessages(alloc: std.mem.Allocator, messages: []SteeringMessage) void {
-    for (messages) |message| alloc.free(message.text);
+    for (messages) |message| {
+        alloc.free(message.text);
+        if (message.correction) |correction| correction.deinit(alloc);
+    }
     alloc.free(messages);
 }
 
@@ -505,6 +553,8 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+    /// Set only by `postCorrection`. Owned.
+    correction: ?Correction = null,
 };
 
 pub const ContextCompactionTask = struct {
@@ -1200,6 +1250,10 @@ pub const WorkerRuntime = struct {
     /// fx waited for the response head: the provider may or may not have it. Every later request carries it too,
     /// so the first response byte of any request (`confirmModelRequest`) delivers it. Guarded by `worker_mutex`.
     steering_unconfirmed: PendingUserPrompts = .{},
+    /// The live steering corrections the turns took, by the model request
+    /// that carries them, and the reports for live steering that wait for
+    /// the host (`takeCorrectionReports`).
+    corrections: correction_delivery.Delivery = .{},
     /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
     test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
@@ -2158,9 +2212,7 @@ pub const WorkerRuntime = struct {
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
-        const joins = self.worker_processing and self.active_turn_id != 0 and
-            !self.direct_steering_closed and !self.worker_cancel_requested.load(.seq_cst) and
-            !self.olderMailWaitsLocked();
+        const joins = self.postJoinsTurnLocked();
         queued.delivery = if (joins) .{ .active_turn = self.active_turn_id } else .continuation;
         queued.agent_settings = self.agent_turn_settings;
         try self.enqueuePromptLocked(alloc, queued);
@@ -2170,6 +2222,59 @@ pub const WorkerRuntime = struct {
         // it joins nothing while a switch holds the worker (`joinsActiveTurnLocked`).
         const delivery = if (!joins) "waits" else if (self.switchHeldLocked()) "held" else "joined";
         debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), delivery });
+    }
+
+    /// Whether a message posted now joins the running turn at its next boundary, rather than waiting for the
+    /// next turn: a turn runs, its last boundary has not closed it, no cancel is in flight, and nothing older
+    /// waits, so posts arrive in the order they were sent.
+    fn postJoinsTurnLocked(self: *const WorkerRuntime) bool {
+        return self.worker_processing and self.active_turn_id != 0 and
+            !self.direct_steering_closed and !self.worker_cancel_requested.load(.seq_cst) and
+            !self.olderMailWaitsLocked();
+    }
+
+    /// Posts a live steering v2 correction, live steering's `post` effect: the person's exact text in
+    /// `prompt.prompt`, named by `prompt.correction`. It joins the running turn at its next step boundary when
+    /// nothing older waits, and otherwise waits for the next turn, which takes it in when it starts; an idle
+    /// worker starts that turn. It never stops the model, asks a running tool to return, or holds back an
+    /// action (`tests/tla/live_steering/WorkerDelivery.tla` NeverInterrupts, WorkNeverWaits). The host showed
+    /// the person's message with its receipt, so the turn paints no card of its own. Live steering hears
+    /// what happens to it through `takeCorrectionReports`. Takes ownership of `prompt` on success.
+    pub fn postCorrection(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !void {
+        const correction = prompt.correction orelse return error.NotACorrection;
+        // A correction is the person's text alone: an image or a skill would hand the turn off, which stops it.
+        if (!sameTurnSteeringEligible(prompt)) return error.NotACorrection;
+        var queued = prompt;
+        if (queued.turn_id == 0) queued.turn_id = debug_trace.nextTurnId();
+        queued.author = .user;
+        queued.mail = .none;
+        queued.user_prompt_already_presented = true;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
+        if (self.worker_stop_requested) return error.WorkerStopped;
+        const joins = self.postJoinsTurnLocked();
+        queued.delivery = if (joins) .{ .active_turn = self.active_turn_id } else .continuation;
+        queued.agent_settings = self.agent_turn_settings;
+        try self.enqueuePromptLocked(alloc, queued);
+        debug_trace.eventf("worker", "correction_posted", .{ .turn_id = self.active_turn_id }, "input={d} bytes={d} delivery={s}", .{ correction.input, queued.prompt.len, if (joins) "joined" else "waits" });
+    }
+
+    /// Moves the reports of corrections a model request took, and of those the provider confirmed, into
+    /// `out`, for the host to report to live steering as `taken` and `confirmed`, in that order for each
+    /// correction. Returns the reports written.
+    pub fn takeCorrectionReports(self: *WorkerRuntime, out: *[max_correction_reports]CorrectionReport) []CorrectionReport {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.corrections.takeReports(out);
+    }
+
+    /// Notes that a turn took correction `prompt`, so the next model request reports it.
+    fn noteCorrectionTakenLocked(self: *WorkerRuntime, prompt: QueuedPrompt) void {
+        const correction = prompt.correction orelse return;
+        if (self.corrections.take(correction.input)) return;
+        // Live steering holds no more inputs than the delivery tracks, so this needs a host that skipped it.
+        debug_trace.eventf("worker", "correction_untracked", .{ .turn_id = self.active_turn_id }, "input={d} reason=full", .{correction.input});
     }
 
     /// Whether mail waiting in this queue joins the running turn at its next
@@ -3110,7 +3215,16 @@ pub const WorkerRuntime = struct {
         self.steering_unconfirmed.add(self.steering_in_flight);
         self.steering_in_flight = self.steering_unsent;
         self.steering_unsent = .{};
+        const request = self.corrections.deliver();
+        self.wakeForCorrectionReportsLocked(turn_id, request, "taken");
         return true;
+    }
+
+    /// Wakes the host's loop when a correction report waits, as a worker event's push does.
+    fn wakeForCorrectionReportsLocked(self: *const WorkerRuntime, turn_id: u64, request: live_steering.Id, stage: []const u8) void {
+        if (!self.corrections.hasReports()) return;
+        debug_trace.eventf("worker", "correction_reports", .{ .turn_id = turn_id }, "request={d} stage={s}", .{ request, stage });
+        loop_wake.notify();
     }
 
     /// Takes, for a session switch, the steering the session it leaves still owes, and clears it here: every
@@ -3125,6 +3239,9 @@ pub const WorkerRuntime = struct {
         self.steering_unsent = .{};
         self.steering_in_flight = .{};
         self.steering_unconfirmed = .{};
+        // The corrections belong to the session it leaves, and so does the live steering that waits for their
+        // reports; request ids keep counting, so none names a request of the earlier session.
+        self.corrections = .{ .last_request = self.corrections.last_request };
         if (stranded.unsent.total() + stranded.unconfirmed.total() > 0) {
             debug_trace.logf("worker", "steering taken for session switch unsent={d} unconfirmed={d}", .{ stranded.unsent.total(), stranded.unconfirmed.total() });
         }
@@ -3140,6 +3257,8 @@ pub const WorkerRuntime = struct {
         self.steering_in_flight = .{};
         self.steering_unconfirmed = .{};
         if (delivered > 0) debug_trace.eventf("worker", "model_request_confirmed", .{ .turn_id = turn_id }, "steering_delivered={d}", .{delivered});
+        self.corrections.confirm();
+        self.wakeForCorrectionReportsLocked(turn_id, self.corrections.last_request, "confirmed");
     }
 
     /// The client judged that turn `turn_id`'s latest attempt never reached the provider, as on a pooled
@@ -3151,6 +3270,7 @@ pub const WorkerRuntime = struct {
         const back = self.steering_in_flight;
         self.steering_in_flight = .{};
         self.steering_unsent.add(back);
+        self.corrections.withdraw();
         if (back.total() > 0) debug_trace.eventf("worker", "model_request_withdrawn", .{ .turn_id = turn_id }, "steering_unsent={d}", .{self.steering_unsent.total()});
     }
 
@@ -3173,7 +3293,10 @@ pub const WorkerRuntime = struct {
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| result_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                result_alloc.free(message.text);
+                if (message.correction) |correction| correction.deinit(result_alloc);
+            }
             result_alloc.free(messages);
         }
         const events = try alloc.alloc(WorkerEvent, steering_count);
@@ -3184,9 +3307,16 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
+            const correction = if (prompt.correction) |posted| try posted.dupe(result_alloc) else null;
+            const text_copy = result_alloc.dupe(u8, prompt.prompt) catch |err| {
+                if (correction) |owned| owned.deinit(result_alloc);
+                return err;
+            };
+            messages[copied] = .{ .text = text_copy, .author = prompt.author, .input_id = prompt.input_id, .correction = correction };
             copied += 1;
-            // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
+            // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read. A
+            // correction's host already shows it, with live steering's receipt and reply.
+            if (prompt.correction != null) continue;
             const text = try alloc.dupe(u8, prompt.prompt);
             events[event_count] = if (prompt.author == .child)
                 .{ .append_agent_message = text }
@@ -3213,6 +3343,7 @@ pub const WorkerRuntime = struct {
             }
             if (typedByUser(prompt)) self.noteTypedLocked(alloc, turn_id, prompt.prompt);
             self.noteSteeringUnsentLocked(prompt);
+            self.noteCorrectionTakenLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
         }
         self.queued_prompts.shrinkRetainingCapacity(kept);
@@ -4048,6 +4179,8 @@ pub const WorkerRuntime = struct {
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
+        // A correction that starts the turn goes out with its first request (`WorkerDelivery.tla` StartTurn).
+        self.noteCorrectionTakenLocked(job);
         // The last turn's final boundary closed it to messages; this one
         // starts open, as a direct turn does.
         self.direct_steering_closed = false;
@@ -6165,6 +6298,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     }
     alloc.free(prompt.prompt);
     if (prompt.work_id) |work_id| alloc.free(work_id);
+    if (prompt.correction) |correction| correction.deinit(alloc);
     types.freeImageAttachmentSlice(alloc, prompt.images);
     types.freeImageAttachmentSlice(alloc, prompt.authorized_image_catalog);
     alloc.free(prompt.model);
@@ -16430,4 +16564,198 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+fn makeCorrection(alloc: std.mem.Allocator, input: live_steering.Id, text: []const u8) !QueuedPrompt {
+    var prompt = try makePrompt(alloc, text, "model");
+    prompt.correction = .{ .input = input };
+    return prompt;
+}
+
+fn takeReports(runtime: *WorkerRuntime) []const CorrectionReport {
+    const Out = struct {
+        var reports: [max_correction_reports]CorrectionReport = undefined;
+    };
+    return runtime.takeCorrectionReports(&Out.reports);
+}
+
+fn startTool(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u64, call_id: []const u8) !void {
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = turn_id, .call_id = call_id },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+}
+
+test "a correction waits for the running tool and the model stream, where the person's steering stops them" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try startTool(alloc, &runtime, 41, "call_edit");
+
+    try runtime.postCorrection(alloc, try makeCorrection(alloc, 1, "Use Postgres instead."));
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+    try std.testing.expect(!runtime.isCancelRequested());
+    // Nothing is taken or reported until a boundary takes it.
+    try std.testing.expectEqual(@as(usize, 0), takeReports(&runtime).len);
+
+    // v1's steering, the same text typed with the switch off, still asks the tool to return.
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "look at the config instead", "model"));
+    try std.testing.expect(runtime.tool_yield_requested.load(.seq_cst));
+    const both = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .model));
+    defer freeSteeringMessages(alloc, both);
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+
+    // With no tool running, a correction still does not stop the stream; v1's steering does.
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .call_id = "call_edit" },
+        .outcome = .{ .kind = .completed, .summary = "completed" },
+    } } });
+    try runtime.postCorrection(alloc, try makeCorrection(alloc, 2, "Keep the old tests."));
+    try std.testing.expect(!runtime.isCancelRequested());
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "interrupt generation", "model"));
+    try std.testing.expect(runtime.isCancelRequested());
+}
+
+test "a boundary takes a correction with its question and answer, and paints no card of it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    var asked = try makeCorrection(alloc, 3, "What about Postgres?");
+    asked.correction.?.question = try alloc.dupe(u8, "Compare them or switch?");
+    asked.correction.?.answer = try alloc.dupe(u8, "Switch");
+    try runtime.postCorrection(alloc, asked);
+    var report = try makePrompt(alloc, "child report", "model");
+    report.author = .child;
+    report.mail = .report;
+    try runtime.postMail(alloc, report);
+
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model));
+    try std.testing.expectEqual(@as(usize, 2), guidance.len);
+    try std.testing.expectEqualStrings("What about Postgres?", guidance[0].text);
+    try std.testing.expectEqual(MessageAuthor.user, guidance[0].author);
+    try std.testing.expectEqualStrings("Compare them or switch?", guidance[0].correction.?.question.?);
+    try std.testing.expectEqualStrings("Switch", guidance[0].correction.?.answer.?);
+    // The subagent's report keeps its author and is no correction.
+    try std.testing.expectEqual(MessageAuthor.child, guidance[1].author);
+    try std.testing.expect(guidance[1].correction == null);
+    const events = runtime.worker_events.pending();
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("child report", events[0].append_agent_message);
+}
+
+test "a correction is reported taken by the request that carries it and confirmed by its first response byte" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try runtime.postCorrection(alloc, try makeCorrection(alloc, 5, "Use Postgres instead."));
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .model));
+    freeSteeringMessages(alloc, guidance);
+    try std.testing.expectEqual(@as(usize, 0), takeReports(&runtime).len);
+
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    const first = runtime.corrections.last_request;
+    try std.testing.expectEqualSlices(CorrectionReport, &.{.{ .input = 5, .request = first, .stage = .taken }}, takeReports(&runtime));
+    // The client resends a request that never reached the provider, then a retry follows a failure: each takes
+    // the correction again under its own id, and only the last one's response confirms it.
+    runtime.withdrawModelRequest(41);
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    const retry = runtime.corrections.last_request;
+    try std.testing.expect(retry == first + 2);
+    runtime.confirmModelRequest(41);
+    try std.testing.expectEqualSlices(CorrectionReport, &.{
+        .{ .input = 5, .request = retry, .stage = .taken },
+        .{ .input = 5, .request = retry, .stage = .confirmed },
+    }, takeReports(&runtime));
+    // Later requests carry it in the turn, and report nothing more.
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    runtime.confirmModelRequest(41);
+    try std.testing.expectEqual(@as(usize, 0), takeReports(&runtime).len);
+}
+
+test "a correction after the turn's last boundary starts follow-up work and goes out with its first request" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    // The reply ended the turn: its last boundary found nothing and closed it.
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
+    try runtime.postCorrection(alloc, try makeCorrection(alloc, 7, "Use Postgres instead."));
+    runtime.finishProcessing();
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+
+    const next = (try runtime.waitAndTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, next);
+    try std.testing.expectEqualStrings("Use Postgres instead.", next.prompt);
+    try std.testing.expectEqual(@as(live_steering.Id, 7), next.correction.?.input);
+    // The host already shows it, so the turn begins without a second card.
+    var shown_again = false;
+    for (runtime.worker_events.pending()) |event| shown_again = shown_again or event == .begin_prompt;
+    try std.testing.expect(!shown_again);
+    try std.testing.expect(runtime.deliverModelRequest(next.turn_id));
+    runtime.confirmModelRequest(next.turn_id);
+    const request = runtime.corrections.last_request;
+    try std.testing.expectEqualSlices(CorrectionReport, &.{
+        .{ .input = 7, .request = request, .stage = .taken },
+        .{ .input = 7, .request = request, .stage = .confirmed },
+    }, takeReports(&runtime));
+    runtime.finishProcessing();
+}
+
+test "live steering accepts every report of a correction, and a status reply leaves the worker alone" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var steering: live_steering.State = .{};
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try startTool(alloc, &runtime, 41, "call_tests");
+
+    // Did the connection test pass? A status reply posts nothing.
+    _ = steering.step(.{ .turn = 41, .input = 1, .payload = .{ .accept = .{ .text = 1, .bytes = 30 } } });
+    _ = steering.step(.{ .turn = 41, .input = 1, .payload = .{ .admit = .{ .route = 1 } } });
+    const status = steering.step(.{ .turn = 41, .input = 1, .payload = .{ .reviewed = .{ .attempt = 1, .intent = .status, .reply = 1, .revision = 0 } } });
+    for (status.effects[0..status.effect_count]) |effect| try std.testing.expect(effect != .post);
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst) and !runtime.isCancelRequested());
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // Use Postgres instead. A redirect posts it, and the worker hears it without stopping.
+    _ = steering.step(.{ .turn = 41, .input = 2, .payload = .{ .accept = .{ .text = 2, .bytes = 21 } } });
+    _ = steering.step(.{ .turn = 41, .input = 2, .payload = .{ .admit = .{ .route = 1 } } });
+    const redirect = steering.step(.{ .turn = 41, .input = 2, .payload = .{ .reviewed = .{ .attempt = 2, .intent = .redirect, .reply = 2, .revision = 0 } } });
+    var posted = false;
+    for (redirect.effects[0..redirect.effect_count]) |effect| switch (effect) {
+        .post => |post| {
+            try runtime.postCorrection(alloc, try makeCorrection(alloc, post.input, "Use Postgres instead."));
+            posted = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(posted);
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst) and !runtime.isCancelRequested());
+
+    // The edit finishes; the next boundary takes the correction after its result, and the request carries it.
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .call_id = "call_tests" },
+        .outcome = .{ .kind = .completed, .summary = "completed" },
+    } } });
+    freeSteeringMessages(alloc, try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .model)));
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    runtime.confirmModelRequest(41);
+    for (takeReports(&runtime)) |report| {
+        const payload: live_steering.Payload = switch (report.stage) {
+            .taken => .{ .taken = .{ .request = report.request } },
+            .confirmed => .{ .confirmed = .{ .request = report.request } },
+        };
+        const decision = steering.step(.{ .turn = 41, .input = report.input, .payload = payload });
+        try std.testing.expectEqual(@as(?live_steering.Error, null), decision.@"error");
+    }
+    // Confirmed, live steering forgets it: a withdrawal finds nothing.
+    try std.testing.expectEqual(@as(?live_steering.Error, .stale), steering.step(.{ .turn = 41, .input = 2, .payload = .withdraw }).@"error");
 }

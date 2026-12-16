@@ -2573,6 +2573,80 @@ test "a request that failed after streaming a tool call waits and resends out of
     }
 }
 
+// Live steering v2 (FXC-4574): the SQLite edit finishes, then the exact correction goes out with its real result,
+// so the model revises the file (`tests/tla/live_steering/WorkerDelivery.tla`).
+test "a correction posted during a step joins the next request after the write's result, once, with fx's note" {
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "Update src/db.ts for SQLite."));
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, work);
+
+    const calls = [_]ToolCall{toolCall("call_write_sqlite", "terminal", "{\"action\":\"exec\",\"command\":\"write db\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "I switched src/db.ts to Postgres." } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.steering_worker = &worker;
+    hooks.worker_confirms = true;
+    // Live steering posts the correction as step 1 starts, while its request and the write are on their way.
+    hooks.worker_steer = .{ .text = "Use Postgres instead.", .at = .{ .after_model_take = 1 }, .correction = 1 };
+    const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "wrote SQLite storage to src/db.ts" } }};
+    hooks.exec_plans = &plans;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.cancel_flag = &worker.worker_cancel_requested;
+    var job = fixture.job();
+    job.turn_id = work.prompt.turn_id;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    worker.finishProcessing();
+
+    // It stopped nothing: the first request and the write ran as they would have, and step 1 did not see it.
+    try std.testing.expect(hooks.worker_steer.?.admitted);
+    try std.testing.expect(!hooks.worker_steer.?.cut_short);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "Use Postgres instead.") == null);
+    try std.testing.expectEqual(@as(usize, 1), plans.len);
+    // The next request carries the write's result under its own call id, then fx's note, then the exact text, once.
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "call_write_sqlite", "wrote SQLite storage to src/db.ts", "reached you while you were working", "Use Postgres instead." });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[1], "Use Postgres instead."));
+    // Live steering hears it taken by that request and confirmed by its first response byte.
+    var out: [worker_runtime.max_correction_reports]worker_runtime.CorrectionReport = undefined;
+    try std.testing.expectEqualSlices(worker_runtime.CorrectionReport, &.{
+        .{ .input = 1, .request = 2, .stage = .taken },
+        .{ .input = 1, .request = 2, .stage = .confirmed },
+    }, worker.takeCorrectionReports(&out));
+    // The saved turn keeps fx's note and the user's words apart, in place, for later turns.
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    const steering = hooks.history_turns.items[0].assistant.execution.steering;
+    try std.testing.expectEqual(@as(usize, 2), steering.len);
+    try std.testing.expect(std.mem.find(u8, steering[0].text, "reached you while you were working") != null);
+    try std.testing.expectEqualStrings("Use Postgres instead.", steering[1].text);
+    try std.testing.expectEqual(@as(usize, 1), steering[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
+}
+
+test "a correction that starts follow-up work goes out as the turn's message, then fx's note and the answer" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "I compared them and switched to Postgres." }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("What about Postgres?");
+    job.correction = .{ .input = 4, .question = @constCast("Compare the databases or switch?"), .answer = @constCast("Switch to Postgres") };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 0, &.{ "What about Postgres?", "reached you while you were working", "\\\"Compare the databases or switch?\\\"", "user_steering", "Switch to Postgres" });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[0], "What about Postgres?"));
+}
+
 /// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{

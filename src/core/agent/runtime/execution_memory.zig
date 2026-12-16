@@ -138,6 +138,109 @@ test "only the user's steering counts as the user's steering" {
     try std.testing.expect(!isUserSteering(.{ .role = .user }));
 }
 
+/// fx's note beside a live steering correction. Work went on while the
+/// correction was on its way, so the model has to repair what it did rather
+/// than assume it never happened.
+const correction_note =
+    "The user's correction next to this note reached you while you were working, and your work went on in the meantime. " ++
+    "Before you continue, check the current state of what you changed: read the files again and look at the results of the commands and agents that ran. " ++
+    "Never assume that an earlier action did not happen. Keep the edits the user made. " ++
+    "Ask the user before you undo work outside the workspace or anything you cannot restore.";
+
+/// Where a correction joins the turn.
+pub const CorrectionPlace = enum {
+    /// It started the turn as its prompt, which comes before this note.
+    turn_prompt,
+    /// The first correction a step boundary takes.
+    first_at_boundary,
+    /// A later correction the same boundary takes, after the first one's note.
+    later_at_boundary,
+};
+
+/// Adds a live steering correction to the turn: fx's note, then the user's
+/// exact text in the live update envelope, then the user's answer to the
+/// Fast Talker's question about it, in an envelope of its own. With
+/// `.turn_prompt`, the turn's own message already holds the text. The note
+/// is fx's own message (`recovery_prompt`), so the saved turn keeps each in
+/// place and a later turn sends them unchanged
+/// (`tests/tla/live_steering/WorkerDelivery.tla` Noted). Each text lives in
+/// `arena`.
+pub fn appendCorrection(
+    arena: Allocator,
+    messages: *std.ArrayList(ChatMessage),
+    place: CorrectionPlace,
+    text: []const u8,
+    input_id: ?u64,
+    question: ?[]const u8,
+    answer: ?[]const u8,
+) Allocator.Error!void {
+    const general = place != .later_at_boundary;
+    const note: ?[]const u8 = if (question) |asked|
+        try arena.print("{s}About the correction next to this note, fx asked the user: \"{s}\" Their answer is the user message right after the correction.", .{ if (general) correction_note ++ "\n\n" else "", asked })
+    else if (general)
+        correction_note
+    else
+        null;
+    if (note) |content| try messages.append(arena, .{ .role = .user, .content = content, .recovery_prompt = true });
+    if (place != .turn_prompt) try messages.append(arena, .{ .role = .user, .content = try steeringMessage(arena, text), .input_id = input_id });
+    if (answer) |answered| try messages.append(arena, .{ .role = .user, .content = try steeringMessage(arena, answered) });
+}
+
+test "a correction comes with fx's note, the exact text, and its answer, and a saved turn keeps them in place" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    try appendCorrection(arena, &messages, .first_at_boundary, "Use Postgres instead.", 4, null, null);
+    try appendCorrection(arena, &messages, .later_at_boundary, "What about Postgres?", 5, "Compare them or switch?", "Switch to Postgres");
+    try appendCorrection(arena, &messages, .later_at_boundary, "Also keep the tests.", 6, null, null);
+    try std.testing.expectEqual(@as(usize, 6), messages.items.len);
+    try std.testing.expect(messages.items[0].recovery_prompt);
+    try std.testing.expect(std.mem.find(u8, messages.items[0].content.?, "check the current state") != null);
+    try std.testing.expect(std.mem.find(u8, messages.items[0].content.?, "fx asked") == null);
+    try std.testing.expectEqualStrings("Use Postgres instead.", steeringText(messages.items[1].content.?).?);
+    try std.testing.expectEqual(@as(?u64, 4), messages.items[1].input_id);
+    // A later correction of the same boundary gets only its question.
+    try std.testing.expect(messages.items[2].recovery_prompt);
+    try std.testing.expect(std.mem.find(u8, messages.items[2].content.?, "check the current state") == null);
+    try std.testing.expect(std.mem.find(u8, messages.items[2].content.?, "\"Compare them or switch?\"") != null);
+    try std.testing.expectEqualStrings("What about Postgres?", steeringText(messages.items[3].content.?).?);
+    try std.testing.expectEqualStrings("Switch to Postgres", steeringText(messages.items[4].content.?).?);
+    try std.testing.expect(messages.items[4].input_id == null);
+    try std.testing.expectEqualStrings("Also keep the tests.", steeringText(messages.items[5].content.?).?);
+    for (messages.items[1..]) |message| try std.testing.expect(!message.recovery_prompt or message.input_id == null);
+
+    // Saved and restored, every message comes back where it was, the user's
+    // words as the user's and fx's notes as fx's.
+    const memory = try buildExecutionMemory(alloc, messages.items);
+    defer types.freeExecutionMemory(alloc, memory);
+    try std.testing.expectEqual(@as(usize, 6), memory.steering.len);
+    const session = @import("../../session/session.zig");
+    var restored: std.ArrayList(ChatMessage) = .empty;
+    try session.appendExecutionMemoryChatMessages(arena, &restored, memory);
+    const projected = try rewrapRestoredSteering(arena, restored.items);
+    try std.testing.expectEqual(messages.items.len, projected.len);
+    for (messages.items, projected) |live, back| {
+        try std.testing.expectEqualStrings(live.content.?, back.content.?);
+        try std.testing.expectEqual(live.recovery_prompt, back.recovery_prompt);
+        try std.testing.expectEqual(isUserSteering(live), isUserSteering(back));
+    }
+}
+
+test "a correction that starts a turn adds fx's note and the answer after the turn's own message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    try appendCorrection(arena, &messages, .turn_prompt, "What about Postgres?", 9, "Compare or switch?", "Switch");
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try std.testing.expect(messages.items[0].recovery_prompt);
+    try std.testing.expect(std.mem.find(u8, messages.items[0].content.?, "check the current state") != null);
+    try std.testing.expect(std.mem.find(u8, messages.items[0].content.?, "\"Compare or switch?\"") != null);
+    try std.testing.expectEqualStrings("Switch", steeringText(messages.items[1].content.?).?);
+}
+
 test "steering message tells the model to apply the update and continue" {
     const message = try steeringMessage(std.testing.allocator, "focus on rendering");
     defer std.testing.allocator.free(message);

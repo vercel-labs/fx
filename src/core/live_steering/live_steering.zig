@@ -25,6 +25,14 @@
 //!   posted      handed to the worker
 //!   taken       in a Reasoner request, until the worker confirms it
 //!
+//! Each stage says only how far the input got, never that fx acted on it: a
+//! receipt says fx has the text, `taken` that a model request carries it,
+//! and `confirmed` that the provider has that request. The worker side
+//! (`WorkerRuntime.postCorrection`, `src/core/agent/correction_delivery.zig`)
+//! reports both, and frames the input with fx's note to recheck the work
+//! done meanwhile; whether the model applied it shows only in what it does
+//! next.
+//!
 //! Posts keep the order of the instructions: an input posts only after every
 //! input accepted before it is decided, and an answer counts as new input at
 //! the time it comes. An open question never holds a later input back. A
