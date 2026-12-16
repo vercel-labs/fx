@@ -5291,6 +5291,84 @@ test "live command output chunks remain one block outside the compact transcript
     try std.testing.expectEqualStrings("two", h.shell.notebook.command_output_blocks.items[0].lines.items[1].text);
 }
 
+test "a command's end that drops only its hidden output rows keeps the committed rows without a rebase" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(
+        h.alloc,
+        "EARLY_01\nEARLY_02\nEARLY_03\nEARLY_04\nEARLY_05\nEARLY_06\nEARLY_07\n" ++
+            "EARLY_08\nEARLY_09\nEARLY_10\nEARLY_11\nEARLY_12\n",
+    );
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    for (0..400) |index| {
+        var line_buf: [64]u8 = undefined;
+        try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "out-{d}\n", .{index}), true);
+    }
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // The command tool's end trims the block before the command's end folds it.
+    try std.testing.expect(try @import("transcript/command_output_runtime.zig").trimFinishedCommandOutputBlock(&h.shell, h.alloc, 0));
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
+    try std.testing.expectEqual(applied, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept + 1, transcript_store.rebases_kept_for_test);
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "EARLY_12");
+}
+
+test "each command's end in a long turn keeps the committed rows without a rebase, also after a resize" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+    const command_output_runtime = @import("transcript/command_output_runtime.zig");
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\nEARLY_03\nEARLY_04\n");
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const kept = transcript_store.rebases_kept_for_test;
+    for (0..6) |command| {
+        for (0..120) |index| {
+            var line_buf: [64]u8 = undefined;
+            try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "cmd-{d}-out-{d}\n", .{ command, index }), true);
+        }
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        const block = h.shell.notebook.command_output_blocks.items.len - 1;
+        try std.testing.expect(try command_output_runtime.trimFinishedCommandOutputBlock(&h.shell, h.alloc, block));
+        try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
+        var line_buf: [64]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntry(h.alloc, try std.mem.print(&line_buf, "AFTER_{d}\n", .{command}));
+        if (command == 2) try resizeLiveThenSettled(&h, &approval, defaultFooterContext(&input), 64, 14);
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        _ = try findRowContaining(&h, try std.mem.print(&line_buf, "AFTER_{d}", .{command}));
+    }
+    // Test builds run each skipped rebase and fail if it would move a row.
+    try std.testing.expect(transcript_store.rebases_kept_for_test >= kept + 4);
+}
+
 test "structured command-output rewrite materializes committed transcript scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
@@ -9016,6 +9094,131 @@ test "file picker shifts all results left only as far as the widest visible path
             defer text.deinit(alloc);
             try h.vt.rowTextTrimmed(row, &text);
             try std.testing.expectEqual(indent, std.mem.find(u8, text.items, path).?);
+        }
+    }
+}
+
+fn expectFilePickerTextAt(h: *Harness, text: []const u8, column_index: usize) !void {
+    const row = try findRowContaining(h, text);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(row, &row_text);
+    try std.testing.expectEqual(column_index, std.mem.find(u8, row_text.items, text).?);
+}
+
+test "file picker moves its status row and results left together so the status is not cut off" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const status = "Selection unavailable. navigate to choose; tab to retry.";
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completion_status = status;
+    ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
+    try h.shell.initViewport(&h.metrics, 15);
+    for ([_]u16{ 80, 70, 120, 87, 86 }) |cols| {
+        try h.driveResize(cols, 24, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        const indent = @min(2 + prefix.len, cols - status.len);
+        try expectFilePickerTextAt(&h, status, indent);
+        try expectFilePickerTextAt(&h, "sources.js", indent);
+    }
+}
+
+test "file picker status rows without results move left instead of being cut off" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 44, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 15);
+
+    const Case = struct { loading: bool = false, failed: bool = false, status: ?[]const u8 = null, text: []const u8 };
+    const cases = [_]Case{
+        .{ .loading = true, .text = "indexing files..." },
+        .{ .failed = true, .text = "unable to index files" },
+        .{ .text = "no matching files" },
+        .{ .failed = true, .status = "file index unavailable: retry with tab", .text = "file index unavailable: retry with tab" },
+    };
+    for (cases) |case| {
+        var ctx = defaultFooterContext(&input);
+        ctx.file_query_active = true;
+        ctx.file_completion_anchor = prefix.len;
+        ctx.file_completions_loading = case.loading;
+        ctx.file_completions_failed = case.failed;
+        ctx.file_completion_status = case.status;
+        for ([_]u16{ 44, 120, 44 }) |cols| {
+            try h.driveResize(cols, 24, 4, true);
+            var frame_redraw = true;
+            try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+            try h.flush();
+            try expectGridContains(&h, prefix ++ "@sources");
+            try expectFilePickerTextAt(&h, case.text, @min(2 + prefix.len, cols - case.text.len));
+        }
+    }
+}
+
+test "file picker start column follows the widest path in the scrolled window" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@s");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const long_path = "packages/sources/deeply/nested/index.js";
+    const short_paths = [_][]const u8{ "s0.js", "s1.js", "s2.js", "s3.js", "s4.js", "s5.js", "s6.js", "s7.js", "s8.js", "s9.js", "s10.js" };
+    const file_index = @import("../core/workspace/file_index.zig");
+    var items: [short_paths.len + 1]file_index.SearchResult = undefined;
+    for (short_paths, 0..) |path, i| items[i] = .{ .path = path, .kind = .file, .matched_spans = &.{} };
+    items[short_paths.len] = .{ .path = long_path, .kind = .file, .matched_spans = &.{} };
+
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completions = &items;
+    try h.shell.initViewport(&h.metrics, 15);
+    try h.driveResize(60, 24, 4, true);
+
+    const anchored = 2 + prefix.len;
+    const shifted = 60 - long_path.len;
+    for ([_]struct { selected: usize, window_start: usize, indent: usize }{
+        .{ .selected = 0, .window_start = 0, .indent = anchored },
+        .{ .selected = items.len - 1, .window_start = 0, .indent = shifted },
+        .{ .selected = 0, .window_start = items.len - 1, .indent = anchored },
+    }) |step| {
+        ctx.file_completion_index = step.selected;
+        ctx.file_completion_window_start = step.window_start;
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        if (step.indent == shifted) {
+            try expectFilePickerTextAt(&h, "s10.js", shifted);
+            try expectFilePickerTextAt(&h, long_path, shifted);
+        } else {
+            try expectFilePickerTextAt(&h, "s0.js", anchored);
+            try expectGridNotContains(&h, long_path);
         }
     }
 }

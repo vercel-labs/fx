@@ -541,7 +541,8 @@ fn startV2Session(
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
-    // its log keeps the settings' pair with `fx acp`'s flags over it
+    // its log keeps the settings' pair, or the start model it runs
+    // (`session_pair.savedModel`), with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
     const seed_preferences = (session_codec.DurableSessionPreferences{

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import time
@@ -18,6 +19,7 @@ import pr_rules
 import run
 import size_report
 from scripts import check_architecture_lane as lane
+from scripts import check_architecture_ratchet as ratchet
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -452,6 +454,29 @@ class ArchMoveLineTests(RepoTestCase):
                 base = self.base_with({detector: text}, tuple(moves))
                 self.assertEqual([f"{detector}: a move PR changes only path lines"], self.move_and_check(base, moves, {detector: new}))
 
+    def test_planted_case_arm_path_with_shell_or_glob_syntax_fails(self) -> None:
+        # scripts/arch-move.py refuses to move a file to such a path, so it
+        # never adds one to a case arm (SAFE_SEGMENT). In a case arm, `|`
+        # starts another pattern, a backtick runs a command, a space breaks
+        # the line, and a glob takes other paths.
+        detector = "scripts/detect-ci-need.sh"
+        for new_path in (
+            "src/host/x.zig|*",
+            "src/host/`id`.zig",
+            "src/host/a b.zig",
+            "src/host/*.zig",
+            "src/host/x?.zig",
+            "src/host/[x].zig",
+            "src/host/-x.zig",
+        ):
+            with self.subTest(new_path), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: ARMS}, ("src/acp/x.zig",))
+                self.assertEqual(
+                    [f"{detector}: a move PR changes only path lines"],
+                    self.move_and_check(base, {"src/acp/x.zig": new_path}, {detector: ARMS.replace("src/acp/*)", f"src/acp/* | {new_path})")}),
+                )
+
     def test_many_added_alternatives_are_judged_in_linear_time(self) -> None:
         paths = [f"src/host/f{n}.zig" for n in range(3000)]
         arm = arm_with("src/acp/*", *paths)
@@ -546,6 +571,16 @@ class CheckFileTests(RepoTestCase):
     def base_with(self, text: str) -> str:
         self.repo.write(self.path, text)
         return self.repo.commit()
+
+    def test_planted_base_that_is_no_commit_is_one_escaped_line(self) -> None:
+        self.repo.write(self.path, check_file("enforced", PASSING))
+        self.repo.commit()
+        lines, failures = self.report("dedede\u202e")
+        self.assertEqual([], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("check files: cannot read the base commit: "), failures)
+        self.assertNotIn("\u202e", failures[0])
+        self.assertNotIn("\n", failures[0])
 
     def test_a_base_cannot_become_a_git_option(self) -> None:
         self.base_with(check_file("enforced", PASSING))
@@ -827,13 +862,17 @@ class CiCase(RepoTestCase):
         super().setUp()
         self.summary = self.repo.root.parent / f"{self.repo.root.name}-summary.md"
         self.addCleanup(self.summary.unlink, missing_ok=True)
+        # The fixture has none of the folders the ratchet counts in;
+        # BaseRunnerTests runs the ratchet on trees that have them.
         patches = (
             mock.patch.object(run, "REPO_ROOT", self.repo.root),
             mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}),
+            mock.patch.object(run, "ratchet_report", return_value=(["ratchet: passes"], [])),
         )
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
+        self.ratchet = run.ratchet_report
         self.repo.write("docs/a.md", "a\n")
         self.repo.write(CheckFileTests.path, check_file("enforced", PASSING))
         self.repo.write(lane.MOVE_MAP, "src/old/\n")
@@ -874,7 +913,39 @@ class CiTests(CiCase):
         self.assertIn("## arch-v2\n", summary)
         self.assertIn("FXC-7 (enforced): 1/1 checks pass", summary)
         self.assertIn("lane check: passes", summary)
+        self.assertIn("ratchet: passes", summary)
         self.assertIn("no `architecture` label: the check files and the lane check ran", summary)
+        self.ratchet.assert_called_once_with(self.repo.root, self.base, None)
+
+    def test_the_ratchet_gets_the_kind_of_an_architecture_pull_request(self) -> None:
+        body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
+        with mock.patch.object(size_report, "fetch", return_value=UNCHANGED_SIZES):
+            self.assertEqual(0, self.ci(["architecture"], body))
+        self.ratchet.assert_called_once_with(self.repo.root, self.base, "docs")
+
+    def test_planted_ratchet_failure_fails_the_pull_request_before_its_size(self) -> None:
+        self.ratchet.return_value = (["ratchet: fails"], ["ratchet: src/ui/a.zig: 1 imports"])
+        body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
+        with mock.patch.object(size_report, "fetch") as fetch:
+            self.assertEqual(1, self.ci(["architecture"], body))
+        fetch.assert_not_called()
+        self.assertIn("- ratchet: src/ui/a.zig: 1 imports", self.summary.read_text(encoding="utf-8"))
+
+    def test_the_tree_option_names_the_checkout_to_check(self) -> None:
+        # The runner's own folder holds no check file of the fixture: the
+        # check files and the lane check read the tree that --tree names.
+        with mock.patch.object(run, "REPO_ROOT", REPO_ROOT / "no-such-folder"):
+            self.repo.write("src/host/x.zig", "const x = 1;\n")
+            self.head = self.repo.commit()
+            event = self.repo.root.parent / f"{self.repo.root.name}-event.json"
+            self.addCleanup(event.unlink, missing_ok=True)
+            event.write_text(json.dumps({"pull_request": {"number": 7, "body": "", "labels": []}}), encoding="utf-8")
+            args = ["ci", "--tree", str(self.repo.root), "--base", self.base, "--head", self.head, "--event", str(event), "--repo", "o/r"]
+            with mock.patch("sys.stdout"):
+                self.assertEqual(1, run.main(args))
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("FXC-7 (enforced): 1/1 checks pass", summary)
+        self.assertIn("- lane check: src/host/x.zig: creates src/host/", summary)
 
     def test_planted_unlabeled_pull_request_that_creates_src_host_fails_the_lane_check(self) -> None:
         self.repo.write("src/host/x.zig", "const x = 1;\n")
@@ -905,6 +976,16 @@ class CiTests(CiCase):
         self.assertIn("nope\\u202e", failures[0])
         self.assertIn("\\x0a", failures[0])
         self.assertFalse(any(char in failures[0] for char in "\u202e\n"), failures)
+
+    def test_planted_architecture_pull_request_on_a_base_that_is_no_commit_is_one_escaped_line(self) -> None:
+        body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
+        kind, lines, failures = run.architecture_report(self.repo.root, "dedede\u202e", self.head, body)
+        self.assertEqual("docs", kind)
+        self.assertEqual(["kind: docs, diff cannot be read"], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("diff: cannot read the change: "), failures)
+        self.assertNotIn("\u202e", failures[0])
+        self.assertNotIn("\n", failures[0])
 
     def test_planted_architecture_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
         self.repo.stage(f"docs/{HOSTILE_NAME}.txt", "x\n")
@@ -990,6 +1071,152 @@ class CiTests(CiCase):
         self.assertTrue(summary.endswith(b"\n```\n"))
 
 
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "arch-v2.yml"
+RATCHET_FOLDERS = tuple(dict.fromkeys(folder for rule in ratchet.RULES for folder in rule.sources + rule.targets))
+AGENT_IMPORT = 'const agent = @import("../core/agent/agent_loop.zig");\n'
+ALWAYS_PASSES = "import sys\n\nsys.exit(0)\n"
+
+
+def workflow_step_script(name: str) -> str:
+    """The `run: |` block of the arch-v2 workflow's step called `name`."""
+    lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
+    start = lines.index(f"      - name: {name}")
+    block = next(index for index in range(start + 1, len(lines)) if lines[index] == "        run: |")
+    script = []
+    for line in lines[block + 1 :]:
+        if line and not line.startswith(" " * 10):
+            break
+        script.append(line[10:])
+    return "\n".join(script)
+
+
+class BaseRunnerTests(RepoTestCase):
+    """The workflow runs the base commit's runner, lane check and ratchet on
+    the pull request's tree, so a pull request that edits them to pass still
+    fails (FXC-4677)."""
+
+    def write_ratchet_tree(self, files: dict[str, str], baseline: dict[str, int]) -> None:
+        for folder in RATCHET_FOLDERS:
+            self.repo.write(f"{folder}.keep", "")
+        for path, text in files.items():
+            self.repo.write(path, text)
+        self.repo.write(ratchet.BASELINE.as_posix(), json.dumps(baseline) + "\n")
+
+    def test_planted_pull_request_that_edits_the_runner_lane_and_ratchet_to_pass_still_fails(self) -> None:
+        repo = self.repo
+        # The base holds this checkout's runner and the scripts it imports.
+        shutil.copytree(REPO_ROOT / "scripts", repo.root / "scripts", ignore=shutil.ignore_patterns("tests", "pgso", "themes", "__pycache__"))
+        for file in HERE.glob("*.py"):
+            repo.write(f"ci/arch-v2/{file.name}", file.read_text(encoding="utf-8"))
+        repo.write(CheckFileTests.path, check_file("enforced", PASSING))
+        for folder in RATCHET_FOLDERS:
+            repo.write(f"{folder}.keep", "")
+        repo.write("src/core/agent/agent_loop.zig", "pub const loop = 1;\n")
+        base = repo.commit()
+        baseline = json.loads((repo.root / ratchet.BASELINE).read_text(encoding="utf-8"))
+        allowed = ratchet.totals(baseline)["tui-to-engine"]
+
+        # The probe of PR #6477's ship gate: the runner always passes. The
+        # lane check and the ratchet find nothing, and the baseline allows
+        # the new import.
+        repo.git("switch", "-q", "-c", "pr")
+        repo.write("ci/arch-v2/run.py", ALWAYS_PASSES)
+        repo.write("scripts/check_architecture_lane.py", "def problems(*args):\n    return []\n")
+        repo.write("scripts/check_architecture_ratchet.py", ALWAYS_PASSES)
+        repo.write(ratchet.BASELINE.as_posix(), json.dumps({**baseline, "src/ui/footer.zig": 1}) + "\n")
+        repo.write("src/host/x.zig", "const x = 1;\n")
+        repo.write("src/ui/footer.zig", AGENT_IMPORT)
+        head = repo.commit()
+        repo.git("switch", "-q", "--detach", base)
+        repo.git("merge", "-q", "--no-ff", "--no-edit", head)
+
+        event = repo.root.parent / f"{repo.root.name}-event.json"
+        self.addCleanup(event.unlink, missing_ok=True)
+        event.write_text(json.dumps({"pull_request": {"number": 7, "body": "", "labels": []}}), encoding="utf-8")
+        own = subprocess.run(
+            ["python3", "ci/arch-v2/run.py", "ci", "--base", base, "--head", head, "--event", str(event), "--repo", "o/r"],
+            cwd=repo.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, own.returncode, "the pull request's own runner passes it")
+
+        with tempfile.TemporaryDirectory() as runner_temp:
+            env = {
+                **os.environ,
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_REPOSITORY": "o/r",
+                "GITHUB_WORKSPACE": str(repo.root),
+                "HEAD_SHA": head,
+                "RUNNER_TEMP": runner_temp,
+            }
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            script = workflow_step_script("Run the arch-v2 checks")
+            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=repo.root, env=env, capture_output=True, text=True)
+        self.assertEqual(1, done.returncode, done.stdout + done.stderr)
+        self.assertNotIn("::notice::", done.stdout)
+        self.assertIn("FXC-7 (enforced): 1/1 checks pass", done.stdout)
+        self.assertIn("- lane check: src/host/x.zig: creates src/host/", done.stdout)
+        self.assertIn(
+            f"- ratchet: {ratchet.BASELINE} allows {allowed + 1} tui-to-engine imports, {allowed} on the base commit; it may only go down",
+            done.stdout,
+        )
+
+    def test_planted_ratchet_edit_with_a_new_wrong_import_fails(self) -> None:
+        self.write_ratchet_tree({"src/core/agent/agent_loop.zig": "pub const loop = 1;\n", "scripts/__init__.py": ""}, {})
+        base = self.repo.commit()
+        self.repo.write("scripts/check_architecture_ratchet.py", ALWAYS_PASSES)
+        self.repo.write("src/ui/footer.zig", AGENT_IMPORT)
+        self.repo.commit()
+        own = subprocess.run(["python3", "-m", "scripts.check_architecture_ratchet"], cwd=self.repo.root, capture_output=True)
+        self.assertEqual(0, own.returncode, "the pull request's own ratchet passes it")
+        lines, failures = run.ratchet_report(self.repo.root, base, None)
+        self.assertEqual(["ratchet: fails"], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("ratchet: src/ui/footer.zig: 1 imports of src/core/agent/"), failures)
+        self.assertIn("\n  src/ui/footer.zig:1 imports src/core/agent/agent_loop.zig", failures[0])
+
+    def test_planted_baseline_that_allows_more_imports_fails(self) -> None:
+        self.write_ratchet_tree({"src/core/agent/agent_loop.zig": "pub const loop = 1;\n"}, {})
+        base = self.repo.commit()
+        self.write_ratchet_tree({"src/ui/footer.zig": AGENT_IMPORT}, {"src/ui/footer.zig": 1})
+        self.repo.commit()
+        self.assertEqual([], ratchet.check(self.repo.root).problems)
+        lines, failures = run.ratchet_report(self.repo.root, base, None)
+        self.assertEqual(["ratchet: fails"], lines)
+        self.assertEqual([f"ratchet: {ratchet.BASELINE} allows 1 tui-to-engine imports, 0 on the base commit; it may only go down"], failures)
+
+    def test_a_count_moved_to_another_file_or_lowered_passes(self) -> None:
+        files = {"src/core/agent/agent_loop.zig": "pub const loop = 1;\n", "src/ui/a.zig": AGENT_IMPORT, "src/ui/b.zig": "pub const b = 1;\n"}
+        self.write_ratchet_tree(files, {"src/ui/a.zig": 1})
+        base = self.repo.commit()
+        self.write_ratchet_tree({"src/ui/a.zig": "pub const a = 1;\n", "src/ui/b.zig": AGENT_IMPORT}, {"src/ui/b.zig": 1})
+        self.repo.commit()
+        self.assertEqual((["ratchet: passes"], []), run.ratchet_report(self.repo.root, base, None))
+        self.write_ratchet_tree({"src/ui/b.zig": "pub const b = 1;\n"}, {})
+        self.repo.commit()
+        self.assertEqual((["ratchet: passes"], []), run.ratchet_report(self.repo.root, base, None))
+
+    def test_a_base_baseline_that_cannot_be_read_fails(self) -> None:
+        self.write_ratchet_tree({}, {})
+        self.repo.write(ratchet.BASELINE.as_posix(), "[1]\n")
+        base = self.repo.commit()
+        self.write_ratchet_tree({}, {})
+        self.repo.commit()
+        _, failures = run.ratchet_report(self.repo.root, base, None)
+        self.assertEqual([f"ratchet: {ratchet.BASELINE} must hold an object with a count of 0 or more for each file"], failures)
+        _, failures = run.ratchet_report(self.repo.root, "nope\u202e", None)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith(f"ratchet: cannot read {ratchet.BASELINE} on the base commit: "), failures)
+        self.assertNotIn("\u202e", failures[0])
+
+    def test_a_move_pull_request_leaves_the_ratchet_out(self) -> None:
+        with mock.patch.object(ratchet, "check") as check:
+            self.assertEqual((["ratchet: not run on a move PR, which changes only path lines"], []), run.ratchet_report(self.repo.root, "HEAD", "move"))
+        check.assert_not_called()
+
+
 class WiringTests(unittest.TestCase):
     def test_the_template_has_the_three_lines(self) -> None:
         template = (REPO_ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
@@ -1001,8 +1228,25 @@ class WiringTests(unittest.TestCase):
         self.assertIn("    name: arch-v2\n", workflow)
         self.assertIn("types: [opened, synchronize, reopened, edited, labeled, unlabeled]", workflow)
         self.assertIn("    if: github.event.pull_request.state == 'open'\n", workflow)
-        self.assertIn("python3 ci/arch-v2/run.py ci", workflow)
+        self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', workflow)
+        self.assertIn('--tree "$GITHUB_WORKSPACE"', workflow)
         self.assertNotIn("zig build", workflow)
+
+    def test_the_workflow_takes_the_runner_from_the_base_commit(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"', workflow)
+        self.assertNotIn("python3 ci/arch-v2/run.py", workflow)
+        # Only the runner from before --tree runs the pull request's own
+        # runner, never this one.
+        old = workflow.split('ci/arch-v2/run.py")" = ')[1].split(" ")[0]
+        current = subprocess.run(["git", "hash-object", str(HERE / "run.py")], check=True, capture_output=True, text=True).stdout.strip()
+        self.assertRegex(old, r"\A[0-9a-f]{40}\Z")
+        self.assertNotEqual(current, old)
+
+    def test_the_workflow_fetches_only_the_merge_commits_history(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("fetch-depth", workflow)
+        self.assertIn('git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"', workflow)
 
     def test_the_workflow_takes_its_base_from_the_shared_script(self) -> None:
         # The base the pull request recorded lags behind main once main moves
