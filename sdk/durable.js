@@ -3464,8 +3464,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          * again. Each image is stored once in the session's image store and
          * the log names it. A later prompt from this session object waits for
          * an earlier one's images. An input the harness would refuse throws
-         * here and is never stored. A prompt whose signal aborts before it is
-         * stored is never stored either: it ends cancelled.
+         * here and is never stored. A prompt whose signal aborts before its
+         * send begins is never stored either: it ends cancelled.
          */
         prompt(input, promptOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
