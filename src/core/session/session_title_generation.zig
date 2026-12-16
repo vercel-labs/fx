@@ -282,6 +282,9 @@ pub const Request = struct {
     /// The session's AI Gateway routing; the title request sends what a side
     /// request sends.
     gateway_routing: model_capabilities.GatewayRouting = .{},
+    /// The chat the title is for, which its trace record carries
+    /// (`diagnostics.openChat`).
+    trace_chat: u64 = 0,
 };
 
 /// Why a title generation attempt did not install a generated title. Static
@@ -452,7 +455,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
             .max_output_tokens = max_output_tokens,
             .budget = .{ .cancel_flag = request.cancel_flag, .deadline = deadline },
             .deadline = deadline,
-            .trace_ctx = .{},
+            .trace_ctx = .{ .chat = request.trace_chat },
             .content_capture_limit = content_capture_limit,
             .delivery = &delivery,
             .attempt_evidence = &attempt_evidence,
@@ -533,6 +536,7 @@ pub const Task = struct {
     /// Set when status == .unavailable; both are static and never freed.
     failure_reason: ?FailureReason = null,
     failure_detail: []const u8 = "",
+    trace_chat: u64 = 0,
     /// Set once an ended owner handed the running task off
     /// (`session_persistence.TitleGenerationLoad`).
     hand_off: hand_off.HandOff = undefined,
@@ -550,6 +554,7 @@ pub const Task = struct {
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
         gateway_routing: model_capabilities.GatewayRouting = .{},
+        trace_chat: u64 = 0,
     };
 
     /// Copies every input; the task owns its copies. Uses c_allocator because
@@ -586,6 +591,7 @@ pub const Task = struct {
             .stream_provider = init.stream_provider,
             .gateway_order = gateway_order,
             .gateway_strict = init.gateway_routing.strict,
+            .trace_chat = init.trace_chat,
         };
         return task;
     }
@@ -711,6 +717,7 @@ pub const Task = struct {
             else
                 null,
             .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
+            .trace_chat = self.trace_chat,
         }) catch |err| {
             self.failure = err;
             self.status = .unavailable;

@@ -3453,6 +3453,57 @@ describe("effect-aware command permissions", () => {
     180_000,
   );
 
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace counts a reply cut off with status 200 as a failed try and names the try that answered",
+    async () => {
+      for (const variant of ["error frame", "no finish"] as const) {
+        const root = createIsolatedRoot();
+        installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+        const prompt = "Answer the retried request.";
+        let sends = 0;
+        // The first send streams a 200 that does not answer: an error frame,
+        // or text that stops before its finish. fx sends it again, and that
+        // try answers.
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (!body.includes(prompt)) return finalText("title");
+          sends += 1;
+          if (sends > 1) return finalText("RETRIED_ANSWER");
+          if (variant === "error frame") return sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]);
+          return new Response('data: {"type":"text-delta","id":"a","delta":"partial"}\n\n', { headers: { "content-type": "text/event-stream" } });
+        });
+        gateways.push(gateway);
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(prompt);
+        await activeSession.waitForReplyAndTurnEnd("RETRIED_ANSWER", TIMEOUT);
+        const report = await runTrace(activeSession, root.root);
+        await activeSession.kill();
+        activeSession = null;
+
+        expect(sends, variant).toBe(2);
+        const network = report.one("network");
+        expect(network.errors, variant).toBe(1);
+        expect((network.session as { errors?: number }).errors, variant).toBe(1);
+        const turnCalls = report.all("network_call").filter((call) => call.try !== undefined);
+        expect(turnCalls.map((call) => [call.status, call.try, call.outcome]), variant).toEqual([
+          [200, 1, variant === "error frame" ? "provider_failure" : "interrupted"],
+          [200, 2, undefined],
+        ]);
+        const failed = report.one("failed_network_call");
+        expect(failed, variant).toMatchObject({ status: 200, try: 1, recovered_on_try: 2 });
+        const problems = report.problems("network_call").map((problem) => problem.call);
+        expect(problems, variant).toEqual([expect.objectContaining({ try: 1, recovered_on_try: 2 })]);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
     "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
     async () => {
