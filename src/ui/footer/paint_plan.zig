@@ -968,17 +968,19 @@ pub fn composeFooterFrame(
             const selected = input.picker_selection_index % input.file_picker_items.len;
             var row = rows.picker_start;
             const visible_rows = picker_presentation.filePickerItemRows(input.picker_rows, ctx.file_completion_status != null);
+            const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
+            const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
+            const items = input.file_picker_items[window.start..window.end];
+            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shell.layout.cols);
             const status_rows = input.picker_rows - visible_rows;
             if (status_rows > 0) {
                 const status = ctx.file_completion_status.?;
-                var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, input.picker_start_col, status, false, shell.layout.cols);
+                var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &status_row);
                 row += 1;
             }
-            const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
-            const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
-            for (input.file_picker_items[window.start..window.end], window.start..) |item, i| {
-                var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, input.picker_start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
+            for (items, window.start..) |item, i| {
+                var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
                 row += 1;
             }
