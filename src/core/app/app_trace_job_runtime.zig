@@ -562,10 +562,13 @@ test "the exit joins a trace job that its cancel ends, and leaves one that does 
         const job = state.job.?;
         const exit = try std.Thread.spawn(.{}, State.leaveForExit, .{ &state, io_mod.awakeMilliTimestamp() + 10_000 });
         // The exit cancelled the job; its step then ends, as git ends on the cancel.
-        try testing.expect(testing_listener.waitFor(&job.cancel, 10_000));
+        const cancelled = testing_listener.waitFor(&job.cancel, 10_000);
         held.release.store(1, .release);
         io_mod.getIo().futexWake(u32, &held.release.raw, std.math.maxInt(u32));
+        // Joined before a failed check returns, since the exit reads the
+        // state, which the deinit frees.
         exit.join();
+        try testing.expect(cancelled);
         try testing.expect(job.done.load(.acquire));
         try testing.expectEqual(Outcome.cancelled, job.outcome);
         try testing.expect(job.future == null);

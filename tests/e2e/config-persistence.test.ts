@@ -1971,6 +1971,52 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-intercom-config-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const before = '{"theme":"light","experimental":{"monitor":true}}\n';
+        writeFileSync(settingsPath, before, { mode: 0o600 });
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+
+        for (const [word, saved] of [["on", true], ["off", false], ["true", true], ["false", false]] as const) {
+          const set = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, `experimental.intercom set to ${saved} in ~/.fx/settings.json.\n`, ""]);
+          expect(settings()).toEqual({ theme: "light", experimental: { monitor: true, intercom: saved } });
+          const get = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+          expect([get.code, get.stdout, get.stderr]).toEqual([0, `${saved}\n`, ""]);
+        }
+
+        const saved = readFileSync(settingsPath, "utf8");
+        for (const word of ["yes", "1", "TRUE", "enabled"]) {
+          const bad = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
+          expect([bad.code, bad.stdout, bad.stderr]).toEqual([
+            2,
+            "",
+            `fx config: invalid value for experimental.intercom: ${word} (use true or false)\n`,
+          ]);
+          expect(readFileSync(settingsPath, "utf8")).toBe(saved);
+        }
+
+        const unset = await runFx(["config", "unset", "experimental.intercom"], { cwd, env });
+        expect([unset.code, unset.stdout]).toEqual([0, "experimental.intercom removed from ~/.fx/settings.json.\n"]);
+        expect(settings()).toEqual({ theme: "light", experimental: { monitor: true } });
+        const unsetGet = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+        expect([unsetGet.code, unsetGet.stdout, unsetGet.stderr]).toEqual([0, "false\n", ""]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   serialTest("config diagnostics preserve invalid, oversized, and unsafe primaries", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-config-diagnostics-"));
     try {

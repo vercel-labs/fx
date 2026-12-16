@@ -3975,15 +3975,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && nextStep.started,
         "next model step after tool completion",
       );
+      // The step after the tool keeps Running until its model writes, so the
+      // row does not flip Running, Working, Running between calls.
       const nextStepPane = await waitForScrollback(
         session!,
         (value) =>
-          /• Working \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
+          /• Running \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
             value,
           ) && !value.includes(finalSentinel),
-        "working activity during the next admitted model step",
+        "running activity during the next admitted model step",
       );
       expect(nextStepPane).not.toContain(finalSentinel);
+      expect(nextStepPane).not.toMatch(/• Working \(/);
       nextStep.release?.();
       await session!.waitForText(finalSentinel, TIMEOUT);
       expect(queuedGateway.classifierRequests).toHaveLength(0);
@@ -10393,14 +10396,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
-      // Each cancelled search keeps its own row, and its notice names it as
-      // the row does: by the file's name and the search, never the handle.
+      // Each cancelled search keeps its own row, named by the file's name and
+      // the search, never the handle, and the one cancel shows one notice.
       const live = compactRows(await session.captureFullScrollback());
       expect(live.filter((row) => row.includes("Cancelled"))).toEqual([
         `├ ${cancelled[0]}`,
         `└ ${cancelled[1]}`,
-        `▪ ${cancelled[0]} · What can fx do differently?`,
-        `▪ ${cancelled[1]} · What can fx do differently?`,
+        "▪ Cancelled · What can fx do differently?",
       ]);
       expect(live.filter((row) => row.includes("result-") || row.includes("/reference-notes.md"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

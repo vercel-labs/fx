@@ -48,12 +48,12 @@ const StepTimeoutMs = 15_000;
 const Mutations: Array<{ name: string; file: string; from: string; to: string }> = [
   {
     name: "forget-keeps-sign-in", file: "usage.zig",
-    from: "        if (self.fetch_state.in_flight) self.cancel.store(true, .release);\n        self.dropSessionLocked(.no_gateway_sign_in);\n",
+    from: "        self.dropSessionLocked(.no_gateway_sign_in);\n        if (self.fetch_state.in_flight) self.cancel.store(true, .release);\n",
     to: "        if (self.fetch_state.in_flight) self.cancel.store(true, .release);\n",
   },
   {
     name: "forget-no-cancel", file: "usage.zig",
-    from: "        if (self.fetch_state.in_flight) self.cancel.store(true, .release);\n        self.dropSessionLocked(.no_gateway_sign_in);\n",
+    from: "        self.dropSessionLocked(.no_gateway_sign_in);\n        if (self.fetch_state.in_flight) self.cancel.store(true, .release);\n",
     to: "        self.dropSessionLocked(.no_gateway_sign_in);\n",
   },
   {
@@ -68,8 +68,8 @@ const Mutations: Array<{ name: string; file: string; from: string; to: string }>
   },
   {
     name: "keep-entry-on-switch", file: "usage.zig",
-    from: "        if (self.entry) |*e| e.deinit();\n        self.entry = null;\n        self.reloadEntryLocked();\n    }\n\n    fn dropSessionLocked",
-    to: "        self.reloadEntryLocked();\n    }\n\n    fn dropSessionLocked",
+    from: "        if (self.entry) |*e| e.deinit();\n        self.entry = null;\n        self.reloadEntryLocked();\n    }\n\n    /// A fetch `inline_fetches` queued",
+    to: "        self.reloadEntryLocked();\n    }\n\n    /// A fetch `inline_fetches` queued",
   },
   {
     name: "refresh-first-only", file: "accounts.zig",

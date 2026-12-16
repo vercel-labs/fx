@@ -1742,6 +1742,14 @@ fn buildCompactTranscriptProjection(
     };
 }
 
+/// Whether the screen shows the model's reply after the notebook's entries,
+/// from the assistant tail. The store notes the last entry when it comes or
+/// goes (`store.zig` `noteTailShownChange`).
+fn replyFollows(self: anytype) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "assistant_tail")) return false;
+    return self.assistant_tail.items.len > 0;
+}
+
 fn buildCompactTranscriptProjectionInterruptible(
     self: anytype,
     alloc: Allocator,
@@ -1760,6 +1768,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,
@@ -1968,6 +1977,7 @@ fn takeProjectionFromMemo(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,

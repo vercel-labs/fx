@@ -32,7 +32,6 @@ import os
 import re
 import resource
 import select
-import signal
 import struct
 import subprocess
 import sys
@@ -48,25 +47,25 @@ FIRST_FRAME_SPEC.loader.exec_module(first_frame)
 
 MODEL = "openai/gpt-5.5"
 ARENA_BYTES = 64 * 1024 * 1024
-TOKEN = re.compile(r"CAP-\d+-\d+")
 TASK = "CAP-TASK "
 ANSWER = "CAP-DONE "
+REPORTED_ANSWER = re.compile(re.escape(ANSWER) + r"(CAP-\d+-\d+)")
 REPORT = "Subagent report"
 SETTLE_S = 3.0
 QUIET_S = 3.0
 
 
-def text_of(message: dict) -> str:
-    content = message.get("content")
+def text_of(message) -> str:
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        return "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
     return ""
 
 
 def sse(events: list[dict]) -> bytes:
-    reason = "tool-calls" if events[0]["type"] == "tool-call" else "stop"
+    reason = "tool-calls" if events and events[0]["type"] == "tool-call" else "stop"
     events = events + [{"type": "finish", "finishReason": {"unified": reason, "raw": reason}, "usage": {"inputTokens": {"total": 3}, "outputTokens": {"total": 5}}}]
     return ("".join("data: " + json.dumps(event) + "\n\n" for event in events) + "data: [DONE]\n\n").encode()
 
@@ -115,12 +114,19 @@ class Gateway:
             daemon_threads = True
             request_queue_size = 512
 
+            def handle_error(self, request, client_address):
+                # A run that stops early kills fx, so a held request's answer
+                # finds its connection closed; that is no fixture error.
+                if isinstance(sys.exc_info()[1], ConnectionError):
+                    return
+                super().handle_error(request, client_address)
+
         self.server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
     def answer(self, body: dict) -> bytes:
-        prompt = body.get("prompt", [])
+        prompt = [message for message in body.get("prompt", []) if isinstance(message, dict)]
         users = [index for index, message in enumerate(prompt) if message.get("role") == "user"]
         last = text_of(prompt[users[-1]]) if users else ""
         tool_after = bool(users) and any(message.get("role") == "tool" for message in prompt[users[-1] + 1:])
@@ -132,7 +138,7 @@ class Gateway:
             # fx can hand several reports to one request, each its own message.
             reports = "".join(text_of(message) for message in prompt if message.get("role") == "user" and text_of(message).startswith(REPORT))
             with self.lock:
-                self.reported.update(TOKEN.findall(reports))
+                self.reported.update(REPORTED_ANSWER.findall(reports))
             return text_reply("CAP-REPORTS-READ")
         if last.startswith("CAP-ROUND ") and not tool_after:
             round_number = int(last.split()[1])
@@ -155,6 +161,24 @@ class Gateway:
     def quiet_for(self) -> float:
         with self.lock:
             return time.monotonic() - self.last_request
+
+    def held_count(self) -> int:
+        with self.lock:
+            return self.held
+
+    def answered_tokens(self) -> set[str]:
+        with self.lock:
+            return set(self.answered)
+
+    def reported_tokens(self) -> set[str]:
+        with self.lock:
+            return set(self.reported)
+
+    def close(self):
+        """Lets every held request answer, stops serving, and frees the socket."""
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
 
 
 def smaps_split(smaps: str) -> dict:
@@ -210,6 +234,11 @@ def sample(pid: int) -> dict:
     }
 
 
+def item_text(data: dict) -> str:
+    text = data.get("text")
+    return text if isinstance(text, str) else ""
+
+
 def saved_answers(sessions: Path) -> set[str]:
     """The tokens that a subagent's own saved session answered: a child
     session whose task, answer, and committed turn are all in its log."""
@@ -218,12 +247,14 @@ def saved_answers(sessions: Path) -> set[str]:
         records = []
         for line in log.read_text(errors="replace").splitlines():
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(record, dict):
+                records.append(record)
         if not records or records[0].get("kind") != "session_created" or records[0].get("role") != "child":
             continue
-        texts = {record.get("type"): record["data"].get("text", "") for record in records if record.get("kind") == "item" and isinstance(record.get("data"), dict)}
+        texts = {record.get("type"): item_text(record["data"]) for record in records if record.get("kind") == "item" and isinstance(record.get("data"), dict)}
         committed = any(record.get("kind") == "turn_committed" for record in records)
         task, answer = texts.get("user", ""), texts.get("assistant", "")
         if committed and task.startswith(TASK) and answer == ANSWER + task.removeprefix(TASK):
@@ -293,9 +324,18 @@ class Terminal:
         end = time.monotonic() + timeout
         while self.process.poll() is None and time.monotonic() < end:
             self.pump(0.1)
+        return self.close()
+
+    def close(self) -> int:
+        """Kills fx's process group if fx still runs, reaps fx, frees the
+        terminal, and returns fx's exit code. A second call only returns it."""
         if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        return self.process.wait()
+            first_frame.kill_process_group(self.process)
+        exit_code = self.process.wait()
+        if self.master is not None:
+            os.close(self.master)
+            self.master = None
+        return exit_code
 
 
 def trace_count(trace: Path, event: str) -> int:
@@ -326,47 +366,57 @@ def run(args) -> dict:
     binary = str(Path(args.binary).resolve())
     report = {"binary": binary, "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
               "children": args.children, "rounds": args.rounds, "samples": [], "completed": False}
-    terminal = Terminal(binary, env, workspace)
-    pid = terminal.process.pid
-
-    def record(phase: str, round_number: int):
-        report["samples"].append({"phase": phase, "round": round_number, **sample(pid)})
-
     try:
-        terminal.until("the first frame", lambda: b"/help" in terminal.seen, 60)
-        terminal.pump(SETTLE_S)
-        record("idle", 0)
-        for round_number in range(1, args.rounds + 1):
-            launched = trace_count(trace, "instance_launched")
-            terminal.send("/launch\r")
-            terminal.until("the launched chat", lambda: trace_count(trace, "instance_launched") > launched, 60)
-            terminal.pump(0.5)
-            with gateway.lock:
-                gateway.held = 0
-            gateway.released.clear()
-            terminal.send(f"CAP-ROUND {round_number}\r")
-            terminal.until("every subagent's request", lambda: gateway.held >= args.children, args.timeout)
-            terminal.pump(1.0)
-            record("waiting", round_number)
-            gateway.released.set()
-            want = {f"CAP-{round_number}-{index}" for index in range(args.children)}
-            terminal.until("every report", lambda: want <= gateway.reported and gateway.quiet_for() > QUIET_S, args.timeout)
-            record("answered", round_number)
-            closed = trace_count(trace, "instance_closed")
-            terminal.send("/close\r")
-            terminal.until("the close", lambda: trace_count(trace, "instance_closed") > closed, 60)
-            terminal.pump(SETTLE_S)
-            record("closed", round_number)
-        report["exit_code"] = terminal.quit()
+        drive(Terminal(binary, env, workspace), gateway, trace, args, report)
     finally:
-        if terminal.process.poll() is None:
-            os.killpg(pid, signal.SIGKILL)
-        gateway.released.set()
-        gateway.server.shutdown()
-    report["missing"] = missing_answers(args.rounds, args.children, gateway.answered, gateway.reported, saved_answers(home / ".fx/sessions/v2"))
-    report["completed"] = report.get("exit_code") == 0 and not report["missing"]
+        gateway.close()
+    report["missing"] = missing_answers(args.rounds, args.children, gateway.answered_tokens(), gateway.reported_tokens(), saved_answers(home / ".fx/sessions/v2"))
+    report["completed"] = "error" not in report and report["exit_code"] == 0 and not report["missing"]
     (root / "measurements.json").write_text(json.dumps(report, indent=2))
     return report
+
+
+def drive(terminal: Terminal, gateway: Gateway, trace: Path, args, report: dict):
+    """Plays every round and quits fx. A round that times out, or an fx that
+    ends or stops answering, ends the run with `report["error"]`; fx's exit
+    code lands in `report["exit_code"]` either way."""
+    try:
+        play_rounds(terminal, gateway, trace, args, report)
+        terminal.quit()
+    except (TimeoutError, RuntimeError, OSError) as error:
+        report["error"] = str(error)
+    finally:
+        report["exit_code"] = terminal.close()
+
+
+def play_rounds(terminal: Terminal, gateway: Gateway, trace: Path, args, report: dict):
+    def record(phase: str, round_number: int):
+        report["samples"].append({"phase": phase, "round": round_number, **sample(terminal.process.pid)})
+
+    terminal.until("the first frame", lambda: b"/help" in terminal.seen, 60)
+    terminal.pump(SETTLE_S)
+    record("idle", 0)
+    for round_number in range(1, args.rounds + 1):
+        launched = trace_count(trace, "instance_launched")
+        terminal.send("/launch\r")
+        terminal.until("the launched chat", lambda: trace_count(trace, "instance_launched") > launched, 60)
+        terminal.pump(0.5)
+        with gateway.lock:
+            gateway.held = 0
+        gateway.released.clear()
+        terminal.send(f"CAP-ROUND {round_number}\r")
+        terminal.until("every subagent's request", lambda: gateway.held_count() >= args.children, args.timeout)
+        terminal.pump(1.0)
+        record("waiting", round_number)
+        gateway.released.set()
+        want = {f"CAP-{round_number}-{index}" for index in range(args.children)}
+        terminal.until("every report", lambda: want <= gateway.reported_tokens() and gateway.quiet_for() > QUIET_S, args.timeout)
+        record("answered", round_number)
+        closed = trace_count(trace, "instance_closed")
+        terminal.send("/close\r")
+        terminal.until("the close", lambda: trace_count(trace, "instance_closed") > closed, 60)
+        terminal.pump(SETTLE_S)
+        record("closed", round_number)
 
 
 def table(report: dict) -> str:
@@ -387,8 +437,18 @@ def main() -> int:
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("the benchmark reads /proc, which only Linux has")
+    if args.children < 1:
+        parser.error("--children must be at least 1")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1")
+    if not args.timeout > 0:
+        parser.error("--timeout must be more than 0 seconds")
+    if os.path.lexists(args.output):
+        parser.error(f"--output {args.output} already exists; name a folder that does not exist yet")
     report = run(args)
     print(table(report))
+    if "error" in report:
+        print(f"error: {report['error']}", file=sys.stderr)
     for gap in report["missing"][:20]:
         print(f"missing: {gap}", file=sys.stderr)
     print(f"completed: {report['completed']} (exit code {report.get('exit_code')}, measurements.json in {args.output})")
