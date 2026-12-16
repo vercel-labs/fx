@@ -446,7 +446,7 @@ const InterruptedTurnEnd = enum { none, cancellation, notice };
 /// for an upgrade's restart shows none, since the turn that continues it says so
 /// (`session.continued_turn_notice`).
 fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call: bool) InterruptedTurnEnd {
-    if (entry.yielded) return .none;
+    if (entry.yielded or entry.steering_handoff) return .none;
     // fx stopped it, by a close or a quit while its request waited, and the
     // next launch goes on with it: the person cancelled nothing (D108).
     if (entry.stopped_by_exit and !wrote_cancelled_call and entry.cancelled_command == null) return .notice;
@@ -7567,7 +7567,8 @@ pub fn Runtime(comptime App: type) type {
             // it, as its rows did live.
             var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer shown_arena.deinit();
-            const call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            var call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
 
