@@ -132,6 +132,7 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/fold": "zig build test-session-manager",
     "core/session_manager/lock_wait": "zig build test-session-manager",
     "core/session_manager/log": "zig build test-session-manager",
+    "core/session_manager/recent": "zig build test-session-manager",
     "core/session_manager/schema": "zig build test-session-manager",
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",

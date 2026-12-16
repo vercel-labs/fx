@@ -1112,6 +1112,28 @@ test("a prompt's signal cancels its own turn, whether it runs or waits, and neve
   await agent.close();
 });
 
+// An abort withdraws a prompt only before its send begins. After that, the
+// abort sends a cancel and the prompt can still be stored, then cancelled, as
+// "a backed cancel displaces a pending opener ..." shows.
+if (durabilityKind === "memory") {
+  test("the docs of a prompt's signal name its send, not its store, as the point an abort withdraws it before", async () => {
+    const docs = {
+      "README.md": await readFile(new URL("../README.md", import.meta.url), "utf8"),
+      "types/libfx.d.cts": await readFile(new URL("../types/libfx.d.cts", import.meta.url), "utf8"),
+      "durable.js": await readFile(new URL("../durable.js", import.meta.url), "utf8"),
+    };
+    const points = [];
+    for (const [name, text] of Object.entries(docs)) {
+      const prose = text.replace(/\n\s*(?:\*|\/\/)?\s*/g, " ");
+      for (const [, point] of prose.matchAll(/signal`? abort(?:s|ed) before ([^.,:;]+)/g)) points.push(`${name}: ${point}`);
+    }
+    assert.ok(points.length >= 5, `the docs state the rule in each place: ${JSON.stringify(points)}`);
+    assert.deepEqual(points.filter((point) => !/\bsend/.test(point)), [], "each doc names the send");
+    const [, acceptedDoc] = /\/\*\*((?:(?!\*\/)[^])*)\*\/\s*export interface FxAccepted\b/.exec(docs["types/libfx.d.cts"]);
+    assert.doesNotMatch(acceptedDoc, /stored/, "`accepted` also resolves for a prompt never stored, and for `session.resume()`");
+  });
+}
+
 if (durabilityKind === "memory") {
   test("a write that fails for a reason other than a takeover is retried", async () => {
     const durability = memory({ maxDurationMs: 1, reserveMs: 0 });
