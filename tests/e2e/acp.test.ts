@@ -22061,6 +22061,126 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an outside rule file whose folder became a link to a file in a denied folder gets no note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-outside-rule-link-to-denied-");
+      const pkg = join(root.external, "pkg");
+      const secret = join(root.external, "secret");
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(join(pkg, "sub"), { recursive: true });
+      writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
+      writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
+      mkdirSync(secret, { recursive: true });
+      writeFileSync(join(secret, "plain"), "secret plain file\n");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { [`${secret}/**`]: "deny" } } }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "sub", "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("PKG_SUB_RULE_SENTINEL");
+
+        // The rule file's path now runs through the link into the denied
+        // folder, so ask mode must judge it there and say nothing about it.
+        rmSync(pkg, { recursive: true, force: true });
+        symlinkSync(join(secret, "plain"), pkg);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file that a stopped turn's note said was deleted gets no reminder in the continued turn",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-recovered-deleted-rule-");
+      const sub = join(root.workspace, "sub");
+      const rules = join(sub, "AGENTS.md");
+      mkdirSync(join(sub, "child"), { recursive: true });
+      writeFileSync(rules, "SUB_RULE_SENTINEL\n");
+      writeFileSync(join(sub, "file.txt"), "sub file\n");
+      writeFileSync(join(sub, "child", "file.txt"), "child file\n");
+      const stoppedPrompt = "Run the stopped probe.";
+      const notice = "Resuming from unexpected session interruption.";
+      const read = (id: string, path: string) => fakeGatewayToolCall(id, "read_file", { path });
+      let stoppedSends = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped rule probe");
+        if (body.includes(notice)) {
+          if (body.includes("child_read")) return finalText("continued turn complete");
+          if (body.includes("repaired_read")) return read("child_read", join(sub, "child", "file.txt"));
+          // The file is readable again before the continued turn reaches it.
+          rmSync(rules, { force: true });
+          writeFileSync(rules, "SUB_RULE_REPAIRED\n");
+          return read("repaired_read", join(sub, "file.txt"));
+        }
+        // fx dies while the stopped turn's first request is out, after the
+        // turn saved its note that the file is gone.
+        if (body.includes(stoppedPrompt)) {
+          stoppedSends += 1;
+          return new Promise<Response>(() => {});
+        }
+        if (body.includes("first_read")) {
+          rmSync(rules);
+          return finalText("first turn complete");
+        }
+        return read("first_read", join(sub, "file.txt"));
+      });
+      let stopped: AcpClient | null = null;
+      try {
+        stopped = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(stopped);
+        await runPrompt(stopped, "Read the sub file.", TIMEOUT);
+        sendPrompt(stopped, 40, stoppedPrompt);
+        await waitForCondition("the stopped turn's request", () => stoppedSends === 1, TIMEOUT);
+        expect(gateway.requests.at(-1)!.body).toContain("deleted or emptied");
+        const exited = stopped.waitForExit();
+        stopped.kill("SIGKILL");
+        await exited;
+
+        // A link to itself is there but cannot be read, so fx cannot stamp it.
+        symlinkSync("AGENTS.md", rules);
+        client = await loadAcpSession(root, gateway, sessionId);
+        const continued = await continueRecovery(client, 13);
+        expect(continued.error).toBeUndefined();
+        expect(continued.result.stopReason).toBe("end_turn");
+        const bodies = gateway.requests.map((request) => request.body).filter((body) => body.includes(notice));
+        expect(bodies).toHaveLength(3);
+        expect(bodies[1]).toContain("SUB_RULE_REPAIRED");
+        // The rules this turn just sent need no reminder that they still apply.
+        expect(bodies[2]).not.toContain("still apply");
+        expect(client.stderr).toBe("");
+      } finally {
+        await stopped?.close();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "session/prompt applies scoped instructions from a local resource target",
     async () => {
       const root = createIsolatedRoot("fx-acp-resource-context-");
