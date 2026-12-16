@@ -103,13 +103,13 @@ pub const Delivery = enum { delivered, lost };
 
 /// How an MCP call ended. A cancelled call ends `failed`. `busy`: the call
 /// waited its full time for room on its MCP server, which already ran its
-/// most calls, and never reached it.
+/// most calls, and never reached it, or a target was held by another call.
 pub const Outcome = enum { ok, tool_error, failed, busy };
 
 /// `busy`: the request waited its full time for room, in the queue or on its
-/// server. `ended`: its command or the bridge ended while it waited for room
-/// or a turn. `no_turn`: its check needed a person, and no turn of its agent
-/// came to ask one before its wait ran out.
+/// server, or a target was held by another call. `ended`: its command or the
+/// bridge ended while it waited for room or a turn. `no_turn`: its check needed
+/// a person, and no turn of its agent came to ask one before its wait ran out.
 pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy, ended, no_turn };
 
 /// Why a request was not admitted, in the order the checks run.

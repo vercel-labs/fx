@@ -149,10 +149,32 @@ pub const BashToolRequest = union(enum) {
     web_search: WebSearchRequest,
     view: ViewRequest,
     ask: AskRequest,
+    tty_start: TtyStartRequest,
+    tty_send: TtySendRequest,
+    tty_stop: TtyStopRequest,
+};
+
+/// `fx tool tty start CMD`: the command, and the directory it runs in, resolved by the CLI.
+pub const TtyStartRequest = struct {
+    command: []const u8,
+    cwd: []const u8,
+};
+
+/// `fx tool tty send ID KEYS`: the bytes to type into a running terminal session. Empty keys
+/// send nothing and return the screen.
+pub const TtySendRequest = struct {
+    session_id: []const u8,
+    keys: []const u8,
+};
+
+/// `fx tool tty stop ID`: stop a running terminal session.
+pub const TtyStopRequest = struct {
+    session_id: []const u8,
 };
 
 /// How a call ended. `busy`: its MCP server already ran as many calls as it
-/// takes at once for all of `roomWaitMs`, so the call was never sent.
+/// takes at once for all of `roomWaitMs`, so the call was never sent, or its
+/// target is held by another call.
 /// `too_large`: the tool ran, and its answer was larger than fx takes from
 /// one call (`max_result_bytes`); fx kept none of it.
 pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };

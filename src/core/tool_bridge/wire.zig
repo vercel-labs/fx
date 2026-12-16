@@ -19,10 +19,11 @@
 //!   {"v":1,"status":"ok","bytes":1234}\n<1234 bytes>
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
-//! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
-//! `reason` naming the refusal. The format is pure, with no I/O, so it is
-//! tested on bytes. One function here does I/O: `openLiveFile`, the open of
-//! the bridge's live file that the socket sweep and the client share.
+//! tool's error), `failed` or `denied` (what went wrong), `busy` (nothing ran,
+//! because another call holds the target or no room came; the bytes say so),
+//! or `refused`, with `reason` naming the refusal. The format is pure, with no
+//! I/O, so it is tested on bytes. One function here does I/O: `openLiveFile`,
+//! the open of the bridge's live file that the socket sweep and the client share.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");
@@ -130,6 +131,12 @@ pub const Operation = union(enum) {
     view: capability_mod.ViewRequest,
     /// `fx tool ask QUESTION --option=LABEL...`: ask the person and wait for the answer.
     ask: capability_mod.AskRequest,
+    /// `fx tool tty start CMD`: start CMD as a terminal session that outlives this call.
+    tty_start: capability_mod.TtyStartRequest,
+    /// `fx tool tty send ID KEYS`: type KEYS into a running terminal session.
+    tty_send: capability_mod.TtySendRequest,
+    /// `fx tool tty stop ID`: stop a running terminal session.
+    tty_stop: capability_mod.TtyStopRequest,
     /// The protocol, this fx's version, and the operations and limits of
     /// the token (`mcp_call.ContextOp.hello`).
     hello,
@@ -140,7 +147,7 @@ pub const Operation = union(enum) {
     /// The lookup this operation is, or null for a change, a call, or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => null,
+            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
@@ -154,7 +161,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
-            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .list, .search, .help => null,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop, .list, .search, .help => null,
         };
     }
 
@@ -176,6 +183,9 @@ pub const Operation = union(enum) {
             .web_search => |value| value.query,
             .view => |value| value.path,
             .ask => |value| value.question,
+            .tty_start => |value| value.command,
+            .tty_send => |value| value.session_id,
+            .tty_stop => |value| value.session_id,
             .list, .search, .help => |text| text,
             .hello, .info => "",
         };
@@ -254,6 +264,9 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .web_search => .{ .web_search = try parseWebSearch(arena, object) },
         .view => .{ .view = .{ .path = try nonEmptyString(object, "path") } },
         .ask => .{ .ask = .{ .question = try nonEmptyString(object, "question"), .options = try askOptions(arena, object) } },
+        .tty_start => .{ .tty_start = .{ .command = try nonEmptyString(object, "command"), .cwd = try nonEmptyString(object, "cwd") } },
+        .tty_send => .{ .tty_send = .{ .session_id = try nonEmptyString(object, "session_id"), .keys = try stringField(object, "keys") } },
+        .tty_stop => .{ .tty_stop = .{ .session_id = try nonEmptyString(object, "session_id") } },
         .hello => .hello,
         .info => .info,
     };
@@ -404,6 +417,15 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             try writeField(writer, "question", value.question);
             try writeStringList(writer, "options", value.options);
         },
+        .tty_start => |value| {
+            try writeField(writer, "command", value.command);
+            try writeField(writer, "cwd", value.cwd);
+        },
+        .tty_send => |value| {
+            try writeField(writer, "session_id", value.session_id);
+            try writeField(writer, "keys", value.keys);
+        },
+        .tty_stop => |value| try writeField(writer, "session_id", value.session_id),
         .web_search => |value| {
             try writeField(writer, "query", value.query);
             if (value.allowed_domains.len > 0) try writeStringList(writer, "allowed_domains", value.allowed_domains);
@@ -428,7 +450,7 @@ fn writeStringList(writer: *std.Io.Writer, comptime key: []const u8, domains: []
     try writer.writeByte(']');
 }
 
-pub const Status = enum { ok, tool_error, failed, denied, refused };
+pub const Status = enum { ok, tool_error, failed, denied, refused, busy };
 
 /// Why the bridge refused a request: the core's refusals, and the two the
 /// shell decides before the core sees a request. fx v0.0.18's client knows
@@ -627,6 +649,19 @@ test "garbage request lines are malformed" {
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
 }
 
+test "a busy reply header round-trips, and carries no reason" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&out.writer, .{ .status = .busy, .bytes = 9 });
+    const line = out.written();
+    const header = try parseHeader(arena, line[0 .. line.len - 1]);
+    try std.testing.expectEqual(Status.busy, header.status);
+    try std.testing.expectEqual(@as(?Reason, null), header.reason);
+    try std.testing.expectEqual(@as(u64, 9), header.bytes);
+}
+
 test "a reply header round-trips and rejects another version" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -745,6 +780,44 @@ test "a view request without one non-empty string path is malformed" {
         "{\"v\":1,\"token\":\"\",\"op\":\"view\",\"path\":\"\"}",
         "{\"v\":1,\"token\":\"\",\"op\":\"view\",\"path\":3}",
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+}
+
+test "tty start, send, and stop requests round-trip through the wire, and none is a lookup" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x05);
+    const start: Operation = .{ .tty_start = .{ .command = "sh -c 'read x'", .cwd = "/w/a b" } };
+    const send: Operation = .{ .tty_send = .{ .session_id = "shell-abc", .keys = "hi\n" } };
+    const stop: Operation = .{ .tty_stop = .{ .session_id = "shell-abc" } };
+    for ([_]Operation{ start, send, stop }) |operation| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, operation);
+        const line = out.written();
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqual(std.meta.activeTag(operation), std.meta.activeTag(parsed.operation));
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeRequest(&out.writer, token, send);
+    const sent = try parseRequest(arena, out.written()[0 .. out.written().len - 1]);
+    try std.testing.expectEqualStrings("shell-abc", sent.operation.tty_send.session_id);
+    try std.testing.expectEqualStrings("hi\n", sent.operation.tty_send.keys);
+}
+
+test "a tty request without its required string is malformed, and empty keys are not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"token\":\"\",\"op\":\"tty_start\",\"command\":\"\",\"cwd\":\"/w\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"tty_send\",\"session_id\":\"shell-a\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"tty_send\",\"session_id\":\"\",\"keys\":\"x\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"tty_stop\"}",
+    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+    const empty = try parseRequest(arena, "{\"v\":1,\"token\":\"\",\"op\":\"tty_send\",\"session_id\":\"shell-a\",\"keys\":\"\"}");
+    try std.testing.expectEqualStrings("", empty.operation.tty_send.keys);
 }
 
 test "an ask request round-trips with its question and its options, and is not a lookup" {
@@ -1084,6 +1157,15 @@ fn expectSameOperation(want: Operation, got: Operation) !void {
         .list => |w| try std.testing.expectEqualStrings(w, got.list),
         .search => |w| try std.testing.expectEqualStrings(w, got.search),
         .help => |w| try std.testing.expectEqualStrings(w, got.help),
+        .tty_start => |w| {
+            try std.testing.expectEqualStrings(w.command, got.tty_start.command);
+            try std.testing.expectEqualStrings(w.cwd, got.tty_start.cwd);
+        },
+        .tty_send => |w| {
+            try std.testing.expectEqualStrings(w.session_id, got.tty_send.session_id);
+            try std.testing.expectEqualStrings(w.keys, got.tty_send.keys);
+        },
+        .tty_stop => |w| try std.testing.expectEqualStrings(w.session_id, got.tty_stop.session_id),
         .edit => |w| {
             try std.testing.expectEqualStrings(w.path, got.edit.path);
             try std.testing.expectEqual(w.blocks.len, got.edit.blocks.len);

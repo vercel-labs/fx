@@ -2842,6 +2842,329 @@ describe("TUI bash ask", () => {
     60_000,
   );
 });
+
+describe("TUI bash tty", () => {
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty: the start row shows, and a send in the next bash call reaches the same terminal",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-", { experimental: { bash_tool: true } });
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_tty_send"')) return fakeGatewayFinalText("TUI_TTY_DONE");
+        if (body.includes('"toolCallId":"tui_tty_start"')) {
+          return fakeGatewayToolCall("tui_tty_send", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'hi\\n'; echo "exit=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_tty_start", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool tty start 'read x; echo got:$x; read y'; echo "exit=$?"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway);
+
+      await active.sendText("Drive a terminal in the TUI.");
+      await active.waitForPane((pane) => pane.includes("Ran read x; echo got:$x; read y"), TIMEOUT);
+      await active.waitForText("TUI_TTY_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(3);
+      const sent = toolResultText(gateway.requests[2]!.body, "tui_tty_send");
+      expect(sent).toContain("got:hi");
+      expect(sent).toContain("exit=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+
+  test("fx tool tty start and send on a program that never stops writing return near the 5 s settle ceiling and say it runs", async () => {
+    // An fx ask test in this file because macOS CI runs this file (macos-platform-tests.json): reading the
+    // flood's output made a start or send take 12 to 15 s on macOS, but only about 6 s on Linux.
+    const fixture = createFixture("fx-bash-tty-flood-", { experimental: { bash_tool: true } });
+    // Each bash call's time: from the reply that hands it out to the request that brings back its result.
+    const handedOutAt = new Map<string, number>();
+    const answeredAt = new Map<string, number>();
+    const handOut = (id: string, command: string) => {
+      handedOutAt.set(id, Date.now());
+      return fakeGatewayToolCall(id, "bash", { command });
+    };
+    const fx = JSON.stringify(FX_BIN);
+    const gateway = startDynamicFakeGateway((body) => {
+      for (const id of ["flood_start", "flood_read", "flood_stop"]) {
+        if (!answeredAt.has(id) && body.includes(`"toolCallId":"${id}"`)) answeredAt.set(id, Date.now());
+      }
+      if (body.includes('"toolCallId":"flood_stop"')) return fakeGatewayFinalText("FLOOD_STOPPED");
+      if (body.includes('"toolCallId":"flood_read"')) {
+        return handOut("flood_stop", `${fx} tool tty stop ${ttyIdFrom(body, "flood_start")}; echo "exit=$?"`);
+      }
+      if (body.includes('"toolCallId":"flood_start"')) {
+        return handOut("flood_read", `${fx} tool tty send ${ttyIdFrom(body, "flood_start")} ""; echo "exit=$?"`);
+      }
+      return handOut("flood_start", `${fx} tool tty start 'yes'; echo "exit=$?"`);
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "Start yes, read it, and stop it."], {
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      timeoutMs: 60_000,
+    });
+
+    expect(result.code).toBe(0);
+    const callMs = (id: string) => answeredAt.get(id)! - handedOutAt.get(id)!;
+    // The settle gives up after 5 s (tty_settle_ceiling_ms in src/tools/shell/shell.zig); 3 s more covers the bash call and the screen read.
+    expect(callMs("flood_start")).toBeLessThan(8_000);
+    expect(callMs("flood_read")).toBeLessThan(8_000);
+    const bodyWith = (marker: string) => gateway.requests.find((item) => item.body.includes(marker))!.body;
+    const started = toolResultText(bodyWith('"toolCallId":"flood_read"'), "flood_start");
+    expect(started).toMatch(/shell-[A-Za-z0-9_-]+ is running/);
+    expect(started).toContain("exit=0");
+    const read = toolResultText(bodyWith('"toolCallId":"flood_stop"'), "flood_read");
+    expect(read).toMatch(/shell-[A-Za-z0-9_-]+ is running/);
+    expect(read).toContain("exit=0");
+    const stopped = toolResultText(bodyWith('"toolCallId":"flood_stop"'), "flood_stop");
+    expect(stopped).toContain("stopped shell-");
+    expect(stopped).toContain("exit=0");
+  }, 60_000);
+});
+
+describe("TUI bash tty in ask mode", () => {
+  const APPROVAL = "Would you like";
+
+  function ttyIdFrom(body: string, callId: string): string {
+    const id = /shell-[A-Za-z0-9_-]+/.exec(toolResultText(body, callId))?.[0];
+    if (!id) throw new Error(`no terminal ID in the ${callId} result`);
+    return id;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: each start and send is approved by its prompt, a denied send writes nothing, and the empty send reads the screen",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-ask-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: { bash: "allow" },
+      });
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_tty_empty"')) return fakeGatewayFinalText("TUI_TTY_ASK_DONE");
+        if (body.includes('"toolCallId":"tui_tty_deny"')) {
+          return fakeGatewayToolCall("tui_tty_empty", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} ""; echo "exit=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_tty_send"')) {
+          return fakeGatewayToolCall("tui_tty_deny", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'x\\n'; echo "exit=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_tty_start"')) {
+          return fakeGatewayToolCall("tui_tty_send", "bash", {
+            command: `${JSON.stringify(FX_BIN)} tool tty send ${ttyIdFrom(body, "tui_tty_start")} $'hi\\n'; echo "exit=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_tty_start", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool tty start 'read x; echo got:$x; read y; echo y:$y'; echo "exit=$?"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      // Each prompt is answered once, and the next one is waited for by its own text. In ask mode a
+      // bash call asks first (its program), and then the terminal asks: the command of a start, or
+      // the input of a send, which shows "shell interact" and not the keys or the session.
+      const answer = async (marker: (pane: string) => boolean, keys: string) => {
+        const pane = await active.waitForPane((value) => value.includes(APPROVAL) && marker(value), TIMEOUT);
+        await active.sendKeys(keys);
+        return pane;
+      };
+      await active.sendText("Drive an approved terminal in the TUI.");
+      await answer((pane) => pane.includes("tool tty start"), "1");
+      await answer((pane) => !pane.includes("tool tty start") && pane.includes("read x; echo"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'hi"), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'x"), "1");
+      const denyPane = await answer((pane) => pane.includes("shell interact"), "3");
+      expect(denyPane).toContain("shell interact");
+      // The empty send is a read: in ask mode it still asks, as the shell tool's own empty interact does.
+      await answer((pane) => pane.includes("tool tty send") && pane.includes('""; echo'), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+
+      await active.waitForText("TUI_TTY_ASK_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.classifierRequests).toHaveLength(0);
+      const sent = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_send"'))!.body, "tui_tty_send");
+      expect(sent).toContain("got:hi");
+      expect(sent).toContain("exit=0");
+      const denied = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_deny"'))!.body, "tui_tty_deny");
+      expect(denied).toContain("exit=5");
+      const screen = toolResultText(gateway.requests.find((item) => item.body.includes('"toolCallId":"tui_tty_empty"'))!.body, "tui_tty_empty");
+      expect(screen).toContain("got:hi");
+      expect(screen).not.toContain("y:x");
+      expect(screen).toContain("exit=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: an approved send with keys to a terminal whose program ended types nothing and exits 6 with the next step, and the empty send reads its last output",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-ended-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: { bash: "allow" },
+      });
+      const fx = JSON.stringify(FX_BIN);
+      // Waits until fx has recorded the program's exit, so the next send finds it ended.
+      const waitExited = `wait_exited() { n=0; until grep -qs '"lifecycle":"exited"' "$HOME"/.fx/terminal/*/terminal/state/record-"$1".json; do n=$((n+1)); if [ "$n" -gt 500 ]; then echo "WAIT_EXITED_TIMEOUT $1"; return 1; fi; sleep 0.02; done; }`;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tui_ended_read"')) return fakeGatewayFinalText("TUI_TTY_ENDED_DONE");
+        if (body.includes('"toolCallId":"tui_ended_keys"')) {
+          return fakeGatewayToolCall("tui_ended_read", "bash", {
+            command: `${fx} tool tty send ${ttyIdFrom(body, "tui_ended_start")} ""; echo "read=$?"`,
+          });
+        }
+        if (body.includes('"toolCallId":"tui_ended_start"')) {
+          return fakeGatewayToolCall("tui_ended_keys", "bash", {
+            command: `${fx} tool tty send ${ttyIdFrom(body, "tui_ended_start")} $'x\\\\n'; echo "keys=$?"`,
+          });
+        }
+        return fakeGatewayToolCall("tui_ended_start", "bash", {
+          command: `id=$(${fx} tool tty start 'while [ ! -e go ]; do sleep 0.02; done; echo ENDED_LAST_63; exit 7' | sed -n 1p); echo "$id"; touch go; ${waitExited}; wait_exited "$id"`,
+        });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      const answer = async (marker: (pane: string) => boolean, keys: string) => {
+        await active.waitForPane((value) => value.includes(APPROVAL) && marker(value), TIMEOUT);
+        await active.sendKeys(keys);
+      };
+      await active.sendText("Type into a terminal that ended.");
+      await answer((pane) => pane.includes("tool tty start"), "1");
+      await answer((pane) => !pane.includes("tool tty start") && pane.includes("while [ ! -e go ]"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes("$'x"), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await answer((pane) => pane.includes("tool tty send") && pane.includes('""; echo'), "1");
+      await answer((pane) => pane.includes("shell interact"), "1");
+      await active.waitForText("TUI_TTY_ENDED_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      const resultOf = (callId: string) =>
+        toolResultText(gateway.requests.find((item) => item.body.includes(`"toolCallId":"${callId}"`))!.body, callId);
+      const started = resultOf("tui_ended_start");
+      expect(started).not.toContain("WAIT_EXITED_TIMEOUT");
+      const id = /shell-[A-Za-z0-9_-]+/.exec(started)![0];
+      const keys = resultOf("tui_ended_keys");
+      expect(keys).toContain("keys=6");
+      expect(keys).toContain(`Run tty send ${id} \\"\\" to read its last output and exit code.`);
+      const read = resultOf("tui_ended_read");
+      expect(read).toContain("ENDED_LAST_63");
+      expect(read).toContain(`${id} exited with code 7`);
+      expect(read).toContain("read=0");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash tty in ask mode: choosing 2 on tty start skips the next identical tty start while a different command still asks",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-tty-always-", {
+        experimental: { bash_tool: true },
+        permission_mode: "ask",
+        permission: {
+          bash: {
+            "sh run-1.sh": "allow",
+            "sh run-2.sh": "allow",
+            "sh run-3.sh": "allow",
+          },
+        },
+      });
+      const fx = JSON.stringify(FX_BIN);
+      writeFileSync(
+        join(fixture.workspace, "run-1.sh"),
+        `out1=$(${fx} tool tty start 'printf hi' 2>&1); rc1=$?\nprintf "rc1=%d out1=%s\\n" "$rc1" "$out1"\n`,
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-2.sh"),
+        `out2=$(${fx} tool tty start 'printf hi' 2>&1); rc2=$?\nprintf "rc2=%d out2=%s\\n" "$rc2" "$out2"\n`,
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-3.sh"),
+        `out3=$(${fx} tool tty start 'printf bye' 2>&1); rc3=$?\nprintf "rc3=%d out3=%s\\n" "$rc3" "$out3"\n`,
+      );
+
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"tty_always_3"')) return fakeGatewayFinalText("TUI_TTY_ALWAYS_DONE");
+        if (body.includes('"toolCallId":"tty_always_2"')) {
+          return fakeGatewayToolCall("tty_always_3", "bash", { command: "sh run-3.sh" });
+        }
+        if (body.includes('"toolCallId":"tty_always_1"')) {
+          return fakeGatewayToolCall("tty_always_2", "bash", { command: "sh run-2.sh" });
+        }
+        return fakeGatewayToolCall("tty_always_1", "bash", { command: "sh run-1.sh" });
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "ask" });
+
+      await active.sendText("Start printf hi twice and printf bye once.");
+      const firstPrompt = await active.waitForPane(
+        (pane) => pane.includes(APPROVAL) && pane.includes("printf hi"),
+        TIMEOUT,
+      );
+      expect(firstPrompt).toContain("don't ask again for this exact command");
+      await active.sendKeys("2");
+
+      const hasCallResult = (callId: string) =>
+        gateway.requests.some((item) => item.body.includes(`"toolCallId":"${callId}"`));
+      await active.waitForPane(() => hasCallResult("tty_always_1"), TIMEOUT);
+
+      // Wait for the second identical tty start to either finish without a prompt or prompt again.
+      const seenPrompts: string[] = ["printf hi"];
+      const secondEvent = await active.waitForPane(
+        (pane) => hasCallResult("tty_always_2") || (pane.includes(APPROVAL) && pane.includes("printf hi")),
+        TIMEOUT,
+      );
+      if (!hasCallResult("tty_always_2") && secondEvent.includes(APPROVAL) && secondEvent.includes("printf hi")) {
+        seenPrompts.push("printf hi (unexpected 2nd prompt)");
+        await active.sendKeys("1");
+        await active.waitForPane(() => hasCallResult("tty_always_2"), TIMEOUT);
+      }
+
+      const byePrompt = await active.waitForPane(
+        (pane) => pane.includes(APPROVAL) && pane.includes("printf bye"),
+        TIMEOUT,
+      );
+      expect(byePrompt).toContain("printf bye");
+      seenPrompts.push("printf bye");
+      await active.sendKeys("1");
+      await active.waitForText("TUI_TTY_ALWAYS_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      const resultOf = (callId: string) =>
+        toolResultText(gateway.requests.find((item) => item.body.includes(`"toolCallId":"${callId}"`))!.body, callId);
+      const out1 = resultOf("tty_always_1");
+      const out2 = resultOf("tty_always_2");
+      const out3 = resultOf("tty_always_3");
+      expect({ seenPrompts, out1, out2, out3 }).toEqual({
+        seenPrompts: ["printf hi", "printf bye"],
+        out1: expect.stringContaining("rc1=0"),
+        out2: expect.stringContaining("rc2=0"),
+        out3: expect.stringContaining("rc3=0"),
+      });
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    120_000,
+  );
+});
+
 test.skipIf(!tmuxAvailable())(
   "TUI bash search and web after a yield, during wait_more or with no call following, keep fx running",
   async () => {
@@ -3281,6 +3604,107 @@ test.skipIf(!tmuxAvailable())(
       expect(out).toContain("e_rc=0");
       expect(out).toContain("w_rc=5");
       expect(out).toContain("write_file tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile, tty): profile leaving out shell refuses bridged tty ops in yolo and ask mode while allowing shell permits them",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-tty-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "bashonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-tty-profile.sh"),
+        [
+          't_out=$(tty start "printf SHOULD_NOT_RUN; read x" 2>&1); t_rc=$?',
+          'printf "t_rc=%d t_out=%s\\n" "$t_rc" "$t_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_tty_prof_${mode}`, "bash", {
+          command: ". ./run-tty-profile.sh",
+        }),
+        fakeGatewayFinalText(`TTY_PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile bashonly`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run tty profile test.");
+      await active.waitForText(`TTY_PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultText(gateway.requests[1]!.body, `tui_tty_prof_${mode}`);
+      expect(out).toContain("t_rc=5");
+      expect(out).toContain("The shell tool is not available to this agent.");
+      expect(out).not.toContain("SHOULD_NOT_RUN");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+    {
+      const fixture = createFixture("fx-tui-bash-tty-profile-shellok-", {
+        permission_mode: "yolo",
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "shellok");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash and shell", tools: ["bash", "shell"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-tty-ok.sh"),
+        [
+          'out=$(tty start "printf TTY_ALLOWED_OK; read x" 2>&1); rc=$?',
+          'id=$(printf "%s\\n" "$out" | sed -n 1p)',
+          'if [ "$rc" -eq 0 ] && [ -n "$id" ]; then tty stop "$id" >/dev/null 2>&1; fi',
+          'printf "rc=%d out=%s\\n" "$rc" "$out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_tty_prof_ok", "bash", {
+          command: ". ./run-tty-ok.sh",
+        }),
+        fakeGatewayFinalText("TTY_PROFILE_OK_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile shellok`,
+        { FX_PERMISSION_MODE: "yolo" },
+      );
+
+      await active.sendText("Run tty allowed profile test.");
+      await active.waitForText("TTY_PROFILE_OK_DONE", TIMEOUT);
+
+      const out = toolResultText(gateway.requests[1]!.body, "tui_tty_prof_ok");
+      expect(out).toContain("rc=0");
+      expect(out).toContain("TTY_ALLOWED_OK");
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);

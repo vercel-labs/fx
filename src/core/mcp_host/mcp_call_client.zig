@@ -272,6 +272,11 @@ pub fn runSessionInfo(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, 
             try writeTerminalSafeLine(arena, err, reply.bytes);
             return if (reply.header.reason == .busy) exit.busy else exit.unavailable;
         },
+        .busy => {
+            try err.writeAll("fx session info: ");
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return exit.busy;
+        },
         .failed, .denied, .tool_error => {
             try err.writeAll("fx session info: ");
             try writeTerminalSafeLine(arena, err, reply.bytes);
@@ -363,6 +368,11 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
             try err.writeAll("fx mcp call: ");
             try writeTerminalSafeLine(arena, err, reply.bytes);
             return client.refusalExit(reply.header.reason);
+        },
+        .busy => {
+            try err.writeAll("fx mcp call: ");
+            try client.writeSafeLine(arena, err, reply.bytes);
+            return exit.busy;
         },
     }
 }
@@ -574,7 +584,7 @@ test "a result too large exits 7 with its words on stderr and nothing on stdout"
 }
 
 /// The replies whose text `printReply` writes to stderr.
-const text_statuses = [_]wire.Status{ .tool_error, .failed, .denied, .refused };
+const text_statuses = [_]wire.Status{ .tool_error, .failed, .denied, .refused, .busy };
 
 /// What `printReply` writes to stderr for a reply of `status` whose text is
 /// `text`, after the words that status starts with. Allocates in `arena`.
@@ -591,12 +601,13 @@ fn replyLines(arena: Allocator, status: wire.Status, text: []const u8) ![]const 
         .failed => exit.failed,
         .denied => exit.denied,
         .refused => exit.unavailable,
+        .busy => exit.busy,
         .ok => unreachable,
     }, code);
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     const first_words = switch (status) {
         .tool_error => "fx mcp call: mcp_s_t returned an error:\n",
-        .failed, .refused => "fx mcp call: ",
+        .failed, .refused, .busy => "fx mcp call: ",
         .denied => "fx mcp call: mcp_s_t did not run. ",
         .ok => unreachable,
     };

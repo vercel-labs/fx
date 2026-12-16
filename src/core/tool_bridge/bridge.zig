@@ -1502,8 +1502,8 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         // A client from before `too_large` reads it as a failure with these words.
         .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .notice = kept.?.notice, .bytes = kept.?.bytes },
         .denied => if (file_refused) .{ .status = .refused, .reason = .file_tool_unavailable, .bytes = authorization.deny } else .{ .status = .denied, .bytes = authorization.deny },
-        // Its server had no room (the call's own words), or the queue's wait ran out.
-        .busy => .{ .status = .refused, .reason = .busy, .bytes = if (kept) |value| value.bytes else queueFullText(arena, wait_ms) },
+        // Its server had no room or a target was busy (the call's own words), or the queue's wait ran out.
+        .busy => if (kept) |value| .{ .status = .busy, .bytes = value.bytes } else .{ .status = .refused, .reason = .busy, .bytes = queueFullText(arena, wait_ms) },
         .ended => .{ .status = .refused, .reason = .closed, .bytes = endedText(reply_event, waited_for) },
         .no_turn => .{ .status = .refused, .reason = .unauthorized, .bytes = noTurnText(arena, turn_wait_limit_ms) },
     };
@@ -1588,14 +1588,14 @@ const Check = struct {
         };
         const file_refused = switch (operation) {
             .edit, .write => capability.authorize_file_fn == null,
-            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => capability.authorize_bash_tool_fn == null,
+            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => capability.authorize_bash_tool_fn == null,
             .call, .list, .search, .help, .hello, .info => false,
         };
         return .{
             .capability = capability,
             .file_refused = file_refused,
             .authorization = if (file_refused) .{ .deny = capability_mod.file_tool_unavailable_text } else switch (operation) {
-                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => gatedCheck(arena, capability, registration, id, request_id, operation, prompt_held),
+                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => gatedCheck(arena, capability, registration, id, request_id, operation, prompt_held),
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
                 .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
@@ -1647,6 +1647,9 @@ fn gatedCheck(
         .web_search => |value| capability.authorizeBashTool(arena, request_id, .{ .web_search = value }),
         .view => |value| capability.authorizeBashTool(arena, request_id, .{ .view = value }),
         .ask => |value| capability.authorizeBashTool(arena, request_id, .{ .ask = value }),
+        .tty_start => |value| capability.authorizeBashTool(arena, request_id, .{ .tty_start = value }),
+        .tty_send => |value| capability.authorizeBashTool(arena, request_id, .{ .tty_send = value }),
+        .tty_stop => |value| capability.authorizeBashTool(arena, request_id, .{ .tty_stop = value }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
     return checked catch |err| .{ .deny = checkFailedText(arena, operation, err) };
@@ -1720,7 +1723,7 @@ fn runOperation(
     return switch (operation) {
         .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
         // A file change's or a gated bash-tool operation's authority holds its call, so the tool and arguments are empty.
-        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
         .list, .search, .help, .hello, .info => unreachable, // answered by the lookup above, or before admission
     };
 }

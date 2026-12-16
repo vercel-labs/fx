@@ -304,7 +304,7 @@ Authorized(i, d) ==
     /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* The MCP call ended. A call cancelled before it finished ends "failed",
-\* and one that never found room on its server ends "busy".
+\* and one that never found room on its server or found its target held ends "busy".
 CallFinished(i, o) ==
     /\ act' = [name |-> "CallFinished", id |-> i, outcome |-> o]
     /\ CASE Holds(i, {"calling"}) ->
