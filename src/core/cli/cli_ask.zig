@@ -1477,8 +1477,7 @@ const AskContext = struct {
             .context_registry = self.deps.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
             .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
@@ -1488,12 +1487,10 @@ const AskContext = struct {
             .web_fetch_runtime = &self.web_fetch_runtime,
             .web_fetch_artifact_store = self.session.webFetchArtifactStore(),
             .web_fetch_artifact_error = self.session.webFetchArtifactError(),
-            .web_fetch_progress_ctx = @ptrCast(self),
-            .on_web_fetch_progress = onWebFetchProgress,
+            .web_fetch_progress = .{ .context = @ptrCast(self), .on_progress = onWebFetchProgress },
             .web_search_runtime_ready = false,
             .web_search_backend = if (provider_capabilities.fx_search) self.web_search_runtime.dispatchBackend() else null,
-            .web_search_progress_ctx = @ptrCast(self),
-            .on_web_search_progress = onWebSearchProgress,
+            .web_search_progress = .{ .context = @ptrCast(self), .on_progress = onWebSearchProgress },
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -7076,8 +7073,7 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &ctx.web_fetch_runtime);
-    try std.testing.expect(tool_ctx.web_fetch_progress_ctx != null);
-    try std.testing.expect(tool_ctx.on_web_fetch_progress != null);
+    try std.testing.expect(tool_ctx.web_fetch_progress != null);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(std.testing.allocator);
         defer live.deinit(std.testing.allocator);

@@ -1339,8 +1339,7 @@ const AcpContext = struct {
             .context_registry = self.state.cfg.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
             .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
@@ -4939,7 +4938,7 @@ fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.O
     // No turn's cancel, observer, or progress applies to the call.
     tc.cancel_flag = null;
     tc.observer = null;
-    tc.on_mcp_progress = null;
+    tc.mcp_progress = null;
     return tool_runtime.openBridgeRequest(arena, .{ .ctx = tc, .prompt_later = true }, opening);
 }
 
@@ -5195,10 +5194,8 @@ fn executeToolCall(
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     var progress_ctx = AcpWebSearchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
     var fetch_progress_ctx = AcpWebFetchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
-    tool_ctx.web_search_progress_ctx = @ptrCast(&progress_ctx);
-    tool_ctx.on_web_search_progress = onWebSearchProgress;
-    tool_ctx.web_fetch_progress_ctx = @ptrCast(&fetch_progress_ctx);
-    tool_ctx.on_web_fetch_progress = onWebFetchProgress;
+    tool_ctx.web_search_progress = .{ .context = @ptrCast(&progress_ctx), .on_progress = onWebSearchProgress };
+    tool_ctx.web_fetch_progress = .{ .context = @ptrCast(&fetch_progress_ctx), .on_progress = onWebFetchProgress };
     var execution_request = request;
     execution_request.session_grants = try grantsForAdmission(
         tool_sign_in.allocator(),

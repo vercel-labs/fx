@@ -25863,6 +25863,166 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // Every `_meta.fx.status` update fx sent, after a round trip with request
+  // `id`, so every line fx wrote before it has been read.
+  const commandStatuses = async (acp: AcpClient, id: number) => {
+    await acp.request("session/set_mode", { modeId: "full-access" }, id);
+    return acp.rawLines.map((line) => JSON.parse(line))
+      .filter((message: any) => message.method === "session/update" && message.params?.update?._meta?.fx?.status !== undefined)
+      .map((message: any) => ({ call: message.params.update.toolCallId, status: message.params.update.status, text: message.params.update._meta.fx.status }));
+  };
+
+  test(
+    "ACP: with experimental.child_cooperation on, a command's status is cleaned and cut, an empty one clears it, none shows while no shell call follows, and an interact that follows again shows the next on its own card",
+    async () => {
+      const root = mcpCallRoot("status-follow", { experimental: { child_cooperation: true } });
+      const fx = JSON.stringify(FX_BIN);
+      const command = [
+        `${fx} session status 'say "hi" \\ back'`,
+        `${fx} session status "$(printf 'red \\033[31mX\\nnext')"`,
+        // 150 two-byte characters: 300 bytes, past the 200 a status keeps.
+        `${fx} session status "$(printf 'α%.0s' $(seq 150))"`,
+        `${fx} session status ''`,
+        "while [ ! -f go ]; do sleep 0.1; done",
+        `${fx} session status WHILE-UNFOLLOWED; echo $? > unfollowed.code`,
+        "while [ ! -f go2 ]; do sleep 0.1; done",
+        `${fx} session status PHASE-2; echo $? > phase2.code`,
+      ].join("; ");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        const prompt = acpLatestPromptText(body);
+        if (prompt.includes("START_STATUS")) {
+          if (body.includes('"toolCallId":"status_run"')) return finalText("RUN_YIELDED");
+          return fakeGatewayToolCall("status_run", "shell", { action: "run", command, yield_time_ms: 2000 });
+        }
+        if (prompt.includes("FOLLOW_STATUS")) {
+          if (body.includes('"toolCallId":"status_interact"')) return finalText("INTERACT_DONE");
+          // The yielded run's result names its shell session.
+          const session = body.slice(body.indexOf('"toolCallId":"status_run"')).match(/shell-\d+/)?.[0];
+          if (!session) throw new Error("expected a yielded shell session");
+          return fakeGatewayToolCall("status_interact", "shell", { action: "interact", session_id: session, yield_time_ms: 20000 });
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "START_STATUS");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        // The run yielded and its turn ended: no shell call follows the command.
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(join(root.workspace, "unfollowed.code"), 15_000)).toBe("0");
+
+        sendPrompt(acp, 31, "FOLLOW_STATUS");
+        const followed = readUntilResponses(acp, [31], TIMEOUT);
+        expect(await waitForTrace(root, "a shell call follows command", 15_000)).toBe(true);
+        writeFileSync(join(root.workspace, "go2"), "");
+        expect((await followed).responses.get(31).result.stopReason).toBe("end_turn");
+        expect(fileValue(join(root.workspace, "phase2.code"))).toBe("0");
+
+        expect(await commandStatuses(acp, 32)).toEqual([
+          { call: "status_run", status: undefined, text: 'say "hi" \\ back' },
+          { call: "status_run", status: undefined, text: "red \\x1b[31mX next" },
+          { call: "status_run", status: undefined, text: "α".repeat(98) + "..." },
+          { call: "status_run", status: undefined, text: "" },
+          { call: "status_interact", status: undefined, text: "PHASE-2" },
+        ]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: with experimental.child_cooperation on, a subagent's command sets a status and hears ok, and no card shows it",
+    async () => {
+      const root = mcpCallRoot("status-subagent", { experimental: { child_cooperation: true } });
+      writeAcpProfile(root.workspace, "worker", { description: "Runs one command", tools: ["shell"] });
+      const fx = JSON.stringify(FX_BIN);
+      let childTurns = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        if (!body.includes('"name":"subagent"')) {
+          childTurns += 1;
+          if (childTurns === 1) return fakeGatewayToolCall("child_command", "shell", { action: "run", command: `${fx} session status CHILD-MARK; echo $? > child.code` });
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "worker", message: "Run the command." },
+        });
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "Delegate the command.");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        expect(await waitForValue(join(root.workspace, "child.code"), 15_000)).toBe("0");
+        expect(await commandStatuses(acp, 31)).toEqual([]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A command that speaks the bridge's protocol itself, as `fx session
+  // status` does, and keeps the reply's header line.
+  const rawStatusCommand = (text: string) => [
+    "python3 - <<'PY' > reply.txt; echo $? > call.code",
+    "import json, os, socket",
+    "conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "conn.connect(os.environ['FX_MCP_CALL_SOCKET'])",
+    `conn.sendall((json.dumps({'v': 1, 'token': os.environ['FX_MCP_CALL_TOKEN'], 'op': 'status', 'text': ${JSON.stringify(text)}}) + chr(10)).encode())`,
+    "data = b''",
+    "while True:",
+    "    chunk = conn.recv(65536)",
+    "    if not chunk:",
+    "        break",
+    "    data += chunk",
+    "print(data.decode().split(chr(10))[0])",
+    "PY",
+  ].join("\n");
+
+  test(
+    "ACP: with experimental.child_cooperation off, a command that sends a status over the bridge itself hears ok, and no card shows it",
+    async () => {
+      // The session's MCP tools give the command the bridge, with the experiment off.
+      const root = mcpCallRoot("status-off", {});
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        if (body.includes('"toolCallId":"off_shell"')) return finalText("RAW_DONE");
+        if (acpLatestPromptText(body).includes("RAW_STATUS")) {
+          return fakeGatewayToolCall("off_shell", "shell", { action: "run", command: rawStatusCommand("RAW-WHILE-OFF") });
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "RAW_STATUS");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        expect(JSON.parse(fileValue(join(root.workspace, "reply.txt"))).status).toBe("ok");
+        expect(await commandStatuses(acp, 31)).toEqual([]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // ACP asks the same gateway for a session title after the first prompt
   // (`src/acp/prompt.zig`, `session_titles`), so the fake's request log holds
   // side calls too: a turn is a request that is not a title call.
