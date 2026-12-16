@@ -242,147 +242,231 @@ fn lineStartBefore(text: []const u8, at: usize) usize {
 
 /// The start of the first line of `text` that holds a secret-named word
 /// (`text_utils.hasSecretKeyPart`), or null when no line does. A word is a
-/// run of letters, digits, `_`, `-`, and `.`, each written as itself, as a
-/// JSON `\uXXXX` escape, or as a URL `%XX` escape, so `\u0061pi_key` and
-/// `api%5Fkey` name a secret.
+/// run of letters, digits, `_`, `-`, and `.`.
 ///
-/// An escape need not be one: `%4api_key` is a literal key in JSON, and
-/// decoding it would read `Jpi_key`; `%4a\u0070i_key` holds a literal `%4a`
-/// and a JSON escape at once; in `\\u004api\u005fkey` the first two
-/// backslashes are a literal backslash, as JSON reads them, while JSON inside
-/// a JSON string writes one escape with two, and each level of nesting doubles
-/// every run, while each level's writer can also add escapes of its own, with
-/// one backslash. So the text is read once for each choice: URL escapes
-/// decoded or not, and JSON escapes not decoded, decoded as JSON at nesting
-/// level 1, 2, or 3 reads them (`readEscapeRun`), or decoded after any run.
-/// The earliest line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a JSON
-/// string writes for them, so a command's JSON result cuts at its own lines.
-/// At most ten linear passes, and one for text with no backslash or `%`; no
-/// lookahead past an escape.
+/// The text is read each way a reader of it can decode it (`readings`): as
+/// it is, after one to `json_decodes_max` JSON string decodes, or with every
+/// run of backslashes before `uXXXX` read as one escape; each with URL `%XX`
+/// escapes decoded last or not. A decoder writes plain bytes, so a byte that
+/// one decode writes, such as the `\` of `\\` or `\u005c`, the `u` of
+/// `\u0075`, or the `%` of `\u0025`, starts an escape in the next decode.
+/// An escape need not be one: `%4api_key` is a literal key in JSON, and in
+/// `\\u004api_key` the two backslashes are one literal backslash; the reading
+/// that does not decode them sees `api_key`. JSON inside a JSON string doubles
+/// every backslash run, and a shell call's result writes the command's output
+/// as one more JSON string, so JSON a command prints nested three levels deep
+/// takes four decodes. The earliest line wins.
+///
+/// A line ends at `\n`, `\r`, or the `\n` and `\r` escapes one JSON decode
+/// writes for them (`LineBreaks`), so a command's JSON result cuts at its own
+/// lines. At most twelve linear passes, and one for text with no backslash
+/// or `%`.
 fn secretLineStart(text: []const u8) ?usize {
     // A reading that decodes an encoding differs only where the text holds
-    // that encoding's first byte, so text without one skips those readings.
+    // that encoding's first byte, and only a JSON reading writes a `%`.
     const has_json_escape = std.mem.findScalar(u8, text, '\\') != null;
     const has_url_escape = std.mem.findScalar(u8, text, '%') != null;
     var earliest: ?usize = null;
-    for ([_]JsonEscapes{ .as_is, .{ .level = 1 }, .{ .level = 2 }, .{ .level = 3 }, .any_run }) |json| {
-        if (json != .as_is and !has_json_escape) continue;
-        for ([_]bool{ false, true }) |url| {
-            if (url and !has_url_escape) continue;
-            const start = secretLineStartRead(text, .{ .json = json, .url = url }) orelse continue;
-            earliest = @min(start, earliest orelse start);
-        }
+    for (readings) |reading| {
+        if (reading.json != .as_is and !has_json_escape) continue;
+        if (reading.url and reading.json == .as_is and !has_url_escape) continue;
+        const start = secretLineStartRead(text, reading) orelse continue;
+        earliest = @min(start, earliest orelse start);
     }
     return earliest;
 }
 
-/// How one read of `secretLineStart` takes a JSON `\uXXXX` escape: as its
-/// bytes, as JSON nested `level` deep reads it, or as an escape after any
-/// run of backslashes.
-const JsonEscapes = union(enum) { as_is, level: u6, any_run };
+/// Most JSON string decodes a reading makes: JSON nested three levels deep
+/// that a command prints, in its shell call's result.
+const json_decodes_max = 4;
 
-/// How a run of backslashes before `uXXXX` reads in one read of the text.
-const EscapeRun = enum {
-    /// Literal backslashes: the `u` starts a word.
-    literal,
-    /// An escape whose byte goes on the word before the run.
-    joins,
-    /// An escape with a literal backslash left before its byte, which
-    /// starts a word.
-    starts_word,
+/// How one read of `secretLineStart` takes the text's escapes.
+const Reading = struct { json: JsonReading, url: bool };
+
+const JsonReading = union(enum) {
+    as_is,
+    /// This many JSON string decodes, one after another.
+    decodes: u3,
+    /// Each run of backslashes before `uXXXX` read as one escape, whose
+    /// byte joins the word before the run.
+    any_run,
 };
 
-/// How a run of `run` backslashes before a `u` reads in the read `json`.
-/// Each JSON decode turns each pair of backslashes into one, and the last
-/// backslash of an odd run, with the `u` and its digits, into the escape's
-/// byte. So the run decodes at the decode after it was halved once for each
-/// factor of two it holds, when that is within `level` decodes. A backslash
-/// left before the byte then stays, since a byte an escape wrote starts no
-/// escape, so the byte joins the word before only when the run is a power
-/// of two. The test "the scan finds a secret-named word whenever the
-/// oracle's escape readings do" pins this against the fuzz oracle's decoder.
-fn readEscapeRun(run: usize, json: JsonEscapes) EscapeRun {
-    return switch (json) {
-        .as_is => .literal,
-        .any_run => .joins,
-        .level => |level| if (@ctz(run) >= level)
-            .literal
-        else if (std.math.isPowerOfTwo(run))
-            .joins
-        else
-            .starts_word,
-    };
+/// Each reading `secretLineStart` makes, as its comment says.
+const readings: []const Reading = blk: {
+    var list: []const Reading = &.{};
+    const json_readings = [_]JsonReading{.as_is} ++ decodeReadings() ++ [_]JsonReading{.any_run};
+    for (json_readings) |json| {
+        list = list ++ &[_]Reading{ .{ .json = json, .url = false }, .{ .json = json, .url = true } };
+    }
+    break :blk list;
+};
+
+fn decodeReadings() [json_decodes_max]JsonReading {
+    var list: [json_decodes_max]JsonReading = undefined;
+    for (&list, 1..) |*reading, decodes| reading.* = .{ .decodes = decodes };
+    return list;
 }
 
-/// Which escapes `secretLineStart` decodes in one read of the text.
-const Escapes = struct { json: JsonEscapes, url: bool };
-
-fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
-    var line_start: usize = 0;
+fn secretLineStartRead(text: []const u8, reading: Reading) ?usize {
+    var reader: Reader = .init(text, reading);
+    var breaks: LineBreaks = .init(text);
     var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
     var window_len: usize = 0;
-    var at: usize = 0;
-    while (at < text.len) {
-        const break_len = lineBreakLenAt(text, at);
-        if (break_len > 0) {
-            at += break_len;
-            line_start = at;
+    while (reader.next()) |read| {
+        if (breaks.passTo(read.at)) window_len = 0;
+        if (!isWordByte(read.byte)) {
             window_len = 0;
             continue;
         }
-        const decoded = wordByteAt(text, at, escapes) orelse {
-            window_len = 0;
-            at = pastNonWordByte(text, at, escapes);
-            continue;
-        };
-        if (decoded.starts_word) window_len = 0;
         if (window_len == window.len) {
             @memmove(window[0 .. window.len - 1], window[1..]);
             window_len -= 1;
         }
-        window[window_len] = decoded.byte;
+        window[window_len] = read.byte;
         window_len += 1;
-        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) return line_start;
-        at += decoded.len;
+        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) return breaks.line_start;
     }
     return null;
 }
 
-/// Where the read goes on from a byte at `at` that starts no word byte. A
-/// run of backslashes is passed at once. A read at a nesting level passes a
-/// run that is no escape there whole, as its literal backslashes; other
-/// reads stop at its last backslash, which can start a `\n` escape.
-fn pastNonWordByte(text: []const u8, at: usize, escapes: Escapes) usize {
-    if (text[at] != '\\') return at + 1;
-    const run_end = backslashRunEnd(text, at);
-    if (escapes.json == .level and readEscapeRun(run_end - at, escapes.json) == .literal) return run_end;
-    return @max(at + 1, run_end - 1);
-}
+/// One byte a reading shows, and where in the text its spelling starts.
+const ReadByte = struct { byte: u8, at: usize };
 
-/// One byte of a word, how many bytes of the text spell it, and whether it
-/// starts a word rather than going on the one before.
-const WordByte = struct { byte: u8, len: usize, starts_word: bool = false };
+/// The byte a reading shows for an escape of a character outside ASCII:
+/// one that starts no word and no escape, as each byte of its UTF-8 does.
+const non_ascii_byte: u8 = 0x80;
 
-/// The word byte at `at`, written as itself or with an escape that
-/// `escapes` decodes, as `secretLineStart` says, or null when none starts
-/// there.
-fn wordByteAt(text: []const u8, at: usize, escapes: Escapes) ?WordByte {
-    const byte = text[at];
-    if (isWordByte(byte)) return .{ .byte = byte, .len = 1 };
-    if (escapes.url and byte == '%' and at + 3 <= text.len) {
-        const value = hexValue(text[at + 1 .. at + 3]) orelse return null;
-        return if (isWordByte(@intCast(value))) .{ .byte = @intCast(value), .len = 3 } else null;
+/// The bytes of one reading of a text, one at a time: the text goes through
+/// each decode in turn, and each decode looks at most `Decoder.ahead_max`
+/// bytes ahead in what the one before it shows.
+const Reader = struct {
+    text: []const u8,
+    at: usize = 0,
+    decoders: [json_decodes_max + 1]Decoder = undefined,
+    decoder_count: usize = 0,
+
+    fn init(text: []const u8, reading: Reading) Reader {
+        var reader: Reader = .{ .text = text };
+        switch (reading.json) {
+            .as_is => {},
+            .decodes => |decodes| for (0..decodes) |_| reader.add(.json),
+            .any_run => reader.add(.any_run),
+        }
+        if (reading.url) reader.add(.url);
+        return reader;
     }
-    if (escapes.json != .as_is and byte == '\\') {
-        const run_end = backslashRunEnd(text, at);
-        const run = readEscapeRun(run_end - at, escapes.json);
-        if (run == .literal) return null;
-        if (run_end + 5 > text.len or text[run_end] != 'u') return null;
-        const code = hexValue(text[run_end + 1 .. run_end + 5]) orelse return null;
-        if (code >= 0x80 or !isWordByte(@intCast(code))) return null;
-        return .{ .byte = @intCast(code), .len = run_end + 5 - at, .starts_word = run == .starts_word };
+
+    fn add(self: *Reader, kind: Decoder.Kind) void {
+        self.decoders[self.decoder_count] = .{ .kind = kind };
+        self.decoder_count += 1;
     }
-    return null;
+
+    fn next(self: *Reader) ?ReadByte {
+        return self.shown(self.decoder_count);
+    }
+
+    /// The next byte that the first `depth` decoders show.
+    fn shown(self: *Reader, depth: usize) ?ReadByte {
+        if (depth == 0) {
+            if (self.at == self.text.len) return null;
+            defer self.at += 1;
+            return .{ .byte = self.text[self.at], .at = self.at };
+        }
+        const decoder = &self.decoders[depth - 1];
+        while (true) {
+            while (decoder.ahead_len < Decoder.ahead_max) {
+                decoder.ahead[decoder.ahead_len] = self.shown(depth - 1) orelse break;
+                decoder.ahead_len += 1;
+            }
+            if (decoder.ahead_len == 0) return null;
+            if (decoder.decodeNext()) |read| return read;
+        }
+    }
+};
+
+/// One decode of a reading, with the bytes it has read ahead.
+const Decoder = struct {
+    kind: Kind,
+    ahead: [ahead_max]ReadByte = undefined,
+    ahead_len: usize = 0,
+
+    const Kind = enum { json, any_run, url };
+    const ahead_max = "\\u0000".len;
+
+    /// The next byte this decode shows of the bytes ahead, at least one, or
+    /// null when it only passed some.
+    fn decodeNext(self: *Decoder) ?ReadByte {
+        return switch (self.kind) {
+            .json => self.decodeJson(),
+            .any_run => self.decodeAnyRun(),
+            .url => self.decodeUrl(),
+        };
+    }
+
+    /// As a JSON string decodes it. An escape that is not one stays as its
+    /// bytes, as a lenient parser keeps it.
+    fn decodeJson(self: *Decoder) ReadByte {
+        const first = self.ahead[0];
+        if (first.byte != '\\' or self.ahead_len < 2) return self.take(1, first.byte);
+        if (jsonEscapeByte(self.ahead[1].byte)) |byte| return self.take(2, byte);
+        return self.takeUnicodeEscape(1) orelse self.take(1, first.byte);
+    }
+
+    /// As `JsonReading.any_run` says: a backslash that another follows is
+    /// passed, so the run's last one, with the escape after it, shows the
+    /// escape's byte.
+    fn decodeAnyRun(self: *Decoder) ?ReadByte {
+        const first = self.ahead[0];
+        if (first.byte != '\\') return self.take(1, first.byte);
+        if (self.ahead_len > 1 and self.ahead[1].byte == '\\') {
+            _ = self.take(1, first.byte);
+            return null;
+        }
+        return self.takeUnicodeEscape(1) orelse self.take(1, first.byte);
+    }
+
+    fn decodeUrl(self: *Decoder) ReadByte {
+        const first = self.ahead[0];
+        if (first.byte == '%' and self.ahead_len >= 3) {
+            const digits = [_]u8{ self.ahead[1].byte, self.ahead[2].byte };
+            if (hexValue(&digits)) |value| return self.take(3, @intCast(value));
+        }
+        return self.take(1, first.byte);
+    }
+
+    /// The `\uXXXX` escape whose backslash is the byte before `at` in the
+    /// bytes ahead, taken with the bytes before it, or null when none is
+    /// there.
+    fn takeUnicodeEscape(self: *Decoder, at: usize) ?ReadByte {
+        if (self.ahead_len < at + 5 or self.ahead[at].byte != 'u') return null;
+        var digits: [4]u8 = undefined;
+        for (&digits, self.ahead[at + 1 .. at + 5]) |*digit, read| digit.* = read.byte;
+        const code = hexValue(&digits) orelse return null;
+        return self.take(at + 5, if (code < 0x80) @intCast(code) else non_ascii_byte);
+    }
+
+    /// `byte`, spelled by the first `len` bytes ahead, which it drops.
+    fn take(self: *Decoder, len: usize, byte: u8) ReadByte {
+        const at = self.ahead[0].at;
+        std.mem.copyForwards(ReadByte, self.ahead[0 .. self.ahead_len - len], self.ahead[len..self.ahead_len]);
+        self.ahead_len -= len;
+        return .{ .byte = byte, .at = at };
+    }
+};
+
+/// The byte a JSON string's two-byte escape `\` and `letter` spells, or null
+/// when it spells none.
+fn jsonEscapeByte(letter: u8) ?u8 {
+    return switch (letter) {
+        '\\', '"', '/' => letter,
+        'b' => 0x08,
+        'f' => 0x0c,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        else => null,
+    };
 }
 
 /// The value of `digits`, ASCII hex digits only, or null when one is not.
@@ -402,12 +486,53 @@ fn isWordByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.';
 }
 
-/// The length of the line break at `at`: `\n` or `\r`, or the `\n` and
-/// `\r` escapes a JSON string writes for them; zero for none.
-fn lineBreakLenAt(text: []const u8, at: usize) usize {
-    if (text[at] == '\n' or text[at] == '\r') return 1;
-    if (text[at] == '\\' and at + 1 < text.len and (text[at + 1] == 'n' or text[at + 1] == 'r')) return 2;
-    return 0;
+/// The line breaks of a text, passed in order: `\n` or `\r`, or the `\n` or
+/// `\r` escape that one JSON decode writes for them, after an odd run of
+/// backslashes. An even run is a literal backslash in a JSON string, such as
+/// `C:\\new`, so it ends no line: a nested string's line can start in a
+/// string beside it, and nothing before a secret-named word on its line may
+/// leave.
+const LineBreaks = struct {
+    text: []const u8,
+    /// Where the line after the last break passed starts.
+    line_start: usize = 0,
+    /// Where the next break ends, or null when no break is left.
+    next_end: ?usize,
+
+    fn init(text: []const u8) LineBreaks {
+        return .{ .text = text, .next_end = lineBreakEndFrom(text, 0) };
+    }
+
+    /// Passes each break that ends at or before `at`, and says whether it
+    /// passed one.
+    fn passTo(self: *LineBreaks, at: usize) bool {
+        var passed = false;
+        while (self.next_end) |end| {
+            if (end > at) break;
+            self.line_start = end;
+            self.next_end = lineBreakEndFrom(self.text, end);
+            passed = true;
+        }
+        return passed;
+    }
+};
+
+/// The end of the first line break at or after `from`, which is not inside
+/// a run of backslashes, or null when none is.
+fn lineBreakEndFrom(text: []const u8, from: usize) ?usize {
+    var at = from;
+    while (at < text.len) {
+        if (text[at] == '\n' or text[at] == '\r') return at + 1;
+        if (text[at] != '\\') {
+            at += 1;
+            continue;
+        }
+        const run_end = backslashRunEnd(text, at);
+        const escapes_break = run_end < text.len and (text[run_end] == 'n' or text[run_end] == 'r');
+        if (escapes_break and (run_end - at) % 2 == 1) return run_end + 1;
+        at = run_end;
+    }
+    return null;
 }
 
 /// What the model read from a call, as `result` shows it.
@@ -791,6 +916,51 @@ test "free text reads a key that mixes literal backslashes with JSON escapes, at
     inline for (shapes) |shape| try expectCutBeforeShape(alloc, shape);
 }
 
+test "free text reads a key whose escape the decode before it writes, as a real JSON or URL decoder does" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6470: B1. A JSON decoder writes plain bytes, so a `\`,
+    // `u`, hex digit, or `%` that one decode writes starts an escape in the
+    // next one.
+    const shapes = [_][]const u8{
+        \\{"o":"{\"\\\u00750061pi_key\":\"opaque-syn-u\"}"}
+        ,
+        \\{"o":"{\"\u005cu0061pi_key\":\"opaque-syn-bs\"}"}
+        ,
+        \\{"o":"{\"\\u00\u00361pi_key\":\"opaque-syn-hex\"}"}
+        ,
+        \\{"u":"https://example.com/?api\u00255Fkey=opaque-syn-pct"}
+        ,
+    };
+    inline for (shapes) |shape| try expectCutBeforeShape(alloc, shape);
+}
+
+test "free text reads JSON nested three levels deep inside the output envelope of a shell call" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6470: B2. A shell call's result writes the command's
+    // output as one more JSON string, which doubles every backslash run.
+    const level_3 =
+        \\{"o":"{\"p\":\"{\\\"\\\\\\\\u004a\\\\u0070i_\u006bey\\\": \\\"opaque-level-3\\\"}\"}"}
+    ;
+    var envelope: std.Io.Writer.Allocating = .init(alloc);
+    defer envelope.deinit();
+    try envelope.writer.writeAll("{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":");
+    try text_utils.writeJsonCompact("head: ok\n" ++ level_3 ++ "\n", &envelope.writer);
+    try envelope.writer.writeByte('}');
+    const preview = try previewResult(alloc, envelope.written());
+    defer preview.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null);
+    try std.testing.expectStringStartsWith(preview.text, "{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"head: ok\\n" ++ secret_cut_marker);
+}
+
+test "a key nested two levels deep cuts its whole line, also past a doubled backslash before an n" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6470: F2. `C:\\new` is a literal backslash in a JSON
+    // string, not a line break, so the value before it is on the key's line.
+    try expectCutBeforeShape(alloc,
+        \\{"val":"opaque-before-winpath","p":"C:\\new","o":"{\"\\\\u004a\\u0070\u0069_key\":\"opaque-after-winpath\"}"}
+    );
+}
+
 test "the scan finds a secret-named word whenever the oracle's escape readings do, for every run before each escape" {
     // Each of `a`, `p`, and `i` in `api_key` is written as itself or as an
     // escape after a run of one to eight backslashes. `a` is spelled
@@ -857,16 +1027,20 @@ test "the fuzz oracle reads escapes on its own, apart from the scan" {
         "\\\\\\\\u004a\\\\u0070\\u0069_key",
         "\\u0061pi%5Fkey",
         "\\u+04a\\u0070i_key",
+        // A byte an escape wrote starts an escape in the next decode, as a
+        // real decoder reads it: `\u0025` is a `%`, and `\u005c` a backslash.
+        "api\\u00255Fkey",
+        "\\u005cu0061pi_key",
+        "\\\\\\u00750061pi_key",
+        // Four decodes, as a shell call's output envelope adds one.
+        "\\\\\\\\\\\\\\\\u0061pi_key",
     };
     for (secret) |text| try std.testing.expect(try escapeReadingsHoldSecretWord(alloc, text));
     const plain = [_][]const u8{
         "name: demo",
         "\\u004api",
         "%4api",
-        // A byte an escape wrote never starts another escape: `\u0025` is a
-        // `%`, and `\u005c` a backslash, both taken as they are.
-        "api\\u00255Fkey",
-        "\\u005cu0061pi_key",
+        "\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\u0061pi_key",
     };
     for (plain) |text| try std.testing.expect(!try escapeReadingsHoldSecretWord(alloc, text));
 }
@@ -933,90 +1107,74 @@ fn expectNoSecretWordShown(alloc: Allocator, value: std.json.Value) !void {
     }
 }
 
-/// The JSON decodes the oracle reads, as many as the scan's levels.
-const oracle_json_levels = 3;
+/// The JSON decodes the oracle reads, as many as the scan reads.
+const oracle_json_decodes = 4;
 
 /// Whether `text` holds a name or part of the key rule in one of the
 /// readings the scan must cover, written apart from the scan so that the
-/// fuzz target checks it: `text` decoded as JSON zero to three times, each
+/// fuzz target checks it: `text` decoded as JSON zero to four times, each
 /// time as a JSON parser decodes a string, then with URL escapes decoded or
-/// not. A byte that an escape wrote is taken as it is by every later decode,
-/// as the scan takes it: `\u005c` is a backslash that starts no escape.
+/// not. Each decode writes plain bytes, so a later one reads a byte an
+/// earlier one wrote as it reads any other: `\u005c` is a backslash that
+/// can start the next decode's escape.
 fn escapeReadingsHoldSecretWord(alloc: Allocator, text: []const u8) Allocator.Error!bool {
     const bytes = try alloc.dupe(u8, text);
     defer alloc.free(bytes);
-    const written = try alloc.alloc(bool, text.len);
-    defer alloc.free(written);
-    @memset(written, false);
     const url_read = try alloc.alloc(u8, text.len);
     defer alloc.free(url_read);
     var len = text.len;
     var decodes: usize = 0;
     while (true) : (decodes += 1) {
         if (text_utils.hasSecretKeyPart(bytes[0..len])) return true;
-        if (text_utils.hasSecretKeyPart(oracleUrlDecode(url_read, bytes[0..len], written[0..len]))) return true;
-        if (decodes == oracle_json_levels) return false;
-        len = oracleJsonDecode(bytes[0..len], written[0..len]);
+        if (text_utils.hasSecretKeyPart(oracleUrlDecode(url_read, bytes[0..len]))) return true;
+        if (decodes == oracle_json_decodes) return false;
+        len = oracleJsonDecode(bytes[0..len]);
     }
 }
 
 /// Decodes the JSON string escapes in `bytes` in place, as a JSON parser
-/// does, and marks each byte an escape wrote in `written`. A pair of
-/// backslashes stays a backslash that a later decode reads, and an escape
-/// that is not one stays as its bytes. Returns the decoded length.
-fn oracleJsonDecode(bytes: []u8, written: []bool) usize {
+/// does. An escape that is not one stays as its bytes. Returns the decoded
+/// length.
+fn oracleJsonDecode(bytes: []u8) usize {
     var in: usize = 0;
     var out: usize = 0;
-    while (in < bytes.len) {
-        var byte = bytes[in];
-        var from_escape = written[in];
-        var len: usize = 1;
-        if (byte == '\\' and !from_escape and in + 1 < bytes.len and !written[in + 1]) {
-            switch (bytes[in + 1]) {
-                '\\' => len = 2,
-                '"', '/' => {
-                    byte = bytes[in + 1];
-                    from_escape = true;
-                    len = 2;
-                },
-                'b', 'f', 'n', 'r', 't' => {
-                    byte = ' ';
-                    from_escape = true;
-                    len = 2;
-                },
-                'u' => if (in + 6 <= bytes.len and std.mem.findScalar(bool, written[in + 2 .. in + 6], true) == null) {
-                    if (oracleHex(bytes[in + 2 .. in + 6])) |code| {
-                        byte = if (code < 0x80) @intCast(code) else ' ';
-                        from_escape = true;
-                        len = 6;
-                    }
-                },
-                else => {},
-            }
-        }
-        bytes[out] = byte;
-        written[out] = from_escape;
-        out += 1;
-        in += len;
+    while (in < bytes.len) : (out += 1) {
+        const spelled = oracleJsonByte(bytes[in..]);
+        bytes[out] = spelled.byte;
+        in += spelled.len;
     }
     return out;
 }
 
-/// `bytes` with each URL `%XX` escape of its own bytes that spells a word
-/// byte decoded, and any other escape read as a space, written to `out`.
-fn oracleUrlDecode(out: []u8, bytes: []const u8, written: []const bool) []const u8 {
+/// The byte a JSON string spells at the start of `bytes`, which is not
+/// empty, and how many bytes spell it. A control byte or a character outside
+/// ASCII reads as a space, which no later decode reads otherwise.
+fn oracleJsonByte(bytes: []const u8) struct { byte: u8, len: usize } {
+    if (bytes[0] != '\\' or bytes.len < 2) return .{ .byte = bytes[0], .len = 1 };
+    switch (bytes[1]) {
+        '\\', '"', '/' => return .{ .byte = bytes[1], .len = 2 },
+        'b', 'f', 'n', 'r', 't' => return .{ .byte = ' ', .len = 2 },
+        else => {},
+    }
+    const code = if (bytes[1] == 'u' and bytes.len >= 6) oracleHex(bytes[2..6]) else null;
+    if (code) |value| return .{ .byte = if (value < 0x80) @intCast(value) else ' ', .len = 6 };
+    return .{ .byte = '\\', .len = 1 };
+}
+
+/// `bytes` with each URL `%XX` escape that spells a word byte decoded, and
+/// any other escape read as a space, written to `out`.
+fn oracleUrlDecode(out: []u8, bytes: []const u8) []const u8 {
     var in: usize = 0;
     var len: usize = 0;
     while (in < bytes.len) : (len += 1) {
-        if (bytes[in] == '%' and in + 3 <= bytes.len and std.mem.findScalar(bool, written[in .. in + 3], true) == null) {
-            if (oracleHex(bytes[in + 1 .. in + 3])) |value| {
-                out[len] = if (isWordByte(@intCast(value))) @intCast(value) else ' ';
-                in += 3;
-                continue;
-            }
+        const value = if (bytes[in] == '%' and in + 3 <= bytes.len) oracleHex(bytes[in + 1 .. in + 3]) else null;
+        if (value) |byte| {
+            out[len] = if (isWordByte(@intCast(byte))) @intCast(byte) else ' ';
+            in += 3;
+        } else {
+            out[len] = bytes[in];
+            in += 1;
         }
-        out[len] = bytes[in];
-        in += 1;
     }
     return out[0..len];
 }
