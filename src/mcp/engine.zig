@@ -99,9 +99,10 @@ pub const Status = struct {
     /// fx accepted a tool list of this server at least once (`Server.hasToolList`), so `tools` counts a list the
     /// server sent, also while it is idle. A server can list no tools, so `tools > 0` does not say it.
     tools_known: bool = false,
-    /// How many tool lists of the server fx accepted (`Server.listsPublished`): a new list counts even with the same
-    /// tools as the last. 0 before the first.
-    lists_published: u64 = 0,
+    /// How many listings of the server's tools fx started (`Server.listingsStarted`), and which of them brought the
+    /// list `tools` counts (`Server.listListing`), 0 before the first.
+    listings_started: u64 = 0,
+    list_listing: u64 = 0,
     last_error: ?[]const u8,
     /// Why fx refused the last list the server answered (`Server.listRefusal`), in the words of `tools.Refusal`,
     /// which may name the HTTP status fx read; null when it did not. It is no failure of the server: `phase` and
@@ -285,7 +286,8 @@ pub const Engine = struct {
             .version = if (slot.server) |s| s.protocolVersion() else null,
             .tools = if (slot.server) |s| s.toolList().len() else 0,
             .tools_known = if (slot.server) |s| s.hasToolList() else false,
-            .lists_published = if (slot.server) |s| s.listsPublished() else 0,
+            .listings_started = if (slot.server) |s| s.listingsStarted() else 0,
+            .list_listing = if (slot.server) |s| s.listListing() else 0,
             .last_error = slot.last_error,
             .list_refusal = if (slot.server) |s| s.listRefusal() else null,
             .list_unavailable = if (slot.server) |s| s.listUnavailable() else 0,
