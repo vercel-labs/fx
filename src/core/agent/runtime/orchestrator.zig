@@ -13643,6 +13643,9 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
+            // Each send's trace record names its try, so a trace links a
+            // failed try to the one that answered.
+            model_request.trace_ctx.try_number = request_recovery.tryNumber();
             const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {

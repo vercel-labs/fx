@@ -211,6 +211,9 @@ fn recordProviderResultMetric(
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
             facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            // The rule the turn takes a reply by, so a reply that did not
+            // answer, such as one cut off before its finish, is no success.
+            if (failure == null) facts.disposition = types.classifyProviderCompletion(completion);
             break :facts facts;
         },
     );
@@ -360,6 +363,37 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     try std.testing.expectEqualStrings("", calls[0].servedBy());
     try std.testing.expectEqualStrings("gen_01JC7P5XQ2M8VZ000000000001", calls[1].generationId());
     try std.testing.expectEqualStrings("bedrock", calls[1].servedBy());
+}
+
+test "a reply that came back with status 200 but did not answer is a failed call in the trace, with its try" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const ctx: TraceContext = .{ .turn_id = 4, .step_id = 9, .try_number = 1 };
+    // Cut off before its finish, ended by a provider error frame, a finish
+    // that does not match its calls, and two answers.
+    const cut: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "partial" } } };
+    const error_frame: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error } } };
+    const mismatched: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .tool_calls } } };
+    const answered: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    const at_limit: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "long", .finish_reason = .length } } };
+    for ([_]agent_stream_provider.Result{ cut, error_frame, mismatched, answered, at_limit }) |result| {
+        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null);
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 5), diagnostics.snapshotNetworkCalls(&calls));
+    const expected = [_]?types.ProviderCompletionDisposition{ .interrupted, .provider_failure, .invalid_completion, null, null };
+    for (calls[0..5], expected) |*call, unanswered| {
+        try std.testing.expectEqual(@as(u16, 200), call.status);
+        try std.testing.expectEqual(unanswered, call.unanswered());
+        try std.testing.expectEqual(unanswered != null, call.isError());
+        try std.testing.expectEqual(@as(u16, 1), call.try_number);
+    }
+    const totals = diagnostics.networkLifetimeStats();
+    try std.testing.expectEqual(@as(u64, 3), totals.error_calls);
+    try std.testing.expectEqual(@as(u64, 2), totals.ok_calls);
+    var kept: [diagnostics.failed_network_call_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.snapshotFailedNetworkCalls(&kept));
 }
 
 test "gateway request scratch is released across success failure cancellation and retries" {

@@ -189,6 +189,12 @@
 //!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
 //!   the time from its start to that output, even when it then failed or was
 //!   cancelled. Web search calls have none of the three.
+//!   A reply that came back with status 200 but did not answer its request
+//!   has `outcome`: `interrupted` (it stopped before its finish),
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. Each
+//!   send of a turn's request has `try`, its number among the sends of that
+//!   request, and a failed one has `recovered_on_try` when a later try of the
+//!   same request answered and the ring holds it.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
@@ -1588,6 +1594,8 @@ fn writeNetworkProblems(p: *Records, chat: u64) !void {
     const buf = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
     const calls = ofChat(diagnostics.NetworkCall, buf[0..diagnostics.snapshotFailedNetworkCalls(buf)], chat);
     const count = calls.len;
+    const window_buf = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
+    const window = ofChat(diagnostics.NetworkCall, window_buf[0..diagnostics.snapshotNetworkCalls(window_buf)], chat);
     var reported: usize = 0;
     var index = count;
     while (index > 0 and reported < network_problems_shown) {
@@ -1596,7 +1604,7 @@ fn writeNetworkProblems(p: *Records, chat: u64) !void {
         reported += 1;
         try beginProblem(p, "network_call");
         try p.beginObject("call");
-        try writeNetworkCallFields(p, call);
+        try writeNetworkCallFields(p, call, window);
         try p.endObject();
         try p.end();
     }
@@ -2375,7 +2383,10 @@ fn subagentIdSeenBefore(calls: []const diagnostics.ToolCallMetric, subagent_id: 
     return false;
 }
 
-noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !void {
+/// Writes `call`'s fields. `window` is the network window the trace holds:
+/// a failed send of a turn's request names the later try of the same
+/// request that answered, when the window holds it.
+noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall, window: []const diagnostics.NetworkCall) !void {
     // Gateway text comes from outside fx, so it is masked like tool output.
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
@@ -2385,6 +2396,9 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .source = sourceId(call.subagent_id),
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
+        .outcome = maybeText(if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .@"try" = nzU64(call.try_number),
+        .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
         .response_bytes = call.response_bytes,
         .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
@@ -2404,6 +2418,17 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .gateway_schema = optMasked(call.gatewaySchemaDiagnostic()),
         .request_shape = optMasked(call.gatewayRequestShape()),
     });
+}
+
+/// The later try of `failed`'s request that answered, when `failed` is a
+/// failed send of a turn's request and `window` holds that try.
+fn recoveredOnTry(failed: *const diagnostics.NetworkCall, window: []const diagnostics.NetworkCall) ?u16 {
+    if (!failed.isError() or failed.try_number == 0 or failed.turn_id == 0) return null;
+    for (window) |*call| {
+        if (call.turn_id != failed.turn_id or call.step_id != failed.step_id or call.chat != failed.chat) continue;
+        if (call.try_number > failed.try_number and !call.isError()) return call.try_number;
+    }
+    return null;
 }
 
 /// The chat's totals, its per-turn rollup, and whether the bounded ring
@@ -2476,12 +2501,12 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
     }
     for (calls) |*call| {
         try r.begin("network_call");
-        try writeNetworkCallFields(r, call);
+        try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
     for (kept) |*call| {
         try r.begin("failed_network_call");
-        try writeNetworkCallFields(r, call);
+        try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
     if (comptime !diagnostics.os_errors_kept) return;
@@ -4721,7 +4746,7 @@ test "network call record writes the generation, served-by, and effort the reque
     call.setServedBy("bedrock");
     call.setEffort("high");
     try w.records.begin("network_call");
-    try writeNetworkCallFields(&w.records, &call);
+    try writeNetworkCallFields(&w.records, &call, &.{});
     try w.records.end();
 
     var trace = try w.trace();
@@ -4738,7 +4763,7 @@ test "network call record leaves out the generation, served-by, and effort when 
     var call: diagnostics.NetworkCall = .{ .started_at_ms = 1_700_000_000_123, .status = 200 };
     call.setModel("provider/model-a");
     try w.records.begin("network_call");
-    try writeNetworkCallFields(&w.records, &call);
+    try writeNetworkCallFields(&w.records, &call, &.{});
     try w.records.end();
 
     var trace = try w.trace();
@@ -8047,6 +8072,50 @@ test "a trace of one chat lists and counts only that chat's records and those th
     try std.testing.expectEqualStrings("other_read", try testString(try testObject(try their_trace.one("problem"), "call"), "call_id"));
 }
 
+test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Try 1 streamed and stopped before its finish; fx sent the request again
+    // and try 2 answered. A compaction call of the same step names no try.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 200, .turn_id = 3, .step_id = 5, .try_number = 1, .disposition = .interrupted });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_500, .status = 200, .turn_id = 3, .step_id = 5, .disposition = .completed });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 5, .try_number = 2, .disposition = .completed });
+    // A step whose failed try nothing answered names no recovery.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 3_000, .status = 200, .turn_id = 3, .step_id = 6, .try_number = 1, .disposition = .provider_failure });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "ok"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "errors"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(try testObject(summary, "session"), "errors"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "kept_failures"));
+
+    const cut = try trace.nth("failed_network_call", 0);
+    try std.testing.expectEqualStrings("interrupted", try testString(cut, "outcome"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(cut, "try"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(cut, "recovered_on_try"));
+    const unrecovered = try trace.nth("failed_network_call", 1);
+    try std.testing.expectEqualStrings("provider_failure", try testString(unrecovered, "outcome"));
+    try std.testing.expect(unrecovered.get("recovered_on_try") == null);
+    // The answer and the compaction call carry no outcome, and only the
+    // turn's own sends name a try.
+    const answer = try trace.nth("network_call", 2);
+    try std.testing.expect(answer.get("outcome") == null);
+    try std.testing.expectEqual(@as(i64, 2), try testInt(answer, "try"));
+    try std.testing.expect((try trace.nth("network_call", 1)).get("try") == null);
+
+    // The newest failure comes first among the problems; each keeps its own words.
+    try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
+    const problem_cut = try testObject(try trace.nth("problem", 1), "call");
+    try std.testing.expectEqualStrings("interrupted", try testString(problem_cut, "outcome"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(problem_cut, "recovered_on_try"));
+}
+
 test "a chat that keeps no totals says so and never claims complete coverage" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -10116,13 +10185,13 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     nc_full.setGatewaySchemaDiagnostic("missing field");
     nc_full.setGatewayRequestShape("messages=2");
     try r.begin("network_call");
-    try writeNetworkCallFields(r, &nc_full);
+    try writeNetworkCallFields(r, &nc_full, &.{});
     try r.end();
 
     var nc_min: diagnostics.NetworkCall = .{ .started_at_ms = 0 };
     nc_min.setModel("openai/gpt-5");
     try r.begin("network_call");
-    try writeNetworkCallFields(r, &nc_min);
+    try writeNetworkCallFields(r, &nc_min, &.{});
     try r.end();
 
     // 7. writeSignInEventFields + writeModelCatalogEventFields.
