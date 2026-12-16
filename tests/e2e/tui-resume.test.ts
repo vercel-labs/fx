@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -511,6 +511,61 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
     TIMEOUT * 2,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "resume at the bottom keeps the shell still until first paint and the transcript still on exit",
+  async () => {
+    const home = createIsolatedTestHome();
+    const tape = join(home, "resume.fxtape");
+    const stderrPath = join(home, "stderr.log");
+    const size = { cols: 100, rows: 24 };
+    const prior = "LAST_SHELL_LINE";
+    const last = "LAST_REPLY_LINE";
+    const gateway = startFakeGateway([fakeGatewayFinalText("filler\n".repeat(40) + last)]);
+    const env = gatewayEnv(home, gateway);
+    let active: TmuxSession | undefined;
+    try {
+      const seed = await runFx(["ask", "--json", "Fill the screen."], { cwd: home, env, timeoutMs: TIMEOUT });
+      expect(seed.code).toBe(0);
+      const id = sessionIdFromHome(home);
+      const shell = `\x1b[${size.rows - 1};1H${prior}\r\n`;
+      const launch = `printf '%s' ${shellQuote(shell)}; ${shellQuote(FX_BIN)} --resume ${shellQuote(id)}; printf 'SHELL_STATUS_%s' "$?"; read -r line`;
+      active = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: home,
+        env: { ...env, FX_RECORD: tape },
+        width: size.cols, height: size.rows, stderrPath,
+      });
+      await active.waitForText(last, TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      const before = await active.capturePaneGrid();
+      const lastRow = before.findIndex(row => row.includes(last));
+      expect(lastRow).toBeGreaterThan(0);
+      await active.sendKeys("C-c");
+      await active.waitForText("again to exit", TIMEOUT);
+      await active.sendKeys("C-c");
+      await active.waitForText("SHELL_STATUS_0", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const after = await active.capturePaneGrid();
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, prior)).toBe(1);
+      expect(scrollback).toContain(`${RESUME_LABEL}\n${RESUME_COMMAND} ${id}`);
+
+      // Replay up to the cursor hide that starts the first paint, even on a fast resume.
+      const bytes = writtenBytesAfterExit(tape);
+      const paint = bytes.indexOf("\x1b[?25l");
+      expect(paint).toBeGreaterThan(0);
+      const gap = replayPaneBytes(home, home, "gap", size, Buffer.concat([Buffer.from(shell), bytes.subarray(0, paint)]));
+      expect({ shell: gap.indexOf(prior), reply: after.findIndex(row => row.includes(last)) })
+        .toEqual({ shell: size.rows - 2, reply: lastRow });
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  },
+  TIMEOUT * 2,
+);
 
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",
@@ -19938,6 +19993,87 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
       expect(trace()).toContain("model catalog copy adopted entries=1");
       expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A model released after the first launch saved its catalog is not in the
+// copy, so the second launch waits for its own fetch to judge the launch's
+// --model and --effort (`src/core/app/model_cache_runtime.zig` `copyAnswerFor`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --model and --effort newer than the saved catalog waits for the fetch and keeps both",
+  async () => {
+    const fixture = resumeFixture("fx-resume-newer-than-copy-");
+    const savedModel = "test/cap-model";
+    const newModel = "test/new-release";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let listNew = false;
+    let holdModels = false;
+    let modelsAsked = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_ON_NEW_RELEASE_4707");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsAsked = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        const levels = [{ type: "effort", values: ["low", "medium", "high"] }];
+        const saved = { id: savedModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels };
+        return listNew ? [saved, { id: newModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels }] : [saved];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: savedModel })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      listNew = true;
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, `-c --model ${newModel} --effort high`, "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => modelsAsked && trace().includes("model catalog copy adopted entries=1") && trace().includes("launch effort catalog wait begin"),
+        "the resumed turn waiting for the launch's own catalog",
+      );
+      // The copy cannot name the new model's levels, so the request has not gone out.
+      expect(resumedBodies).toHaveLength(0);
+      releaseModels();
+
+      await active.waitForReplyAndTurnEnd("RESUMED_ON_NEW_RELEASE_4707", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBe("high");
+      expect(trace()).toContain("launch effort checked effort=high verdict=listed turn_effort=high");
+      const screen = await active.captureFullScrollback();
+      expect(screen).not.toContain("is not kept for this session");
+      expect(screen).not.toContain("is not available for model");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       releaseModels();

@@ -109,9 +109,10 @@ pub fn rank(
             mcp_tool_schema_search_bytes,
         )];
         // In a search of one server, its name is in every tool's server field,
-        // alias, and tags (`tool_names.tagsFor`), so those say nothing about
-        // which tool fits and stay out; the alias still names its tool
-        // exactly as an identity, and the tags add only the tool's own name.
+        // alias, and tags (`tool_names.tagsFor`), and its instructions are the
+        // same for every tool, so those say nothing about which tool fits and
+        // stay out; the alias still names its tool exactly as an identity, and
+        // the tags add only the tool's own name.
         const scoped = request.server != null;
         document.* = .{
             .identities = .{ tool.original_name, tool.prefixed_name },
@@ -126,7 +127,7 @@ pub fn rank(
             .secondary = .{
                 searchable_description,
                 searchable_schema,
-                searchable_instructions,
+                if (scoped) "" else searchable_instructions,
             },
         };
     }
@@ -1067,7 +1068,8 @@ test "a search of one server finds its tools by their own words, and a search of
         tags_made += 1;
         candidate.* = .{
             .server_name = "shop",
-            .instructions = null,
+            // The server's own instructions, the same for each of its tools.
+            .instructions = "Use the shop server for any receipt.",
             .tool = tool,
             .binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
         };
@@ -1075,6 +1077,10 @@ test "a search of one server finds its tools by their own words, and a search of
     const Case = struct { server: ?[]const u8, query: []const u8, found: []const []const u8 };
     const cases = [_]Case{
         .{ .server = "shop", .query = "shop whalebone zzz", .found = &.{} },
+        // The instructions name the server and its words for every tool, so
+        // they say nothing about which tool fits.
+        .{ .server = "shop", .query = "receipt", .found = &.{"mcp_shop_get_receipt"} },
+        .{ .server = "shop", .query = "shop receipt extra", .found = &.{} },
         .{ .server = "shop", .query = "shop invoice", .found = &.{"mcp_shop_get_receipt"} },
         .{ .server = "shop", .query = "shop invoice extra", .found = &.{} },
         // Its own description holds the server's name, which counts there.
