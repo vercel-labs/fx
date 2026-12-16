@@ -815,10 +815,8 @@ fn buildFooterSurfaceProjection(
         .allocated_rows = allocated_rows,
         .shown_surface = if (viewer_active)
             "full_transcript"
-        else if (file_request != null)
-            "file_approval"
-        else if (approval_active)
-            "approval"
+        else if (sizing_request) |request|
+            approvalSurface(request)
         else if (question_projection != null)
             "question"
         else if (wait_card_projection != null)
@@ -1410,10 +1408,15 @@ pub fn commitSurfaceFooterFrame(
     shell.footer_viewport.trace_paint_frame = frame.trace_paint_frame;
 }
 
+/// The surface name of an approval, inline in the footer or on the approval screen.
+pub fn approvalSurface(request: permission_request.PermissionRequest) []const u8 {
+    return if (request.file != null) "file_approval" else "approval";
+}
+
 /// Records a `surface` render event when the surface on top of the footer changes, with the screen's size, so a
 /// trace shows which picker, menu, or prompt the person saw and closed before the one it was taken from. It never
-/// records keys or text.
-fn noteShownSurface(shell: *TranscriptRuntime, surface: []const u8) void {
+/// records keys or text. Every committed frame calls it, inline or on the alternate screen.
+pub fn noteShownSurface(shell: *TranscriptRuntime, surface: []const u8) void {
     if (std.mem.eql(u8, shell.trace_shown_surface, surface)) return;
     diagnostics.recordRenderEvent(.surface, "surface={s} was={s} cols={d} rows={d}", .{ surface, shell.trace_shown_surface, shell.layout.cols, shell.layout.rows });
     shell.trace_shown_surface = surface;
@@ -1691,6 +1694,76 @@ test "a change of the footer's top surface is one renderer event with the screen
     try std.testing.expectEqual(diagnostics.RenderEventKind.surface, events[0].kind);
     try std.testing.expectEqualStrings("surface=models was=composer cols=38 rows=13", events[0].detail());
     try std.testing.expectEqualStrings("surface=composer was=models cols=104 rows=28", events[1].detail());
+}
+
+test "the measured footer names the surface the keys go to: the transcript, a prompt, a menu, or the composer" {
+    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const wait_card = @import("../../core/agent/wait_card.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = surfaceTestShell(24, 96);
+    defer shell.deinit(alloc);
+    var no_approval = ApprovalPrompt{};
+    defer no_approval.deinit(alloc);
+    var command_approval = ApprovalPrompt{};
+    defer command_approval.deinit(alloc);
+    try std.testing.expect(try command_approval.syncRequest(alloc, .{ .label = "shell.run echo named" }));
+    var file_approval = ApprovalPrompt{};
+    defer file_approval.deinit(alloc);
+    try std.testing.expect(try file_approval.syncRequest(alloc, .{
+        .label = "write_file src/profile.txt",
+        .file = surfaceTestApprovalFileRequest(surfaceTestApprovalProfilePreview()),
+    }));
+    var question = question_prompt.QuestionPrompt{};
+    defer question.deinit(alloc);
+    const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
+    try question.syncFrom(alloc, &entries);
+    var card: wait_card.WaitCardPrompt = .{};
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
+    const reason = "Out of credits";
+    @memcpy(status.text.bytes[0..reason.len], reason);
+    status.text.len = reason.len;
+    _ = card.sync(1, status, "payer");
+
+    const Cover = enum { none, full_transcript, file_approval, approval, question, wait_card, compact_command, help, slash };
+    const cases = [_]struct { cover: Cover, name: []const u8 }{
+        .{ .cover = .none, .name = "composer" },
+        // The full transcript covers an approval that waits under it.
+        .{ .cover = .full_transcript, .name = "full_transcript" },
+        .{ .cover = .file_approval, .name = "file_approval" },
+        .{ .cover = .approval, .name = "approval" },
+        .{ .cover = .question, .name = "question" },
+        .{ .cover = .wait_card, .name = "wait_card" },
+        .{ .cover = .compact_command, .name = "compact_command" },
+        .{ .cover = .help, .name = "help" },
+        .{ .cover = .slash, .name = "slash" },
+    };
+    for (cases) |case| {
+        var ctx = surfaceTestContext(&input);
+        try input.textReplacementState().replace(alloc, if (case.cover == .slash) "/he" else "");
+        var shown_approval = no_approval.projection();
+        switch (case.cover) {
+            .none, .slash => {},
+            .full_transcript => {
+                ctx.transcript_depth = .full;
+                shown_approval = command_approval.projection();
+            },
+            .file_approval => shown_approval = file_approval.projection(),
+            .approval => shown_approval = command_approval.projection(),
+            .question => ctx.question = question.projection(),
+            .wait_card => ctx.wait_card = &card,
+            .compact_command => ctx.statusline_menu.active = true,
+            .help => ctx.help_menu.active = true,
+        }
+        var measurement = try measureSurfaceFooter(alloc, &shell, shown_approval, ctx);
+        defer measurement.deinit(alloc);
+        try std.testing.expectEqualStrings(case.name, measurement.shown_surface);
+    }
+    // The approval screen names its request the way the footer does.
+    try std.testing.expectEqualStrings("file_approval", approvalSurface(file_approval.projection().?.request));
+    try std.testing.expectEqualStrings("approval", approvalSurface(command_approval.projection().?.request));
 }
 
 test "surface footer frame snapshots manual compaction blink with an inactive stream" {
