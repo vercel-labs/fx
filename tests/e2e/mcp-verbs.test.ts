@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -67,6 +67,22 @@ const fixtureServer = (extra: Record<string, unknown> = {}) => ({
   args: [MODERN_FIXTURE],
   ...extra,
 });
+
+/** The folder where fx keeps the names of each server's tools from its last list. */
+const savedToolNamesDir = (root: Root) => join(root.home, ".fx", "mcp-tools");
+
+/** The names each file in that folder holds, or none when there is no folder. Every file there is one fx renamed into
+ * place: a write's temporary file fails the test. */
+function savedToolNames(root: Root): string[][] {
+  const dir = savedToolNamesDir(root);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).map((name) => {
+    expect(name).toMatch(/^[0-9a-f]{64}\.json$/);
+    const saved = JSON.parse(readFileSync(join(dir, name), "utf8")) as { version: number; names: string[] };
+    expect(saved.version).toBe(1);
+    return saved.names;
+  });
+}
 
 const lineWith = (pane: string, text: string) => pane.split("\n").find((line) => line.includes(text)) ?? "";
 
@@ -261,6 +277,48 @@ describe("fx mcp", () => {
     expect(unknown.code).toBe(1);
     expect(unknown.stderr).toBe("No MCP server named nope. fx mcp list shows them.\n");
   });
+
+  // Before, `fx mcp show` woke from its wait for the list before fx kept the names of the list's tools, and exited while
+  // the names were written: they were lost, and the write's temporary file stayed in their folder.
+  test("show keeps the names of the server's tools on disk before it exits, and leaves no temporary file", async () => {
+    const root = createRoot({ mcpServers: { fixture: fixtureServer({ shared: false }) } });
+    for (let run = 0; run < 3; run++) {
+      rmSync(savedToolNamesDir(root), { recursive: true, force: true });
+      const shown = await mcp(root, "show", "fixture");
+      expect(shown.stderr).toBe("");
+      expect(shown.code).toBe(0);
+      expect(savedToolNames(root)).toEqual([["echo"]]);
+    }
+  }, 60_000);
+
+  // A launch names the tools of each server from the list an earlier launch got, before the server answers, and
+  // without waiting for it.
+  test("the next launch names a server's tools from its last list while the server has not answered", async () => {
+    const root = createRoot();
+    const hold = join(dirname(root.home), "hold");
+    // While `hold` is there, the server waits before it starts, so it answers nothing.
+    const held = {
+      command: "/bin/sh",
+      args: ["-c", 'while [ -e "$FX_TEST_HOLD" ]; do sleep 0.05; done; exec "$0" "$1"', process.execPath, MODERN_FIXTURE],
+      env: { FX_TEST_HOLD: hold },
+      shared: false,
+    };
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { fixture: held } }));
+    expect((await mcp(root, "show", "fixture")).code).toBe(0);
+    expect(savedToolNames(root)).toEqual([["echo"]]);
+
+    writeFileSync(hold, "");
+    const activeGateway = startFakeGateway([fakeGatewayFinalText("NAMED")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    gateway = activeGateway;
+    const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Which MCP tools are there?"], {
+      cwd: root.workspace,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: activeGateway.baseUrl, FX_GATEWAY_CHAT_URL: activeGateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      timeoutMs: 30_000,
+    });
+    rmSync(hold, { force: true });
+    expect(asked.code).toBe(0);
+    expect(activeGateway.requests[0]?.body ?? "").toContain("- fixture (1 tool): echo");
+  }, 60_000);
 
   // What fx refuses in a server's answer to tools/list, and the words it gives for each. The reply is raw text after the
   // request id, so a repeated key reaches fx as written.
