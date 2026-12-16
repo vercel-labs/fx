@@ -871,6 +871,11 @@ pub const RouteRecoveryStatus = struct {
     /// Set with `retrying` for a send the module made on its own after a
     /// failure (`recovery.nextAutomaticTry`). Not reported.
     own_resend: bool = false,
+    /// Set with `need_user` when fx's own resend of the same wait, at its
+    /// reset or on its poll, was refused the same way: the wait goes on,
+    /// and whoever heard of it, such as a subagent's parent, already knows.
+    /// Not reported.
+    repeat: bool = false,
     /// The status is a safety review's wait to try again
     /// (`tool_admission.zig` `ReviewWaitLine`), not the model request's.
     /// Not reported.

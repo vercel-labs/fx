@@ -17880,3 +17880,41 @@ tmuxTest("a subagent at a Codex usage limit goes on by itself at the reset", asy
   expect(joined(await session.capturePane())).not.toContain("What should fx do now?");
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
+
+// tests/tla/billing_wait/BillingWait.tla ParentToldOnce: fx's own resends of
+// a subagent's wait that are refused the same way are the same wait, so main
+// hears of it once and runs no turn for each resend.
+tmuxTest("a subagent whose plan limit stays tells main once, however often fx sends again by itself", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-plan-limit-told-once-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let childCalls = 0;
+  let notes = 0;
+  chatgptOauth = startFakeChatGptOAuth({
+    responsesHandler: async (body) => {
+      if (!body.includes("TOLD_ONCE_MAIN_TASK")) {
+        childCalls += 1;
+        return codexUsageLimit(1);
+      }
+      if (!body.includes('"main_call_1"')) {
+        return codexToolCallReply("main_call_1", "subagent", { request: { action: "message", agent: "payer", message: "TOLD_ONCE_CHILD_TASK" } });
+      }
+      if (body.includes("my last request failed and waits for the user")) notes += 1;
+      return codexTextReply(`TOLD_ONCE_MAIN_REPLY_${notes}`);
+    },
+  });
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "1000", FX_PERMISSION_MODE: "full-access",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("TOLD_ONCE_MAIN_TASK");
+  await session.waitForPane((pane) => joined(pane).includes("Usage limit reached for gpt-5.6-sol"), TIMEOUT);
+  // Each reset sends the subagent's request again, and each is refused.
+  await waitUntil(() => childCalls >= 4, "three resends of the subagent's request at its resets");
+  await session.waitForPane((pane) => joined(pane).includes("Usage limit reached for gpt-5.6-sol"), TIMEOUT);
+  expect(notes).toBe(1);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
