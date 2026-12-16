@@ -13147,6 +13147,8 @@ describe("cli: ask success", () => {
   for (const [placement, settings, call] of [
     ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
     ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+    // A field the tool does not take must not hide that no one can answer.
+    ["direct, with a field the tool does not take", {}, { name: "ask_user_question", input: { ...ASK_QUESTION, multiSelect: true } }],
   ] as const) {
     test(
       `fx ask --json offers no question tool (${placement}), a question call gets an error result, and the session resumes`,
@@ -16793,14 +16795,14 @@ describe("fx login Token Pass status", () => {
   );
 
   test(
-    "fx ask names its version and stable channel in turn context for dev-channel doc checks",
+    "fx ask reports its version and channel without prescribing a product or release workflow",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
       const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
       try {
-        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+        const ask = await runFx(["ask", "--json", "--no-save", "Explain this project's release process."], {
           cwd: workspace,
           env: {
             AI_GATEWAY_API_KEY: "fake-ask-version-key",
@@ -16824,9 +16826,11 @@ describe("fx login Token Pass status", () => {
           .join("\n");
         // The E2E binary is a stable build, as the --version test above expects.
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
-        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
-        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
-        expect(system).toContain("or waiting for release instead of trying it.");
+        expect(system).toContain("Check versions when they matter");
+        expect(system).toContain("For help using fx, consult https://fx.sh/llms.txt when needed.");
+        expect(system).not.toContain("fetch https://fx.sh/llms.txt first");
+        expect(system).not.toContain("fx upgrade --channel dev");
+        expect(system).not.toContain("patch, minor and major");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

@@ -1120,12 +1120,16 @@ fn readKeptTeam(alloc: Allocator) !?KeptTeam {
         else => return err,
     };
     defer fx_dir.close(io_mod.getIo());
+    return readKeptTeamIn(alloc, fx_dir);
+}
 
+/// The kept team saved in the profile folder `fx_dir`, or null when none is saved.
+fn readKeptTeamIn(alloc: Allocator, fx_dir: std.Io.Dir) !?KeptTeam {
     var current = (try session_presence.openCurrent(fx_dir, kept_team_file_name)) orelse return null;
     defer current.file.close(io_mod.getIo());
     const stat = current.stat;
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptTeamFile;
-    const bytes = try io_mod.readFileToEnd(alloc, &current.file, max_kept_team_file_bytes);
+    const bytes = try io_mod.readFileToEnd(alloc, &current.file, max_kept_team_file_bytes + 1);
     defer alloc.free(bytes);
     return try parseKeptTeam(alloc, bytes);
 }
@@ -2220,4 +2224,23 @@ test "an OAuth auth file of exactly max_auth_file_bytes loads, as its presence s
     var observed = try observeAuthFile(alloc, &tmp.dir);
     var session = observed.takeSession() orelse return error.TestUnexpectedResult;
     session.deinit(alloc);
+}
+
+test "a kept team file of exactly max_kept_team_file_bytes loads, and one byte more is refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const team = "{\"team_slug\":\"acme\"}";
+    const full = try alloc.alloc(u8, max_kept_team_file_bytes + 1);
+    defer alloc.free(full);
+    @memcpy(full[0..team.len], team);
+    @memset(full[team.len..], ' ');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full[0..max_kept_team_file_bytes], .flags = .{ .permissions = .fromMode(0o600) } });
+
+    var kept = (try readKeptTeamIn(alloc, tmp.dir)) orelse return error.TestUnexpectedResult;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("acme", kept.slug.?);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectError(error.StreamTooLong, readKeptTeamIn(alloc, tmp.dir));
 }

@@ -165,7 +165,7 @@ fn resolveUnder(arena: std.mem.Allocator, base: []const u8, parts: []const []con
 /// `path` resolved as the file tools resolve a target. Out of memory is returned: an unresolved path would not name
 /// a target that resolves through a symlink, so the change would pass.
 fn resolve(arena: std.mem.Allocator, path: []const u8) !Resolution {
-    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| {
+    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (pathing.nothingCanBeThere(err)) return .nothing;
         return .{ .unchecked = try blockedFolder(arena, path) };
@@ -232,7 +232,7 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
         .resolved => |path| path,
         // No agents folder can be there, so no agent's file can be behind a link.
         .nothing => return .none,
-        .unchecked => return .{ .unchecked = agents_path },
+        .unchecked => |place| return .{ .unchecked = place },
     };
     if (isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return .profile;
     const io = io_mod.getIo();
@@ -280,8 +280,8 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
             switch (try resolve(arena, file_path)) {
                 .resolved => |resolved| if (std.ascii.eqlIgnoreCase(resolved, target)) return .profile,
                 .nothing => {},
-                .unchecked => if (unchecked == null) {
-                    unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                .unchecked => |place| if (unchecked == null) {
+                    unchecked = place;
                 },
             }
         }
@@ -298,7 +298,7 @@ const FxFolder = struct { raw: []const u8, resolved: []const u8 };
 fn fxFolder(arena: std.mem.Allocator) !?FxFolder {
     const home = io_mod.homeDir() orelse return null;
     const raw = (try profile_paths.activeRoot(arena, home)) orelse return null;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, raw, 0) catch |err| switch (err) {
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => raw,
     };
@@ -486,7 +486,7 @@ fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
         if (isInside(root, target)) return arena.print("{s}{s}", .{ profile_paths.displayRoot(), target[root.len..] });
     }
     const home = io_mod.homeDir() orelse return target;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, home, 0) catch |err| switch (err) {
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => home,
     };
@@ -1100,4 +1100,75 @@ test "a symlinked control folder that leads into a folder fx may not search: the
         std.debug.print("refusal {s}\n", .{refusal});
         return err;
     };
+}
+
+test "a symlinked agents folder or agent folder that leads into a folder fx may not search: the refusal names that folder" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        /// The symlinked agents folder or agent folder, and the folder it leads to inside `home/dotfiles/locked`.
+        link: []const u8,
+        real: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .link = "home/.fx/agents", .real = "home/dotfiles/locked/agents" },
+        .{ .link = "home/.fx/agents/helper", .real = "home/dotfiles/locked/helper" },
+    };
+    const io = io_mod.getIo();
+    for (cases) |case| {
+        errdefer std.debug.print("link {s}\n", .{case.link});
+        var fx: SymlinkFixture = undefined;
+        try fx.init(alloc);
+        defer fx.deinit(alloc);
+        // `~/.fx` and the folder that holds the link stay readable; the link leads into `~/dotfiles/locked`, which is not.
+        try fx.tmp.dir.createDirPath(io, case.real);
+        if (std.Io.Dir.path.dirname(case.link)) |parent| try fx.tmp.dir.createDirPath(io, parent);
+        try fx.link(alloc, case.real, case.link, true);
+        const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
+        // A folder left locked fails only the temporary folder's cleanup, which reports it.
+        defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+        if (!locked) return error.SkipZigTest;
+        try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
+        defer alloc.free(target);
+        const refusal = try noPersonRefusal(alloc, "", .unchecked, target);
+        defer alloc.free(refusal);
+        std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/dotfiles/locked,") != null) catch |err| {
+            std.debug.print("refusal {s}\n", .{refusal});
+            return err;
+        };
+    }
+}
+
+test "a dangling control link that loops through a missing folder leads to no file, so other targets need no person" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    // `missing/..` folds back to `~/.fx`, so the link names itself again and again, as the system finds too.
+    try fx.tmp.dir.symLink(io_mod.getIo(), "missing/../mcp.json", "home/.fx/mcp.json", .{});
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "workspace/notes.md"));
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
+}
+
+test "a control link at the head of a chain longer than fx follows makes the file at its end count" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    // `~/.fx/settings.json` leads through more links than fx follows, none of them back to an earlier one, to a
+    // missing workspace file. The system follows them all, so a write there writes the settings file.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const links = pathing.max_create_target_links + 1;
+    for (0..links) |index| {
+        const name = if (index == 0) "home/.fx/settings.json" else try arena.print("home/dotfiles/chain{d}", .{index});
+        const next = if (index + 1 == links)
+            try arena.print("{s}/workspace/settings-end.json", .{fx.top})
+        else
+            try arena.print("{s}/home/dotfiles/chain{d}", .{ fx.top, index + 1 });
+        try fx.tmp.dir.symLink(io, next, name, .{});
+    }
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/settings-end.json"));
 }

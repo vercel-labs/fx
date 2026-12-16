@@ -1025,13 +1025,16 @@ class AcpClient {
     return this.proc.signalCode;
   }
 
+  /// Stops fx with SIGTERM, then SIGKILL after 200 ms, and returns once it
+  /// has exited, so a later fx can take the lock of a session it held.
   async close(): Promise<void> {
-    if (!this._closed) {
-      this.proc.stdin!.end();
-      this.proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 200));
-      if (!this._closed) this.proc.kill("SIGKILL");
-    }
+    if (this.proc.pid === undefined || !this.isRunning()) return;
+    const exited = new Promise<void>((resolve) => this.proc.once("exit", () => resolve()));
+    this.proc.stdin!.end();
+    this.proc.kill("SIGTERM");
+    const kill = setTimeout(() => this.proc.kill("SIGKILL"), 200);
+    await exited;
+    clearTimeout(kill);
   }
 
   async waitForExit(timeoutMs = 10_000): Promise<number | null> {
@@ -1048,6 +1051,22 @@ class AcpClient {
     });
   }
 }
+
+test("AcpClient.close returns only after fx acp has exited, so the next fx acp can take its session", async () => {
+  const root = createIsolatedRoot("fx-acp-client-close-");
+  const gateway = startFakeGateway([]);
+  try {
+    const client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    expect(((await client.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeUndefined();
+    // A stopped fx ends only on SIGKILL, so close must send it and wait.
+    process.kill(client.processId, "SIGSTOP");
+    await client.close();
+    expect(client.isRunning()).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
 
 test("ACP load and resume negotiate hooks and clear them when omitted", async () => {
   const fixture = createConfiguredProviderFixture();
@@ -1180,6 +1199,29 @@ test("configured provider ACP names a missing first response and its setting in 
     expect(client.stderr).toBe("");
   } finally { await client.close(); fixture.close(); }
 }, 40000);
+
+test("ACP reads the current bearer token file on each prompt", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const path = join(fixture.home, ".fx", "work.key");
+  Object.assign(fixture.settings.providers.local, { auth: { type: "bearer", file: "work.key" } });
+  writeFileSync(path, "first-acp-token", { mode: 0o600 });
+  fixture.save();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    expect(created.error).toBeUndefined();
+    for (const token of ["first-acp-token", "second-acp-token"]) {
+      writeFileSync(path, token);
+      const answer = await client.request("session/prompt", { prompt: [{ type: "text", text: "Question" }] }) as any;
+      expect(answer.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(answer)).not.toContain(token);
+    }
+    expect(fixture.requests.map(r => r.authorization)).toEqual(["Bearer first-acp-token", "Bearer second-acp-token"]);
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+  } finally { await client.close(); fixture.close(); }
+}, 30000);
 
 test("configured provider ACP preserves reasoning between prompts", async () => {
   const fixture = createConfiguredProviderFixture(async body => {
@@ -3168,6 +3210,7 @@ test("ACP finishes a provider search the turn ended before it finished", async (
 const ASK_NO_ANSWER_ROUTE = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 // What it reads when the client's form waits past its limit (timed_out_text).
 const ASK_TIMED_OUT = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+const ASK_TOO_LONG = "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.";
 
 function createIsolatedRoot(prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
@@ -9233,8 +9276,8 @@ describe("acp: model-independent", () => {
             requestedSchema: {
               type: "object",
               properties: {
-                answer_1: { type: "string", title: QUESTIONS[0]!.question, oneOf: [{ const: "main", title: "main" }, { const: "dev", title: "dev" }] },
-                answer_2: { type: "string", title: QUESTIONS[1]!.question, oneOf: [{ const: "Yes", title: "Yes" }, { const: "No", title: "No" }] },
+                answer_1: { type: "string", title: QUESTIONS[0]!.question, oneOf: [{ const: "main", title: "main" }, { const: "dev", title: "dev" }, { const: "Other", title: "Other" }] },
+                answer_2: { type: "string", title: QUESTIONS[1]!.question, oneOf: [{ const: "Yes", title: "Yes" }, { const: "No", title: "No" }, { const: "Other", title: "Other" }] },
               },
               required: ["answer_1", "answer_2"],
             },
@@ -9385,9 +9428,110 @@ describe("acp: model-independent", () => {
         expect(promptResult.result.stopReason).toBe("end_turn");
         expect(asked).toBe(0);
         const output = resultOf(modelBodies(gateway).at(-1)!, "acp_long");
-        expect(output).toEqual({
-          type: "error-text",
-          value: "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.",
+        expect(output).toEqual({ type: "error-text", value: ASK_TOO_LONG });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    async function startOneQuestionCall(callId: string, questions: unknown) {
+      const root = createIsolatedRoot("fx-acp-question-call-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Question");
+        if (resultOf(body, callId) !== undefined) return finalText("ACP_QUESTION_CALL_DONE");
+        return fakeGatewayToolCall(callId, "ask_user_question", { questions });
+      });
+      const acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+      await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+      await acp.readLine();
+      await acp.request("session/set_mode", { modeId: "auto" }, 3);
+      return { root, gateway, acp };
+    }
+
+    test("a question with words such as pin, token, or API key reaches the client as a form", async () => {
+      // fx's own choices can take no secret, so the MCP rule that refuses a
+      // server's secret field does not apply to them.
+      const questions = [
+        { question: "Pin the zig version in CI?", options: [{ label: "Pin it" }, { label: "Leave it" }] },
+        { question: "Raise the token limit, or keep the API key rotation?", options: [{ label: "Raise the token limit" }, { label: "Keep the rotation" }] },
+      ];
+      const { root, gateway, acp } = await startOneQuestionCall("acp_secret_words", questions);
+      try {
+        const asks: Array<Record<string, any>> = [];
+        acp.setElicitationHandler((params) => {
+          asks.push(params);
+          return { action: "accept", content: { answer_1: "Pin it", answer_2: "Raise the token limit" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asks).toHaveLength(1);
+        expect(asks[0]!.requestedSchema.properties.answer_1.title).toBe(questions[0]!.question);
+        expect(asks[0]!.requestedSchema.properties.answer_2.title).toBe(questions[1]!.question);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_secret_words")).toEqual({
+          type: "text",
+          value: JSON.stringify([{ question: questions[0]!.question, answer: "Pin it" }, { question: questions[1]!.question, answer: "Raise the token limit" }]),
+        });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    test("a batch within each question's limits but too large for one form request gets the too-long error and no form", async () => {
+      // 12 questions of 6 labels of 1020 bytes: each label is in the form
+      // twice, so the form passes the 128 KiB a form request may carry.
+      const label = (question: number, option: number) => `${"x".repeat(1014)} q${String(question).padStart(2, "0")}o${option}`;
+      const questions = Array.from({ length: 12 }, (_, question) => ({
+        question: `ACP_LARGE_BATCH ${question + 1}?`,
+        options: Array.from({ length: 6 }, (_, option) => ({ label: label(question + 1, option + 1) })),
+      }));
+      const { root, gateway, acp } = await startOneQuestionCall("acp_large_batch", questions);
+      try {
+        let asked = 0;
+        acp.setElicitationHandler(() => {
+          asked += 1;
+          return { action: "cancel" };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asked).toBe(0);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_large_batch")).toEqual({ type: "error-text", value: ASK_TOO_LONG });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    test("every question in the form offers Other, as the terminal's box does, and a model's own Other is that one", async () => {
+      const questions = [
+        { question: "ACP_OTHER_ONE: ship it?", options: [{ label: "Yes" }, { label: "Other" }] },
+        { question: "ACP_OTHER_TWO: which branch?", options: [{ label: "main" }, { label: "dev" }] },
+      ];
+      const { root, gateway, acp } = await startOneQuestionCall("acp_other", questions);
+      try {
+        const asks: Array<Record<string, any>> = [];
+        acp.setElicitationHandler((params) => {
+          asks.push(params);
+          return { action: "accept", content: { answer_1: "Other", answer_2: "Other" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asks).toHaveLength(1);
+        const properties = asks[0]!.requestedSchema.properties;
+        expect(properties.answer_1.oneOf).toEqual([{ const: "Yes", title: "Yes" }, { const: "Other", title: "Other" }]);
+        expect(properties.answer_2.oneOf).toEqual([{ const: "main", title: "main" }, { const: "dev", title: "dev" }, { const: "Other", title: "Other" }]);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_other")).toEqual({
+          type: "text",
+          value: JSON.stringify([{ question: questions[0]!.question, answer: "Other" }, { question: questions[1]!.question, answer: "Other" }]),
         });
         expect(acp.stderr).toBe("");
       } finally {
@@ -22301,6 +22445,63 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const shape of [
+    // Written as text: `join` would fold `jump/..` away.
+    { name: "through a file", target: "jump/../plain/inner" },
+    { name: "to a missing file", target: "jump/../missing" },
+  ]) {
+    test(
+      `an outside rule file whose folder became a link that climbs out of a linked folder ${shape.name} in a denied folder gets no note`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-outside-rule-link-climbs-to-denied-");
+        const pkg = join(root.external, "pkg");
+        const secret = join(root.external, "secret");
+        mkdirSync(join(root.external, ".git"), { recursive: true });
+        writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+        mkdirSync(join(pkg, "sub"), { recursive: true });
+        writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
+        writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
+        mkdirSync(join(secret, "sub"), { recursive: true });
+        writeFileSync(join(secret, "plain"), "secret plain file\n");
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { read: { [`${secret}/**`]: "deny" } } }),
+        );
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "sub", "app.ts") }),
+          finalText("first turn complete"),
+          finalText("second turn complete"),
+        ]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await client.request("session/new", { mcpServers: [] }, 2);
+          await client.readLine(); // consume session/update notification
+          await client.request("session/set_mode", { modeId: "full-access" }, 3);
+          await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+          expect(gateway.requests[1]!.body).toContain("PKG_SUB_RULE_SENTINEL");
+
+          // `jump` leads into the denied folder, so the system reads `jump/..`
+          // as that folder, though the text names the checkout's own folder.
+          rmSync(pkg, { recursive: true, force: true });
+          symlinkSync(join(secret, "sub"), join(root.external, "jump"));
+          symlinkSync(shape.target, pkg);
+          await client.request("session/set_mode", { modeId: "ask" }, 4);
+          const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+          expect(second.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(3);
+          expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "a rule file that a stopped turn's note said was deleted gets no reminder in the continued turn",
