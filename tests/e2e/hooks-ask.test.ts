@@ -346,6 +346,49 @@ describe("fx ask with hooks", () => {
     expect(statSync(log).isFIFO()).toBe(true);
   }, TIMEOUT);
 
+  for (const matcher of ["glob_files", "read_file", "shell"]) {
+    test(`read_file sibling hints respect a PreToolUse hook for ${matcher}`, async () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "branch_store.rs"), "");
+      const command = `echo ran >> '${root.hookRan}'; exit ${matcher === "read_file" ? 0 : 2}`;
+      writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } });
+
+      const { result, bodies } = await ask(root, "Read store.rs.", [
+        fakeGatewayToolCall("missing", "read_file", { path: "store.rs" }),
+        fakeGatewayFinalText("not found"),
+      ]);
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toContain("Path not found: store.rs");
+      expect(bodies[1].includes("branch_store.rs")).toBe(matcher === "shell");
+      expect(existsSync(root.hookRan) ? lineCount(root.hookRan) : 0).toBe(matcher === "read_file" ? 1 : 0);
+    }, TIMEOUT);
+  }
+
+  test("parallel read_file sibling hints respect PermissionRequest hooks without prompting", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeFileSync(join(root.workspace, "branch_store.rs"), "");
+    writeFileSync(join(root.workspace, "note.txt"), "ordinary read");
+    const command = `touch '${root.hookRan}'; exit 2`;
+    writeProjectHooks(root, { hooks: { PermissionRequest: [{ matcher: "glob_files", hooks: [{ type: "command", command }] }] } });
+
+    const { result, bodies } = await ask(root, "Read both files.", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "note", toolName: "read_file", input: { path: "note.txt" } },
+        { type: "tool-call", toolCallId: "missing", toolName: "read_file", input: { path: "store.rs" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("done"),
+    ], ["--auto", "--no-save"]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies[1]).toContain("ordinary read");
+    expect(bodies[1]).toContain("Path not found: store.rs");
+    expect(bodies[1]).not.toContain("branch_store.rs");
+    expect(existsSync(root.hookRan)).toBe(false);
+  }, TIMEOUT);
+
   test("a PreToolUse hook denies a shell call, and the model sees the reason", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -1460,7 +1503,7 @@ describe("fx ask with a deep updatedInput", () => {
 
   // read_file has no field "a", so its refusal of the hook's deep "a" shows
   // that the hook's input, and not the model's, reached the tool.
-  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
 
   test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);

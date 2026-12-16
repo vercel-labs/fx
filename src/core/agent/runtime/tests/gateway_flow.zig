@@ -28,6 +28,7 @@ const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const prompt_context = @import("../prompt_context.zig");
+const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_observation = @import("../observation.zig");
 const cache_warmer = @import("../cache_warmer.zig");
@@ -117,6 +118,7 @@ fn lifecycleEventCallId(event: types.ToolLifecycleEvent) ?[]const u8 {
         .provisional => |value| value.id.call_id,
         .authoritative_started => |value| value.id.call_id,
         .progress => |value| value.id.call_id,
+        .command_status => |value| value.id.call_id,
         .terminal => |value| value.id.call_id,
         .turn_finished => null,
     };
@@ -4896,6 +4898,222 @@ test "processQueuedPrompt compacts and retries one context overflow" {
         );
         try std.testing.expect(hooks.http_status == null);
     }
+}
+
+/// A saved turn with a large tool result, whose model `calls` record the
+/// requests the model took.
+fn takenRequestHistory(calls: []types.ModelCallRecord, steps: []types.ToolExecutionStep) HistoryTurn {
+    return .{ .assistant = .{
+        .user = .{ .text = @constCast("UNKNOWN_WINDOW_PRIOR_USER") },
+        .assistant = @constCast("UNKNOWN_WINDOW_PRIOR_ASSISTANT"),
+        .execution = .{ .tool_steps = steps, .model_calls = calls },
+    } };
+}
+
+const unknown_window_prior_output = "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT " ++ text_utils.repeat("x", 40_000);
+
+fn unknownWindowPriorResults() [1]types.PersistedToolResult {
+    return .{.{
+        .tool_call_id = @constCast("prior-read"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(unknown_window_prior_output),
+        .output_bytes = unknown_window_prior_output.len,
+        .stored_output_bytes = unknown_window_prior_output.len,
+    }};
+}
+
+test "a bare refusal of a request larger than the last one the model took compacts once when the context window is unknown" {
+    const alloc = std.testing.allocator;
+    const model = "private/unknown-window";
+    const bare_refusal =
+        \\{"error":{"message":"Bad Request","type":"AI_APICallError"}}
+    ;
+    const Case = struct {
+        name: []const u8,
+        err_body: []const u8 = bare_refusal,
+        context_window: ?u32 = null,
+        /// The saved turn records a request the model took, smaller than the next one.
+        took_smaller_request: bool = true,
+        recovers: bool,
+    };
+    const cases = [_]Case{
+        .{ .name = "grown past what worked", .recovers = true },
+        .{ .name = "a plain text refusal that gives no reason", .err_body = "Bad Request", .recovers = true },
+        .{ .name = "a refusal with no body", .err_body = "", .recovers = true },
+        .{ .name = "a refusal that gives a reason", .err_body = "{\"error\":{\"message\":\"refused for the test\"}}", .recovers = false },
+        .{ .name = "a plain text refusal that gives a reason", .err_body = "Bad Request: invalid tool schema", .recovers = false },
+        .{ .name = "nothing known to have worked", .took_smaller_request = false, .recovers = false },
+        .{ .name = "known context window", .context_window = 1_000_000, .recovers = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const completions = [_]FakeCompletion{
+            .{ .status = .bad_request, .err_body = case.err_body },
+            .{ .content = "Retain the completed prior turn and continue from it." },
+            .{ .content = "UNKNOWN_WINDOW_RECOVERED" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = case.context_window } }};
+        hooks.available_capability_overrides = &overrides;
+        hooks.capability_overrides = &overrides;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast(model);
+        const taken_cost = prompt_context.RequestCost{ .serialized_bytes = 1_000, .text_tokens = 250, .estimated_input_tokens = 250 };
+        var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = model, .finish = "stop", .input_tokens = 250, .request_estimate = prompt_context.estimateOf(taken_cost) }};
+        var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+        var prior_results = unknownWindowPriorResults();
+        var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+        var history = [_]HistoryTurn{takenRequestHistory(if (case.took_smaller_request) &calls else &.{}, &prior_steps)};
+        job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        if (case.recovers) {
+            try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+            try expectBodyContains(&gateway, 0, "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT");
+            try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
+            try expectBodyContains(&gateway, 2, "compacted_conversation");
+            try expectBodyNotContains(&gateway, 2, "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT");
+            try std.testing.expectEqualStrings("UNKNOWN_WINDOW_RECOVERED", hooks.finish_assistant_text.?);
+            try std.testing.expect(hooks.http_status == null);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+            try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
+        }
+    }
+}
+
+test "a context window learned from a bare refusal compacts the next turn before it is sent" {
+    const alloc = std.testing.allocator;
+    const model = "private/unknown-window";
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"Bad Request\",\"type\":\"AI_APICallError\"}}" },
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = "FIRST_TURN_RECOVERED" },
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = "SECOND_TURN_COMPACTED_FIRST" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{} }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    var job = fixture.job();
+    job.model = @constCast(model);
+    const taken_cost = prompt_context.RequestCost{ .serialized_bytes = 1_000, .text_tokens = 250, .estimated_input_tokens = 250 };
+    var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = model, .finish = "stop", .input_tokens = 250, .request_estimate = prompt_context.estimateOf(taken_cost) }};
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = unknownWindowPriorResults();
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]HistoryTurn{takenRequestHistory(&calls, &prior_steps)};
+    job.history = &history;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("FIRST_TURN_RECOVERED", hooks.finish_assistant_text.?);
+    const learned = agent.learnedContextWindow("gateway", model) orelse return error.TestExpectedLearnedWindow;
+    try std.testing.expect(learned > 0);
+
+    // The same long conversation again: it compacts first, and nothing is refused.
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 3, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyContains(&gateway, 4, "compacted_conversation");
+    try expectBodyNotContains(&gateway, 4, "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT");
+    try std.testing.expectEqualStrings("SECOND_TURN_COMPACTED_FIRST", hooks.finish_assistant_text.?);
+    try std.testing.expect(hooks.http_status == null);
+}
+
+test "a resumed conversation compacts before it sends when its saved calls show a learned context window" {
+    const alloc = std.testing.allocator;
+    const model = "private/unknown-window";
+    const completions = [_]FakeCompletion{
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = "RESUMED_COMPACTED_FIRST" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{} }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    // An earlier process: a request refused, a compaction, then a request taken.
+    const refused = prompt_context.estimateOf(.{ .serialized_bytes = 4_000, .text_tokens = 1_000, .estimated_input_tokens = 1_000 });
+    const taken = prompt_context.estimateOf(.{ .serialized_bytes = 1_000, .text_tokens = 250, .estimated_input_tokens = 250 });
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = model, .outcome = .failed, .failure = "invalid_request", .request_estimate = refused },
+        .{ .at_ms = 2, .provider = "gateway", .model = model, .purpose = .compaction },
+        .{ .at_ms = 3, .provider = "gateway", .model = model, .finish = "stop", .input_tokens = 250, .request_estimate = taken },
+    };
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = unknownWindowPriorResults();
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]HistoryTurn{takenRequestHistory(&calls, &prior_steps)};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyContains(&gateway, 1, "compacted_conversation");
+    try expectBodyNotContains(&gateway, 1, "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT");
+    try std.testing.expectEqualStrings("RESUMED_COMPACTED_FIRST", hooks.finish_assistant_text.?);
+}
+
+test "a learned context window never stops a send that compaction cannot bring under it" {
+    const alloc = std.testing.allocator;
+    const model = "private/unknown-window";
+    const completions = [_]FakeCompletion{
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = "LARGE_PROMPT_SENT" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{} }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    // The new prompt alone is larger than the window an earlier process learned.
+    job.prompt = @constCast("LARGE_PROMPT " ++ text_utils.repeat("p", 20_000));
+    const refused = prompt_context.estimateOf(.{ .serialized_bytes = 4_000, .text_tokens = 1_000, .estimated_input_tokens = 1_000 });
+    const taken = prompt_context.estimateOf(.{ .serialized_bytes = 1_000, .text_tokens = 250, .estimated_input_tokens = 250 });
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = model, .outcome = .failed, .failure = "invalid_request", .request_estimate = refused },
+        .{ .at_ms = 2, .provider = "gateway", .model = model, .purpose = .compaction },
+        .{ .at_ms = 3, .provider = "gateway", .model = model, .finish = "stop", .input_tokens = 250, .request_estimate = taken },
+    };
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = unknownWindowPriorResults();
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]HistoryTurn{takenRequestHistory(&calls, &prior_steps)};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyContains(&gateway, 1, "LARGE_PROMPT");
+    try std.testing.expectEqualStrings("LARGE_PROMPT_SENT", hooks.finish_assistant_text.?);
+    try std.testing.expect(hooks.http_status == null);
 }
 
 test "a turn's compaction renews a rejected login once and the turn sends the renewed one after it" {
@@ -16028,6 +16246,26 @@ test "a model picked during a subagent's sign-in resend goes out on that model w
     try std.testing.expectEqualStrings("Done", hooks.finish_assistant_text.?);
 }
 
+test "a model picked during a subagent's sign-in resend goes out on that model when fx could not send the resend" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    const job = try runPickDuringSignInResend(&gateway, &hooks, &fixture);
+
+    try expectRequestModels(&gateway, &.{ job.model, job.model, switch_claude });
+    try std.testing.expectEqualStrings("Done", hooks.finish_assistant_text.?);
+}
+
 test "a model picked during a sign-in resend that then succeeds decides no later request of the turn" {
     const alloc = std.testing.allocator;
     const expired = "{\"error\":{\"message\":\"token expired\"}}";
@@ -16834,7 +17072,7 @@ test "tool presentation groups span silent steps and split on visible assistant 
                     group_a_terminal_count += 1;
                 }
             },
-            .provisional, .progress, .turn_finished => {},
+            .provisional, .progress, .command_status, .turn_finished => {},
         }
     }
     try std.testing.expectEqual(@as(usize, 2), group_a_terminal_count);

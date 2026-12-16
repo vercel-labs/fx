@@ -341,6 +341,26 @@ jobs:
       - name: Check fx for deprecated Zig declarations
         run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
 
+      # A pull request without the `architecture` label may not create
+      # src/host/, src/libfx/, src/frontend/ or src/bindings/, or move a file
+      # on the move map (scripts/check-architecture-lane.sh). Build & Test
+      # needs this job, so such a pull request cannot merge. The check and
+      # the scripts it imports come from the base commit, the merge commit's
+      # first parent, checked out beside this one, so a pull request cannot
+      # pass by editing them. The labels come from the event, so adding or
+      # removing the label takes a new push. Task 11 of the fx-architect v2
+      # plan removes this step with ci/arch-v2.
+      - name: Check the architecture lane
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          head="$(git rev-parse --verify 'HEAD^{commit}')"
+          lane="$RUNNER_TEMP/architecture-lane-base"
+          git worktree add --quiet --detach --no-checkout "$lane" "$base"
+          git -C "$lane" checkout --quiet "$base" -- scripts
+          "$lane/scripts/check-architecture-lane.sh" --base "$base" --head "$head"
+
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -578,7 +598,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-login-per-team, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -587,7 +607,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 23 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 24 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -652,6 +672,7 @@ jobs:
       subagent: ${{ steps.detect.outputs.subagent }}
       managed_execution: ${{ steps.detect.outputs.managed_execution }}
       acp: ${{ steps.detect.outputs.acp }}
+      login_per_team: ${{ steps.detect.outputs.login_per_team }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1593,6 +1614,36 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
+  # The logins kept per team (tests/tla/auth/LoginPerTeam.tla). A pull request
+  # checks the login store's configs and its planted bugs (check.sh --ci pr);
+  # a push to main or a dispatch checks every
+  # LoginPerTeam config, in three parts side by side (main-1, main-2, main-3).
+  # A pull request runs it only when scripts/detect-ci-need.sh finds a change
+  # to its code; otherwise its steps skip and the job passes. The other auth
+  # configs stay local.
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    if: ${{ !inputs.dev_gate }}
+    needs: ci-need
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["main-1","main-2","main-3"]' || '["pr"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.login_per_team == 'true'
+      - name: Model-check the logins kept per team
+        if: needs.ci-need.outputs.login_per_team == 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
   # The subagent models in tests/tla/subagent/ (steering, stop-then-message,
   # main-mail, wait-nudge, and the others), the turn cancel model in
   # tests/tla/turn_cancel/, the session-write, live sessions, and
@@ -2056,6 +2107,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-architecture-lane.sh
             scripts/check-architecture-ratchet.sh
             scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
@@ -2107,6 +2159,7 @@ jobs:
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
             tests/tla/agents/check.sh
+            tests/tla/auth/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh

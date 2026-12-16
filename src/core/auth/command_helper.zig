@@ -462,7 +462,7 @@ test "running a helper gives back no block that still holds its output" {
     for ([_]Refusal{
         .{ .script = "printf SECRET_MARK; head -c 20000 /dev/zero", .timeout_ms = test_timeout_ms, .failure = .output_too_large },
         .{ .script = "printf SECRET_MARK; exec sleep 5", .timeout_ms = 200, .failure = .timed_out },
-        // The failure message keeps only the first line of stderr.
+        // The failure message leaves stderr out; its read buffer still goes back wiped.
         .{ .script = "printf 'no session\\nSECRET_MARK\\n' >&2; exit 3", .timeout_ms = test_timeout_ms, .failure = .exited },
     }) |refusal| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };

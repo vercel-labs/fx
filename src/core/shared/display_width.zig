@@ -276,16 +276,35 @@ pub noinline fn prefixByWidth(text: []const u8, max_width: usize) []const u8 {
 // text that already carries styling bytes without the escape sequences eating
 // into the width budget.
 pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
+    return countedPrefixByWidthIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// The `work` of a plain scan: each plain scan is its counted form with this,
+/// so the two read the text the same way.
+const NoWork = struct {
+    pub fn consume(_: NoWork, _: usize) error{}!void {}
+};
+
+pub const no_work: NoWork = .{};
+
+/// `prefixByWidthIgnoringAnsi` that hands the bytes of each escape sequence
+/// and display unit it reads to `work.consume(bytes)`, which can end the scan
+/// with an error. So a caller can stop a long run of zero-width units, which
+/// take no width (`transcript_blocks`, R2.1).
+pub fn countedPrefixByWidthIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
     if (max_width == 0) return "";
 
     var width: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
+        const step_start = i;
         if (text[i] == 0x1b) {
             i = ansiSequenceEnd(text, i);
+            try work.consume(i - step_start);
             continue;
         }
         const unit = displayUnitAt(text, i);
+        try work.consume(unit.byte_len);
         if (unit.cell_width > max_width - width) break;
         width += unit.cell_width;
         i += unit.byte_len;
@@ -300,38 +319,48 @@ pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
 /// stay out: a style or a link that opens for the text the cut leaves out
 /// does not reach the marker. When the whole text fits, it is the prefix.
 pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
+    return countedCutPrefixIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// `cutPrefixIgnoringAnsi` that hands the bytes it reads to `work`, as
+/// `countedPrefixByWidthIgnoringAnsi` does.
+pub fn countedCutPrefixIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
     if (max_width == 0) return "";
-    return cutPrefix(text, max_width, .keep);
+    return cutPrefix(text, max_width, .keep, work);
 }
 
 /// `text` without the sequences at its end, and the zero-width marks right
 /// after them, for a piece of a longer text that a marker follows: an opener
 /// there is for the text after the piece.
 pub fn withoutTrailingSequences(text: []const u8) []const u8 {
-    return cutPrefix(text, std.math.maxInt(usize), .drop);
+    return cutPrefix(text, std.math.maxInt(usize), .drop, no_work) catch |err| switch (err) {};
 }
 
 /// The prefix of `text` that fits in `max_width` columns, without the
 /// sequences of the first unit that does not fit. When every unit fits,
-/// `tail` says whether the sequences after the last one stay.
-fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []const u8 {
+/// `tail` says whether the sequences after the last one stay. The bytes it
+/// reads go to `work`.
+fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }, work: anytype) ![]const u8 {
     var width: usize = 0;
     var cut: usize = 0;
     while (cut < text.len) {
         var unit_start = cut;
         while (unit_start < text.len) {
             if (text[unit_start] == 0x1b) {
+                const sequence_start = unit_start;
                 unit_start = ansiSequenceEnd(text, unit_start);
+                try work.consume(unit_start - sequence_start);
                 continue;
             }
             // Only after a sequence: a mark right after a drawn unit is that
             // unit's.
-            const marks_end = if (unit_start > cut) zeroWidthMarksEnd(text, unit_start) else unit_start;
+            const marks_end = if (unit_start > cut) try countedZeroWidthMarksEnd(text, unit_start, work) else unit_start;
             if (marks_end == unit_start) break;
             unit_start = marks_end;
         }
         if (unit_start >= text.len) return if (tail == .keep) text else text[0..cut];
         const unit = displayUnitAt(text, unit_start);
+        try work.consume(unit.byte_len);
         if (unit.byte_len == 0 or unit.cell_width > max_width - width) break;
         width += unit.cell_width;
         cut = unit_start + unit.byte_len;
@@ -344,9 +373,15 @@ fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []co
 /// marks of it too, so they do not join what the caller draws next to the
 /// kept text.
 pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
+    return countedZeroWidthMarksEnd(text, start, no_work) catch |err| switch (err) {};
+}
+
+/// `zeroWidthMarksEnd` that hands the bytes of each unit it reads to `work`.
+fn countedZeroWidthMarksEnd(text: []const u8, start: usize, work: anytype) !usize {
     var end = start;
     while (end < text.len and text[end] != 0x1b) {
         const unit = displayUnitAt(text, end);
+        try work.consume(unit.byte_len);
         if (unit.byte_len == 0 or unit.cell_width > 0) break;
         end += unit.byte_len;
     }
@@ -776,50 +811,68 @@ pub noinline fn statusPrefixEnd(label: []const u8) usize {
 }
 
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
-    const prefix = prefixByWidthIgnoringAnsi(text, max_width);
+    return countedWrapCutIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// `wrapCutIgnoringAnsi` that hands the bytes it reads to `work`, as
+/// `countedPrefixByWidthIgnoringAnsi` does.
+pub fn countedWrapCutIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
+    const prefix = try countedPrefixByWidthIgnoringAnsi(text, max_width, work);
     if (prefix.len == text.len) return prefix;
     // A cut right before a space keeps the whole word before it, without the
     // spaces between that word and the cut. The prefix takes every escape and
     // every tab (a tab has no width) before the next visible byte, so only a
     // space can come right after it.
-    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix);
+    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix, work);
 
     var last_space: ?usize = null;
     var index: usize = 0;
     while (index < prefix.len) {
+        const step_start = index;
         // A space inside an escape, such as an OSC 8 URL, is not a break.
         if (prefix[index] == 0x1b) {
             index = ansiSequenceEnd(prefix, index);
+            try work.consume(index - step_start);
             continue;
         }
         const unit = displayUnitAt(prefix, index);
         if (prefix[index] == ' ' or prefix[index] == '\t') last_space = index;
         index += unit.byte_len;
+        try work.consume(unit.byte_len);
     }
     if (last_space) |space_index| {
         // The spaces before that space stay off the line too.
-        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index]);
+        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index], work);
     }
     return prefix;
 }
 
 /// `line` without the spaces and tabs at its end, while something visible is
 /// left. A line of only spaces, even after an escape, keeps them, so it still
-/// takes its columns. A space before an escape at the end stays.
-fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
-    const kept = withoutSpacesAtEnd(line);
-    return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
+/// takes its columns. A space before an escape at the end stays. The bytes it
+/// reads go to `work`.
+fn withoutBreakSpacesAtEnd(line: []const u8, work: anytype) ![]const u8 {
+    const kept = try countedWithoutSpacesAtEnd(line, work);
+    var scan: VisibleWidthScan = .{ .text = kept };
+    while (scan.next()) |read| try work.consume(read);
+    return if (scan.width > 0) kept else line;
 }
 
 /// `text` without the spaces and tabs at its end. A space or a tab that is
 /// part of a sequence, such as the last byte of `ESC` and a tab or a space
 /// in an OSC 8 URL, is not at the end of the text: the sequence stays whole.
 pub fn withoutSpacesAtEnd(text: []const u8) []const u8 {
+    return countedWithoutSpacesAtEnd(text, no_work) catch |err| switch (err) {};
+}
+
+/// `withoutSpacesAtEnd` that hands the bytes of each step to `work`.
+fn countedWithoutSpacesAtEnd(text: []const u8, work: anytype) ![]const u8 {
     var kept: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
         const sequence = text[index] == 0x1b;
         const next = if (sequence) ansiSequenceEnd(text, index) else index + @max(displayUnitAt(text, index).byte_len, 1);
+        try work.consume(next - index);
         const space = !sequence and next - index == 1 and (text[index] == ' ' or text[index] == '\t');
         if (!space) kept = next;
         index = next;

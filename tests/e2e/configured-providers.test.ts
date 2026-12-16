@@ -17,6 +17,156 @@ import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
+describe("bearer token file", () => {
+  function useFile(f: ReturnType<typeof fixture>, token = "first-file-token") {
+    const path = join(f.home, ".fx", "work.key");
+    writeFileSync(path, token, { mode: 0o600 });
+    Object.assign(f.settings.providers.local, { auth: { type: "bearer", file: "work.key" } });
+    f.save();
+    return path;
+  }
+
+  test("a missing or public token file names the problem without falling back to Gateway", async () => {
+    const f = fixture();
+    const path = useFile(f);
+    try {
+      chmodSync(path, 0o644);
+      const refused = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("chmod 600");
+      expect(refused.stderr).not.toContain("gateway endpoint");
+      rmSync(path);
+      const missing = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(missing.code).toBe(1);
+      expect(missing.stderr).toContain("bearer token file is missing");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  });
+
+  test("private file size and contents determine whether a request is sent", async () => {
+    const f = fixture();
+    try {
+      const path = useFile(f);
+      for (const value of ["", "bad\nvalue", "bad\u0000byte", "x".repeat(8193), "x".repeat(8192 * 1000)]) {
+        writeFileSync(path, value);
+        const bad = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        expect(bad.code).not.toBe(0);
+        expect(f.requests).toHaveLength(0);
+      }
+      for (const size of [8, 80, 800, 8000, 8192]) {
+        const token = "A" + "x".repeat(size - 2) + "Z";
+        writeFileSync(path, token);
+        const valid = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        expect(valid.code, valid.stderr).toBe(0);
+        expect(f.requests.at(-1)?.authorization).toBe(`Bearer ${token}`);
+      }
+      expect(f.requests).toHaveLength(5);
+    } finally { f.close(); }
+  });
+
+  test("remote model discovery retries once with the replacement token", async () => {
+    const f = fixture(undefined, { "/v1/models": () => {
+      if (f.requests.length === 1) {
+        writeFileSync(path, "new-catalog-token");
+        return new Response("refused", { status: 401 });
+      }
+      return Response.json({ data: [{ id: "catalog-file-model" }] });
+    } });
+    Object.assign(f.settings.providers.local, { fetch_models: true });
+    const path = useFile(f);
+    try {
+      const result = await runFx(["models", "--json"], { cwd: f.workspace, env: f.env });
+      expect(result.code, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout).ids).toContain("catalog-file-model");
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token", "Bearer new-catalog-token"]);
+    } finally { f.close(); }
+  });
+
+  test("a redirect never sends the file token to a second provider", async () => {
+    const target = fixture();
+    const f = fixture(() => Response.redirect(`${target.settings.providers.local.base_url}/chat/completions`, 307));
+    try {
+      useFile(f);
+      const result = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(result.code).not.toBe(0);
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token"]);
+      expect(target.requests).toHaveLength(0);
+    } finally { f.close(); target.close(); }
+  });
+
+  test("a second refusal stops and keeps both tokens out of diagnostics and saved state", async () => {
+    const f = fixture(() => {
+      const token = f.requests.length === 1 ? "first-file-token" : "second-file-token";
+      writeFileSync(path, f.requests.length === 1 ? "second-file-token" : "third-file-token");
+      return Response.json({ error: { message: `refused ${token}` } }, { status: 401 });
+    });
+    const path = useFile(f);
+    try {
+      const result = await runFx(["ask", "--json", "answer"], {
+        cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: join(f.home, "trace.log") },
+      });
+      expect(result.code).toBe(1);
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token", "Bearer second-file-token"]);
+      expect(result.stdout + result.stderr).not.toContain("file-token");
+      expect(existsSync(join(f.home, "trace.log"))).toBe(true);
+      for (const file of collectFiles(f.home).filter(file => file !== path)) {
+        expect(readFileSync(file, "utf8")).not.toContain("file-token");
+      }
+    } finally { f.close(); }
+  });
+
+  test("two simultaneous requests only use their own token", async () => {
+    const f = fixture();
+    try {
+      useFile(f);
+      Object.assign(f.settings.providers.remote, { auth: { type: "bearer", file: "other.key" } });
+      writeFileSync(join(f.home, ".fx", "other.key"), "other-file-token", { mode: 0o600 });
+      f.save();
+      const results = await Promise.all(["local", "remote"].map(provider =>
+        runFx(["ask", "--provider", provider, "answer"], { cwd: f.workspace, env: f.env })));
+      expect(results.map(r => r.code)).toEqual([0, 0]);
+      expect(f.requests.map(r => `${r.body.model} ${r.authorization}`).sort()).toEqual([
+        "local-model Bearer first-file-token", "remote-model Bearer other-file-token",
+      ]);
+    } finally { f.close(); }
+  });
+
+  for (const rotate of [true, false]) {
+    test(`401 retries only with a changed token: rotate=${rotate}`, async () => {
+      const f = fixture(body => {
+        if (f.requests.length === 1 && rotate) writeFileSync(path, "second-file-token");
+        if (f.requests.length === 2) return completion(body.model);
+        return Response.json({ error: { message: "rejected first-file-token" } }, { status: 401 });
+      });
+      const path = useFile(f);
+      try {
+        const result = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        const expected = ["Bearer first-file-token"];
+        if (rotate) expected.push("Bearer second-file-token");
+        expect(f.requests.map(r => r.authorization)).toEqual(expected);
+        expect(result.code).toBe(rotate ? 0 : 1);
+        expect(result.stdout + result.stderr).not.toContain("file-token");
+      } finally { f.close(); }
+    });
+  }
+
+  test("removing the file stops the next request in the same turn", async () => {
+    const f = fixture(body => {
+      if (f.requests.length > 1) return completion(body.model);
+      rmSync(path);
+      return toolCompletion(body.model, "read_file", { path: "note.txt" });
+    });
+    const path = useFile(f);
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "continue");
+      const result = await runFx(["ask", "--auto", "read note.txt"], { cwd: f.workspace, env: f.env });
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token"]);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).not.toContain("first-file-token");
+    } finally { f.close(); }
+  });
+});
+
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
   return new Response(prefix + await response.text(), { headers: response.headers });
@@ -3400,14 +3550,16 @@ describe("a custom connection as a run's choice", () => {
   // takes the first's calibration from its saved call.
   test("a resume on another provider that names the same model takes no token calibration from the first", async () => {
     // The first provider counts many more tokens than fx estimates, so its
-    // calibration makes the next request look due for compaction.
+    // calibration makes the next request look due for compaction. Each answer
+    // gives the conversation enough of the room the instructions and tools
+    // leave for that to count.
     const inflatedTokens = 15_000;
     const f = fixture((body) => {
       const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
-      return completion(body.model, "ANSWER", provider === "local" ? inflatedTokens : 100);
+      return completion(body.model, `ANSWER ${"detail ".repeat(330)}`, provider === "local" ? inflatedTokens : 100);
     });
     for (const name of ["local", "remote"] as const) {
-      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 16384, max_output_tokens: 1024, supports_tool_use: true } };
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 20000, max_output_tokens: 1024, supports_tool_use: true } };
     }
     f.settings.models = { local: "shared-model", remote: "shared-model" };
     f.save();
@@ -3458,7 +3610,7 @@ describe("a custom connection as a run's choice", () => {
     };
   }
 
-  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number; modelList?: ReturnType<typeof heldModelList> } = {}) {
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number; modelList?: ReturnType<typeof heldModelList>; longAnswer?: string } = {}) {
     const inflates = options.inflates ?? ((provider: string) => provider === "local");
     // With a model list, `local` also lists its models from the server.
     const modelList = options.modelList;
@@ -3467,7 +3619,8 @@ describe("a custom connection as a run's choice", () => {
       const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
       const last = String((body.messages as Array<{ content?: unknown }>).at(-1)?.content ?? "");
       const question = /question \d/.exec(last)?.[0];
-      const reply = completion(body.model, question ? `ANSWERED ${question}` : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
+      const answer = question === options.longAnswer ? `ANSWERED ${question} ${"detail ".repeat(620)}` : `ANSWERED ${question}`;
+      const reply = completion(body.model, question ? answer : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
       return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
     }, routes);
     if (modelList) (f.settings.providers.local as any).fetch_models = true;
@@ -3670,8 +3823,10 @@ describe("a custom connection as a run's choice", () => {
   // there would follow a start it was never written after
   // (tests/tla/compaction/ProviderCompaction.tla KeptAfterBlock).
   test("a resume on another provider that names the block's model sends the kept turn's reasoning as text", async () => {
-    // Only question 1 counts high, so question 2 compacts and question 3 does not.
-    const f = twoCountingProviders({ inflates: (_provider, question) => question === "question 1", reasoning: true });
+    // Only question 1 counts high, so question 2 compacts and question 3 does
+    // not. Question 1's long answer gives the conversation enough of the room
+    // the instructions and tools leave for its count to make question 2 due.
+    const f = twoCountingProviders({ inflates: (_provider, question) => question === "question 1", reasoning: true, contextWindow: 20000, longAnswer: "question 1" });
     const reasoning = (body: any) => (body.messages as Array<Record<string, unknown>>).map((message) => message.reasoning_content).filter(Boolean);
     try {
       const ask = async (args: string[]) => {

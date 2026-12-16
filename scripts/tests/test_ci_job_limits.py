@@ -14,7 +14,7 @@ import time
 import unittest
 
 from scripts import zig_text
-from scripts.tests.workflow_text import WORKFLOWS, has_line, header_line, workflow_files, workflow_job_span, workflow_jobs
+from scripts.tests.workflow_text import WORKFLOWS, has_line, header_line, key_value, workflow_files, workflow_job_span, workflow_jobs
 
 CI = WORKFLOWS / "ci.yml"
 MACOS = WORKFLOWS / "macos.yml"
@@ -22,10 +22,10 @@ BUILD_ZIG = WORKFLOWS.parents[1] / "build.zig"
 
 
 def job_key(job: str, key: str) -> str | None:
-    """The value of the job's own `key:` line, without a comment after
-    whitespace. A `#` glued to the value is part of it, as YAML reads it."""
-    found = re.search(rf"(?m)^    {re.escape(key)}:[ \t]+(.+?)(?:[ \t]+(?:#.*)?)?$", job)
-    return None if found is None else found.group(1)
+    """The value of the job's own `key:` line, read with key_value, so a
+    comment is never part of it and `key: # note` is empty. A `#` glued to
+    the value is part of it, as YAML reads it."""
+    return key_value(job, "    ", key)
 
 
 FX_BUILD = "fx-linux-x86_64"
@@ -168,6 +168,15 @@ class CiJobLimitTests(unittest.TestCase):
             with self.subTest(line=line):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    {line}\n    steps: []\n"
                 self.assertEqual([], unlimited_jobs(workflow))
+
+    def test_the_job_key_reader_reads_no_comment_or_space_as_a_value(self) -> None:
+        # The deep review of #6760: `    runs-on: # note` read as the image
+        # "# note", and `    runs-on:   ` as " ". YAML reads no value there.
+        for line in ("    runs-on: # note", "    runs-on:   ", "    runs-on:"):
+            with self.subTest(line=line):
+                self.assertEqual("", job_key(f"{line}\n    steps: []\n", "runs-on"))
+        self.assertEqual("ubuntu-24.04", job_key("    runs-on:\tubuntu-24.04\t# tab\n", "runs-on"))
+        self.assertIsNone(job_key("    steps:\n      - runs-on: x\n", "runs-on"))
 
     def test_a_top_level_key_after_jobs_ends_the_last_job(self) -> None:
         workflow = "on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps: []\nother:\n    timeout-minutes: 5\n"

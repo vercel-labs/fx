@@ -67,7 +67,7 @@ const compactor = @import("../../compactor/compactor.zig");
 const Allocator = std.mem.Allocator;
 
 /// The newest event version this fx reads and writes.
-pub const version: u8 = cancelling_version;
+pub const version: u8 = handoff_version;
 /// The version of an event that needs none of the later additions.
 const plain_version: u8 = 1;
 /// The version of a `tool_result` and of a progress that extends another.
@@ -88,6 +88,11 @@ const resumed_version: u8 = 5;
 /// The version of a `turn_cancelling` event, so an fx that reads only up to
 /// version 5 reports a newer journal instead of continuing a cancelled turn.
 const cancelling_version: u8 = 6;
+/// The version of an event that holds a steering handoff
+/// (`session_codec.turnHasSteeringHandoff`), whatever else it holds, so an fx
+/// that reads only up to version 6 reports a newer journal instead of an
+/// invalid one.
+const handoff_version: u8 = 7;
 /// The most event bytes one load accepts, and the most bytes one snapshot
 /// holds: each travels as one host attachment, and an attachment holds at
 /// most one kernel checkpoint. Longer sessions need snapshots.
@@ -171,11 +176,12 @@ pub const Event = union(EventType) {
     /// The host cancelled the open turn.
     turn_cancelling,
 
-    /// The version `Cursor.write` gives the event: `notes_version` when it
-    /// holds a turn at execution schema 11 or later, and
-    /// `naming_version` when it names an image, one `stored` holds or one the
-    /// session dropped.
+    /// The version `Cursor.write` gives the event: `handoff_version` when it
+    /// holds a steering handoff, `notes_version` when it holds a turn at
+    /// execution schema 11 or later, and `naming_version` when it names an
+    /// image, one `stored` holds or one the session dropped.
     fn eventVersion(self: Event, stored: ?*const session_codec.StoredImages) u8 {
+        if (eventHasSteeringHandoff(self)) return handoff_version;
         if (eventUsesNotesSchema(self)) return notes_version;
         if (eventNamesImages(self, stored)) return naming_version;
         return switch (self) {
@@ -313,6 +319,16 @@ fn eventUsesNotesSchema(event: Event) bool {
             if (session_codec.turnUsesNotesSchema(turn)) break true;
         } else false,
         .tool_result, .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed, .turn_cancelling => false,
+    };
+}
+
+fn eventHasSteeringHandoff(event: Event) bool {
+    return switch (event) {
+        .turn_committed => |turn| session_codec.turnHasSteeringHandoff(turn),
+        .history_replaced => |history| for (history) |turn| {
+            if (session_codec.turnHasSteeringHandoff(turn)) break true;
+        } else false,
+        .turn_progress, .tool_result, .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed, .turn_cancelling => false,
     };
 }
 
@@ -1630,11 +1646,34 @@ test "a turn_cancelling event is version 6, which an fx that reads up to version
     // it, which libfx reports as FxJournalVersionError, instead of skipping
     // the mark and continuing the turn.
     try std.testing.expect(cancelling_version > resumed_version);
-    try std.testing.expectEqual(cancelling_version, version);
+    try std.testing.expect(cancelling_version <= version);
     var folded = try fold(alloc, marked);
     defer folded.deinit(alloc);
     try std.testing.expect(folded.open_turn != null);
     try std.testing.expect(folded.open_cancelled);
+}
+
+// From #6780's deep review (FXC-5049): an event that held a steering handoff
+// stayed version 1, and an fx from before handoffs refused the journal as
+// invalid instead of reporting a newer one.
+test "an event with a steering handoff is a version an fx that reads up to version 6 reports as newer" {
+    const alloc = std.testing.allocator;
+    const plain = try testTurn(alloc, "prompt", "answer");
+    defer types.freeHistoryTurn(alloc, plain);
+    const handoff: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true } };
+
+    const committed = try testJournal(alloc, &.{.{ .turn_committed = handoff }});
+    defer alloc.free(committed);
+    const replaced = try testJournal(alloc, &.{.{ .history_replaced = &.{ plain, handoff } }});
+    defer alloc.free(replaced);
+    for ([_][]const u8{ committed, replaced }) |journal| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, journal, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.array.items[0].object.get("v").?.integer > cancelling_version);
+        var folded = try fold(alloc, journal);
+        defer folded.deinit(alloc);
+        try std.testing.expect(folded.history[folded.history.len - 1].interrupted.steering_handoff);
+    }
 }
 
 test "a journal's cancel mark stands until the turn ends, whatever the turn saved after it" {
@@ -1769,10 +1808,9 @@ test "a journal with a gap, a repeat, or a wrong turn is rejected" {
 
 test "a journal from a newer fx or with a malformed event is rejected" {
     const alloc = std.testing.allocator;
-    try std.testing.expectError(
-        error.UnsupportedJournalVersion,
-        fold(alloc, "[{\"v\":7,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"),
-    );
+    const newer = try alloc.print("[{{\"v\":{d},\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}}]", .{version + 1});
+    defer alloc.free(newer);
+    try std.testing.expectError(error.UnsupportedJournalVersion, fold(alloc, newer));
     const malformed = [_][]const u8{
         "{}",
         "[1]",
