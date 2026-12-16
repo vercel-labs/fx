@@ -609,6 +609,7 @@ pub const AgentRuntimeDeps = struct {
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    skill_description_notices: enum { show, trace } = .show,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many

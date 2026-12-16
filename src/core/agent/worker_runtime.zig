@@ -894,8 +894,10 @@ pub const WorkerEvent = union(enum) {
     /// while the request waits; picking another team ends the wait.
     open_team_switch,
     /// A used-up budget's "Switch to Codex" and the like: the chat switches
-    /// to this provider while the request waits, and the switch ends the wait.
-    switch_provider_for_wait: model_provider.ProviderId,
+    /// to this built-in provider while the request waits, and the switch
+    /// ends the wait. Only its kind travels, so every queued event stays
+    /// small: a configured provider's id is larger than any other payload.
+    switch_provider_for_wait: std.meta.Tag(model_provider.ProviderId),
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch

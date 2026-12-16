@@ -15,10 +15,11 @@
 // reset, never a retry loop), Heals (nobody answers, and the request goes out
 // again), SameAccount (each try sends the wait's own login or key),
 // NoCancelledResend (Esc ends the wait, and nothing sends it again),
-// OnlyMatching (a signal moves only the waits of its own key), and
-// OncePerSignal (one signal sends a wait again once). The model has no trace
-// spec, so the rules are asserted here by name rather than replayed through
-// TLC.
+// OnlyMatching (a signal moves only the waits of its own key),
+// OncePerSignal (one signal sends a wait again once), and ParentToldOnce (a
+// subagent's wait that fx sends again by itself tells main once). The model
+// has no trace spec, so the rules are asserted here by name rather than
+// replayed through TLC.
 //
 //   bun test ./tests/tla/drivers/billing_wait/billing-wait.test.ts
 //   FX_TLA_BIN=<binary>   drives another build (a build before the plan
@@ -56,6 +57,25 @@ function reply(text: string): Response {
   );
 }
 
+/** A Codex reply that calls `name` with `input`. */
+function toolCall(callId: string, name: string, input: object): Response {
+  return new Response(
+    `data: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", call_id: callId, name } })}\n\n` +
+      `data: ${JSON.stringify({ type: "response.function_call_arguments.done", output_index: 0, arguments: JSON.stringify(input) })}\n\n` +
+      `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 2 } } })}\n\n`,
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/** Waits until `holds`, for at most TIMEOUT. */
+async function until(holds: () => boolean, what: string): Promise<void> {
+  const started = Date.now();
+  while (!holds()) {
+    if (Date.now() - started >= TIMEOUT) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(25);
+  }
+}
+
 /** Runs the check a rule stands for, so a failure starts with the rule's name. */
 function rule(name: string, check: () => void): void {
   try {
@@ -78,7 +98,12 @@ class Window {
   gateway: ReturnType<Helpers["startDynamicFakeGateway"]> | null = null;
   readonly token = accessToken("acct_billing_wait", "own");
 
-  constructor(readonly helpers: Helpers, readonly respond: (body: string, calls: number) => Response, readonly pollMs: number) {}
+  constructor(
+    readonly helpers: Helpers,
+    readonly respond: (body: string, calls: number) => Response,
+    readonly pollMs: number,
+    readonly env: Record<string, string> = {},
+  ) {}
 
   async start() {
     const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
@@ -129,6 +154,7 @@ class Window {
         FX_AUTO_UPGRADE: "0",
         FX_NO_OPEN_BROWSER: "1",
         FX_SOUND: "0",
+        ...this.env,
       },
       width: 120,
       height: 40,
@@ -402,3 +428,31 @@ test("BillingWait: Retry all affected (2) sends each wait on its key again once,
   }
   await bench.stop();
 }, TIMEOUT * 3);
+
+test("BillingWait: a subagent's plan limit that stays tells main once, however often fx sends it again by itself", async () => {
+  const helpers = await targetHelpers();
+  let childCalls = 0;
+  let notes = 0;
+  const window = new Window(helpers, (body) => {
+    if (!body.includes("BW_TOLD_MAIN")) {
+      childCalls += 1;
+      return usageLimit(1);
+    }
+    if (!body.includes('"bw_main_call"')) {
+      return toolCall("bw_main_call", "subagent", { request: { action: "message", agent: "payer", message: "BW_TOLD_CHILD fix the failing test" } });
+    }
+    if (body.includes("my last request failed and waits for the user")) notes += 1;
+    return reply("BW_TOLD_MAIN_REPLY");
+  }, 1_000, { FX_PERMISSION_MODE: "full-access" });
+  try {
+    await window.start();
+    await window.session!.sendText("BW_TOLD_MAIN fix the failing test");
+    await window.pane((pane) => joined(pane).includes(`Usage limit reached for ${MODEL}`), "the subagent's plan limit picker shows");
+    await until(() => childCalls >= 4, "three resends of the subagent's request at its resets, each refused");
+    rule("ParentToldOnce: main heard of the subagent's wait once", () => expect(notes).toBe(1));
+  } catch (err) {
+    await window.stop(true);
+    throw err;
+  }
+  await window.stop();
+}, TIMEOUT * 2);

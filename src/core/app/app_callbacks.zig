@@ -2355,10 +2355,18 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// A used-up budget's "Switch to Codex" and the like.
-        fn workerBridgeSwitchProviderForWait(ctx: *anyopaque, provider: model_provider.ProviderId) !void {
+        fn workerBridgeSwitchProviderForWait(ctx: *anyopaque, kind: std.meta.Tag(model_provider.ProviderId)) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime !@hasDecl(App, "switchProviderForWait")) return;
+            // The budget picker offers built-in providers only.
+            const provider: model_provider.ProviderId = switch (kind) {
+                .gateway => .gateway,
+                .codex => .codex,
+                .grok => .grok,
+                .google => .google,
+                .configured => return debug_trace.logf("recovery", "budget switch ignored kind=configured", .{}),
+            };
             try app.switchProviderForWait(agent, provider);
         }
 
