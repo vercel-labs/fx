@@ -426,7 +426,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     // not name the file a target resolves to through a symlink, so the write
     // would pass. Any other failure, such as no parent that exists, compares
     // the folder as written.
-    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder, 0) catch |err| switch (err) {
+    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => folder,
     };
@@ -434,7 +434,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     if (std.ascii.eqlIgnoreCase(target, resolved)) return true;
     // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
     // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
-    const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path, 0) catch |err| switch (err) {
+    const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -471,7 +471,7 @@ fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPl
     const root = control_root_buf[0..control_root_len];
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root, 0) catch |err| resolved: {
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root) catch |err| resolved: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // No folder can be there, so the controller reads nothing there either; the root as written still counts.
         if (pathing.nothingCanBeThere(err)) break :resolved root;

@@ -710,6 +710,7 @@ test {
     _ = @import("core/tooling/host_tool_runtime.zig");
     _ = @import("core/tooling/model_request_budget.zig");
     _ = @import("core/tooling/model_tool_schema.zig");
+    _ = @import("core/tooling/read_file_suggestions.zig");
     _ = @import("core/tooling/read_tool_result_presentation.zig");
     _ = @import("core/tooling/shell_result_notice.zig");
     _ = @import("core/tooling/tool_admission.zig");
@@ -748,6 +749,7 @@ test {
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");
     _ = @import("core/workspace/grep_search.zig");
+    _ = @import("core/workspace/inflight_metrics.zig");
     _ = @import("core/workspace/model_catalog_metrics.zig");
     _ = @import("core/workspace/network_metrics.zig");
     _ = @import("core/workspace/output_limit_metrics.zig");

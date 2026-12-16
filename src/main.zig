@@ -8263,6 +8263,51 @@ test "a session switch that comes while a bracketed paste is open drops the past
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
+test "an Esc read under the old session's turn, whose timeout ends after a session switch, arms no interrupt in the idle session that follows" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    // An empty stdin, so the Esc's timeout is not held for bytes that wait.
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = App{
+        .alloc = alloc,
+        .terminal = .{ .stdin_fd = idle_stdin[0] },
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // The old session's turn runs when the Esc is read, so the Esc waits for
+    // its timeout as a press against that turn.
+    app.main_agent.stream.active = true;
+    try app.handleTerminalInputByte(0x1b);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    app.main_agent.stream.active = false;
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+    // The Esc is still the terminal's, so its timeout ends in the new session.
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    const after_timeout_ms = io_mod.milliTimestamp() + 1_000;
+    try app_input_runtime.Runtime(App).routeQuietTerminalAction(&app, after_timeout_ms, 30, App.input_limits, max_prompt_history);
+
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+}
+
 test "stalled fresh-session handoff replays Ctrl+C after timeout" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

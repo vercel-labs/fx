@@ -67,6 +67,34 @@ fn entryHiddenByActions(
     return entry_actions[index] == .hide;
 }
 
+/// The index of the newest visible `.assistant_turn` when nothing that renders
+/// inline after it has closed the reply. Trailing `.command_output` entries
+/// (hidden in compact view and owned by their command) and `.full_only` notices
+/// do not break an active reply.
+pub fn trailingAssistantTurnIndex(entries: []const transcript_blocks.TranscriptEntry) ?usize {
+    return trailingAssistantTurnIndexInterruptible(entries, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+    };
+}
+
+pub fn trailingAssistantTurnIndexInterruptible(
+    entries: []const transcript_blocks.TranscriptEntry,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) error{InputPending}!?usize {
+    var index = entries.len;
+    while (index > 0) {
+        try build_checkpoint.tick(checkpoint);
+        index -= 1;
+        switch (entries[index]) {
+            .assistant_turn => |turn| return if (turn.inline_hidden) null else index,
+            .raw_bytes => |raw| if (raw.class == .command_output) continue else return null,
+            .semantic_notice => |notice| if (notice.visibility == .full_only) continue else return null,
+            else => return null,
+        }
+    }
+    return null;
+}
+
 /// Nominate the entries whose rendered start bytes bound the final flow
 /// prefix: the first entry carrying a live mutation pin, the first rendered
 /// entry of each live tool turn, and a trailing assistant entry. Omitted and
@@ -76,15 +104,14 @@ fn collectFinalityNominations(
     alloc: Allocator,
     omitted_entry_id: ?u32,
     entry_actions: []const transcript_blocks.EntryRenderAction,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !std.ArrayList(FinalityNomination) {
     var nominations: std.ArrayList(FinalityNomination) = .empty;
     errdefer nominations.deinit(alloc);
 
-    const assistant_tail_entry_id: ?u32 = if (self.notebook.entries.items.len > 0) tail: {
-        const tail_index = self.notebook.entries.items.len - 1;
+    const assistant_tail_entry_id: ?u32 = if (try trailingAssistantTurnIndexInterruptible(self.notebook.entries.items, checkpoint)) |tail_index| tail: {
         const tail_entry = self.notebook.entries.items[tail_index];
-        if (tail_entry != .assistant_turn or
-            omitted_entry_id == tail_entry.id() or
+        if (omitted_entry_id == tail_entry.id() or
             entryHiddenByActions(entry_actions, tail_index))
         {
             break :tail null;
@@ -1296,6 +1323,7 @@ fn prepareTranscriptSourceInternal(
             alloc,
             omitted_entry_id,
             entry_actions,
+            checkpoint,
         );
         defer finality_nominations.deinit(alloc);
         const finality_entry_ids = try alloc.alloc(u32, finality_nominations.items.len);

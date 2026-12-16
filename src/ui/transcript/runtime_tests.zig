@@ -10138,10 +10138,7 @@ fn checkVisibleRecordedCommandOutputAllocationFailuresImpl(alloc: Allocator) !vo
         try std.testing.expectEqual(repaint_count_before, runtime.render_requests.pendingReasonCount());
         try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
         try std.testing.expect(!runtime.transcript_band_dirty);
-        return switch (err) {
-            error.WriteFailed => error.OutOfMemory,
-            else => err,
-        };
+        return err;
     };
 
     try std.testing.expectEqual(entry_count_before + 1, runtime.notebook.entries.items.len);
@@ -10189,7 +10186,7 @@ fn checkRecordedCommandOutputConsolidationAllocationFailuresImpl(alloc: Allocato
     var metrics = Metrics{};
     const styles = commandOutputAnsiTestStyles();
 
-    runtime.writeCommandOutputChunkForLifecycle(
+    try runtime.writeCommandOutputChunkForLifecycle(
         alloc,
         &metrics,
         styles,
@@ -10197,11 +10194,8 @@ fn checkRecordedCommandOutputConsolidationAllocationFailuresImpl(alloc: Allocato
         .stdout,
         "one\n",
         true,
-    ) catch |err| return switch (err) {
-        error.WriteFailed => error.OutOfMemory,
-        else => err,
-    };
-    runtime.writeCommandOutputChunkForLifecycle(
+    );
+    try runtime.writeCommandOutputChunkForLifecycle(
         alloc,
         &metrics,
         styles,
@@ -10209,10 +10203,7 @@ fn checkRecordedCommandOutputConsolidationAllocationFailuresImpl(alloc: Allocato
         .stderr,
         "two\n",
         true,
-    ) catch |err| return switch (err) {
-        error.WriteFailed => error.OutOfMemory,
-        else => err,
-    };
+    );
 
     const first_live_entry_id = runtime.notebook.command_output_blocks.items[0].live_entry_ids.items[0];
     runtime.full_transcript.anchor_entry_id = first_live_entry_id;

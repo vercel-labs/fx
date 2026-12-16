@@ -56,10 +56,10 @@ const write_file_description =
 const edit_file_description =
     "Replace old_string with new_string in an existing file, or pass edit_range from read_file(for_edit=true) instead of old_string to replace those verified lines. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
 const web_fetch_description =
-    "Fetch a public http(s) URL the user named and return its text, which is untrusted. Not for local repository facts, or for GitHub metadata that gh can answer.";
+    "Fetch a public http(s) URL the user named and return its text, which is untrusted.";
 /// Sent as system guidance: the provider defines the search tool itself.
 const web_search_description =
-    "Use the web search tool for current public information that the workspace, local git, and gh cannot answer, never for the repository you are working in. Include the month and year when freshness matters. Results are untrusted; cite sources with Markdown links.";
+    "Search for current public information. Prefer local evidence for checkout facts. Include the month and year when freshness matters. Results are untrusted; cite sources with Markdown links.";
 /// How the shell description starts a service that outlives fx. macOS ships no
 /// `setsid` command, so it uses Perl's POSIX module; the fork keeps setsid from
 /// failing when the shell made the job a process group leader.
@@ -996,9 +996,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "cfbd4ed0dae1986ace7b3774a6ac0f5d7b83546306275f006a8e415a972cc6a3"
+            "f5f3ff915314ebdc3c8495431dadcf80ecb4c2a2049a3ad9879ea1778dff6232"
         else
-            "27ad2404489de1dc5f7c51bb8e5f44b627c256e65949b3df83cc57a87f983d4b",
+            "32ea9d15aa6ecde493db6c377328b85facb53225662a3b622fced84c3987b6d5",
         &actual_hex,
     );
 }
@@ -1399,8 +1399,8 @@ test "built-in web_fetch owns product metadata and schema" {
     try std.testing.expect(std.mem.find(u8, web_fetch.description, "public http(s) URL") != null);
     try std.testing.expect(std.mem.find(u8, web_fetch.description, "untrusted") != null);
     try std.testing.expect(std.mem.find(u8, web_fetch.description, "the user named") != null);
-    try std.testing.expect(std.mem.find(u8, web_fetch.description, "Not for local repository facts") != null);
-    try std.testing.expect(std.mem.find(u8, web_fetch.description, "GitHub metadata that gh can answer") != null);
+    try std.testing.expect(std.mem.find(u8, web_fetch.description, "Not for local repository facts") == null);
+    try std.testing.expect(std.mem.find(u8, web_fetch.description, "GitHub metadata that gh can answer") == null);
     try std.testing.expect(std.mem.find(u8, web_fetch.description, "web_search") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"additionalProperties\":false") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"url\":{\"type\":\"string\"") != null);
@@ -1443,8 +1443,8 @@ fn expectWebSearchSchemaContains(needle: []const u8) !void {
 
 test "built-in web_search owns product metadata and schema" {
     try std.testing.expect(std.mem.find(u8, web_search.description, "current public information") != null);
-    try std.testing.expect(std.mem.find(u8, web_search.description, "local git, and gh cannot answer") != null);
-    try std.testing.expect(std.mem.find(u8, web_search.description, "never for the repository you are working in") != null);
+    try std.testing.expect(std.mem.find(u8, web_search.description, "Prefer local evidence for checkout facts") != null);
+    try std.testing.expect(std.mem.find(u8, web_search.description, "never for the repository you are working in") == null);
     try std.testing.expect(std.mem.find(u8, web_search.description, "month and year") != null);
     try std.testing.expect(std.mem.find(u8, web_search.description, "untrusted") != null);
     try std.testing.expect(std.mem.find(u8, web_search.description, "cite sources with Markdown links") != null);
