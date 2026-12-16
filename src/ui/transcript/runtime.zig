@@ -6228,6 +6228,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "staged_assistant_tail_id",
     "staged_tail_prefix",
     "assistant_tail",
+    "tail_block_previews",
     "notebook",
     "cursor_row",
     "cursor_col",
@@ -6334,6 +6335,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "tail_viewport_request",
     "tail_viewport_resolution",
     "last_paint_bottom_reserved_rows",
+    "tail_preview_max_rows",
     "shadow_vt",
     "shadow_vt_alloc",
     "terminal_owed",
@@ -6408,6 +6410,8 @@ pub const TranscriptRuntime = struct {
     staged_tail_prefix: StagedTailPrefixState = .{},
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    /// Per-block paused previews for oversized provisional tail tables and code blocks.
+    tail_block_previews: render_engine.transcript_blocks.TailBlockPreviewState = .{},
     /// How the unfinished last line of `assistant_tail` wraps. The interactive
     /// TUI uses `.closed` so partial words and live rewrapping show immediately;
     /// `fx ask` uses `.open` to preserve its decided wrap hold.
@@ -6664,6 +6668,9 @@ pub const TranscriptRuntime = struct {
     tail_viewport_request: ?viewport_selection.TailViewportPolicy = null,
     tail_viewport_resolution: ?viewport_selection.TailOffsetResolution = null,
     last_paint_bottom_reserved_rows: u16 = 0,
+    /// Frame-scoped reply area height above the footer and active status rows,
+    /// used to freeze oversized table/code previews (`tests/tla/assistant_stream/BlockHandoff.tla`).
+    tail_preview_max_rows: ?u16 = null,
     replaceable_row: u16 = 1,
     /// In-process terminal shadow used as the previous state for cell diffs.
     /// Bootstrap enables it unconditionally; FX_TRACE dumps it at synchronized
@@ -7041,11 +7048,76 @@ pub const TranscriptRuntime = struct {
         transcript_store.clearAssistantTail(self, alloc);
     }
 
-    /// A cancelled turn keeps the text it showed, as committed entries, and
-    /// discards any unrevealed queued tails so no stale staged prefix leaks.
+    /// A cancelled turn keeps the text and received block rows, as committed entries.
     pub fn freezeAssistantTail(self: *TranscriptRuntime, alloc: Allocator, reason: []const u8) !void {
+        if (self.tail_block_previews.pausedBlock()) |paused| {
+            if (self.staged_assistant_tails.items.len > 0) {
+                const latest = self.staged_assistant_tails.items[self.staged_assistant_tails.items.len - 1];
+                const prefix: usize = @intFromBool(self.staged_tail_prefix.active);
+                if (latest.mode != .staged_start and latest.prefix_delta.len == 0 and paused.index >= prefix and
+                    stagedMatchesPausedTail(self.assistant_tail.items[prefix..], latest.events, paused.index - prefix, paused.kind))
+                {
+                    self.applyStagedAssistantTail(alloc, latest.id);
+                }
+            }
+        }
         try transcript_store.freezeAssistantTail(self, alloc, reason);
         self.discardStagedAssistantTail();
+    }
+
+    fn stagedMatchesPausedTail(
+        current: []const render_engine.transcript_blocks.TranscriptEntry,
+        candidate: []const assistant_presentation.Event,
+        paused_index: usize,
+        paused_kind: render_engine.transcript_blocks.TailBlockPreviewState.PreviewKind,
+    ) bool {
+        if (current.len != candidate.len or paused_index >= current.len) return false;
+        for (current[0..paused_index], candidate[0..paused_index]) |lhs, rhs| {
+            switch (lhs) {
+                .assistant_turn => |turn| switch (rhs) {
+                    .text => |text| if (!std.mem.eql(u8, turn.segments.text.items, text)) return false,
+                    else => return false,
+                },
+                .assistant_thematic_rule => if (rhs != .thematic_rule) return false,
+                .assistant_table => |tbl| switch (rhs) {
+                    .table => |cand_tbl| if (tbl.table.column_count != cand_tbl.column_count or tbl.table.rows.len != cand_tbl.rows.len) return false,
+                    else => return false,
+                },
+                .assistant_code_block => |cb| switch (rhs) {
+                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or !std.mem.eql(u8, cb.block.code, cand_cb.code)) return false,
+                    else => return false,
+                },
+                else => return false,
+            }
+        }
+        return switch (paused_kind) {
+            .assistant_table => switch (current[paused_index]) {
+                .assistant_table => |cur| switch (candidate[paused_index]) {
+                    .table => |cand| blk: {
+                        if (cur.table.column_count != cand.column_count) break :blk false;
+                        if (cur.table.rows.len == 0 or cand.rows.len < cur.table.rows.len) break :blk false;
+                        const cur_hdr = cur.table.rows[0].cells;
+                        const cand_hdr = cand.rows[0].cells;
+                        if (cur_hdr.len != cand_hdr.len) break :blk false;
+                        for (cur_hdr, cand_hdr) |a, b| {
+                            if (!std.mem.eql(u8, a, b)) break :blk false;
+                        }
+                        break :blk true;
+                    },
+                    else => false,
+                },
+                else => false,
+            },
+            .assistant_code_block => switch (current[paused_index]) {
+                .assistant_code_block => |cur| switch (candidate[paused_index]) {
+                    .code_block => |cand| std.mem.eql(u8, cur.block.language, cand.language) and
+                        cand.code.len >= cur.block.code.len and
+                        std.mem.startsWith(u8, cand.code, cur.block.code),
+                    else => false,
+                },
+                else => false,
+            },
+        };
     }
 
     pub fn discardStagedAssistantTail(self: *TranscriptRuntime) void {
@@ -12087,9 +12159,10 @@ pub const TranscriptRuntime = struct {
         const fill_yields_to_input = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
+        const tail_commit_replay = anchorHasProvisionalBlockTail(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
-        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -12124,10 +12197,21 @@ pub const TranscriptRuntime = struct {
         const replay_end = @min(releasable_offset, owed_slice_end);
         const replay_advance = replay_end -| anchor.history_visual_offset;
         const history_beyond_screen = releasable_offset > anchor.total_visual_rows;
+        const geometry_catchup_replay = geometry_rebase and
+            history_behind_viewport and
+            anchor.history_catchup_pending and
+            self.compatibleCommittedHistoryReplayRange(
+                prepared,
+                anchor,
+                prepared.bytes,
+                replay_end,
+            ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
             ((source_compatible and source_visual_growth) or
                 displaced_history_replay != null))
             geometry_history_end -| anchor.history_visual_offset
+        else if (geometry_catchup_replay)
+            replay_advance
         else
             0;
         // Geometry displacement (footer growth over transcript rows) keeps
@@ -12211,7 +12295,12 @@ pub const TranscriptRuntime = struct {
             anchor.history_catchup_pending and
             geometry_rebase and
             semantic_rows > 0;
-        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view;
+        const tail_replay_behind_live_view = tail_commit_replay and
+            recovery_rebase and
+            !geometry_rebase and
+            resize_reflow_rows == 0 and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view or tail_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
@@ -12222,7 +12311,7 @@ pub const TranscriptRuntime = struct {
             semantic_rows
         else
             0;
-        const planned = if (replay_behind_live_view)
+        const planned = if (writes_behind_live_view)
             frameInlineScrollBudget(resize_reflow_rows, semantic_rows)
         else
             self.plannedTranscriptRows(
@@ -13044,7 +13133,11 @@ pub const TranscriptRuntime = struct {
             cols,
             target_history_visual_offset,
         ) orelse return null;
-        if (flow_end <= flow_start or flow_start > committed_flow.len) return null;
+        const committed_end_matches = flow_start <= committed_flow.len or
+            (flow_start == committed_flow.len + 1 and
+                committed_flow.len < target_flow.len and
+                target_flow[committed_flow.len] == '\n');
+        if (flow_end <= flow_start or !committed_end_matches) return null;
         const overlap_end = @min(flow_end, committed_flow.len);
         if (overlap_end > target_flow.len or
             !std.mem.eql(
@@ -13199,6 +13292,27 @@ pub const TranscriptRuntime = struct {
         return kept;
     }
 
+    /// Inspects only the contiguous trailing provisional tail lines so
+    /// frames never scan committed history.
+    fn anchorHasProvisionalBlockTail(anchor: CommittedTranscriptAnchor) bool {
+        const lines = anchor.retention_identity.lines;
+        var i = lines.len;
+        while (i > 0) {
+            i -= 1;
+            switch (lines[i]) {
+                .block_separator, .boundary_blank => continue,
+                .entry => |entry| {
+                    if (entry.entry_id != transcript_store.tail_entry_id) return false;
+                    if (entry.entry_class == .assistant_table or entry.entry_class == .assistant_code_block) {
+                        return true;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     /// Whether a stable frame replays history to reach `target_history_visual_offset`.
     /// The plan grants rows past the viewport only when this holds, and the
     /// append base replays them under the same rule, so no frame scrolls rows
@@ -13211,7 +13325,8 @@ pub const TranscriptRuntime = struct {
         return target_history_visual_offset > anchor.history_visual_offset and
             (geometry_rebase or
                 anchor.normal_buffer_recovery_pending or
-                anchor.history_catchup_pending);
+                anchor.history_catchup_pending or
+                anchorHasProvisionalBlockTail(anchor));
     }
 
     /// Whether the shadow shows no character from row `top` to `bottom`.
@@ -13796,7 +13911,19 @@ pub const TranscriptRuntime = struct {
                 // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
                 // pending invalidation decides it a second time: the plan
                 // has granted the rows this append writes (FXC-4207).
-                if (proof.view_shown and self.committedLayoutMatches(anchor) and
+                // Never append at `anchor.cursor_row, anchor.cursor_col` while
+                // normal-buffer recovery is pending or when the anchor has zero
+                // visible rows on screen: after a tail rewrite or shrink, the
+                // stored cursor can point into removed rows and cause an invalid
+                // scroll plan (`InvalidFrameScrollPlan`).
+                const anchor_view_rows = projectionVisualRowsInArea(
+                    anchor.total_visual_rows,
+                    committedProjectionVisualOffset(anchor),
+                    self.committed_frame_layout.transcript_area,
+                );
+                if (!anchor.normal_buffer_recovery_pending and
+                    (anchor_view_rows > 0 or anchor.flow.len == 0) and
+                    proof.view_shown and self.committedLayoutMatches(anchor) and
                     target_flow.len >= anchor.flow.len and
                     std.mem.startsWith(u8, target_flow, anchor.flow))
                 {
