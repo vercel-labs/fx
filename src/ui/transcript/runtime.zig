@@ -3778,7 +3778,7 @@ test "nonzero command remains Ran in the current compact projection" {
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
 }
 
-test "a command process entry clears the shown assistant tail when it commits" {
+test "a command process entry preserves the shown assistant tail when it commits" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
         .rows = 24,
@@ -3808,7 +3808,7 @@ test "a command process entry clears the shown assistant tail when it commits" {
         .outcome = .{ .kind = .completed, .summary = "Ran false" },
         .result_memory = .{ .command_process_presentation = .{ .exit_code = 7 } },
     } });
-    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
 }
 
 test "terminal lifecycle records distinguish captured exec from durable actions" {
@@ -6210,7 +6210,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
-    "tail_kept_up_to",
+    "shadow_reply_follows",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -6525,12 +6525,9 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
-    /// Set on the mutation shadows cloned from a runtime that shows its
-    /// assistant tail: how many entries the runtime held. A shadow carries
-    /// no tail, but its commit keeps the runtime's while it appends no
-    /// entry, so it projects the reply after its entries until then
-    /// (`store.zig` `replyFollows`).
-    tail_kept_up_to: ?usize = null,
+    /// A mutation shadow projects its source's reply without owning the tail.
+    /// Late output keeps the reply; a handoff or turn boundary clears it.
+    shadow_reply_follows: bool = false,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,
@@ -8185,11 +8182,11 @@ pub const TranscriptRuntime = struct {
         finished: types.TurnFinished,
         preserve_normal_buffer_anchor: bool,
     ) !?types.ToolActivityKind {
+        if (finished.turn_id == 0) return error.InvalidTurnId;
+        if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
         if (finished.outcome == .interrupted or self.staged_assistant_tails.items.len == 0) {
             self.clearAssistantTail(alloc);
         }
-        if (finished.turn_id == 0) return error.InvalidTurnId;
-        if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
 
         const unsettled = try self.notebook.lifecycle_state.collectFallbackRecords(
             alloc,
@@ -9094,7 +9091,7 @@ pub const TranscriptRuntime = struct {
         pending: *PendingToolDetailTerminal,
     ) void {
         if (pending.command_process_entry) |*entry| {
-            self.commitCommandProcessPresentationEntry(alloc, entry);
+            self.commitCommandProcessPresentationEntry(entry);
             pending.command_process_entry = null;
         }
         const detail = self.toolDetailPtr(entry_id).?;
@@ -9215,12 +9212,10 @@ pub const TranscriptRuntime = struct {
 
     fn commitCommandProcessPresentationEntry(
         self: *TranscriptRuntime,
-        alloc: Allocator,
         pending: *PendingCommandProcessEntry,
     ) void {
         std.debug.assert(self.notebook.next_entry_id == pending.entry_id);
         self.notebook.next_entry_id +%= 1;
-        self.clearAssistantTail(alloc);
         replaceable_line.end(&self.notebook);
         const entry: TranscriptEntry = .{ .raw_bytes = .{
             .id = pending.entry_id,
@@ -9790,13 +9785,19 @@ pub const TranscriptRuntime = struct {
         const entries = self.notebook.entries.items;
         var added: usize = 0;
         while (added < entries.len and entries[entries.len - 1 - added].id() >= first) added += 1;
-        // Everything the attempt produced is still unshown text.
-        if (added == 0) return true;
+        // Everything the attempt produced is still unshown or live tail text.
+        if (added == 0) {
+            self.discardStagedAssistantTail();
+            self.clearAssistantTail(alloc);
+            return true;
+        }
         if (added > 1 or entries[entries.len - 1] != .assistant_turn) return false;
         const tail_id = entries[entries.len - 1].id();
         if (try self.entryReachedHistory(alloc, tail_id)) return false;
 
         try self.assertCanMutateTranscript();
+        self.discardStagedAssistantTail();
+        self.clearAssistantTail(alloc);
         derived.noteMoved(&self.notebook, self.notebook.entries.items.len - 1);
         var removed = self.notebook.entries.orderedRemove(self.notebook.entries.items.len - 1);
         removed.deinit(alloc);
@@ -20293,21 +20294,166 @@ test "staged assistant tail is freed when a newer tail replaces it and when the 
     runtime.deinit(alloc);
 }
 
-test "a non-assistant append and a finished turn each clear the assistant tail" {
+// Ownership rule for `assistant_tail`: only the active reply's own handoff
+// (`streamAssistantChunk`, assistant blocks, `freezeAssistantTail`, explicit
+// empty tail) and deliberate turn/transcript ends (`turn_summary`,
+// `turn_cancellation`, user prompt, active `turn_finished`, `clearTranscript`,
+// `discardAssistantAttempt`) clear the shown tail. Unrelated direct appends,
+// atomic command output swaps, notices, tool status updates, and stale
+// `turn_finished` events preserve the live reply.
+test "unrelated appends and status updates preserve the assistant tail while own handoff and turn ends clear it" {
     const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = .{};
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
     defer runtime.deinit(alloc);
+    var metrics = Metrics{};
     var events = [_]assistant_presentation.Event{.{ .text = @constCast("streaming") }};
+
+    // Finalize turn 1 first so a stale turn_finished(1) can be tested during turn 2.
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 1, .outcome = .completed }, false);
+
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 2, .call_id = "bg-cmd" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
 
     transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
     try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
-    _ = try transcript_store.appendRawTranscriptEntry(&runtime, alloc, "tool status");
+
+    // Direct raw append, atomic pinned status, status update, command output,
+    // command summary flush, notices, and stale turn_finished all preserve the tail.
+    _ = try transcript_store.appendRawTranscriptEntry(&runtime, alloc, "tool status\n");
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    const pinned_id = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running helper\n");
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtomic(&runtime, alloc, pinned_id, "● Ran helper\n"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, cmd_id, .stdout, "late-1\nlate-2\nlate-3\n", true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, cmd_id, true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "info", .tone = .neutral, .body = "background note" });
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try transcript_store.writeNotice(&runtime, alloc, &metrics, .{ .topic = "call", .tone = .neutral, .body = "full-only", .visibility = .full_only }, true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 1, .outcome = .interrupted }, false);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    // Live reply's own handoff clears the tail atomically.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "committed reply\n");
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+
+    // Turn summary and turn cancellation clear the tail.
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "  1s\n", .turn_summary);
     try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
 
     transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
-    // The tail is cleared before the turn's own checks, so their failure does not matter here.
-    _ = runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 7, .outcome = .interrupted }, false) catch {};
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "Cancelled\n", .turn_cancellation);
     try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+
+    // An active turn's finished lifecycle clears the tail.
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 7, .outcome = .interrupted }, false);
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+}
+
+test "grouped tool updates preserve a shown assistant tail and keep the group closed through handoff" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const read_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "grouped-read" };
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "grouped-cmd" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = read_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"README.md\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = read_id,
+        .outcome = .{ .kind = .completed, .summary = "Read README.md" },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
+
+    // Before a reply follows, the grouped call stays open.
+    {
+        var open_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer open_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, open_source.bytes, "✓") == null);
+    }
+
+    // Showing the live reply closes the preceding group via noteTailShownChange.
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("LIVE_GROUP_REPLY") }};
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    {
+        var live_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer live_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, live_source.bytes, "LIVE_GROUP_REPLY") != null);
+    }
+
+    // Unrelated output and terminal completion for the grouped command keep
+    // the live reply visible and mark the closed group complete.
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, cmd_id, .stdout, "late-1\nlate-2\nlate-3\n", true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = cmd_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran sh bg.sh" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    {
+        var updated_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer updated_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, updated_source.bytes, "LIVE_GROUP_REPLY") != null);
+        try std.testing.expect(std.mem.find(u8, updated_source.bytes, "✓") != null);
+    }
+
+    // Final handoff replaces the live tail with committed rows and keeps the closed group.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "LIVE_GROUP_REPLY final.\n");
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+    {
+        var final_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer final_source.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, final_source.bytes, "LIVE_GROUP_REPLY"));
+        try std.testing.expect(std.mem.find(u8, final_source.bytes, "LIVE_GROUP_REPLY final.") != null);
+        try std.testing.expect(std.mem.find(u8, final_source.bytes, "✓") != null);
+    }
 }
 
 test "turn_finished keeps shown assistant tail while staged tails wait for the pacer" {
