@@ -6541,6 +6541,18 @@ const sgr_fuzz_flips = [_]struct { from: shared_theme.Theme, to: shared_theme.Th
     .{ .from = sgr_flip_theme_a, .to = sgr_flip_theme_d },
 };
 
+test "a theme switch restores bold on the next line after a link closes its underline and colors separately" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b[4;38;5;75;48;5;236m";
+    var before = sgr_flip_theme_a;
+    before.link_style = link;
+    var after = sgr_flip_theme_b;
+    after.link_style = "\x1b[1;4;38;5;25;48;5;254m";
+    const emitted = try emittedAfterLiveFlip(alloc, before, after, link ++ "link\x1b[24m\x1b[39;49m\n");
+    defer alloc.free(emitted);
+    try std.testing.expect((try cellStyleOf(alloc, emitted, 'B')).eql(.{ .flags = .{ .bold = true } }));
+}
+
 test "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip" {
     try std.testing.fuzz({}, fuzzSgrState, .{
         .corpus = &(@import("fuzz_seed").slices(.{
