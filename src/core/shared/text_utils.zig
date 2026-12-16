@@ -1796,9 +1796,12 @@ const token_prefixes = inline_key_prefixes ++ github_token_prefixes ++ aws_key_p
 
 /// `end`, moved back past the run of secret bytes it splits, if any; in a
 /// run longer than `max_split_secret_run`, only past a key or token that
-/// starts within `secret_prefix_window` bytes of it.
+/// starts within `secret_prefix_window` bytes of it. A `…` at `end` counts
+/// as part of the run: it is a cut marker that `maskSecretsCutShort` needs
+/// to find a key cut short, and the cut drops it.
 fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
-    if (end == 0 or end >= value.len or !inSecretRun(value[end]) or !inSecretRun(value[end - 1])) return end;
+    if (end == 0 or end >= value.len or !inSecretRun(value[end - 1])) return end;
+    if (!inSecretRun(value[end]) and !std.mem.startsWith(u8, value[end..], "\u{2026}")) return end;
     var start = end;
     while (start > 0 and inSecretRun(value[start - 1])) : (start -= 1) {
         if (end - start == max_split_secret_run) break;
@@ -3726,10 +3729,10 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
 }
 
 /// The scheme at `at` in `text` of a URL that can hold a user and password
-/// before its `@`, or null.
+/// before its `@`, in any case (RFC 3986 3.1), or null.
 fn credentialUrlScheme(text: []const u8, at: usize) ?[]const u8 {
     for ([_][]const u8{ "https://", "http://" }) |scheme| {
-        if (std.mem.startsWith(u8, text[at..], scheme)) return scheme;
+        if (std.ascii.startsWithIgnoreCase(text[at..], scheme)) return scheme;
     }
     return null;
 }
@@ -6082,6 +6085,10 @@ test "maskSecrets masks the user and password of an http URL as of an https one"
         // No password, or no user part at all, holds no credential.
         .{ .input = "http://alice@example.com/a", .masked = "http://alice@example.com/a" },
         .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/a?b=c@d" },
+        // A scheme is the same in any case (RFC 3986 3.1).
+        .{ .input = "HTTP://bob:hunter2@example.com/b", .masked = "HTTP://[redacted]@example.com/b" },
+        .{ .input = "url=Https://bob:hunter2@example.com", .masked = "url=Https://[redacted]@example.com" },
+        .{ .input = "HTTP://bob@example.com/b", .masked = "HTTP://bob@example.com/b" },
     };
     for (cases) |case| {
         const masked = try maskSecrets(alloc, case.input);
@@ -6094,6 +6101,8 @@ test "maskSecrets masks the user and password of an http URL as of an https one"
     defer arena_state.deinit();
     const split = try maskToolSecrets(arena_state.allocator(), "{\"command\":\"echo ok\\nhttp://user:pass\\\\nLEAK_HTTP_SPLIT@example.com\"}");
     try std.testing.expect(std.mem.find(u8, split, "LEAK_HTTP_SPLIT") == null);
+    const upper = try maskToolSecrets(arena_state.allocator(), "{\"extra\":\"HTTP://bob:LEAK_UPPER_HTTP@example.com/b\"}");
+    try std.testing.expect(std.mem.find(u8, upper, "LEAK_UPPER_HTTP") == null);
 }
 
 test "maskSecrets masks a password passed as a command flag" {
@@ -7061,6 +7070,25 @@ test "secretSafePrefixLen never keeps part of a key or token the cut splits" {
             try std.testing.expect(std.mem.find(u8, masked, case.probe) == null);
         }
         _ = arena_state.reset(.retain_capacity);
+    }
+}
+
+test "secretSafePrefixLen leaves out a key whose cut marker the cut splits or drops" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each key is too short for `maskSecrets` to find whole, so only its cut
+    // marker lets a mask find it. A cut at or inside the marker drops it.
+    const head = "the provider said ";
+    for ([_][]const u8{ "\u{2026}", "..." }) |marker| {
+        const value = try std.mem.concat(arena, u8, &.{ head, "vck_LeakCut", marker, " and more" });
+        const marker_start = head.len + "vck_LeakCut".len;
+        for (head.len..marker_start + marker.len + 1) |cut| {
+            const kept = value[0..secretSafePrefixLen(value, cut)];
+            const masked = try maskSecretsCutShort(arena, kept);
+            try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        }
     }
 }
 

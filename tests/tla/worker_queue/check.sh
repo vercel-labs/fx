@@ -6,7 +6,9 @@
 # current-scan.cfg show that today's give-back copies the backlog and each
 # drain scans it again. limit-bounded.cfg shows that a take bounded to the
 # budget decides drops from fewer events than today. mutant-append-back.cfg
-# plants a give-back behind the newer events. simulate-nonideal.cfg runs a
+# plants a give-back behind the newer events, and
+# mutant-first-stop-drops-scan.cfg a drain that handles no event and gives
+# back no scan. simulate-nonideal.cfg runs a
 # longer backlog with a budget of one event; SIM_RUNS sets how many runs
 # each simulation makes (default 20000).
 #
@@ -27,6 +29,7 @@ WorkerQueue current-copy BoundedCopy
 WorkerQueue current-scan BoundedScan
 WorkerQueue limit-bounded SameDecisions
 WorkerQueue mutant-append-back InOrder
+WorkerQueue mutant-first-stop-drops-scan BoundedScan
 WorkerQueue simulate-ideal simulate $sim
 WorkerQueue simulate-nonideal simulate $sim
 EOT
