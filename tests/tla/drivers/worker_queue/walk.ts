@@ -6,7 +6,7 @@
 // first state, at each step taking an action whose edge no walk has crossed
 // yet when there is one (graph.mjs `walkGraph`), and runs the same actions on
 // lab.zig, which runs the real module: a push, a take, or a drain that
-// handles `k` events and gives back the rest. After every step the events
+// handles `k` events, none too, and gives back the rest. After every step the events
 // that wait in the queue, the taken batch, and the handled events, in order,
 // must be ones the model reaches, and a give-back must keep the backlog in
 // its own buffer when that buffer has room for the newer events
