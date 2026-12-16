@@ -5369,6 +5369,40 @@ test "each command's end in a long turn keeps the committed rows without a rebas
     try std.testing.expect(transcript_store.rebases_kept_for_test >= kept + 4);
 }
 
+test "a command's end clones none of the rows the tool's end trimmed" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\nEARLY_03\n");
+    for (0..400) |index| {
+        var line_buf: [64]u8 = undefined;
+        try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "out-{d}\n", .{index}), true);
+    }
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expect(try @import("transcript/command_output_runtime.zig").trimFinishedCommandOutputBlock(&h.shell, h.alloc, 0));
+    const entries_before = h.shell.notebook.entries.items.len;
+    try std.testing.expect(entries_before > 400);
+
+    const cloned = transcript_store.entries_cloned_for_test;
+    try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
+    // The shadow copies the rows the fold keeps, not the trimmed ones it
+    // drops, and the commit copies those few rows again to check the anchor.
+    try std.testing.expect(h.shell.notebook.entries.items.len < 20);
+    try std.testing.expect(transcript_store.entries_cloned_for_test - cloned < 50);
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "EARLY_03");
+}
+
 test "structured command-output rewrite materializes committed transcript scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();

@@ -1270,15 +1270,20 @@ pub fn writeRecordedCommandOutputChunkAtomic(
 // failed publication leaves the live notebook and its anchors untouched.
 // Each run keeps its first row, which carries the run's `trimmed_rows`, so a
 // Ctrl+O page still weighs the run by the rows it stands for.
+/// Whether `entry` is a row a trim emptied, which a run of such rows folds
+/// into its first one (`compactTrimmedOutput`).
+fn isCompactableTrimmedRow(entry: TranscriptEntry, anchor: ?u32) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .command_output and
+        entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
+        !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor;
+}
+
 fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
     const entries = &shadow.notebook.entries;
     var run_head: ?usize = null;
     var kept: usize = 0;
     for (entries.items, 0..) |*entry, index| {
-        if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
-            entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
-            !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
-        {
+        if (isCompactableTrimmedRow(entry.*, anchor)) {
             if (run_head) |head| {
                 const rows = @max(entry.raw_bytes.trimmed_rows, 1);
                 const head_rows = &entries.items[head].raw_bytes.trimmed_rows;
@@ -1306,28 +1311,16 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
 ) !void {
     try self.assertCanMutateTranscript();
 
-    var shadow = try cloneRecordedMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-    const dirty_entry_id = command_output_runtime.commandOutputDirtyEntryIdForLifecycle(
-        &shadow,
-        lifecycle_id,
-    );
-    const retention_changed = try command_output_runtime.flushCommandOutputSummaryUncommitted(
-        &shadow,
-        alloc,
-        metrics,
-        styles,
-        lifecycle_id,
-        true,
-    );
+    // The fold's compaction drops the rows the command tool's end trimmed,
+    // so the shadow never copies them: it compacts them as it clones. The
+    // fold touches no trimmed row, so that gives what compacting after it
+    // gives, which test builds check.
     const anchor = if (comptime @hasDecl(@TypeOf(self.*), "fullTranscriptAnchorEntryId")) self.fullTranscriptAnchorEntryId() else null;
-    const compacted = compactTrimmedOutput(&shadow, alloc, anchor);
-    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
-    try rebuildCommandOutputTranscriptCache(
-        &shadow,
-        alloc,
-        "command output consolidation",
-    );
+    var compaction: TrimmedCompaction = .{ .anchor = anchor };
+    var shadow = try cloneRecordedMutationStateCompacting(self, alloc, &compaction);
+    defer shadow.deinit(alloc);
+    const fold = try foldCommandOutputInShadow(&shadow, alloc, metrics, styles, lifecycle_id, anchor, compaction.first_dropped);
+    if (builtin.is_test) try expectFoldMatchesFullClone(self, alloc, metrics.*, styles, lifecycle_id, anchor, &shadow, fold);
 
     try commitAuthoritativeRecordedMutationStateFromEntry(
         self,
@@ -1335,8 +1328,142 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         alloc,
         "command output consolidation",
         .preserve_same_epoch,
-        if (retention_changed or compacted) null else dirty_entry_id,
+        if (fold.retention_changed or fold.compacted) null else fold.dirty_entry_id,
     );
+}
+
+/// The counters tests read, which a check that folds a second copy must
+/// leave as the fold itself left them.
+const TestCounters = struct {
+    values: [10]usize,
+    frozen: [3]u64,
+
+    fn save(self: anytype) TestCounters {
+        var result: TestCounters = .{ .values = .{
+            command_output_runtime.entry_index_maps_for_test,
+            command_output_runtime.id_list_steps_for_test,
+            command_output_runtime.block_syncs_for_test,
+            source_preparation.projection_builds_for_test,
+            source_preparation.projection_entries_built_for_test,
+            source_preparation.override_refreshes_for_test,
+            source_preparation.override_blocks_rendered_for_test,
+            entries_cloned_for_test,
+            rebases_applied_for_test,
+            rebases_kept_for_test,
+        }, .frozen = @splat(0) };
+        if (comptime @hasDecl(@TypeOf(self.*), "borrowedFrozenPrefix")) {
+            const store = self.borrowedFrozenPrefix();
+            result.frozen = .{ store.hits, store.misses, store.captures };
+        }
+        return result;
+    }
+
+    fn restore(counters: TestCounters, self: anytype) void {
+        command_output_runtime.entry_index_maps_for_test = counters.values[0];
+        command_output_runtime.id_list_steps_for_test = counters.values[1];
+        command_output_runtime.block_syncs_for_test = counters.values[2];
+        source_preparation.projection_builds_for_test = counters.values[3];
+        source_preparation.projection_entries_built_for_test = counters.values[4];
+        source_preparation.override_refreshes_for_test = counters.values[5];
+        source_preparation.override_blocks_rendered_for_test = counters.values[6];
+        entries_cloned_for_test = counters.values[7];
+        rebases_applied_for_test = counters.values[8];
+        rebases_kept_for_test = counters.values[9];
+        if (comptime @hasDecl(@TypeOf(self.*), "borrowedFrozenPrefix")) {
+            const store = self.borrowedFrozenPrefix();
+            store.hits = counters.frozen[0];
+            store.misses = counters.frozen[1];
+            store.captures = counters.frozen[2];
+        }
+    }
+};
+
+const ShadowFold = struct {
+    dirty_entry_id: ?u32,
+    retention_changed: bool,
+    compacted: bool,
+};
+
+/// Folds the command output block on `shadow` and compacts its trimmed rows,
+/// of which the clone already dropped every one from `first_dropped` on.
+fn foldCommandOutputInShadow(
+    shadow: anytype,
+    alloc: Allocator,
+    metrics: *Metrics,
+    styles: Styles,
+    lifecycle_id: ?types.ToolLifecycleId,
+    anchor: ?u32,
+    first_dropped: ?usize,
+) !ShadowFold {
+    if (first_dropped) |index| derived.noteMoved(&shadow.notebook, index);
+    const dirty_entry_id = command_output_runtime.commandOutputDirtyEntryIdForLifecycle(
+        shadow,
+        lifecycle_id,
+    );
+    const retention_changed = try command_output_runtime.flushCommandOutputSummaryUncommitted(
+        shadow,
+        alloc,
+        metrics,
+        styles,
+        lifecycle_id,
+        true,
+    );
+    const compacted = compactTrimmedOutput(shadow, alloc, anchor) or first_dropped != null;
+    if (compacted) try shadow.refreshFoldedCommandSummaryIndices(alloc);
+    try rebuildCommandOutputTranscriptCache(
+        shadow,
+        alloc,
+        "command output consolidation",
+    );
+    return .{ .dirty_entry_id = dirty_entry_id, .retention_changed = retention_changed, .compacted = compacted };
+}
+
+/// Fails unless the fold from a full clone, compacted after it, leaves the
+/// notebook the compacting clone's fold left in `shadow`.
+fn expectFoldMatchesFullClone(
+    self: anytype,
+    alloc: Allocator,
+    metrics: Metrics,
+    styles: Styles,
+    lifecycle_id: ?types.ToolLifecycleId,
+    anchor: ?u32,
+    shadow: anytype,
+    fold: ShadowFold,
+) !void {
+    const counters = TestCounters.save(self);
+    defer counters.restore(self);
+    var full = try cloneRecordedMutationState(self, alloc);
+    defer full.deinit(alloc);
+    var scratch_metrics = metrics;
+    const full_fold = try foldCommandOutputInShadow(&full, alloc, &scratch_metrics, styles, lifecycle_id, anchor, null);
+    if (full_fold.dirty_entry_id != fold.dirty_entry_id or full_fold.retention_changed != fold.retention_changed or
+        full_fold.compacted != fold.compacted) return error.TestCompactingCloneFoldDiffers;
+    const a = &full.notebook;
+    const b = &shadow.notebook;
+    if (!std.mem.eql(u8, a.transcript.items, b.transcript.items)) return error.TestCompactingCloneFoldDiffers;
+    if (a.entries.items.len != b.entries.items.len) return error.TestCompactingCloneFoldDiffers;
+    for (a.entries.items, b.entries.items) |x, y| {
+        if (x.id() != y.id() or std.meta.activeTag(x) != std.meta.activeTag(y)) return error.TestCompactingCloneFoldDiffers;
+        if (x != .raw_bytes) continue;
+        const rx = x.raw_bytes;
+        const ry = y.raw_bytes;
+        if (!std.mem.eql(u8, rx.bytes, ry.bytes) or rx.class != ry.class or rx.tail_trimmed != ry.tail_trimmed or
+            rx.trimmed_rows != ry.trimmed_rows or rx.lifecycle_pinned != ry.lifecycle_pinned) return error.TestCompactingCloneFoldDiffers;
+    }
+    if (a.command_output_blocks.items.len != b.command_output_blocks.items.len) return error.TestCompactingCloneFoldDiffers;
+    for (a.command_output_blocks.items, b.command_output_blocks.items) |x, y| {
+        if (x.entry_id != y.entry_id or x.total_lines != y.total_lines or x.lines.items.len != y.lines.items.len or
+            !std.mem.eql(u32, x.live_entry_ids.items, y.live_entry_ids.items) or
+            !std.mem.eql(u32, x.source_entry_ids.items, y.source_entry_ids.items)) return error.TestCompactingCloneFoldDiffers;
+        for (x.lines.items, y.lines.items) |lx, ly| {
+            if (!std.mem.eql(u8, lx.text, ly.text) or lx.entry_id != ly.entry_id) return error.TestCompactingCloneFoldDiffers;
+        }
+    }
+    if (a.folded_command_blocks.items.len != b.folded_command_blocks.items.len) return error.TestCompactingCloneFoldDiffers;
+    for (a.folded_command_blocks.items, b.folded_command_blocks.items) |x, y| {
+        if (x.summary_entry_id != y.summary_entry_id) return error.TestCompactingCloneFoldDiffers;
+    }
+    if (a.tool_details.items.len != b.tool_details.items.len) return error.TestCompactingCloneFoldDiffers;
 }
 
 fn rebuildCommandOutputTranscriptCache(
@@ -1806,7 +1933,30 @@ pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(
     return detached;
 }
 
+/// What `cloneRecordedMutationStateCompacting` drops: in each run of rows a
+/// trim emptied, every row but the first, whose trimmed row count takes
+/// theirs, as `compactTrimmedOutput` does. `first_dropped` is the index of
+/// the first row it dropped.
+const TrimmedCompaction = struct {
+    anchor: ?u32,
+    first_dropped: ?usize = null,
+};
+
+fn cloneRecordedMutationStateCompacting(self: anytype, alloc: Allocator, compaction: *TrimmedCompaction) !@TypeOf(self.*) {
+    var shadow = try cloneMutationStateCompacting(self, alloc, compaction);
+    errdefer shadow.deinit(alloc);
+    const transcript_storage = try alloc.alloc(u8, self.notebook.transcript.capacity);
+    @memcpy(transcript_storage[0..self.notebook.transcript.items.len], self.notebook.transcript.items);
+    shadow.notebook.transcript = .fromOwnedSlice(transcript_storage);
+    shadow.notebook.transcript.items.len = self.notebook.transcript.items.len;
+    return shadow;
+}
+
 fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
+    return cloneMutationStateCompacting(self, alloc, null);
+}
+
+fn cloneMutationStateCompacting(self: anytype, alloc: Allocator, compaction: ?*TrimmedCompaction) !@TypeOf(self.*) {
     const Runtime = @TypeOf(self.*);
     var shadow: Runtime = .{ .notebook = .{
         .entries = .empty,
@@ -1840,7 +1990,7 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
         shadow.tail_kept_up_to = tailKeptUpTo(self);
     }
 
-    shadow.notebook.entries = try cloneEntries(alloc, self.notebook.entries.items);
+    shadow.notebook.entries = try cloneEntriesCompacting(alloc, self.notebook.entries.items, compaction);
     shadow.notebook.tool_details = try cloneToolDetails(alloc, self.notebook.tool_details);
     shadow.notebook.folded_command_blocks = try cloneFoldedCommandBlocks(
         alloc,
@@ -2044,16 +2194,52 @@ fn cloneEntries(
     alloc: Allocator,
     source: []const TranscriptEntry,
 ) !std.ArrayList(TranscriptEntry) {
+    return cloneEntriesCompacting(alloc, source, null);
+}
+
+/// Entries `cloneEntriesCompacting` copied, in tests.
+pub threadlocal var entries_cloned_for_test: usize = 0;
+
+fn cloneEntriesCompacting(
+    alloc: Allocator,
+    source: []const TranscriptEntry,
+    compaction: ?*TrimmedCompaction,
+) !std.ArrayList(TranscriptEntry) {
     var result: std.ArrayList(TranscriptEntry) = .empty;
     errdefer {
         for (result.items) |*entry| entry.deinit(alloc);
         result.deinit(alloc);
     }
-    try result.ensureTotalCapacity(alloc, source.len);
+    try result.ensureTotalCapacity(alloc, if (compaction) |value| keptAfterCompaction(source, value.anchor) else source.len);
+    var run_head: ?usize = null;
     for (source) |entry| {
+        if (compaction) |value| {
+            if (isCompactableTrimmedRow(entry, value.anchor)) {
+                if (run_head) |head| {
+                    const head_rows = &result.items[head].raw_bytes.trimmed_rows;
+                    head_rows.* = @max(head_rows.*, 1) +| @max(entry.raw_bytes.trimmed_rows, 1);
+                    if (value.first_dropped == null) value.first_dropped = result.items.len;
+                    continue;
+                }
+                run_head = result.items.len;
+            } else run_head = null;
+        }
+        if (builtin.is_test) entries_cloned_for_test += 1;
         result.appendAssumeCapacity(try cloneEntryForSnapshot(alloc, entry));
     }
     return result;
+}
+
+/// The entries `cloneEntriesCompacting` keeps from `source`.
+fn keptAfterCompaction(source: []const TranscriptEntry, anchor: ?u32) usize {
+    var kept: usize = 0;
+    var in_run = false;
+    for (source) |entry| {
+        const row = isCompactableTrimmedRow(entry, anchor);
+        if (!row or !in_run) kept += 1;
+        in_run = row;
+    }
+    return kept;
 }
 
 pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !TranscriptEntry {

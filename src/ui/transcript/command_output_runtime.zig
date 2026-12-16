@@ -1547,7 +1547,7 @@ fn removeEachIdsFirstUses(ids: *std.ArrayList(u32), removals: *IdRemovals, which
 
 /// Id list elements read or moved by `removeEachIdsFirstUses` and
 /// `removeEntryId`, in tests.
-threadlocal var id_list_steps_for_test: usize = 0;
+pub threadlocal var id_list_steps_for_test: usize = 0;
 
 fn removeEntryId(ids: *std.ArrayList(u32), entry_id: u32) void {
     for (ids.items, 0..) |candidate, index| {
@@ -3176,7 +3176,7 @@ pub fn syncCommandOutputBlockEntriesAt(shell: anytype, alloc: Allocator, index: 
 
 /// Blocks `syncBlockEntries` rendered, in tests, leaving out the full sync
 /// that checks `syncCommandOutputBlockEntriesAt`.
-threadlocal var block_syncs_for_test: usize = 0;
+pub threadlocal var block_syncs_for_test: usize = 0;
 
 fn syncBlockEntries(shell: anytype, alloc: Allocator, block: CommandOutputBlock, entry_index: *const EntryIndex) !bool {
     if (builtin.is_test) block_syncs_for_test += 1;
