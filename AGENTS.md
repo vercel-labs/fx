@@ -10,6 +10,28 @@ Read the instructions that apply to your change:
 * [Zig](.fx/skills/zig/SKILL.md) for Zig changes, [CLI shape](.fx/skills/fx-cli-shape/SKILL.md) for commands, flags, settings, environment variables, output fields, or exit codes, and [technical writing](.fx/skills/technical-writer/SKILL.md) for prose. Repository rules take precedence over skills.
 * If you use the [fx development skills](https://github.com/fazxes/fxstack), start with `factory`.
 
+## What we are building
+
+We are building a coding agent harness. The model provides intelligence. fx gives it the tools, context, feedback, and execution environment to complete work reliably.
+
+The goal is to make the agent more capable and independent while keeping the user in control.
+
+Evaluate every change against these principles:
+
+* **Feedback loop:** Give the model accurate, actionable feedback about what happened, what failed, and what it can do next.
+* **Automatic recovery:** Recover from failures without human intervention when safe. Never retry blindly or repeat an action with an unknown outcome.
+* **Durability:** Preserve progress, decisions, and user input across interruptions, crashes, restarts, and context compaction.
+* **Self-correction:** Give the agent enough evidence to recognize mistakes, verify its work, and change its approach.
+* **Efficiency:** Minimize unnecessary model calls, tokens, latency, memory use, and repeated work.
+* **User control:** Let users interrupt, redirect, inspect, and resume work at any point.
+* **Model independence:** Design for different models and providers. Do not depend on one model's strengths to compensate for weaknesses in the harness.
+
+Before implementing a change, ask:
+
+**Does this improve the agent's ability to understand, act, observe, recover, and complete the task?**
+
+Test the entire loop, not just the individual component. A component can work correctly while the overall agent experience gets worse.
+
 ## Map every path first
 
 For every change, map the affected paths before diagnosing, proposing a solution, or editing. One failing path establishes a symptom, not the scope. For documentation and tooling, map the readers, references, and checks that depend on the change.
