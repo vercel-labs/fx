@@ -16,6 +16,7 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin = @import("builtin");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const transcript_store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 const transcript_blocks = render_engine.transcript_blocks;
@@ -1760,6 +1761,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        transcript_store.replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,
@@ -1968,6 +1970,7 @@ fn takeProjectionFromMemo(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        transcript_store.replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,

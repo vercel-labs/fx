@@ -28,7 +28,9 @@
 (*                                                                         *)
 (* The session's record of each request is SessionUsage.tla's: a request   *)
 (* with a generation id is replaced when it comes again, and one without   *)
-(* is a new entry each time.                                               *)
+(* is a new entry each time. A request whose metadata conflicts is         *)
+(* recorded without an id: its first frame can name an earlier request's   *)
+(* generation id.                                                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -107,12 +109,27 @@ Init ==
     /\ price = [r \in Requests |-> NoPrice]
     /\ replays = [r \in Requests |-> 0]
 
-\* `Ledger.record`: a named request already counted is replaced; anything
-\* else is a new entry.
+\* The request's own generation id, which fx records it under. Frames that
+\* conflict may be another request's, so fx trusts no id they name
+\* (`ModelCompletion.trustedGenerationId` in src/core/shared/types.zig).
+TrustedId(r) == receipt[r].id = "valid" /\ ~receipt[r].conflict
+
+\* An earlier request whose generation id a conflicting request's first
+\* frame can name.
+Named(r, o) == o # r /\ entries[o] > 0 /\ TrustedId(o)
+
+\* `Ledger.record`: a request with a trusted id already counted is replaced;
+\* anything else is a new entry. Bug "conflict-id" records a conflicting
+\* request under the id its first frame named, an earlier request's, so it
+\* replaces that request's entry.
 Record(r) ==
-    /\ entries' = [entries EXCEPT ![r] =
-            IF receipt[r].id = "valid" /\ @ > 0 /\ Bug # "no-dedupe" THEN @ ELSE @ + 1]
-    /\ price' = [price EXCEPT ![r] = decoded[r]]
+    IF Bug = "conflict-id" /\ receipt[r].conflict /\ \E o \in Requests : Named(r, o)
+    THEN LET o == CHOOSE x \in Requests : Named(r, x)
+         IN /\ price' = [price EXCEPT ![o] = decoded[r]]
+            /\ UNCHANGED entries
+    ELSE /\ entries' = [entries EXCEPT ![r] =
+                IF TrustedId(r) /\ @ > 0 /\ Bug # "no-dedupe" THEN @ ELSE @ + 1]
+         /\ price' = [price EXCEPT ![r] = decoded[r]]
 
 Send(r) ==
     /\ phase[r] = "idle"
@@ -161,10 +178,11 @@ Stop(r) ==
          ELSE UNCHANGED <<entries, price>>
     /\ UNCHANGED <<receipt, decoded, reply, finishes, replays>>
 
-\* The same generation's receipt is recorded again.
+\* The same generation's receipt is recorded again. Only a trusted id can
+\* tell fx that it is the same generation.
 Replay(r) ==
     /\ phase[r] = "done"
-    /\ receipt[r].id = "valid"
+    /\ TrustedId(r)
     /\ replays[r] = 0
     /\ replays' = [replays EXCEPT ![r] = 1]
     /\ Record(r)

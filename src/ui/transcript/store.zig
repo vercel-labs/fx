@@ -18,6 +18,7 @@
 //   markTranscriptContentDirty, which sets transcript_band_dirty itself.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -30,6 +31,7 @@ const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
 const derived = @import("derived/derived.zig");
+const tool_group_projection = @import("tool_group_projection.zig");
 const replaceable_line = @import("replaceable_line.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
@@ -1800,6 +1802,7 @@ pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(
     // so it keeps its own frozen prefix.
     if (comptime @hasField(@TypeOf(self.*), "frozen_prefix_source")) detached.frozen_prefix_source = null;
     if (comptime @hasField(@TypeOf(self.*), "derived_source")) detached.derived_source = null;
+    if (comptime @hasField(@TypeOf(self.*), "tail_kept_up_to")) detached.tail_kept_up_to = null;
     return detached;
 }
 
@@ -1824,11 +1827,17 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     if (comptime hasNotebookField(Runtime, "command_output_block_cap")) {
         shadow.notebook.command_output_block_cap = self.notebook.command_output_block_cap;
     }
+    if (comptime hasNotebookField(Runtime, "command_entries_sync_key")) {
+        shadow.notebook.command_entries_sync_key = self.notebook.command_entries_sync_key;
+    }
     if (comptime @hasDecl(Runtime, "borrowedFrozenPrefix")) {
         shadow.frozen_prefix_source = self.borrowedFrozenPrefix();
     }
     if (comptime @hasDecl(Runtime, "borrowedDerived")) {
         shadow.derived_source = self.borrowedDerived();
+    }
+    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
+        shadow.tail_kept_up_to = tailKeptUpTo(self);
     }
 
     shadow.notebook.entries = try cloneEntries(alloc, self.notebook.entries.items);
@@ -1900,8 +1909,14 @@ fn commitAuthoritativeRecordedMutationStateKeepingSource(
     );
     var source_kept = false;
     defer if (!source_kept) authoritative_source.deinit(alloc);
-    const unchanged_prefix = entryIdsPreservePrefix(self.notebook.entries.items, shadow.notebook.entries.items) and committedFlowPrefix(self, authoritative_source.bytes);
-    const rebased = if (unchanged_prefix) false else try rebaseTranscriptRewrite(self, shadow, alloc, null);
+    const flow_prefix = committedFlowPrefix(self, authoritative_source.bytes);
+    const unchanged_prefix = flow_prefix and entryIdsPreservePrefix(self.notebook.entries.items, shadow.notebook.entries.items);
+    const rebased = if (unchanged_prefix)
+        false
+    else if (flow_prefix and try commitKeepsCommittedEntries(self, shadow, alloc))
+        try rebaseKeepingCommittedRows(self, shadow, alloc)
+    else
+        try rebaseTranscriptRewrite(self, shadow, alloc, null);
     if (rebased) debug_trace.logf("scroll", "transcript_source_publication_rebased reason={s}", .{reason});
     commitMutationStateWithReconciliationSource(
         self,
@@ -1940,7 +1955,7 @@ fn commitMutationStateWithReconciliationSource(
         shadow.transcript_band_dirty;
     // A shadow commit swaps only the notebook, so the shown tail is dropped
     // here when the commit appends an entry. Replacements keep it.
-    if (shadow.notebook.entries.items.len > self.notebook.entries.items.len) clearAssistantTail(self, alloc);
+    if (!commitKeepsTail(self.notebook.entries.items.len, shadow.notebook.entries.items.len)) clearAssistantTail(self, alloc);
     if (comptime hasNotebookField(Runtime, "derived")) {
         self.notebook.derived.takeNotes(&shadow.notebook.derived);
         if (!preserves_entry_prefix) derived.noteAt(&self.notebook, 0);
@@ -1964,6 +1979,9 @@ fn commitMutationStateWithReconciliationSource(
     self.notebook.command_output_display = shadow.notebook.command_output_display;
     self.notebook.replaceable_last_line = shadow.notebook.replaceable_last_line;
     self.notebook.replaceable_start = shadow.notebook.replaceable_start;
+    if (comptime hasNotebookField(Runtime, "command_entries_sync_key")) {
+        self.notebook.command_entries_sync_key = shadow.notebook.command_entries_sync_key;
+    }
     self.adoptCommittedTranscriptView(shadow);
     if (requested) {
         if (!preserves_entry_prefix) {
@@ -2249,7 +2267,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
         .stopped_question = source.stopped_question,
-        .toolbox_opened_skill = source.toolbox_opened_skill,
+        .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,
     };
 }
@@ -2547,6 +2565,9 @@ pub fn swapNotebookLists(target: anytype, built: anytype) void {
     std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &built.notebook.entries);
     std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &built.notebook.tool_details);
     std.mem.swap(@TypeOf(target.notebook.command_output_blocks), &target.notebook.command_output_blocks, &built.notebook.command_output_blocks);
+    if (comptime hasNotebookField(@TypeOf(target.*), "command_entries_sync_key")) {
+        target.notebook.command_entries_sync_key = built.notebook.command_entries_sync_key;
+    }
 }
 
 pub fn appendRawBytesEntryClassified(
@@ -3051,8 +3072,10 @@ pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
+    const was_shown = self.assistant_tail.items.len > 0;
     freeAssistantTail(self, alloc);
     self.assistant_tail = .fromOwnedSlice(entries);
+    noteTailShownChange(self, was_shown);
     requestTranscriptPaint(self);
 }
 
@@ -3060,7 +3083,53 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (self.assistant_tail.items.len == 0) return;
     freeAssistantTail(self, alloc);
+    noteTailShownChange(self, true);
     requestTranscriptPaint(self);
+}
+
+/// A shown tail closes the tool group the entries end with, which then reads
+/// as ended (`tool_group_projection.zig` `groupStaysOpen`), so the tail's
+/// coming or going notes the last entry, and that group projects again. With
+/// no such group, a streamed word rebuilds nothing.
+fn noteTailShownChange(self: anytype, was_shown: bool) void {
+    if (comptime !@hasField(@TypeOf(self.*), "notebook")) return;
+    if (was_shown == (self.assistant_tail.items.len > 0)) return;
+    const entries = self.notebook.entries.items;
+    if (!tool_group_projection.endsInGroupedCall(entries, self.notebook.tool_details.items)) return;
+    derived.noteAt(&self.notebook, entries.len - 1);
+}
+
+/// Whether the screen shows the model's reply after the notebook's entries,
+/// from the assistant tail, which closes the tool group they end with
+/// (`tool_group_projection.zig` `groupStaysOpen`). A mutation shadow carries
+/// no tail, so it answers for the tail its commit leaves on screen
+/// (`tail_kept_up_to`), as every projection of it must
+/// (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
+/// ShadowMatchesFull).
+pub fn replyFollows(self: anytype) bool {
+    const Runtime = @TypeOf(self.*);
+    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
+        if (self.tail_kept_up_to) |source_entry_count| {
+            return commitKeepsTail(source_entry_count, self.notebook.entries.items.len);
+        }
+    }
+    if (comptime !@hasField(Runtime, "assistant_tail")) return false;
+    return self.assistant_tail.items.len > 0;
+}
+
+/// Whether a mutation shadow's commit keeps the assistant tail its source
+/// shows: a commit that appends an entry drops it.
+fn commitKeepsTail(source_entry_count: usize, shadow_entry_count: usize) bool {
+    return shadow_entry_count <= source_entry_count;
+}
+
+/// For a mutation shadow of `self`: how many entries `self` holds while it
+/// shows its assistant tail, or null when it shows none. A shadow's shadow
+/// commits through it, so it takes the same count.
+fn tailKeptUpTo(self: anytype) ?usize {
+    if (self.tail_kept_up_to) |source_entry_count| return source_entry_count;
+    if (self.assistant_tail.items.len == 0) return null;
+    return self.notebook.entries.items.len;
 }
 
 /// Frees the assistant tail without a paint request.
@@ -3486,7 +3555,80 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
     };
 }
 
+/// Whether a commit from `self` to `next` only drops entries and appends new
+/// ones, keeps the others in order, and keeps every entry that a committed row
+/// or a publication entry names. The committed rows then show the same
+/// entries in the same order, as in a commit that moves no entry
+/// (`tests/tla/incremental_transcript/CommitRebase.tla` `AnchorEntriesExist`,
+/// `AnchorInOrder`, and `DropOnlySkips`).
+fn commitKeepsCommittedEntries(self: anytype, next: anytype, alloc: Allocator) !bool {
+    if (comptime !@hasDecl(@TypeOf(self.*), "committedRetentionIdentity")) return false;
+    const identity = self.committedRetentionIdentity() orelse return false;
+    const before = self.notebook.entries.items;
+    const after = next.notebook.entries.items;
+    var kept: usize = 0;
+    for (before) |entry| {
+        if (kept < after.len and after[kept].id() == entry.id()) kept += 1;
+    }
+    for (after[kept..]) |entry| {
+        if (entry.id() < self.notebook.next_entry_id) return false;
+    }
+    var index = try command_output_runtime.EntryIndex.init(alloc, after, 0, null);
+    defer index.deinit(alloc);
+    var previous: ?u32 = null;
+    for (identity.lines) |line| {
+        if (line != .entry) continue;
+        if (previous == line.entry.entry_id) continue;
+        previous = line.entry.entry_id;
+        if (index.get(line.entry.entry_id) == null) return false;
+    }
+    // A text extent of an entry that left names no committed row, since no
+    // line does, and the rebase reads an extent only for an entry it finds.
+    for (identity.publication_entries) |id| {
+        if (index.get(id) == null) return false;
+    }
+    return true;
+}
+
+/// What `rebaseTranscriptRewrite` returns for a commit that keeps the
+/// committed flow as a prefix and every committed entry
+/// (`commitKeepsCommittedEntries`), without its work: it would map every
+/// committed row to itself. Test builds run the rebase and check that.
+fn rebaseKeepingCommittedRows(self: anytype, next: anytype, alloc: Allocator) !bool {
+    if (comptime !@hasDecl(@TypeOf(self.*), "rebaseRetainedTranscript")) return false;
+    if (builtin.is_test) {
+        rebases_kept_for_test += 1;
+        return rebaseTranscriptRewriteFor(self, next, alloc, null, .expect_same_rows);
+    }
+    if (self.retentionSourceCols() == null) return false;
+    const identity = self.committedRetentionIdentity() orelse return false;
+    if (identity.lines.len == 0) return false;
+    const diagnostic = self.transcriptCommitDiagnostic();
+    debug_trace.logf("scroll", "transcript_retention_rebase state={s} history={d}->{d} view={d}->{d} kept=all", .{
+        @tagName(diagnostic.state), diagnostic.history_visual_offset, diagnostic.history_visual_offset,
+        diagnostic.visual_offset,   diagnostic.visual_offset,
+    });
+    return true;
+}
+
+const RebaseMode = enum { apply, expect_same_rows };
+
+/// Rebases that changed the committed state, and commits that kept every
+/// committed row without one, in tests.
+pub threadlocal var rebases_applied_for_test: usize = 0;
+pub threadlocal var rebases_kept_for_test: usize = 0;
+
 fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint) !bool {
+    return rebaseTranscriptRewriteFor(self, next, alloc, checkpoint, .apply);
+}
+
+fn rebaseTranscriptRewriteFor(
+    self: anytype,
+    next: anytype,
+    alloc: Allocator,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    comptime mode: RebaseMode,
+) !bool {
     try build_checkpoint.poll(checkpoint);
     if (comptime !@hasDecl(@TypeOf(self.*), "rebaseRetainedTranscript")) return false;
     const cols = self.retentionSourceCols() orelse return false;
@@ -3596,8 +3738,56 @@ fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, check
     var retained_identity = try source_preparation.RetentionIdentity.capture(&retained, alloc, &after);
     defer retained_identity.deinit(alloc);
     try build_checkpoint.poll(checkpoint);
-    try self.rebaseRetainedTranscript(alloc, mapping, retained_identity);
+    switch (mode) {
+        .apply => {
+            if (builtin.is_test) rebases_applied_for_test += 1;
+            try self.rebaseRetainedTranscript(alloc, mapping, retained_identity);
+        },
+        .expect_same_rows => try expectRebaseKeepsRows(committed_identity, next.notebook.entries.items, mapping, retained_identity),
+    }
     return true;
+}
+
+/// Fails unless a rebase by `mapping` leaves the committed flow, every
+/// committed row and offset, and the committed identity as they are, for the
+/// notebook's `entries`.
+fn expectRebaseKeepsRows(
+    committed: source_preparation.RetentionIdentity,
+    entries: []const TranscriptEntry,
+    mapping: source_preparation.RetentionRebase,
+    retained: source_preparation.RetentionIdentity,
+) !void {
+    const before = mapping.before;
+    const after = mapping.retained;
+    if (!std.mem.eql(u8, before.bytes, after.bytes)) return error.TestRebaseMovesCommittedRows;
+    if (!std.mem.eql(u32, before.transcript_visual_row_offsets, after.transcript_visual_row_offsets)) return error.TestRebaseMovesCommittedRows;
+    for (0..before.line_provenance.len) |line| {
+        if (mapping.line(line) != line) return error.TestRebaseMovesCommittedRows;
+    }
+    if (committed.lines.len != retained.lines.len) return error.TestRebaseMovesCommittedRows;
+    for (committed.lines, retained.lines) |a, b| {
+        if (!std.meta.eql(a, b)) return error.TestRebaseMovesCommittedRows;
+    }
+    // An extent counts only for an entry that a committed row shows: a
+    // commit that moves no entry also keeps the extent of a row that
+    // shows nothing, and the rebase reads none for an entry it cannot find
+    // or for a tool status, which it renders whole.
+    for (committed.text_extents) |extent| {
+        const shown = for (committed.lines) |line| {
+            if (line == .entry and line.entry.entry_id == extent.entry_id) break true;
+        } else false;
+        if (!shown) continue;
+        const entry = for (entries) |entry| {
+            if (entry.id() == extent.entry_id) break entry;
+        } else return error.TestRebaseMovesCommittedRows;
+        if (entry == .raw_bytes and entry.raw_bytes.class == .tool_status) continue;
+        const kept = for (retained.text_extents) |other| {
+            if (other.entry_id == extent.entry_id) break other.bytes;
+        } else return error.TestRebaseMovesCommittedRows;
+        if (kept != extent.bytes) return error.TestRebaseMovesCommittedRows;
+    }
+    if (!std.mem.eql(u32, committed.publication_entries, retained.publication_entries)) return error.TestRebaseMovesCommittedRows;
+    if (committed.publication_release_floor != retained.publication_release_floor) return error.TestRebaseMovesCommittedRows;
 }
 
 pub fn streamAssistantChunk(

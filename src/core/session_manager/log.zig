@@ -33,7 +33,7 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
 /// 8") on other targets. Every line of a resume and every page read is
 /// checked, so this is on the hot path.
-fn crc32c(bytes: []const u8) u32 {
+pub fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;
         var i: usize = 0;
@@ -418,7 +418,7 @@ pub const Log = struct {
     /// After a failed `append`: cuts the file back to the log's end, where the
     /// batch began, so no torn bytes stay for the next line to land before,
     /// and opens the log again. False, with the log still down, when the cut
-    /// fails too (D114).
+    /// fails too (D114, D123).
     pub fn cutBack(log: *Log) bool {
         if (log.status != .down) return false;
         log.s.setLength(log.file, log.end) catch return false;

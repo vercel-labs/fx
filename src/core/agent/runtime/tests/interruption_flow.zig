@@ -1767,6 +1767,90 @@ test "FXC-4690: steering that goes on past a repeated shell validation error kee
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
+fn invalidShellOutput(comptime problem: []const u8) []const u8 {
+    return "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"" ++ problem ++ "\"]}}";
+}
+
+test "FXC-4824: steering that goes on past a repeated shell validation error ends the streaks that step broke" {
+    const alloc = std.testing.allocator;
+    const e1 = invalidShellOutput("E1");
+    const e2 = invalidShellOutput("E2");
+    const e3 = invalidShellOutput("E3");
+    const invalid_1 = toolCall("shell_invalid_1", "shell", "{\"command\":\"\"}");
+    const invalid_2 = toolCall("shell_invalid_2", "shell", "{\"command\":\"\"}");
+    const invalid_3 = toolCall("shell_invalid_3", "shell", "{\"command\":\"\"}");
+    const first_step = [_]ToolCall{ invalid_1, invalid_2 };
+    const second_step = [_]ToolCall{ invalid_1, invalid_3 };
+    // The second step repeats E1, which ends the turn at its end, where
+    // steering goes on instead. That step broke E2's streak and started
+    // E3's, so only E3 in the third step ends the turn.
+    const Case = struct { name: []const u8, third_step: ToolCall, third_output: []const u8, stops: bool };
+    const cases = [_]Case{
+        .{ .name = "the broken error", .third_step = invalid_2, .third_output = e2, .stops = false },
+        .{ .name = "the new error", .third_step = invalid_3, .third_output = e3, .stops = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const third_step = [_]ToolCall{case.third_step};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &first_step },
+            .{ .tool_calls = &second_step },
+            .{ .tool_calls = &third_step },
+            .{ .content = "RECOVERED_DONE" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        hooks.validation_results = &.{ e1, e2, e1, e3, case.third_output };
+        hooks.steering_messages = &.{"STEER_AT_VALIDATION_STOP"};
+        hooks.steering_take_at = 3;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 5), hooks.validated_names.items.len);
+        try expectBodyContains(&gateway, 2, "STEER_AT_VALIDATION_STOP");
+        if (case.stops) {
+            try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+            try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+            try std.testing.expectEqualStrings("RECOVERED_DONE", hooks.finish_assistant_text.?);
+        }
+    }
+}
+
+test "FXC-4824: steering the pulse learns of after a step's last group ran joins after the group, as after a single call" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &group_calls },
+        .{ .content = "STEERED_DONE" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const plans: [2]FakeExecPlan = @splat(.{ .result = .{ .model_output = "ran" } });
+    hooks.exec_plans = &plans;
+    hooks.immediate_steering_messages = &step_end_steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var pulse: SteerAfterExecutionsPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .executions = 2 };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = SteerAfterExecutionsPulse.run };
+
+    try runGroupPrompt(&gateway, &hooks, &fixture);
+
+    try std.testing.expect(pulse.fired);
+    try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "STEER_AT_STEP_END");
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+}
+
 test "FXC-4690: a cancel in or after a parallel group ends each call after the group as cancelled" {
     const alloc = std.testing.allocator;
     const first = toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}");
@@ -1928,6 +2012,69 @@ test "FXC-4073: a live authority read before the permission that ends in error.C
 
 test "FXC-4073: a live authority read again after the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     try expectLiveAuthorityReadCancelled(2);
+}
+
+/// A subagent's live authority that a cancel reaches as it reads the tool's
+/// names again after the call's permission: the read ends in
+/// error.Cancelled, or it gives a new generation, so the call's permission
+/// is asked again before the turn sees the cancel.
+const CancelOnSecondLiveRead = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    second_read: enum { cancelled, new_generation },
+    reads: usize = 0,
+
+    fn resolve(raw: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) anyerror!runtime_deps.ResolvedLiveToolAuthority {
+        const self: *CancelOnSecondLiveRead = @ptrCast(@alignCast(raw));
+        self.reads += 1;
+        if (self.reads == 2) {
+            self.cancel_flag.store(true, .seq_cst);
+            if (self.second_read == .cancelled) return error.Cancelled;
+        }
+        return .{
+            .authority = .{ .generation = self.reads, .root_id = "root", .tools = &.{"terminal"}, .integrations = &.{}, .rules = .{}, .grants = &.{}, .permission_mode = .ask },
+            .decision = .ask,
+        };
+    }
+};
+
+test "FXC-4824: a cancel as a subagent's live check reads a call's tools again ends each call after it as cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}"),
+        toolCall("call_trailing", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-2\"}"),
+    };
+    const Case = struct { second_read: @FieldType(CancelOnSecondLiveRead, "second_read"), permissions: usize };
+    const cases = [_]Case{
+        .{ .second_read = .cancelled, .permissions = 1 },
+        .{ .second_read = .new_generation, .permissions = 2 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(case.second_read)});
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var authority: CancelOnSecondLiveRead = .{ .cancel_flag = &fixture.cancel_flag, .second_read = case.second_read };
+        hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = CancelOnSecondLiveRead.resolve };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), authority.reads);
+        try std.testing.expectEqual(case.permissions, hooks.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        try std.testing.expectEqualStrings("terminal", hooks.interrupted_tool_name orelse "");
+        try test_support.expectSingleTerminalOutcome(hooks.lifecycle_events.items, "call_only", .cancelled);
+        // The call after it never runs, so it ends as cancelled, as every
+        // call after a call whose first check sees the cancel does.
+        try test_support.expectSingleTerminalOutcome(hooks.lifecycle_events.items, "call_trailing", .cancelled);
+    }
 }
 
 /// Keeps the turn phase each pulse finds: a web host's steering reads it to

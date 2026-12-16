@@ -922,7 +922,7 @@ export interface FxSteered {
   messageId: string;
 }
 
-/** What `turn.accepted` resolves to once the prompt is stored. */
+/** The ids `turn.accepted` resolves to. */
 export interface FxAccepted {
   messageId: string;
   sessionId: string;
@@ -938,7 +938,11 @@ export interface FxTurnResult {
   error?: FxErrorSummary;
   /** The lease epoch of the worker that wrote the turn's end. */
   epoch?: number;
-  /** Set when a `prompt()` with an already accepted `messageId` reports that turn's outcome. */
+  /**
+   * Set when a `prompt()` reports the outcome of a turn that an earlier send of its `messageId` started. A retry sent
+   * while that turn still waits to start, behind another turn or before its start is stored, follows the same turn
+   * without it.
+   */
   repeated?: true;
 }
 
@@ -989,6 +993,7 @@ export type FxStreamLine = (
     stopReason: Exclude<FxStopReason, "yielded"> | "error" | "unknown";
     usage?: FxUsage;
     error?: FxErrorSummary;
+    /** Set on a turn view's `readable` as on its `result`; see `FxTurnResult.repeated`. */
     repeated?: true;
   }
   | { type: "idle"; requestId: string }
@@ -1006,7 +1011,7 @@ export interface FxSession {
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
    * TypeError or RangeError for an input libfx refuses, and stores nothing. A prompt whose
-   * `signal` aborts before it is stored is never stored, and ends `cancelled`.
+   * `signal` aborts before its send begins is never stored, and ends `cancelled`.
    */
   prompt(input: FxSessionPromptInput, options?: FxPromptOptions): FxTurn;
   /** Continues a turn a stopped process left open; its result has the stop reason `idle` when there was none. */

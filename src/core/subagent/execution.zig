@@ -826,8 +826,9 @@ fn commitFailed(child: *session_adapter.Session, work_id: []const u8, stage: []c
 pub fn failureDiagnosticValue(code: []const u8, detail: []const u8) types.ModelFailureDiagnostic {
     const max_bytes = types.ModelFailureDiagnostic.max_bytes;
     const prefix = text_utils.utf8PrefixByBytes(code, max_bytes);
+    var detail_buffer: [max_bytes]u8 = undefined;
     const safe_detail = if (text_utils.isTerminalSafe(detail))
-        text_utils.utf8PrefixByBytes(detail, max_bytes -| prefix.len -| 2)
+        text_utils.cutOutsideLinks(detail_buffer[0..max_bytes -| prefix.len -| 2], detail)
     else
         "";
     if (safe_detail.len == 0) return types.ModelFailureDiagnostic.init(prefix);
@@ -852,6 +853,13 @@ test "subagent failure capture is bounded and keeps the first cause without allo
     try std.testing.expect(std.unicode.utf8ValidateSlice(long.view()));
     const unsafe = failureDiagnosticValue("provider_http_error", "unsafe\x1b[31m");
     try std.testing.expectEqualStrings("provider_http_error", unsafe.view());
+}
+
+test "a subagent failure diagnostic leaves out a link that its cut would split" {
+    const filler = text_utils.repeat("x", 200);
+    const detail = filler ++ " https://platform.openai.com/settings/organization/status-and-access then retry.";
+    const diagnostic = failureDiagnosticValue("provider_http_error", detail);
+    try std.testing.expectEqualStrings("provider_http_error: " ++ filler ++ "...", diagnostic.view());
 }
 
 test "a subagent's tool calls are decided against its admission, whichever engine runs its turn" {

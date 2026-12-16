@@ -53,12 +53,35 @@ pub const answers = struct {
     pub const timeout: Answer = .{ .send_error = error.Timeout };
 };
 
+/// Model catalogs for the Codex and Grok routes, read by each provider's own
+/// parser (`openai_codex_models.catalogFromBody`,
+/// `xai_grok_models.catalogFromBodies`). Each lists a main and a mini model
+/// with levels of their own. Codex's `gpt-plain` lists no level, and its
+/// parser requires the permission reviewer's model. Grok's main model takes
+/// no effort, and `grok-chat` runs on another backend, so Grok's parser
+/// leaves it out.
+pub const codex_catalog =
+    \\{"models":[
+    \\{"slug":"gpt-main","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],"context_window":272000},
+    \\{"slug":"gpt-mini","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"none"},{"effort":"low"}],"context_window":272000},
+    \\{"slug":"gpt-plain","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[],"context_window":272000},
+    \\{"slug":"gpt-5.6-luna","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low"}],"context_window":272000}
+    \\]}
+;
+pub const grok_catalog =
+    \\{"data":[
+    \\{"id":"grok-main","model":"grok-main","api_backend":"responses","context_window":500000,"supports_reasoning_effort":false,"reasoning_efforts":[]},
+    \\{"id":"grok-mini","model":"grok-mini","api_backend":"responses","context_window":500000,"supports_reasoning_effort":true,"reasoning_efforts":[{"value":"low"},{"value":"high"}]},
+    \\{"id":"grok-chat","model":"grok-chat","api_backend":"chat_completions","context_window":500000,"supports_reasoning_effort":true,"reasoning_efforts":[{"value":"low"}]}
+    \\]}
+;
+
 /// What one request asked for. Text is owned by the fake.
 pub const Seen = struct {
     input: u64,
     model: []u8,
     effort: ?types.ReasoningEffort,
-    provider_order: []const []const u8,
+    provider_order: [][]u8,
     provider_strict: bool,
     tools: [4][]const u8 = undefined,
     tool_count: usize = 0,
@@ -79,6 +102,8 @@ pub const Seen = struct {
 
     fn deinit(self: *Seen, alloc: Allocator) void {
         alloc.free(self.model);
+        for (self.provider_order) |name| alloc.free(name);
+        alloc.free(self.provider_order);
         if (self.secret) |text| alloc.free(text);
         if (self.tenant) |text| alloc.free(text);
         if (self.session_id) |text| alloc.free(text);
@@ -205,11 +230,16 @@ pub const FakeTransport = struct {
         errdefer alloc.free(instructions);
         const message = try alloc.dupe(u8, request.messages[0].content orelse "");
         errdefer alloc.free(message);
+        const order = try dupeList(alloc, request.provider_options.provider_order);
+        errdefer {
+            for (order) |name| alloc.free(name);
+            alloc.free(order);
+        }
         var seen: Seen = .{
             .input = input,
             .model = model,
             .effort = request.provider_options.reasoning,
-            .provider_order = request.provider_options.provider_order,
+            .provider_order = order,
             .provider_strict = request.provider_options.provider_strict,
             .tool_choice = request.tool_choice,
             .max_output_tokens = request.max_output_tokens,
@@ -233,6 +263,17 @@ pub const FakeTransport = struct {
         self.seen_count += 1;
     }
 };
+
+fn dupeList(alloc: Allocator, names: []const []const u8) Allocator.Error![][]u8 {
+    const list = try alloc.alloc([]u8, names.len);
+    @memset(list, &.{});
+    errdefer {
+        for (list) |name| alloc.free(name);
+        alloc.free(list);
+    }
+    for (names, list) |name, *kept| kept.* = try alloc.dupe(u8, name);
+    return list;
+}
 
 fn dupeOptional(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
     return if (text) |value| try alloc.dupe(u8, value) else null;

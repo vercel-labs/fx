@@ -212,6 +212,9 @@ pub fn Commands(comptime App: type) type {
                 .no_image => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }),
                 .timed_out => try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }),
                 .failed => |err| try writeClipboardPasteFailure(app, err),
+                // Ctrl+V's text read: the input runtime pastes it and never
+                // passes it here (`app_input_runtime` `finishClipboardIn`).
+                .text, .no_text, .text_failed, .text_refused => debug_trace.logf("images", "event=clipboard_text_not_pasted reason=image_finish outcome={s}", .{@tagName(outcome.*)}),
             }
         }
 

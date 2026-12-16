@@ -158,13 +158,13 @@ const Context = struct {
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make, nor their status lines.
+        // the calls its commands make, nor their status lines or progress.
         result.nested_tool_lifecycle = null;
         result.command_status = null;
-        result.web_search_progress_ctx = null;
-        result.on_web_search_progress = null;
-        result.web_fetch_progress_ctx = null;
-        result.on_web_fetch_progress = null;
+        result.mcp_progress = null;
+        result.tool_progress = null;
+        result.web_search_progress = null;
+        result.web_fetch_progress = null;
         result.model_capability_resolver = childModelCapabilityResolver(
             result.model_capability_resolver,
         );
@@ -534,6 +534,7 @@ pub fn run(
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
+            .trace_chat = config.tool_context.trace_chat,
             .context_limits = config.tool_context.context_limits,
         },
         prompt,
@@ -798,6 +799,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             return if (std.mem.eql(u8, model, "child-model")) .{ .supports_vision = true, .image_input_support = .native } else .{};
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn progress(_: *anyopaque, _: types.ToolLifecycleId, _: []const u8) void {}
     };
     const alloc = std.testing.allocator;
     var parent: child_state.TestParent = undefined;
@@ -869,6 +871,12 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
+    // A child's calls are no rows of the parent's, so the parent's rows take
+    // none of their progress.
+    context.config.tool_context.mcp_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    context.config.tool_context.tool_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    try std.testing.expect(context.toolContext().mcp_progress == null);
+    try std.testing.expect(context.toolContext().tool_progress == null);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -1391,6 +1399,8 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
             defer arena.deinit();
             var call = started.shownCall();
             call.mcp_tool = started.mcp_tool;
+            call.toolbox_entry = started.toolbox_entry;
+            call.mcp_server_hint = started.mcp_server_hint;
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
             metrics.callStarted(started.id.call_id, label, io_mod.milliTimestamp());
