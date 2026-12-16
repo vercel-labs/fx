@@ -2078,6 +2078,35 @@ test "a subagent start marks only the turn's subagent result it names (D101)" {
     try std.testing.expect(!results[1].subagent_started);
 }
 
+test "a turn's sent rules read only once, right after its start and before its runtime context (D93)" {
+    const alloc = std.testing.allocator;
+    const rules: session_event.ConversationSentRules = .{ .workspace_root = "/w", .instructions = "rules" };
+
+    // Before the turn's user message there is no turn to hold them.
+    var early = ConversationTurnBuilder.init(alloc);
+    defer early.deinit();
+    try std.testing.expectError(error.InvalidConversationFrame, early.setSentRules(rules));
+
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "question" });
+    try builder.setToolboxMenu("- menu", 7);
+    try builder.setSentRules(rules);
+    try std.testing.expectError(error.InvalidConversationFrame, builder.setSentRules(rules));
+
+    var after_context = ConversationTurnBuilder.init(alloc);
+    defer after_context.deinit();
+    try after_context.begin(.{ .text = "question" });
+    try after_context.setRuntimeContext(&.{"context"});
+    try std.testing.expectError(error.InvalidConversationFrame, after_context.setSentRules(rules));
+
+    var after_step = ConversationTurnBuilder.init(alloc);
+    defer after_step.deinit();
+    try after_step.begin(.{ .text = "question" });
+    try after_step.appendToolCall(.{ .call_id = "read-1", .tool_name = "read_file", .arguments_json = "{}" });
+    try std.testing.expectError(error.InvalidConversationFrame, after_step.setSentRules(rules));
+}
+
 test "a saved tool call nested past the stringify limit loads as malformed JSON" {
     const alloc = std.testing.allocator;
     const at_limit = text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth);

@@ -230,7 +230,7 @@ fn persistInterruptedTurnWithPresentation(
 
         persisted.* = true;
         var propagation_error: ?anyerror = null;
-        hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+        finalization.propagateTurn(hooks, turn) catch |err| {
             propagation_error = err;
         };
         try traceInterruptedPersistence(
@@ -269,7 +269,7 @@ fn persistInterruptedTurnWithPresentation(
     } };
 
     var propagation_error: ?anyerror = null;
-    hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+    finalization.propagateTurn(hooks, turn) catch |err| {
         propagation_error = err;
     };
     try traceInterruptedPersistence(
@@ -369,7 +369,7 @@ fn persistFailedTurn(
 
     persisted.* = true;
     var propagation_error: ?anyerror = null;
-    hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+    finalization.propagateTurn(hooks, turn) catch |err| {
         propagation_error = err;
     };
     debug_trace.eventf(

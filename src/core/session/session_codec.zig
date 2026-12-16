@@ -3684,6 +3684,8 @@ fn parseSentRules(alloc: Allocator, value: std.json.Value) !types.SavedSentRules
         const fields = try exactObject(entry, &.{ "path", "stamp", "text", "seeded" });
         const path = try parseRequiredDurableBytes(alloc, fields, "path");
         errdefer alloc.free(path);
+        // fx saves a copy only of a rule file.
+        if (!types.isRuleFilePath(path)) return error.InvalidSessionFormat;
         const stamp = try requireU64(fields, "stamp");
         const seeded = try requireBool(fields, "seeded");
         const text = try parseOptionalDurableBytes(alloc, fields.get("text").?);
@@ -6499,6 +6501,10 @@ test "a turn's sent rules round-trip at version 15, and a turn without them keep
         .{ .json = "{\"schema_version\":15," ++ keys14 ++ saved ++ "\"turn_summary\":null}", .valid = true },
         .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"sent_rules\":null,\"turn_summary\":null}", .valid = false },
         .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"turn_summary\":null}", .valid = false },
+        // fx saves a copy only of a rule file, so one of any other file is
+        // not a session fx wrote.
+        .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"\",\"copies\":[{\"path\":\"/w/.env\",\"stamp\":1,\"text\":null,\"seeded\":false}],\"compaction_count\":0},\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"\",\"copies\":[{\"path\":\"/w/AGENTS.md\",\"stamp\":1,\"text\":null,\"seeded\":false}],\"compaction_count\":0},\"turn_summary\":null}", .valid = true },
         .{ .json = "{\"schema_version\":14,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null," ++ saved ++ "\"turn_summary\":null}", .valid = false },
     }) |case| {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
@@ -8001,7 +8007,9 @@ test "every saved input of the session_optional_fields fuzz target starts with t
 
 test "per-turn work provenance parser handles fuzzed ownership paths" {
     // The fourth to sixth seeds hold context notes (schema 11, D93) and a
-    // saved runtime context (schema 12, D94).
+    // saved runtime context (schema 12, D94); the seventh and eighth, a
+    // turn's sent rules (schema 15, D93), with a copy of a rule file and of
+    // another file.
     try std.testing.fuzz({}, fuzzWorkProvenanceHistoryTurn, .{ .corpus = &(@import("fuzz_seed").slices(.{
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[],\"work_id\":\"work-1\"},\"assistant\":\"reply\",\"execution\":{\"schema_version\":3,\"tool_steps\":[],\"files\":[]}}",
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":3,\"tool_steps\":[],\"files\":[]}}",
@@ -8009,6 +8017,8 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":11,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"after_tool_step_count\":0,\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}],\"turn_summary\":null}}",
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[{\"text\":\"<fx-skill-used>\\nnote\\n</fx-skill-used>\",\"after_tool_step_count\":0}],\"runtime_context\":[\"<fx-turn-context>\\ngit_branch: main\\n</fx-turn-context>\",\"Runtime context: permission mode is auto.\"],\"turn_summary\":null}}",
         "{\"kind\":\"interrupted\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"execution\":{\"schema_version\":12,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[{\"text\":\"n\",\"after_tool_step_count\":1,\"sources\":[{\"path\":\"\",\"stamp\":0}]}],\"runtime_context\":[],\"turn_summary\":null}}",
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":15,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"&lt;project-rules>\\nR\\n&lt;/project-rules>\",\"copies\":[{\"path\":\"/w/AGENTS.md\",\"stamp\":7,\"text\":null,\"seeded\":true}],\"compaction_count\":0},\"turn_summary\":null}}",
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"prompt\",\"images\":[]},\"assistant\":\"reply\",\"execution\":{\"schema_version\":15,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"&lt;project-rules>\\nR\\n&lt;/project-rules>\",\"copies\":[{\"path\":\"/w/.env\",\"stamp\":7,\"text\":null,\"seeded\":true}],\"compaction_count\":0},\"turn_summary\":null}}",
         "",
         "{}",
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });

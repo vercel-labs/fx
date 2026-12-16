@@ -10846,6 +10846,10 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"text\":[255]}",
             "{\"messages\":[[27,91,50,74]]}",
             "{\"call_id\":[99]}",
+            // A turn's sent rules (D93), as v2 writes them, and with a copy
+            // of a file that is not a rule file.
+            "{\"workspace_root\":\"/w\",\"instructions\":\"R\",\"copies\":[{\"path\":\"/w/AGENTS.md\",\"stamp\":7,\"text\":null,\"seeded\":true}],\"compaction_count\":0}",
+            "{\"workspace_root\":\"/w\",\"instructions\":\"\",\"copies\":[{\"path\":\"/w/.env\",\"stamp\":1,\"text\":\"x\",\"seeded\":false}],\"compaction_count\":1}",
             // A context note (D93) and a saved runtime context (D94), as v2 writes them.
             "{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}",
             "{\"text\":\"n\",\"sources\":[{\"path\":\"\",\"stamp\":0}]}",
