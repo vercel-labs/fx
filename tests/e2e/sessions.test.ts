@@ -888,15 +888,17 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103) and the runtime
-    // context it captured (D94) right after its user message, checkpoints
-    // recovery before the model call and clears it after the call
-    // completes, alongside the model call (D96).
+    // The first turn saves the toolbox menu it sent (D103), the rules its
+    // instructions hold (D93), and the runtime context it captured (D94)
+    // right after its user message, checkpoints recovery before the model
+    // call and clears it after the call completes, alongside the model call
+    // (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
       "item:toolbox_menu",
+      "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
       "item:model_call",
@@ -928,6 +930,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
     gateway.stop();

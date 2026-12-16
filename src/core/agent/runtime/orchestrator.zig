@@ -5085,7 +5085,12 @@ fn checkRuleFiles(
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
         const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
-        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
+        var entry = heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp);
+        // A restored note has a path and stamp but no in-memory root reference.
+        if (entry.root_ref == .none and entry.text == null and containsString(reused_note_sources, entry.path)) {
+            entry.root_ref = if (stale_note_stamp != null) .stale else .unverified;
+        }
+        try held.append(arena, entry);
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
@@ -10634,6 +10639,13 @@ fn processQueuedPromptInner(
     }
     agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    // A resumed conversation sends the rules its instructions held (D93).
+    const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
+    const restoring_rules = agent.sent_rules.instructions == null;
+    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
+    if (restoring_rules and agent.sent_rules.instructions != null) {
+        if (job.context_snapshot.active_root) |root| try agent.sent_rules.matchRestoredRoot(lifecycle.outcome_allocator, root.view());
+    }
     try appendStablePromptContext(
         lifecycle.outcome_allocator,
         arena,
@@ -10645,6 +10657,7 @@ fn processQueuedPromptInner(
         toolbox_menu orelse if (skill_section) |section| section.text else null,
         &stable_prefix,
     );
+    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
     if (turn_hooks.sessionContext(arena)) |session_context| {
@@ -11361,8 +11374,31 @@ fn appendStablePromptContext(
     markCacheBreakpoint(messages.items[start..]);
 }
 
-/// The instructions' project rules as this conversation first sent them in
-/// this process, so an edited rule file does not rewrite the cached prefix;
+/// The rules every save of the turn carries (D93): what its first attempt
+/// saved, when it is being recovered, or the rules this turn gathered. A
+/// turn saves rules once, so an item near its start never changes; rules
+/// gathered again after a compaction inside it wait for the next turn.
+fn keepSentRules(
+    arena: Allocator,
+    agent: *runtime_agent.Agent,
+    attempt: ?types.ExecutionMemory,
+    workspace_root: []const u8,
+    compaction_count: usize,
+    finalization: *TurnFinalizationGuard,
+) Allocator.Error!void {
+    if (finalization.saved_sent_rules != null) return;
+    if (attempt) |execution| if (execution.sent_rules) |saved| {
+        finalization.saved_sent_rules = try types.dupeSavedSentRules(arena, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count);
+        return;
+    };
+    if (!agent.sent_rules.unsaved) return;
+    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    agent.sent_rules.unsaved = false;
+}
+
+/// The instructions' project rules as this conversation first sent them,
+/// in this process or, after a resume, as the turn that gathered them saved
+/// them, so an edited rule file does not rewrite the cached prefix;
 /// the edit reaches the model as a note on a later turn's message
 /// (`queueRuleUpdates`, `tests/tla/prompt_context/PromptCache.tla`
 /// MidSessionKeepsHistory). `owner` holds the agent's copy.

@@ -2659,6 +2659,46 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("fx ask --resume sends the instructions the session saved and carries a rule file edited between the runs on its message", async () => {
+    const root = createFixtureRoot("closed-rule-edit");
+    const firstMarker = "CLOSED_EDIT_FIRST_SENTINEL";
+    const closedMarker = "CLOSED_EDIT_BETWEEN_RUNS_SENTINEL";
+    const rulesPath = join(root.workspace, "AGENTS.md");
+    writeFileSync(rulesPath, `${firstMarker}\n`);
+    const gateway = startGateway(() => fakeGatewayFinalText("CLOSED_EDIT_COMPLETE"));
+    try {
+      const ask = (args: string[], trace: string) => runFx(["ask", "--json", "--auto", ...args], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, trace)), FX_TRACE_SCOPES: "agent,context" },
+        timeoutMs: 30_000,
+      });
+      const first = await ask(["Run the probe before the edit."], "first.log");
+      expect(first.code).toBe(0);
+      expect(first.stderr).toBe("");
+      writeFileSync(rulesPath, `${firstMarker}\n${closedMarker}\n`);
+      const second = await ask(["--resume", parseAskJson(first.stdout).session_id, "Run the probe after the edit."], "second.log");
+      expect(second.code).toBe(0);
+      expect(second.stderr).toBe("");
+      expect(gateway.requests).toHaveLength(2);
+
+      // The resumed run sends the instructions the provider cached
+      // (PromptCache.tla closed_edit); the edit rides on its turn's message.
+      const firstPrompt = parseGatewayRequest(gateway.requests[0]!.body).prompt;
+      const secondPrompt = parseGatewayRequest(gateway.requests[1]!.body).prompt;
+      const instructions = (prompt: typeof firstPrompt) =>
+        JSON.stringify(prompt.filter((message) => message.role === "system"));
+      expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+      expect(instructions(secondPrompt)).not.toContain(closedMarker);
+      const secondTurn = JSON.stringify(secondPrompt.at(-1));
+      expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+      expect(secondTurn).toContain(closedMarker);
+      expect(readFileSync(join(root.root, "second.log"), "utf8")).toContain("saved rules restored");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("a launch ancestor's and a later folder's AGENTS.md each reach the model with fx's repository note after them", async () => {
     const root = createFixtureRoot("scoped-grant");
     const tracePath = join(root.root, "trace.log");
@@ -4799,8 +4839,8 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  test("nested worktree short reference materializes old rules on resume after root edit or deletion", async () => {
-    for (const change of ["edit", "delete"] as const) {
+  test("nested worktree short reference materializes old rules on resume only after a root edit or deletion", async () => {
+    for (const change of ["edit", "delete", "unchanged"] as const) {
       const root = createFixtureRoot(`nested-worktree-resume-${change}`);
       const tracePath = join(root.root, "trace.log");
       const originalRule = `ORIGINAL_SHARED_WORKTREE_RULE_${change}`;
@@ -4834,7 +4874,7 @@ describe("gateway stream lifecycle", () => {
 
         if (change === "edit") {
           writeFileSync(join(root.workspace, "AGENTS.md"), `${editedRootRule}\n`);
-        } else {
+        } else if (change === "delete") {
           rmSync(join(root.workspace, "AGENTS.md"));
         }
 
@@ -4854,12 +4894,18 @@ describe("gateway stream lifecycle", () => {
           .join("\n");
         const resumedUser = contentText(resumedPrompt.filter((m) => m.role === "user").at(-1)!.content);
 
+        // Resume keeps the original instructions. Changes ride on the new turn (D93).
+        expect(resumedSystem).toContain(originalRule);
+        expect(resumedSystem).not.toContain(editedRootRule);
+        if (change === "unchanged") {
+          expect(resumedUser).not.toContain(originalRule);
+          expect(resumedUser).not.toContain('from="tmp/wt-1/AGENTS.md"');
+          continue;
+        }
         if (change === "edit") {
-          expect(resumedSystem).toContain(editedRootRule);
-          expect(resumedSystem).not.toContain(originalRule);
+          expect(resumedUser).toContain(editedRootRule);
         } else {
-          expect(resumedSystem).not.toContain("<project-rules from=");
-          expect(resumedSystem).not.toContain(originalRule);
+          expect(resumedUser).toContain("This file was deleted or emptied");
         }
         expect(resumedUser).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1">');
         expect(resumedUser).toContain("The rules below replace the earlier copy from the same file.");
