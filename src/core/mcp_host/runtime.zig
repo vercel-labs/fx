@@ -5517,6 +5517,80 @@ test "the command check names each stdio server whose program fx cannot find, an
     }
 }
 
+/// Whether the status of server `name` in `statuses` says its command is missing.
+fn commandMissingOf(statuses: []const Status, name: []const u8) !bool {
+    for (statuses) |status| if (std.mem.eql(u8, status.name, name)) return status.command_missing;
+    return error.TestUnexpectedResult;
+}
+
+test "a reload checks the commands of the config it takes once the command check ran, and not before" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // Before the first frame asked for the check, a reload reads no command.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+        defer r.deinit();
+        _ = try r.reload(&after, &f.inherited);
+        try testing.expect(!try commandMissingOf(try r.statusesNow(a), "gone"));
+    }
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    try r.checkCommands();
+    _ = try r.reload(&after, &f.inherited);
+    const statuses = try r.statusesNow(a);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+    for (statuses) |status| try testing.expectEqual(State.idle, status.state);
+}
+
+test "the command check reads a shared server's command from the config it registered with the owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("cmdchk");
+    defer freeSharedHome(home);
+    var stop = std.atomic.Value(bool).init(false);
+    const served = try std.Thread.spawn(.{}, serveOwner, .{ testing.io, testing.allocator, home, &stop });
+    defer {
+        stop.store(true, .release);
+        served.join();
+    }
+    try waitForOwner(home);
+
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(r.shared != null);
+    try r.checkCommands();
+    // The owner publishes before it answers a later request.
+    _ = try r.knownTools(a, "fake");
+    const statuses = try r.statusesNow(a);
+    for (statuses) |status| try testing.expect(status.share_key != null);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+}
+
 // From the review of #6294: the sign-in job passes its cancel so a login
 // cancelled at exit never opens a listener or a browser.
 test "a login cancelled before it is queued never reaches the owner and ends cancelled" {

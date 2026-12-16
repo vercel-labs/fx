@@ -358,13 +358,13 @@ pub const Catalog = struct {
         defer matched.deinit(alloc);
         var result = try tool_search.rank(alloc, candidates.items, request, limits, if (open) &matched else null);
         errdefer result.deinit(alloc);
-        if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output);
+        if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output, limits.mcp_search_result_bytes.effectiveBytes());
         return result;
     }
 
     /// `page` saying why each searched server whose list failed, needs a
-    /// login, or is held was skipped.
-    fn withUnavailableLocked(c: *Catalog, alloc: Allocator, page: []u8) ![]u8 {
+    /// login, or is held was skipped, within `max_bytes`.
+    fn withUnavailableLocked(c: *Catalog, alloc: Allocator, page: []u8, max_bytes: usize) ![]u8 {
         var reasons: collections.List([]const u8) = .empty;
         defer {
             for (reasons.items) |reason| alloc.free(reason);
@@ -376,7 +376,7 @@ pub const Catalog = struct {
             try reasons.append(alloc, reason);
         }
         if (reasons.items.len == 0) return page;
-        return tool_search.withUnavailable(alloc, page, reasons.items);
+        return tool_search.withUnavailable(alloc, page, reasons.items, max_bytes);
     }
 
     pub fn toolSchema(
@@ -2237,6 +2237,41 @@ test "an open MCP search that matches nothing reports running out of memory and 
     try c.init(testing.allocator, testing.io, &r, .{});
     defer c.deinit();
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, openSearchNoMatchAllocationFailures, .{&c});
+}
+
+test "an open MCP search that matches nothing names the servers it couldn't look in within its limit, and counts the rest" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configs: [30]mcp_contract.McpServerConfig = undefined;
+    for (&configs, 0..) |*server_config, index| server_config.* = .{
+        .name = try fmt_rt.allocPrint(a, "keyed_{d:0>2}", .{index}),
+        .transport = .http,
+        .url = "https://example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET"),
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+
+    const max_bytes = 1024;
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = max_bytes }, .source = .command_line };
+    const query = try lexical_relevance.prepare("issues");
+    const open = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, limits, .unrestricted, null);
+    try testing.expect(open.model_output.len <= max_bytes);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, open.model_output, .{});
+    const reasons = parsed.object.get("unavailable").?.array.items;
+    try testing.expect(reasons.len > 1);
+    try testing.expectEqualStrings("MCP server 'keyed_00' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", reasons[0].string);
+    const counted = try fmt_rt.allocPrint(a, "{d} more MCP servers are unavailable too.", .{configs.len - (reasons.len - 1)});
+    try testing.expectEqualStrings(counted, reasons[reasons.len - 1].string);
 }
 
 /// A protocol failure as the host holds it.
