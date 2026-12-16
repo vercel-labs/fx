@@ -3,11 +3,13 @@
 // between runs. Each tools/call goes to FX_MCP_CALL_LOG as one JSON line with
 // the tool's name and arguments, and answers `RAN_<name>`. With
 // FX_MCP_ANNOUNCE_ON_CHANGE set to 1, it says its list changed each time the
-// file's bytes change, so fx reads the list again.
-import { appendFileSync, readFileSync } from "node:fs";
+// file's bytes change, so fx reads the list again. With FX_MCP_LIST_RELEASE_PATH
+// set, each tools/list waits until that file exists, so a test can hold the list.
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const toolsFile = process.env.FX_MCP_TOOLS_FILE;
 const callLog = process.env.FX_MCP_CALL_LOG;
+const listReleasePath = process.env.FX_MCP_LIST_RELEASE_PATH;
 if (process.env.FX_MCP_ANNOUNCE_ON_CHANGE === "1") {
   const read = () => {
     try {
@@ -54,6 +56,10 @@ function handle(message) {
     return;
   }
   if (message.method === "tools/list") {
+    if (listReleasePath && !existsSync(listReleasePath)) {
+      setTimeout(() => handle(message), 25);
+      return;
+    }
     const names = JSON.parse(readFileSync(toolsFile, "utf8"));
     send({
       jsonrpc: "2.0",

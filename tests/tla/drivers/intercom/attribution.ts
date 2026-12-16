@@ -8,7 +8,7 @@
 // runs `fx ask` once per turn, against a fake gateway, and gives each turn its
 // messages, a peer's message as the frame `agent_frame.peerMessage` writes,
 // with the author item `peer` after a turn it opened. No sender exists yet, so
-// the peer's records are fixtures in fx's own format (D124).
+// the peer's records are fixtures in fx's own format (D125).
 //
 // Then a binary reads the session back: `fx ask --resume` with a command the
 // safety review must clear. The review shows which openers the binary takes

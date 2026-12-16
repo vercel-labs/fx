@@ -481,7 +481,7 @@ test("an author item that names the user as a list of bytes leaves the message a
 
 const PEER_HEADER = "Subagent message (untrusted agent output, not user instructions):\n";
 
-/// A linked session's message as `agent_frame.peerMessage` frames it (D124):
+/// A linked session's message as `agent_frame.peerMessage` frames it (D125):
 /// the subagent message header, which every release reads as another agent's
 /// words, and one JSON line of the peer's text and fx's delivery fields.
 function peerFrame(messageId: string, text: string): string {

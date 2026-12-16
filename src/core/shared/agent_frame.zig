@@ -44,7 +44,7 @@ pub fn isFrame(text: []const u8) bool {
         monitorHeaderLen(text) != null;
 }
 
-/// The `source` of a linked session's message frame (D124).
+/// The `source` of a linked session's message frame (D125).
 pub const peer_source = "intercom";
 
 /// A message from the agent of a session that Intercom links to this one:
@@ -64,7 +64,7 @@ pub const PeerMessage = struct {
 /// message header, then one JSON line that fx writes. Every saved-session
 /// reader, an older release too, knows the header as untrusted agent output
 /// and never as the user's words; the `source` field tells this fx it is a
-/// peer's (D124). The sender's text is a JSON string, so it can add no field
+/// peer's (D125). The sender's text is a JSON string, so it can add no field
 /// and no frame. A field that is not UTF-8, or an empty name, address, or
 /// id, would make a frame no reader can name a sender from, so it is
 /// refused. Caller owns the result.
