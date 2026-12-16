@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -515,7 +516,8 @@ fn validatePendingToolReviewMessages(
     if (pending.role != .assistant or pending.tool_calls.len == 0) return error.InvalidGatewayHistory;
     try validateToolMessageHistory(alloc, messages[0 .. messages.len - 1]);
     try budget.check();
-    try validateAssistantToolCalls(alloc, pending.tool_calls);
+    var index = try validateAssistantToolCalls(alloc, pending.tool_calls);
+    defer index.deinit(alloc);
     try budget.check();
 
     var target_matches: usize = 0;
@@ -680,11 +682,12 @@ pub fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const Ch
             continue;
         }
 
-        try validateAssistantToolCalls(alloc, msg.tool_calls);
+        var index = try validateAssistantToolCalls(alloc, msg.tool_calls);
+        defer index.deinit(alloc);
         const seen = try alloc.alloc(bool, msg.tool_calls.len);
         defer alloc.free(seen);
 
-        i = try validateAssistantToolResultBlock(messages, i + 1, msg.tool_calls, seen);
+        i = try validateAssistantToolResultBlock(messages, i + 1, msg.tool_calls, &index, seen);
     }
 }
 
@@ -692,6 +695,7 @@ fn validateAssistantToolResultBlock(
     messages: []const ChatMessage,
     start_index: usize,
     calls: []const ToolCall,
+    index: *const CallIndex,
     seen: []bool,
 ) !usize {
     @memset(seen, false);
@@ -706,7 +710,7 @@ fn validateAssistantToolResultBlock(
         const tool_name = result.tool_name orelse return error.InvalidGatewayHistory;
         if (result.content == null) return error.InvalidGatewayHistory;
 
-        const matched_index = findToolCallIndex(calls, tool_call_id) orelse return error.InvalidGatewayHistory;
+        const matched_index = index.get(tool_call_id) orelse return error.InvalidGatewayHistory;
         if (seen[matched_index]) return error.InvalidGatewayHistory;
         if (!std.mem.eql(u8, calls[matched_index].name, tool_name)) return error.InvalidGatewayHistory;
         seen[matched_index] = true;
@@ -715,8 +719,22 @@ fn validateAssistantToolResultBlock(
     return j;
 }
 
-fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !void {
+const CallIndex = collections.StringArrayMap(usize);
+
+fn indexToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !CallIndex {
+    var index: CallIndex = .empty;
+    errdefer index.deinit(alloc);
+    try index.ensureTotalCapacity(alloc, calls.len);
     for (calls, 0..) |call, i| {
+        const entry = index.getOrPutAssumeCapacity(call.id);
+        if (entry.found_existing) return error.InvalidGatewayHistory;
+        entry.value_ptr.* = i;
+    }
+    return index;
+}
+
+fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall) !CallIndex {
+    for (calls) |call| {
         if (call.id.len == 0 or call.name.len == 0 or call.arguments_json.len == 0) return error.InvalidGatewayHistory;
         const integrity = if (call.provenance == .provider_executed)
             try types.ToolArgumentIntegrity.classifySerialized(alloc, call.arguments_json)
@@ -725,11 +743,8 @@ fn validateAssistantToolCalls(alloc: std.mem.Allocator, calls: []const ToolCall)
         if (integrity != .valid) {
             return error.InvalidGatewayHistory;
         }
-        var j = i + 1;
-        while (j < calls.len) : (j += 1) {
-            if (std.mem.eql(u8, call.id, calls[j].id)) return error.InvalidGatewayHistory;
-        }
     }
+    return indexToolCalls(alloc, calls);
 }
 
 test "Gateway request projects nonportable call ids without changing source history" {
@@ -1028,6 +1043,50 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     for (value.object.values()) |options| if (options != .object) return error.InvalidProviderState;
     try writer.writeAll(",\"providerOptions\":");
     try text_utils.writeJsonCompact(value, writer);
+}
+
+/// Split at the last search, not the first text. The reply keeps any
+/// reasoning after the search, with offsets relative to its own text.
+pub fn splitTerminalReplay(arena: std.mem.Allocator, replay: types.ProviderReplay, content: []const u8) !?stream_provider.TerminalReplay {
+    if (replay.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, replay.parts_json, .{});
+    if (parsed != .array) return error.InvalidProviderState;
+    const parts = parsed.array.items;
+    var split: usize = 0;
+    var end: usize = 0;
+    var step_end: usize = 0;
+    for (parts, 0..) |part, i| {
+        if (part != .object) return error.InvalidProviderState;
+        const kind = part.object.get("type") orelse return error.InvalidProviderState;
+        if (kind != .string) return error.InvalidProviderState;
+        if (std.mem.eql(u8, kind.string, "tool-call")) {
+            split = i + 1;
+            step_end = end;
+        }
+        if (try replayTextSpan(part)) |span| {
+            if (span.offset > content.len or span.length > content.len - span.offset) return error.InvalidProviderState;
+            if (span.offset != end and !separatesReplayText(content, end, span.offset)) return error.InvalidProviderState;
+            end = span.offset + span.length;
+        }
+    }
+    if (split == 0 or step_end == content.len) return null;
+    var reply_start: ?usize = null;
+    for (parts[split..]) |*part| {
+        const span = try replayTextSpan(part.*) orelse continue;
+        if (reply_start == null) reply_start = span.offset;
+        part.object.getPtr("offset").?.* = .{ .integer = @intCast(span.offset - reply_start.?) };
+    }
+    const start = reply_start orelse return null;
+    var step: std.Io.Writer.Allocating = .init(arena);
+    var reply: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonCompact(parts[0..split], &step.writer);
+    try text_utils.writeJsonCompact(parts[split..], &reply.writer);
+    return .{
+        .step = .{ .source = replay.source, .parts_json = step.written() },
+        .reply = .{ .source = replay.source, .parts_json = reply.written() },
+        .step_end = step_end,
+        .reply_start = start,
+    };
 }
 
 /// Borrows unchanged replay; otherwise the caller owns the returned
@@ -1376,13 +1435,6 @@ test "an OpenAI compaction block replays as the custom part it came as" {
     try std.testing.expectEqualStrings("sealed", options.get("encryptedContent").?.string);
 }
 
-fn resultForCall(results: []const ChatMessage, id: []const u8) !ChatMessage {
-    for (results) |result| {
-        if (std.mem.eql(u8, result.tool_call_id orelse continue, id)) return result;
-    }
-    return error.InvalidGatewayHistory;
-}
-
 fn writeReplayMessages(
     alloc: std.mem.Allocator,
     writer: *std.Io.Writer,
@@ -1400,9 +1452,16 @@ fn writeReplayMessages(
     };
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidProviderState;
-    const seen_calls = try alloc.alloc(bool, message.tool_calls.len);
-    defer alloc.free(seen_calls);
-    @memset(seen_calls, false);
+    var calls = try indexToolCalls(alloc, message.tool_calls);
+    defer calls.deinit(alloc);
+    const Entry = struct { seen: bool = false, result: ?*const ChatMessage = null };
+    const entries = try alloc.alloc(Entry, message.tool_calls.len);
+    defer alloc.free(entries);
+    @memset(entries, .{});
+    for (results) |*result| {
+        const index = calls.get(result.tool_call_id orelse return error.InvalidGatewayHistory) orelse return error.InvalidGatewayHistory;
+        entries[index].result = result;
+    }
     const content = message.content orelse "";
     var text_end: usize = 0;
     var wrote_part = false;
@@ -1417,10 +1476,15 @@ fn writeReplayMessages(
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
         if (kind != .string) return error.InvalidProviderState;
-        const is_call = std.mem.eql(u8, kind.string, "tool-call");
-        // The provider continued after a batch of searches. Their results
-        // belong before that continuation, not after the next tool call.
-        if (!is_call and !local_call and batch.items.len != 0 and sent + batch.items.len < results.len) {
+        const call_index = if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
+            const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
+            if (id != .string) return error.InvalidProviderState;
+            break :blk calls.get(id.string) orelse return error.InvalidProviderState;
+        } else null;
+        // A local call starts a new message even without intervening text.
+        // Saved calls keep provider_result when provenance defaults to fx_local.
+        const provider_call = if (call_index) |i| message.tool_calls[i].provider_result != null else false;
+        if (!provider_call and !local_call and batch.items.len != 0 and sent + batch.items.len < results.len) {
             try writer.writeAll("]},");
             try write_tool_result_group(alloc, writer, batch.items, budget, ids);
             sent += batch.items.len;
@@ -1465,18 +1529,14 @@ fn writeReplayMessages(
             try text_utils.writeJsonCompact(custom_kind.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
-        } else if (is_call) {
-            const call_id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
-            if (call_id != .string) return error.InvalidProviderState;
-            const index = findToolCallIndex(message.tool_calls, call_id.string) orelse return error.InvalidProviderState;
-            if (seen_calls[index]) return error.InvalidProviderState;
-            seen_calls[index] = true;
-            const call = message.tool_calls[index];
-            try writeToolCallPart(writer, call, metadata, ids);
-            // Saved calls keep provider_result even when provenance defaults to fx_local.
-            if (call.provider_result == null) local_call = true;
+        } else if (call_index) |index| {
+            const entry = &entries[index];
+            if (entry.seen) return error.InvalidProviderState;
+            entry.seen = true;
+            try writeToolCallPart(writer, message.tool_calls[index], metadata, ids);
+            if (!provider_call) local_call = true;
             if (sent != 0 or (!local_call and results.len > 1)) {
-                try batch.append(alloc, try resultForCall(results, call.id));
+                try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
             }
         } else return error.InvalidProviderState;
         wrote_part = true;
@@ -1488,11 +1548,11 @@ fn writeReplayMessages(
         try writer.writeByte('}');
         wrote_part = true;
     }
-    for (message.tool_calls, seen_calls) |call, seen| {
-        if (seen) continue;
+    for (message.tool_calls, entries) |call, entry| {
+        if (entry.seen) continue;
         if (wrote_part) try writer.writeByte(',');
         try writeToolCallPart(writer, call, null, ids);
-        if (sent != 0) try batch.append(alloc, try resultForCall(results, call.id));
+        if (sent != 0) try batch.append(alloc, (entry.result orelse return error.InvalidGatewayHistory).*);
         wrote_part = true;
     }
     try writer.writeAll("]}");

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { type ChildProcess } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,6 +30,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { onlySessionId, savedText, sessionDir } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 15_000;
@@ -683,9 +685,11 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
-  for (const reasoning of [false, true]) {
+  for (const variant of ["plain text", "reasoning", "direct call"]) {
+    const reasoning = variant === "reasoning";
+    const direct = variant === "direct call";
     test(
-      `parallel search results precede the next assistant message live and on resume (${reasoning ? "reasoning" : "plain text"})`,
+      `parallel search results precede the next assistant message live and on resume (${variant})`,
       async () => {
         const model = "meta/muse-ember-1.1";
         const root = createIsolatedRoot(null);
@@ -705,9 +709,11 @@ describe("web_search Gateway fixture", () => {
               { type: "reasoning-start", id: "r" },
               { type: "reasoning-end", id: "r", providerMetadata: { openai: { itemId: "rs_after" } } },
             ] : []),
-            { type: "text-start", id: "1" },
-            { type: "text-delta", id: "1", delta: "Comparing with local notes." },
-            { type: "text-end", id: "1" },
+            ...(direct ? [] : [
+              { type: "text-start", id: "1" },
+              { type: "text-delta", id: "1", delta: "Comparing with local notes." },
+              { type: "text-end", id: "1" },
+            ]),
             { type: "tool-call", toolCallId: "local", toolName: "read_file", input: { path: "notes.txt" } },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]),
@@ -735,7 +741,7 @@ describe("web_search Gateway fixture", () => {
             expect(lookup.map((part) => part.text ?? part.toolCallId)).toEqual(["Checking sources. ", ...searches]);
             expect(results.map((part) => part.toolCallId)).toEqual(searches);
             expect(next.map((part) => part.text || part.toolCallId || part.providerOptions.openai.itemId)).toEqual([
-              ...(reasoning ? ["rs_after"] : []), "Comparing with local notes.", "local",
+              ...(reasoning ? ["rs_after"] : []), ...(direct ? [] : ["Comparing with local notes."]), "local",
             ]);
             expect(local.map((part) => part.toolCallId)).toEqual(["local"]);
             for (const id of searches) expect(toolResultText(body, id)).toContain(`${SOURCE_URL}${id}`);
@@ -749,6 +755,92 @@ describe("web_search Gateway fixture", () => {
       TIMEOUT * 2,
     );
   }
+
+  test("a final search keeps the opening text before the results on resume", async () => {
+    const root = createIsolatedRoot(null);
+    const gateway = startFakeGateway([
+      sse([
+        { type: "text-delta", id: "before", delta: "Checking. " },
+        { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "release" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "s", result: { results: [{ url: SOURCE_URL }] } },
+        { type: "text-delta", id: "after", delta: "Compared." },
+        { type: "finish", finishReason: { unified: "stop" } },
+      ]),
+      outerText("Done."),
+    ]);
+    const options = { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT };
+    try {
+      const first = await runFx(["ask", "--auto", "--json", "Check the release."], options);
+      expect(first.code).toBe(0);
+      const saved = JSON.parse(first.stdout);
+      expect(saved.final_output).toBe("Checking. Compared.");
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "Recall."], options);
+      expect(resumed.code).toBe(0);
+      const { prompt } = JSON.parse(gateway.requests[1].body);
+      const steps = prompt.slice(-4);
+      expect(steps.map((m: any) => m.role)).toEqual(["assistant", "tool", "assistant", "user"]);
+      expect(steps[0].content.map((p: any) => p.text ?? p.toolCallId)).toEqual(["Checking. ", "s"]);
+      expect(steps[2].content.map((p: any) => p.text)).toEqual(["Compared."]);
+      expect(toolResultText(gateway.requests[1].body, "s")).toContain(SOURCE_URL);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("an interrupted search stream restores only completed results once", async () => {
+    const root = createIsolatedRoot(null);
+    const restored = createIsolatedRoot(null);
+    const stream = new TransformStream<Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const gateway = startFakeGateway([
+      new Response(stream.readable, { headers: { "content-type": "text/event-stream" } }),
+      outerText("Continued."),
+    ]);
+    const first = runFx(["ask", "--auto", "--json", "Search twice."], {
+      cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT * 2,
+    });
+    const send = (events: object[]) => writer.write(new TextEncoder().encode(
+      events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    ));
+    try {
+      await waitFor(() => gateway.requests.length === 1);
+      await send([
+        { type: "tool-call", toolCallId: "done", toolName: "exa_search", input: { query: "one" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "done", result: { results: [{ url: SOURCE_URL }] } },
+        { type: "tool-call", toolCallId: "pending", toolName: "exa_search", input: { query: "two" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "pending", preliminary: true, result: { results: [{ url: "https://example.org/preview" }] } },
+      ]);
+      const id = onlySessionId(root.home);
+      // Copy the open log at the crash boundary. The original process can finish normally.
+      await waitFor(() => savedText(root.home, id).includes(SOURCE_URL));
+      cpSync(sessionDir(root.home, id), sessionDir(restored.home, id), { recursive: true });
+      await send([
+        { type: "tool-result", toolCallId: "pending", result: { results: [] } },
+        { type: "text-delta", id: "t", delta: "Done." },
+        { type: "finish", finishReason: { unified: "stop" } },
+      ]);
+      await writer.close();
+      expect((await first).code).toBe(0);
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", id, "Continue."], {
+        cwd: root.workspace, env: fakeGatewayEnv(restored, gateway), timeoutMs: TIMEOUT,
+      });
+      expect(resumed.code).toBe(0);
+      const { body } = gateway.requests[1];
+      const parts = JSON.parse(body).prompt.flatMap((m: any) => m.content);
+      expect(parts.filter((p: any) => p.toolCallId).map((p: any) => [p.type, p.toolCallId])).toEqual([
+        ["tool-call", "done"], ["tool-result", "done"],
+      ]);
+      expect(toolResultText(body, "done")).toContain(SOURCE_URL);
+      expect(body).not.toContain("https://example.org/preview");
+    } finally {
+      if (writer.desiredSize !== null) await writer.close().catch(() => {});
+      gateway.stop();
+      await first;
+      rmSync(root.root, { recursive: true, force: true });
+      rmSync(restored.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
 
   test(
     "saved search replays restarted segments with their own metadata",
@@ -808,6 +900,9 @@ describe("web_search Gateway fixture", () => {
           "before-search",
           "after-search",
         ]);
+        expect(parts.filter((p) => ["reasoning", "text", "tool-call", "tool-result"].includes(p.type) &&
+          (p.type !== "text" || ["Checking sources. ", "Found the release information."].includes(p.text))).map((p) => p.type))
+          .toEqual(["reasoning", "text", "tool-call", "tool-result", "reasoning", "text"]);
         const calls = parts.filter((part) => part.type === "tool-call");
         expect(calls.map((part) => [part.toolCallId, part.toolName])).toEqual([
           ["search-1", "exa_search"],

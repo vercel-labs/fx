@@ -4284,18 +4284,22 @@ const GatewayReplayBuilder = struct {
         self.needed = true;
     }
 
-    // Plain text also needs replay positions when the provider continued
-    // between calls. Without them all the text moves before the first call.
+    // Plain replies need positions too when a search separates two text
+    // spans or the provider hands off directly to a local tool.
     fn hasProviderContinuation(self: *const GatewayReplayBuilder, calls: []const types.ToolCall) bool {
-        if (calls.len < 2 or calls[0].provider_result == null) return false;
+        if (calls.len == 0 or calls[0].provider_result == null) return false;
+        for (calls[1..]) |call| if (call.provider_result == null) return true;
         var saw_call = false;
-        var continued = false;
+        var saw_text = false;
+        var between = false;
         for (self.parts.items) |part| {
             if (part.kind == .tool_call) {
-                if (continued) return true;
+                if (between) return true;
                 saw_call = true;
-            } else if (saw_call and part.kind == .text and part.length != 0) {
-                continued = true;
+            } else if (part.kind == .text and part.length != 0) {
+                if (saw_call and saw_text) return true;
+                between = saw_call;
+                saw_text = true;
             }
         }
         return false;
@@ -5574,15 +5578,11 @@ fn materializeToolCalls(
 fn replyAdmittedSoFar(
     alloc: std.mem.Allocator,
     accumulators: []const SseToolCallAccumulator,
-    identity_failure: ?types.ProviderResultIdentityFailure,
 ) !bool {
     const calls = try alloc.alloc(types.ToolCall, accumulators.len);
     defer alloc.free(calls);
     for (accumulators, calls) |*acc, *call| call.* = acc.borrowedCall();
-    return types.admissionBeforeProviderResults(.{
-        .tool_calls = calls,
-        .provider_result_identity_failure = identity_failure,
-    }) == .admitted;
+    return types.admissionBeforeProviderResults(.{ .tool_calls = calls }) == .admitted;
 }
 
 fn extractFirstJsonStringValue(args: []const u8) ?[]const u8 {
@@ -5936,6 +5936,9 @@ fn consumeSseStreamTraced(
     var finish_service_tier: ?types.ProviderServiceTier = null;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
+    // Result bytes do not change admission. Check a parallel batch once,
+    // until another call arrives or the stream reports an identity error.
+    var admitted_calls: usize = 0;
     // The finish named a gateway stream timeout.
     var finish_timeout = false;
     var error_event_class: ?ErrorEventClass = null;
@@ -6361,7 +6364,10 @@ fn consumeSseStreamTraced(
             // breaks its admission, so none of its calls may show as done
             // before then.
             if (!preliminary) if (on_provider_tool_result) |callback| {
-                if (try replyAdmittedSoFar(alloc, scope.tool_accumulators.items, provider_result_identity_failure)) {
+                if (provider_result_identity_failure == null and (admitted_calls == scope.tool_accumulators.items.len or
+                    try replyAdmittedSoFar(alloc, scope.tool_accumulators.items)))
+                {
+                    admitted_calls = scope.tool_accumulators.items.len;
                     callback(callback_ctx, acc.borrowedCall());
                 }
             };

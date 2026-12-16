@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -9334,7 +9336,12 @@ fn answerRunning(
     for (running) |call| {
         if (containsId(represented, call.call_id)) continue;
         try calls.append(a, historyToolCall(call));
-        try results.append(a, session_codec.answeredResult(call.call_id, call.tool_name, null));
+        const recorded: ?session_codec.RecordedResult = if (turn.stopped_by_exit and call.provenance == .provider_executed and
+            tool_presentation.isProviderSearchAlias(call.tool_name) and call.provider_result != null)
+            .{ .output = call.provider_result.?, .failed = tool_result_errors.isToolOutputError(call.provider_result.?) }
+        else
+            null;
+        try results.append(a, session_codec.answeredResult(call.call_id, call.tool_name, recorded));
     }
     if (calls.items.len == 0) return 0;
     const owned_calls = try types.dupeToolCallSlice(alloc, calls.items);

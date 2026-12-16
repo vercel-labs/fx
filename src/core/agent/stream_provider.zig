@@ -1000,6 +1000,15 @@ pub const BuildRequestFn = *const fn (
     request: RequestData,
 ) anyerror![]u8;
 
+/// A provider that continued after its last tool returned kept two history
+/// messages in one reply. Both projections belong to the turn arena.
+pub const TerminalReplay = struct {
+    step: types.ProviderReplay,
+    reply: types.ProviderReplay,
+    step_end: usize,
+    reply_start: usize,
+};
+
 pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
@@ -1012,6 +1021,7 @@ pub const Provider = struct {
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
+    split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
