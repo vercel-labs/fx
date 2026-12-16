@@ -3935,19 +3935,19 @@ test "steering while the hooks before a refold run keeps the refold, so the stee
 /// Checkpoints an fx from before FXC-4524 saved with a reply that is not a
 /// whole block of its model's provider: Claude's block over blank text, and
 /// OpenAI's item saved as Claude's block. fx's text of the same turns holds
-/// FX_TEXT_OF_TURNS.
+/// TEXT_OF_TURNS_MARK.
 const unreadable_block_checkpoints = [_][]const u8{
     \\fx-compactor-v1
-    \\{"earlier":"FX_TEXT_OF_TURNS","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"   ","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_UNREADABLE\"}}}]","kept_turns":0,"runtime_context":[]}}
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"   ","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_UNREADABLE\"}}}]","kept_turns":0,"runtime_context":[]}}
     ,
     \\fx-compactor-v1
-    \\{"earlier":"FX_TEXT_OF_TURNS","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"","parts_json":"[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"BLK_UNREADABLE\",\"encryptedContent\":\"sealed\"}}}]","kept_turns":0,"runtime_context":[]}}
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"","parts_json":"[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"BLK_UNREADABLE\",\"encryptedContent\":\"sealed\"}}}]","kept_turns":0,"runtime_context":[]}}
     ,
 };
 
 const whole_block_checkpoint =
     \\fx-compactor-v1
-    \\{"earlier":"FX_TEXT_OF_TURNS","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"PLUM","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_WHOLE\"}}}]","kept_turns":0,"runtime_context":[]}}
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"PLUM","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_WHOLE\"}}}]","kept_turns":0,"runtime_context":[]}}
 ;
 
 /// Runs one prompt on claude-opus-5.5 after `summary` and one later turn, and
@@ -3978,7 +3978,7 @@ test "a compaction block an older fx saved that its own model cannot read goes a
         try runAfterSavedCheckpoint(&gateway, summary);
         try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
         try expectBodyNotContains(&gateway, 0, "BLK_UNREADABLE");
-        try expectBodyContainsInOrder(&gateway, 0, &.{ "FX_TEXT_OF_TURNS", "LATER_REQUEST", "user prompt" });
+        try expectBodyContainsInOrder(&gateway, 0, &.{ "TEXT_OF_TURNS_MARK", "LATER_REQUEST", "user prompt" });
     }
 }
 
@@ -3989,7 +3989,7 @@ test "a whole compaction block an older fx saved still goes to the model that wr
     try runAfterSavedCheckpoint(&gateway, whole_block_checkpoint);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try expectBodyContainsInOrder(&gateway, 0, &.{ "BLK_WHOLE", "LATER_REQUEST", "user prompt" });
-    try expectBodyNotContains(&gateway, 0, "FX_TEXT_OF_TURNS");
+    try expectBodyNotContains(&gateway, 0, "TEXT_OF_TURNS_MARK");
 }
 
 /// Six finished GPT-6 turns that started the session at high, so a

@@ -836,6 +836,13 @@ test "a checkpoint without its provider block reads as fx's summary of the same 
 
     try testing.expect((try withoutProviderBlock(testing.allocator, without)) == null);
     try testing.expect((try withoutProviderBlock(testing.allocator, "an older checkpoint's plain text")) == null);
+
+    // A block over a payload with nothing of fx's own goes as the same empty
+    // summary a switch to another model already sends for it.
+    const bare = try encode(arena, .{ .provider = block });
+    const bare_without = (try withoutProviderBlock(testing.allocator, bare)).?;
+    defer testing.allocator.free(bare_without);
+    try testing.expectEqualStrings((try modelText(arena, bare)).?, (try modelText(arena, bare_without)).?);
 }
 
 test "the turn in progress shows its summary, added messages and tools" {
