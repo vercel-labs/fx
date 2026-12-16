@@ -1953,6 +1953,7 @@ pub fn Runtime(comptime App: type) type {
                         switch (presentation) {
                             .text => |text| {
                                 try handlers.append_text(handlers.ctx, text);
+                                noteStreamedPiece(app, agent);
                                 debug_trace.eventf(
                                     "worker",
                                     "assistant_chunk_applied",
@@ -1964,14 +1965,17 @@ pub fn Runtime(comptime App: type) type {
                             .table => |table| {
                                 drain_owns_current = false;
                                 try handlers.append_table(handlers.ctx, table);
+                                noteStreamedPiece(app, agent);
                             },
                             .code_block => |block| {
                                 drain_owns_current = false;
                                 try handlers.append_code_block(handlers.ctx, block);
+                                noteStreamedPiece(app, agent);
                             },
                             .thematic_rule => {
                                 drain_owns_current = false;
                                 try handlers.append_thematic_rule(handlers.ctx);
+                                noteStreamedPiece(app, agent);
                             },
                             .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
@@ -2490,6 +2494,13 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             app.shell.resetCommandOutputDisplay(app.alloc, "worker inactive");
+        }
+
+        /// A piece of the reply reached the screen: text, a table, a code block, or a rule. The reply's stream and
+        /// the process's metrics count it (`types.StreamState.chunks`, `types.Metrics.stream_chunks`).
+        fn noteStreamedPiece(app: *App, agent: *AppAgent) void {
+            agent.stream.chunks += 1;
+            if (comptime @hasField(App, "metrics")) app.metrics.stream_chunks += 1;
         }
 
         fn applyToolActivity(stream: *types.StreamState, kind: types.ToolActivityKind) void {
@@ -3212,6 +3223,7 @@ const FakeApp = struct {
     shell: FakeShell = .{},
     pacer: FakePacer = .{},
     subagents: FakeSubagents = .{},
+    metrics: types.Metrics = .{},
     should_exit: bool = false,
     frame_commits: usize = 0,
     transcript: std.ArrayList(u8) = .empty,
@@ -6446,6 +6458,25 @@ test "core.app_worker_runtime blocked error drain retains the error and suffix i
     try std.testing.expectEqual(@as(usize, 1), capture.feedback_count);
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
+}
+
+test "core.app_worker_runtime counts each streamed reply piece in the reply's stream and the process's metrics" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().stream.active = true;
+    for ([_][]const u8{ "line one\n", "line two\n", "line three\n", "line four" }) |text| {
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast(text) } });
+    }
+    try queueToolStart(&app, 1, "read", "read_file");
+
+    try tickNoop(&app);
+
+    // Four text pieces and a tool's start in the reply; the process counts the reply's pieces.
+    try std.testing.expectEqual(@as(usize, 5), app.agent().stream.chunks);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().stream.read_count);
+    try std.testing.expectEqual(@as(usize, 4), app.metrics.stream_chunks);
 }
 
 test "core.app_worker_runtime tick drains events and updates thinking state" {

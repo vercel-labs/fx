@@ -33,7 +33,7 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
 /// 8") on other targets. Every line of a resume and every page read is
 /// checked, so this is on the hot path.
-fn crc32c(bytes: []const u8) u32 {
+pub fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;
         var i: usize = 0;

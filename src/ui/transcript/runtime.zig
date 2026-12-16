@@ -6290,6 +6290,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "history_slice_bytes",
     "footer_viewport",
     "extra_input_rows",
+    "trace_shown_surface",
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
@@ -6580,6 +6581,9 @@ pub const TranscriptRuntime = struct {
     history_slice_bytes: ?usize = null,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
+    /// The surface on top of the footer at the last committed frame, as `/trace` names it
+    /// (`surface_frame.SurfaceFooterMeasurement.shown_surface`). Static text.
+    trace_shown_surface: []const u8 = "composer",
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,

@@ -21,7 +21,6 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_capability = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const diff = @import("../output/diff.zig");
-const diagnostics = @import("../workspace/diagnostics.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
@@ -1039,6 +1038,13 @@ pub fn Runtime(comptime App: type) type {
                 })) |known| break :catalog known;
                 if (app.isModelCacheFailed()) break :catalog .failed;
                 if (!app.model_cache.isReady()) break :catalog .loading;
+                // The last launch's saved copy never refuses a model newer
+                // than it: this launch's own list does, or nothing can say.
+                switch (app.model_cache.copyAnswerFor(pair.model)) {
+                    .list_answers => {},
+                    .fetch_pending => break :catalog .loading,
+                    .unknown => break :catalog .failed,
+                }
                 ids = try app.snapshotCachedModelIds(app.alloc);
                 break :catalog if (ids) |list| .{ .ready = list.items } else .none;
             };
@@ -2193,7 +2199,9 @@ pub fn Runtime(comptime App: type) type {
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
-            diagnostics.resetSession();
+            // The next session's trace counts only its own work; another
+            // instance's records and totals stay.
+            closeTraceChat(agent);
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
@@ -5593,6 +5601,7 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
+                .trace_chat = traceChatOf(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
                 debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -5979,6 +5988,17 @@ pub fn Runtime(comptime App: type) type {
             }
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
+            closeTraceChat(agent);
+        }
+
+        /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
+        fn traceChatOf(app: *App, agent: *AppAgent) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            return agents.traceChatOf(agent, &app.main_agent);
+        }
+
+        fn closeTraceChat(agent: *AppAgent) void {
+            if (comptime agents.hasAgentField(App, "trace_chat")) agent.closeTraceChat();
         }
 
         pub fn deinitPersistenceForProcessExit(app: *App, agent: *AppAgent) void {
