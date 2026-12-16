@@ -13793,8 +13793,12 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
-                    if (!request_recovery.budgetExhausted()) {
+                    // A model picked during a sign-in wait's resend answers a
+                    // send fx could not make with a send at once on the
+                    // picked model, which no wait would give
+                    // (`tests/tla/recovery/Recovery.tla` PickAnswersPoll).
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text }) != null;
+                    if (!resend_now and !request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
                             .route_model = gateway_model,
