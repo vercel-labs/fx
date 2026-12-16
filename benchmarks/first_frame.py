@@ -94,6 +94,14 @@ def kill_process_group(proc):
             pass
 
 
+def stop_process_group(proc):
+    """Kill the group of `proc` unless `proc` has exited, then reap `proc`.
+    fx runs in its own session, so Ctrl+C never reaches it."""
+    if proc.poll() is None:
+        kill_process_group(proc)
+        proc.wait()
+
+
 def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True, eof_timeout_s=EOF_EXIT_TIMEOUT_S):
     master, slave = os.openpty()
     try:
@@ -117,6 +125,14 @@ def measure_once(master, slave, binary, cwd, env, window_s, marker, rows, cols, 
                                 preexec_fn=become_session_leader, close_fds=True)
     finally:
         os.close(slave)
+    try:
+        return watch_launch(proc, master, start, window_s, marker, background_reply, eof_timeout_s)
+    finally:
+        stop_process_group(proc)
+
+
+def watch_launch(proc, master, start, window_s, marker, background_reply, eof_timeout_s):
+    """Answer the terminal queries of `proc` on `master` until it exits, and time it."""
     first_byte = first_frame = eof_sent = None
     seen = b""
     status = rusage = None
@@ -237,6 +253,16 @@ def main():
     parser.add_argument("--no-background-reply", action="store_true",
                         help="ignore the background color query, like a terminal without OSC 11")
     args = parser.parse_args()
+    if not (math.isfinite(args.window) and args.window >= 0):
+        parser.error("--window must be a finite number of seconds, 0 or more")
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    if args.warmup < 0:
+        parser.error("--warmup must not be negative")
+    if args.rows < 1:
+        parser.error("--rows must be at least 1")
+    if args.cols < 1:
+        parser.error("--cols must be at least 1")
     background_reply = not args.no_background_reply
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

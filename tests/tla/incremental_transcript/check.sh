@@ -23,6 +23,12 @@
 # design a in ideal and non-ideal conditions; SIM_RUNS sets how many
 # (default 20000).
 #
+# CommitRebase.tla checks when a store commit keeps the committed anchor
+# without a rebase. rebase-design.cfg, the code now, must pass;
+# rebase-main.cfg, the rule before, rebases at a command's end that drops
+# only hidden rows and must break DropOnlySkips; each rebase-mutant-*.cfg
+# skips on a weaker rule and must break the named law.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
@@ -63,6 +69,10 @@ IncrementalTranscript mutant-memo-ignores-width ShownMatchesFull
 IncrementalTranscript mutant-resize-live-only ResizeReprints
 IncrementalTranscript mutant-apply-before-reserve Atomic
 IncrementalTranscript mutant-key-skips-ended ShownMatchesFull
+CommitRebase rebase-design -
+CommitRebase rebase-main DropOnlySkips
+CommitRebase rebase-mutant-flow-only AnchorEntriesExist
+CommitRebase rebase-mutant-no-order AnchorInOrder
 IncrementalTranscript simulate-ideal simulate $sim
 IncrementalTranscript simulate-nonideal simulate $sim
 EOT
