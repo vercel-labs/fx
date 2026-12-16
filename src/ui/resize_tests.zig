@@ -9020,6 +9020,131 @@ test "file picker shifts all results left only as far as the widest visible path
     }
 }
 
+fn expectFilePickerTextAt(h: *Harness, text: []const u8, column_index: usize) !void {
+    const row = try findRowContaining(h, text);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(row, &row_text);
+    try std.testing.expectEqual(column_index, std.mem.find(u8, row_text.items, text).?);
+}
+
+test "file picker moves its status row and results left together so the status is not cut off" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const status = "Selection unavailable. navigate to choose; tab to retry.";
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completion_status = status;
+    ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
+    try h.shell.initViewport(&h.metrics, 15);
+    for ([_]u16{ 80, 70, 120, 87, 86 }) |cols| {
+        try h.driveResize(cols, 24, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        const indent = @min(2 + prefix.len, cols - status.len);
+        try expectFilePickerTextAt(&h, status, indent);
+        try expectFilePickerTextAt(&h, "sources.js", indent);
+    }
+}
+
+test "file picker status rows without results move left instead of being cut off" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 44, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 15);
+
+    const Case = struct { loading: bool = false, failed: bool = false, status: ?[]const u8 = null, text: []const u8 };
+    const cases = [_]Case{
+        .{ .loading = true, .text = "indexing files..." },
+        .{ .failed = true, .text = "unable to index files" },
+        .{ .text = "no matching files" },
+        .{ .failed = true, .status = "file index unavailable: retry with tab", .text = "file index unavailable: retry with tab" },
+    };
+    for (cases) |case| {
+        var ctx = defaultFooterContext(&input);
+        ctx.file_query_active = true;
+        ctx.file_completion_anchor = prefix.len;
+        ctx.file_completions_loading = case.loading;
+        ctx.file_completions_failed = case.failed;
+        ctx.file_completion_status = case.status;
+        for ([_]u16{ 44, 120, 44 }) |cols| {
+            try h.driveResize(cols, 24, 4, true);
+            var frame_redraw = true;
+            try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+            try h.flush();
+            try expectGridContains(&h, prefix ++ "@sources");
+            try expectFilePickerTextAt(&h, case.text, @min(2 + prefix.len, cols - case.text.len));
+        }
+    }
+}
+
+test "file picker start column follows the widest path in the scrolled window" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@s");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const long_path = "packages/sources/deeply/nested/index.js";
+    const short_paths = [_][]const u8{ "s0.js", "s1.js", "s2.js", "s3.js", "s4.js", "s5.js", "s6.js", "s7.js", "s8.js", "s9.js", "s10.js" };
+    const file_index = @import("../core/workspace/file_index.zig");
+    var items: [short_paths.len + 1]file_index.SearchResult = undefined;
+    for (short_paths, 0..) |path, i| items[i] = .{ .path = path, .kind = .file, .matched_spans = &.{} };
+    items[short_paths.len] = .{ .path = long_path, .kind = .file, .matched_spans = &.{} };
+
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completions = &items;
+    try h.shell.initViewport(&h.metrics, 15);
+    try h.driveResize(60, 24, 4, true);
+
+    const anchored = 2 + prefix.len;
+    const shifted = 60 - long_path.len;
+    for ([_]struct { selected: usize, window_start: usize, indent: usize }{
+        .{ .selected = 0, .window_start = 0, .indent = anchored },
+        .{ .selected = items.len - 1, .window_start = 0, .indent = shifted },
+        .{ .selected = 0, .window_start = items.len - 1, .indent = anchored },
+    }) |step| {
+        ctx.file_completion_index = step.selected;
+        ctx.file_completion_window_start = step.window_start;
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        if (step.indent == shifted) {
+            try expectFilePickerTextAt(&h, "s10.js", shifted);
+            try expectFilePickerTextAt(&h, long_path, shifted);
+        } else {
+            try expectFilePickerTextAt(&h, "s0.js", anchored);
+            try expectGridNotContains(&h, long_path);
+        }
+    }
+}
+
 test "typed file picker survives one hundred tiny and wide resize oscillations with selection intact" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 24, 4);
