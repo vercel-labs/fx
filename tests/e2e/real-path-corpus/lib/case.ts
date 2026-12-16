@@ -34,6 +34,13 @@ export type Case = {
   run(ctx: Ctx): Promise<Evidence>;
 };
 
+/// A case's verdict from whether every run passed: a case of an open bug
+/// fails as expected until its fix lands, which is not a failure.
+export function verdictOf(entry: Case, ok: boolean): string {
+  if (entry.openBug) return ok ? `OPEN BUG ${entry.openBug} NOW PASSES` : `fails as expected (open ${entry.openBug})`;
+  return ok ? "pass" : "FAIL";
+}
+
 /// Files whose change selects every case: the corpus, its helpers, and the
 /// replay that reads every screen.
 export const SHARED_FILES = [

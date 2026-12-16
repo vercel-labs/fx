@@ -454,6 +454,29 @@ class ArchMoveLineTests(RepoTestCase):
                 base = self.base_with({detector: text}, tuple(moves))
                 self.assertEqual([f"{detector}: a move PR changes only path lines"], self.move_and_check(base, moves, {detector: new}))
 
+    def test_planted_case_arm_path_with_shell_or_glob_syntax_fails(self) -> None:
+        # scripts/arch-move.py refuses to move a file to such a path, so it
+        # never adds one to a case arm (SAFE_SEGMENT). In a case arm, `|`
+        # starts another pattern, a backtick runs a command, a space breaks
+        # the line, and a glob takes other paths.
+        detector = "scripts/detect-ci-need.sh"
+        for new_path in (
+            "src/host/x.zig|*",
+            "src/host/`id`.zig",
+            "src/host/a b.zig",
+            "src/host/*.zig",
+            "src/host/x?.zig",
+            "src/host/[x].zig",
+            "src/host/-x.zig",
+        ):
+            with self.subTest(new_path), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: ARMS}, ("src/acp/x.zig",))
+                self.assertEqual(
+                    [f"{detector}: a move PR changes only path lines"],
+                    self.move_and_check(base, {"src/acp/x.zig": new_path}, {detector: ARMS.replace("src/acp/*)", f"src/acp/* | {new_path})")}),
+                )
+
     def test_many_added_alternatives_are_judged_in_linear_time(self) -> None:
         paths = [f"src/host/f{n}.zig" for n in range(3000)]
         arm = arm_with("src/acp/*", *paths)

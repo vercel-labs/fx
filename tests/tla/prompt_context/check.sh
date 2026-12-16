@@ -55,6 +55,16 @@
 # file the instructions hold: the change rides on that turn's own message.
 # p6-mutant-edit-in-instructions.cfg gathers the rules into the instructions again,
 # as fx did, which MidSessionKeepsHistory catches.
+# p6-edit-summary.cfg and p6-openai-edit-summary.cfg combine edit, closed_edit,
+# deliver, remind and fx's own summary. A summary puts the edited rules in the
+# stable prefix (reading PosProfile there and reusing the new prefix on the next
+# turn), and scoped rules removed by summary reset delivery and reminder state so
+# revisiting delivers them again instead of sending a reminder for removed rules.
+# p6-mutant-summary-stale-edit.cfg keeps the stale project rule at summary
+# (caught by CurrentProjectRuleAfterSummary), p6-mutant-summary-stale-edit-next-turn.cfg
+# catches the late next-turn refresh breaking post-summary cache (MidSessionKeepsHistory),
+# and p6-mutant-summary-keeps-scoped.cfg leaves scoped delivery/reminder state set
+# after summary removes the rules (caught by ScopedRulesConsistent).
 #
 # p6-closed-edit.cfg and p6-openai-closed-edit.cfg add the first turn after fx
 # restarted when such a file changed while fx was closed: the session saved the
@@ -143,4 +153,9 @@ MCPromptCache p6-openai-effort-summary - -deadlock
 MCPromptCache p6-mutant-effort-follows-current-summary MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-summary-stale-effort MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-anchor-restarts-at-effort MidSessionKeepsHistory -deadlock
+MCPromptCache p6-edit-summary - -deadlock
+MCPromptCache p6-openai-edit-summary - -deadlock
+MCPromptCache p6-mutant-summary-stale-edit CurrentProjectRuleAfterSummary -deadlock
+MCPromptCache p6-mutant-summary-stale-edit-next-turn MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-summary-keeps-scoped ScopedRulesConsistent -deadlock
 EOT

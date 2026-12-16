@@ -127,7 +127,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g cancel";
+const restart_wait_label = "restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -275,7 +275,7 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
-        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g cancels";
+        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
@@ -763,9 +763,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -781,7 +781,7 @@ test "a restart a prompt put off until idle says so, and an exit before it drops
     var buf: [64]u8 = undefined;
     try au.requestRelaunch("/tmp/fx-upgraded");
     au.restart = .when_idle;
-    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g cancels", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 

@@ -115,6 +115,15 @@ pub const ClosingCancelNotices = struct {
 
 /// Who is told the turn of the next prompt built for an agent's worker
 /// (`Agent.prompt_turn_note`).
+/// What a resumed session held before this process opened it. The trace's
+/// records begin in this process, so they do not cover it.
+pub const TraceRestored = struct {
+    /// The saved turns the resume loaded.
+    turns: usize,
+    /// When the session was last saved before the resume, in Unix milliseconds.
+    saved_at_ms: i64,
+};
+
 pub const PromptTurnNote = struct {
     context: *anyopaque,
     note_fn: *const fn (*anyopaque, u64) void,
@@ -235,6 +244,9 @@ pub const Agent = struct {
     /// it only atomically; a single-threaded build may lack 64-bit atomics. A
     /// subagent's work belongs to its instance's chat.
     trace_chat: u64 = 0,
+    /// What this instance's session held when this process resumed it, or
+    /// null for a session that started here. Main loop only.
+    trace_restored: ?TraceRestored = null,
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {
