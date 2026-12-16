@@ -148,16 +148,17 @@ fn format_trace_notice(
     return out.toOwnedSlice();
 }
 
-/// The transcript line that names a saved trace's file, or null when the trace was copied or not written. The
-/// person may need the path after the status line's note has gone, so the transcript keeps it. The caller owns
-/// the returned bytes.
+/// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
+/// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
+/// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
+/// (R4.6). The caller owns the returned bytes.
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
-        .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
+        .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
         .copied_file => null,
         .unavailable => |failed| try alloc.print(
-            "Could not create trace in {s}: {s}. {s}",
-            .{ trace_report.traceFolder(), failureDetail(failed), failureFix(failed.reason) },
+            "Could not create trace in {f}: {s}. {s}",
+            .{ text_utils.terminalSafe(trace_report.traceFolder()), failureDetail(failed), failureFix(failed.reason) },
         ),
     };
 }
@@ -3548,6 +3549,25 @@ test "a trace that could not be written names its cause in the status line and i
         defer std.testing.allocator.free(expected);
         try std.testing.expectEqualStrings(expected, line);
     }
+}
+
+test "a trace's path and folder reach the transcript with their terminal escapes shown, not sent" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try environ.put("TMPDIR", "/tmp/\x1b[31mred");
+
+    const saved = (try tracePathLine(std.testing.allocator, .{ .saved = "/tmp/\x1b[31mred/fx-trace.jsonl" })).?;
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings("Trace saved at /tmp/\\x1b[31mred/fx-trace.jsonl.", saved);
+
+    const failed = (try tracePathLine(std.testing.allocator, .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } })).?;
+    defer std.testing.allocator.free(failed);
+    try std.testing.expectEqualStrings(
+        "Could not create trace in /tmp/\\x1b[31mred: the folder does not exist. Set TMPDIR to a folder that you can write to, then run /trace again.",
+        failed,
+    );
 }
 
 test "trace notice says when the trace includes a crash report and when it was saved" {

@@ -9,6 +9,9 @@ import re
 import subprocess
 import pathlib
 
+from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS, CaseArm, MoveError, arm_matches, case_arms, first_arms
+from scripts.unit_test_shards import group_of
+
 TICKET = re.compile(r"FXC-[0-9]+")
 
 # The fx-architect v2 rules allow one kind for each pull request. A docs
@@ -27,13 +30,18 @@ QUOTED_WORD = re.compile(r"""(["'])([^"'\s]*)\1""")
 BARE_WORD = re.compile(r"[\w.*/-]+")
 FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
-# One pattern of a shell case arm.
-CASE_WORD = re.compile(r"[^\s|()]+")
-# The files that name each unit test group by its path from src/, with no
-# file extension, such as "core/app": scripts/arch-move.py renames a group
-# whose tested files all move, and its seconds stay as they are.
+# Besides path rewrites, a move PR keeps the two kinds of lines that
+# scripts/arch-move.py writes, and no other change:
+# - In the CI change detectors, the first case arm that took a moved file
+#   gets ` | <new path>` before its `)` when its glob misses the new path, so
+#   CI starts the same jobs for it (scripts/arch_move_ci.py).
+ARM_FILES = (*DETECTORS, *ARM_DETECTORS)
+HUNK_START = re.compile(r"^@@ -([0-9]+)")
+# - The unit test weights name each group by its path from src/, with no file
+#   extension, such as "core/app": a group whose tested files all move to one
+#   new group gets that group's name, and its seconds stay as they are.
 GROUP_FILES = ("scripts/unit_test_weights.json",)
-GROUP_LINE = re.compile(r'^(\s*)"\w+(?:/\w+)*"(:\s*[0-9.]+,?)$')
+GROUP_LINE = re.compile(r'^(\s*)"(\w+(?:/\w+)*)"(:\s*[0-9.]+,?)$')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,6 +53,9 @@ class FileChange:
     removed: tuple[str, ...]
     opaque: bool = False  # a binary or file mode change: it has no lines to judge
     hunks: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()  # (removed, added) for each hunk
+    hunk_starts: tuple[int, ...] = ()  # the old line, from 1, of each hunk's first removed line
+    old_text: str = ""  # the text before the change, read for a CI change detector only
+    new_text: str = ""  # the text after the change, read for a CI change detector only
 
 
 def field_values(body: str, field: str) -> list[str]:
@@ -102,40 +113,118 @@ def is_path(word: str, quoted: bool) -> bool:
 
 def without_paths(line: str) -> str:
     line = QUOTED_WORD.sub(lambda m: '"<path>"' if is_path(m.group(2), True) else m.group(0), line)
-    line = BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
-    return _without_arm_paths(line)
+    return BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
 
 
-def _without_arm_paths(line: str) -> str:
-    """A line that ends a shell case arm's patterns, without the paths at its
-    end: scripts/arch-move.py adds a moved file to the arm whose glob took
-    it, so CI starts the same jobs for it. Only a whole line of patterns
-    counts, so a pipe stage, as in `$(cat a/b.txt | scripts/f.sh)`, never
-    does."""
-    if not line.endswith(")"):
-        return line
-    words = [word.strip() for word in line[:-1].split("|")]
-    if not all(CASE_WORD.fullmatch(word) for word in words):
-        return line
-    while len(words) > 1 and words[-1] == "<path>":
-        words.pop()
-    indent = line[: len(line) - len(line.lstrip())]
-    return f"{indent}{' | '.join(words)})"
+def same_but_paths(removed: str, added: str) -> bool:
+    return without_paths(removed) == without_paths(added)
 
 
-def only_paths_changed(change: FileChange) -> bool:
-    """In each hunk, the removed lines come back as its added lines, in the
-    same order, with only their paths changed. A line that moves elsewhere is
-    a removal in one hunk and an addition in another, so it fails. A binary or
-    mode change has no lines, so it fails too."""
-    if change.opaque:
+@dataclasses.dataclass(frozen=True)
+class ArmAddition:
+    paths: frozenset[str]  # the new paths the move script may add to the arm
+    arm: CaseArm  # the arm in the detector's new text
+
+
+def arm_additions(old_text: str, new_text: str, moved: dict[str, str]) -> dict[int, ArmAddition]:
+    """For each line, from 0, of a detector's old text that ends a case arm's
+    patterns, what scripts/arch-move.py may add to it: the new paths of the
+    moved files that the arm took first in its `case` block. Any other line,
+    such as a pipe stage in `$(cat a/b.txt | scripts/f.sh)`, gets none, and
+    so does a detector whose arms the move script cannot read, or whose
+    arms changed in number, which the move script refuses."""
+    try:
+        old_arms, new_arms = case_arms(old_text), case_arms(new_text)
+        if len(old_arms) != len(new_arms):
+            return {}
+        found: dict[int, set[str]] = {}
+        for old, new in moved.items():
+            for first in first_arms(old_text, old):
+                if first is not None:
+                    found.setdefault(first, set()).add(new)
+    except MoveError:
+        return {}
+    return {old_arms[i].last_line: ArmAddition(frozenset(paths), new_arms[i]) for i, paths in found.items()}
+
+
+def same_but_arm_paths(removed: str, added: str, addition: ArmAddition | None) -> bool:
+    """`added` is `removed` with only its paths changed, or with ` | <path>`
+    alternatives at the end of a case arm's patterns as the move script adds
+    them: each one of `addition.paths`, at most once, and only when the
+    arm's other patterns miss it. The removed line keeps all its patterns,
+    so a move cannot drop one."""
+    if same_but_paths(removed, added):
+        return True
+    line = added.rstrip()
+    count = line.count(" | ") - removed.count(" | ")
+    if addition is None or count < 1 or not line.endswith(")"):
         return False
-    names_groups = change.new_path in GROUP_FILES
+    parts = line[:-1].split(" | ")
+    paths = parts[-count:]
+    if len(set(paths)) != count or not set(paths) <= addition.paths:
+        return False
+    others = CaseArm(addition.arm.block, addition.arm.last_line, addition.arm.patterns[:-count])
+    if any(arm_matches(others, path) for path in paths):
+        return False
+    return same_but_paths(removed, " | ".join(parts[:-count]) + ")")
 
-    def plain(line: str) -> str:
-        return without_paths(GROUP_LINE.sub(r'\1"<group>"\2', line) if names_groups else line)
 
-    return all(list(map(plain, removed)) == list(map(plain, added)) for removed, added in change.hunks)
+def same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
+    """`added` is `removed` with only its paths changed, or with its unit test
+    group renamed as a moved file's group changed."""
+    if same_but_paths(removed, added):
+        return True
+    old, new = GROUP_LINE.fullmatch(removed), GROUP_LINE.fullmatch(added)
+    return (
+        old is not None
+        and new is not None
+        and (old.group(1), old.group(3)) == (new.group(1), new.group(3))
+        and (old.group(2), new.group(2)) in renames
+    )
+
+
+def group_renames(moved: dict[str, str]) -> frozenset[tuple[str, str]]:
+    """Each (old group, new group) of a moved Zig file in src/, as
+    scripts/unit_test_shards.py names groups."""
+    renames = set()
+    for old, new in moved.items():
+        if all(path.startswith("src/") and path.endswith(".zig") for path in (old, new)):
+            renames.add((group_of(old[len("src/") : -len(".zig")]), group_of(new[len("src/") : -len(".zig")])))
+    return frozenset(renames)
+
+
+def only_paths_changed(change: FileChange, moved: dict[str, str]) -> bool:
+    """In each hunk, the removed lines come back as its added lines, in the
+    same order, with only their paths changed, or as the lines that
+    scripts/arch-move.py writes for `moved`, each renamed file's old path to
+    its new path. A line that moves elsewhere is a removal in one hunk and an
+    addition in another, so it fails. A binary or mode change has no lines,
+    so it fails too."""
+    if change.opaque or len(change.hunk_starts) != len(change.hunks):
+        return False
+    if change.new_path in ARM_FILES:
+        additions = arm_additions(change.old_text, change.new_text, moved)
+
+        def same(line: int, removed: str, added: str) -> bool:
+            return same_but_arm_paths(removed, added, additions.get(line))
+
+    elif change.new_path in GROUP_FILES:
+        renames = group_renames(moved)
+
+        def same(line: int, removed: str, added: str) -> bool:
+            return same_but_group(removed, added, renames)
+
+    else:
+
+        def same(line: int, removed: str, added: str) -> bool:
+            return same_but_paths(removed, added)
+
+    for start, (removed, added) in zip(change.hunk_starts, change.hunks):
+        if len(removed) != len(added):
+            return False
+        if not all(same(start - 1 + offset, old, new) for offset, (old, new) in enumerate(zip(removed, added))):
+            return False
+    return True
 
 
 def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
@@ -162,7 +251,8 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
     elif kind == "move":
         refuse(added, "adds no file")
         refuse(deleted, "deletes no file")
-        refuse([c for c in changes if c.status in ("R", "M") and not only_paths_changed(c)], "changes only path lines")
+        moved = {c.old_path: c.new_path for c in renamed}
+        refuse([c for c in changes if c.status in ("R", "M") and not only_paths_changed(c, moved)], "changes only path lines")
     elif kind == "delete":
         refuse(added, "adds no file")
         refuse(renamed, "moves no file")
@@ -200,9 +290,22 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
         if status == "T":
             first, second = changed_lines(next(patches)), changed_lines(next(patches))
             added, removed = first[0] + second[0], first[1] + second[1]
-            changes.append(FileChange("M", old, new, added, removed, True, ((removed, added),)))
+            changes.append(FileChange("M", old, new, added, removed, True, ((removed, added),), (1,)))
         else:
             changes.append(FileChange(status, old, new, *changed_lines(next(patches))))
+    # The case arms of a changed detector are read from its old text, which
+    # names the arm that took each moved file, and from its new text, which
+    # holds the arm's patterns after the move.
+    detectors = [i for i, c in enumerate(changes) if c.status in ("M", "R") and c.new_path in ARM_FILES]
+    if detectors:
+        fork = git(repo, "merge-base", "--end-of-options", base, head).strip()
+        for i in detectors:
+            change = changes[i]
+            changes[i] = dataclasses.replace(
+                change,
+                old_text=git(repo, "show", "--end-of-options", f"{fork}:{change.old_path}"),
+                new_text=git(repo, "show", "--end-of-options", f"{head}:{change.new_path}"),
+            )
     return changes
 
 
@@ -233,16 +336,21 @@ def parse_name_status(text: str) -> list[tuple[str, str, str]]:
 
 def changed_lines(
     block: str,
-) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...], tuple[int, ...]]:
     """The added and removed lines of one file's -U0 patch, whether it changes
-    binary content or the file mode, which have no lines, and the removed and
-    added lines of each hunk."""
+    binary content or the file mode, which have no lines, the removed and
+    added lines of each hunk, and the old line each hunk starts at."""
     hunks: list[tuple[list[str], list[str]]] = []
+    starts: list[int] = []
     opaque = False
     for line in block.split("\n"):
         if not hunks and line.startswith(("Binary files ", "old mode ", "new mode ")):
             opaque = True
         elif line.startswith("@@"):
+            start = HUNK_START.match(line)
+            if start is None:
+                raise RuntimeError(f"cannot read the hunk header {line!r}")
+            starts.append(int(start.group(1)))
             hunks.append(([], []))
         elif hunks and line.startswith("-"):
             hunks[-1][0].append(line[1:])
@@ -250,4 +358,4 @@ def changed_lines(
             hunks[-1][1].append(line[1:])
     added = tuple(line for _, hunk_added in hunks for line in hunk_added)
     removed = tuple(line for hunk_removed, _ in hunks for line in hunk_removed)
-    return added, removed, opaque, tuple((tuple(r), tuple(a)) for r, a in hunks)
+    return added, removed, opaque, tuple((tuple(r), tuple(a)) for r, a in hunks), tuple(starts)

@@ -6117,6 +6117,12 @@ pub const TranscriptNotebook = struct {
     transcript: std.ArrayList(u8) = .empty,
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+    /// What the last sync of every command block rendered for, or null
+    /// when a write left blocks whose entries do not show what they render,
+    /// as a resumed history's detached finishes do until its finish step
+    /// syncs them. When it differs from now, the next sync syncs every block
+    /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
+    command_entries_sync_key: ?u64 = null,
     full_transcript_content_revision: u64 = 0,
     compact_transcript_source_cache: CompactTranscriptSourceCache = .{},
     /// Structured-entry store used to regenerate transcript bytes at the

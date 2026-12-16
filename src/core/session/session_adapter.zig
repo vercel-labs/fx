@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -8883,9 +8885,9 @@ noinline fn replay(
     defer turn_arena.deinit();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
-    // The text of the message whose calls are running, until a finished
-    // step's own assistant piece supersedes it (D51).
-    var running_text: ?[]const u8 = null;
+    // Each streamed prefix starts a new batch of calls. A finished step's
+    // own assistant piece supersedes those prefixes (D51).
+    var prefixes: std.ArrayList(RunningPrefix) = .empty;
     var from = start;
     reading: while (true) {
         var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
@@ -8898,7 +8900,7 @@ noinline fn replay(
                 // A held turn ended before this line, so it stays kept; the
                 // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
-                const running_step = running_text != null or hasUnfinishedRunning(running.items, represented.items);
+                const running_step = prefixes.items.len != 0 or hasUnfinishedRunning(running.items, represented.items);
                 open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
                 continue;
             };
@@ -8918,7 +8920,7 @@ noinline fn replay(
                     _ = turn_arena.reset(.retain_capacity);
                     running = .empty;
                     represented = .empty;
-                    running_text = null;
+                    prefixes = .empty;
                 },
                 .item => |piece| {
                     if (std.mem.eql(u8, piece.type, yielded_type)) {
@@ -8978,7 +8980,7 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
                         const value = try decodePiece(ta, .assistant, try src.pieceData(ta, piece), .alloc_always);
-                        running_text = value.assistant.text;
+                        try prefixes.append(ta, .{ .first = running.items.len, .text = value.assistant.text });
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, file_review_type)) {
@@ -9084,7 +9086,7 @@ noinline fn replay(
                         // Read above, leaving out one that fails its checks.
                         .model_call => unreachable,
                         .assistant => |value| {
-                            running_text = null;
+                            prefixes.clearRetainingCapacity();
                             try builder.appendAssistant(value);
                             if (copy_prompt and value.provider_replay != null) {
                                 const digest = KeptCopy.replyDigest(value.provider_replay.?);
@@ -9119,7 +9121,14 @@ noinline fn replay(
                             dropReplaced(alloc, &replaced);
                             var interruption = value;
                             interruption.steering_handoff = steering_handoff;
-                            const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(interruption));
+                            var turn = try builder.finishInterrupted(interruption);
+                            if (interruption.reason == .cancelled) {
+                                _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
+                                    types.freeHistoryTurn(alloc, turn);
+                                    return err;
+                                };
+                            }
+                            const finished = try presentStoredResults(src, alloc, turn);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
@@ -9158,7 +9167,7 @@ noinline fn replay(
                         .crash, .closed => true,
                         .cancel, .failed => false,
                     };
-                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, running_text) catch |err| {
+                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .all) catch |err| {
                         types.freeHistoryTurn(alloc, turn);
                         return err;
                     };
@@ -9349,41 +9358,74 @@ fn withoutCreatedAt(a: Allocator, bytes: []const u8) ![]u8 {
     return jsonValue(a, value);
 }
 
-/// Gives each call that was saved as running but that `represented` does not
-/// name a failed result saying it may have partly run (D28), as one more
-/// step of `turn`, so every call keeps its result. That step keeps `text`,
-/// the text of the message that issued them (D51). Returns how many.
+const RunningPrefix = struct { first: usize, text: []const u8 };
+
+/// The open log needs an answer for every pending call (D28). A turn
+/// explicitly cancelled already accounts for local tools, but not for
+/// searches the provider finished before returning the reply.
 fn answerRunning(
     alloc: Allocator,
     turn: *types.InterruptedHistoryTurn,
     running: []const session_event.ConversationToolCall,
     represented: []const []const u8,
-    text: ?[]const u8,
+    prefixes: []const RunningPrefix,
+    mode: enum { all, recorded_only },
 ) !usize {
+    if (running.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var calls: std.ArrayList(types.ToolCall) = .empty;
-    var results: std.ArrayList(types.PersistedToolResult) = .empty;
-    for (running) |call| {
+    const calls = try a.alloc(types.ToolCall, running.len);
+    const results = try a.alloc(types.PersistedToolResult, running.len);
+    var batches: std.ArrayList(types.ToolExecutionStep) = .empty;
+    var count: usize = 0;
+    var first: usize = 0;
+    var text: ?[]const u8 = null;
+    var previous: []const u8 = "";
+    var remaining = prefixes;
+    for (running, 0..) |call, i| {
+        while (remaining.len > 0 and remaining[0].first == i) {
+            if (count > first) {
+                try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+                first = count;
+            }
+            // The stream saves its text so far. Only the new bytes belong
+            // between the previous search results and this batch.
+            const prefix = remaining[0].text;
+            text = if (std.mem.startsWith(u8, prefix, previous)) prefix[previous.len..] else prefix;
+            previous = prefix;
+            remaining = remaining[1..];
+        }
         if (containsId(represented, call.call_id)) continue;
-        try calls.append(a, historyToolCall(call));
-        try results.append(a, session_codec.answeredResult(call.call_id, call.tool_name, null));
+        const recorded: ?session_codec.RecordedResult = if ((turn.stopped_by_exit or mode == .recorded_only) and
+            call.provenance == .provider_executed and tool_presentation.isProviderSearchAlias(call.tool_name) and call.provider_result != null)
+            .{ .output = call.provider_result.?, .failed = tool_result_errors.isToolOutputError(call.provider_result.?) }
+        else
+            null;
+        if (mode == .recorded_only and recorded == null) continue;
+        calls[count] = historyToolCall(call);
+        results[count] = session_codec.answeredResult(call.call_id, call.tool_name, recorded);
+        count += 1;
     }
-    if (calls.items.len == 0) return 0;
-    const owned_calls = try types.dupeToolCallSlice(alloc, calls.items);
-    errdefer types.freeToolCallSlice(alloc, owned_calls);
-    const owned_results = try types.dupePersistedToolResults(alloc, results.items);
-    errdefer types.freePersistedToolResults(alloc, owned_results);
-    const owned_text = if (text) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (owned_text) |value| alloc.free(value);
+    if (count == 0) return 0;
+    if (count > first) try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
     const old = turn.execution.tool_steps;
-    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + 1);
+    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.items.len);
+    errdefer alloc.free(steps);
+    const owned = try types.dupeToolExecutionSteps(alloc, batches.items);
+    errdefer types.freeToolExecutionSteps(alloc, owned);
+    if (mode == .recorded_only and previous.len > 0) if (turn.assistant) |partial| {
+        if (std.mem.startsWith(u8, partial, previous)) {
+            turn.assistant = if (partial.len == previous.len) null else try alloc.dupe(u8, partial[previous.len..]);
+            alloc.free(partial);
+        }
+    };
     @memcpy(steps[0..old.len], old);
-    steps[old.len] = .{ .assistant = owned_text, .tool_calls = owned_calls, .tool_results = owned_results };
+    @memcpy(steps[old.len..], owned);
+    alloc.free(owned);
     if (old.len > 0) alloc.free(old);
     turn.execution.tool_steps = steps;
-    return calls.items.len;
+    return count;
 }
 
 fn containsId(ids: []const []const u8, id: []const u8) bool {
