@@ -926,12 +926,16 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The next pieces `append_turn_piece` takes fail, as a session log whose
     /// write does not land.
     session_log_piece_failures: usize = 0,
-    /// Wires `sync_session_log`, which returns `session_sync_error` when set.
+    /// Wires `sync_session_log`, which returns `session_sync_error` when set,
+    /// once `session_syncs_before_error` syncs passed.
     enable_session_sync: bool = false,
     session_sync_error: ?anyerror = null,
+    session_syncs_before_error: usize = 0,
+    session_syncs: usize = 0,
     /// What reached the session, and each request, in order: `T` a turn
-    /// piece, `S` a record the module saved, `Y` a sync of the log, and `R` a
-    /// request the gateway took (`FakeGateway.send_order_to`).
+    /// piece, `S` a record the module saved, `Y` a sync of the log, `X` a tool
+    /// the executor ran, and `R` a request the gateway took
+    /// (`FakeGateway.send_order_to`).
     send_order: [64]u8 = @splat(0),
     send_order_count: usize = 0,
     /// Records the session log took with its pieces: a send's record goes in
@@ -1007,6 +1011,8 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
     /// Whether `steering_worker` read the turn as working on a step's tools as each model request was admitted.
     tools_phase_at_admit: [4]?bool = @splat(null),
+    /// Whether `steering_worker` had closed the turn to steering and mail as each model request was admitted.
+    steering_closed_at_admit: [4]?bool = @splat(null),
     admitted_by_worker: usize = 0,
     /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
@@ -1038,9 +1044,13 @@ pub const FakeAgentRuntimeDeps = struct {
             after_model_take: usize,
             /// Right after the turn's nth `.finalizing` take of steering found none.
             after_finalizing_take: usize,
+            /// Right after the turn's nth `.model` or `.finalizing` take of steering found none.
+            after_take: usize,
             /// When the request waits to be sent again.
             retry_wait,
         },
+        /// Posts it as a subagent's report, the way mail reaches the worker, instead of typing it.
+        mail: bool = false,
         admitted: bool = false,
         /// Whether its admission asked the turn to stop at once.
         cut_short: bool = false,
@@ -1053,8 +1063,37 @@ pub const FakeAgentRuntimeDeps = struct {
         const worker = self.steering_worker.?;
         steer.admitted = true;
         steer.in_tools_phase = worker.tool_phase_step_id != null;
-        try admitTypedPrompt(self.alloc, worker, steer.text, false);
+        if (steer.mail) {
+            try postReport(self.alloc, worker, steer.text);
+        } else {
+            try admitTypedPrompt(self.alloc, worker, steer.text, false);
+        }
         steer.cut_short = worker.isCancelRequested();
+    }
+
+    /// Posts `text` into `worker` as a subagent's report. The worker owns the report once it takes it.
+    fn postReport(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8) !void {
+        const prompt_text = try alloc.dupe(u8, text);
+        errdefer alloc.free(prompt_text);
+        const model = try alloc.dupe(u8, "provider/model");
+        errdefer alloc.free(model);
+        const api_key = try alloc.dupe(u8, "key");
+        errdefer alloc.free(api_key);
+        const history = try alloc.alloc(types.HistoryTurn, 0);
+        errdefer alloc.free(history);
+        const grants = try alloc.alloc(types.PermissionGrant, 0);
+        errdefer alloc.free(grants);
+        try worker.postMail(alloc, .{
+            .author = .child,
+            .mail = .report,
+            .prompt = prompt_text,
+            .images = &.{},
+            .model = model,
+            .api_key = api_key,
+            .permission_mode = .auto,
+            .history = history,
+            .grants = grants,
+        });
     }
 
     pub const HandoffWait = struct {
@@ -1427,6 +1466,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 if (self.immediate_steering_cancel_flag) |flag| flag.store(false, .seq_cst);
                 break :blk messages;
             },
+            .release => return .none,
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
         self.texts_at_steering_take = self.texts.items.len;
@@ -1442,6 +1482,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const worker = self.steering_worker.?;
         if (self.admitted_by_worker < self.tools_phase_at_admit.len) {
             self.tools_phase_at_admit[self.admitted_by_worker] = worker.tool_phase_step_id != null;
+            self.steering_closed_at_admit[self.admitted_by_worker] = worker.direct_steering_closed;
         }
         self.admitted_by_worker += 1;
         if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
@@ -1478,6 +1519,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.worker_steer) |steer| if (!steer.admitted and result == .none) switch (steer.at) {
             .after_model_take => |nth| if (kind == .model and self.model_takes == nth) try self.admitWorkerSteer(),
             .after_finalizing_take => |nth| if (kind == .finalizing and self.finalizing_takes == nth) try self.admitWorkerSteer(),
+            .after_take => |nth| if ((kind == .model or kind == .finalizing) and self.model_takes + self.finalizing_takes == nth) try self.admitWorkerSteer(),
             .retry_wait => {},
         };
         return switch (result) {
@@ -1531,7 +1573,8 @@ pub const FakeAgentRuntimeDeps = struct {
     fn syncSessionLog(raw: *anyopaque) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.noteSendOrder('Y');
-        if (self.session_sync_error) |err| return err;
+        self.session_syncs += 1;
+        if (self.session_sync_error) |err| if (self.session_syncs > self.session_syncs_before_error) return err;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -2168,6 +2211,7 @@ pub const FakeAgentRuntimeDeps = struct {
             else
                 .{ .result = .{ .model_output = "ok" } };
             self.exec_index += 1;
+            self.noteSendOrder('X');
             if (self.set_on_exec) |flag| flag.store(true, .seq_cst);
             should_cancel = (self.cancel_on_execute_index == null or
                 self.cancel_on_execute_index.? == execution_index) and if (self.cancel_on_execute != null)

@@ -27,6 +27,9 @@ pub const Action = enum {
 pub const Record = struct {
     model: []const u8,
     subagent_id: u64 = 0,
+    /// The chat whose turn was cut (`diagnostics.openChat`); 0 when the
+    /// caller named none.
+    chat: u64 = 0,
     turn_id: u64,
     step_id: u64,
     /// The limit the request asked for, or null when fx sent none.
@@ -47,6 +50,8 @@ pub const Stop = struct {
     sequence: u64 = 0,
     timestamp_ms: i64 = 0,
     subagent_id: u64 = 0,
+    /// See `Record.chat`.
+    chat: u64 = 0,
     turn_id: u64 = 0,
     step_id: u64 = 0,
     output_limit: u32 = 0,
@@ -123,6 +128,7 @@ fn stopFrom(input: Record) Stop {
     var stop: Stop = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .subagent_id = input.subagent_id,
+        .chat = input.chat,
         .turn_id = input.turn_id,
         .step_id = input.step_id,
         .output_limit = input.output_limit orelse 0,
