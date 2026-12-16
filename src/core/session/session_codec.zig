@@ -1536,6 +1536,15 @@ pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
     };
 }
 
+/// Whether `turn` is written with `steering_handoff`, which an fx from
+/// before handoffs rejects. A journal event or checkpoint that holds one says
+/// so in its own version, so an older reader reports a newer format instead
+/// of a corrupt one. A v2 session log keeps it in an item older fx skips
+/// instead (`session_adapter.zig` `steering_handoff_type`).
+pub fn turnHasSteeringHandoff(turn: session.HistoryTurn) bool {
+    return turn == .interrupted and turn.interrupted.steering_handoff;
+}
+
 pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) bool {
     return switch (turn) {
         .assistant => |entry| namesImages(entry.user, stored) or executionNamesImages(entry.execution, .{}, stored),
@@ -6935,6 +6944,41 @@ test "journal and checkpoint history preserve a steering handoff" {
     defer session.freeHistoryTurn(alloc, decoded);
     try std.testing.expect(decoded.interrupted.steering_handoff);
     try std.testing.expectEqualStrings("partial", decoded.interrupted.assistant.?);
+}
+
+// From #6780's deep review (FXC-5049): only a cancelled turn with no tool in
+// flight can be a handoff, and the field is a boolean.
+test "a saved steering handoff that is not a boolean, ends a failed turn, or keeps a tool call is refused" {
+    const alloc = std.testing.allocator;
+    const handoff: session.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true };
+    var failed = handoff;
+    failed.terminal_reason = .failed;
+    var with_call = handoff;
+    with_call.tool_call = .{ .id = "call-1", .name = "read_file", .arguments_json = "{}" };
+    var not_bool: std.Io.Writer.Allocating = .init(alloc);
+    defer not_bool.deinit();
+    try writeHistoryTurn(&not_bool.writer, .{ .interrupted = handoff });
+    const written = not_bool.written();
+    const at = std.mem.find(u8, written, "\"steering_handoff\":true") orelse return error.TestExpectedField;
+    const text_value = try std.mem.concat(alloc, u8, &.{ written[0..at], "\"steering_handoff\":\"true\"", written[at + "\"steering_handoff\":true".len ..] });
+    defer alloc.free(text_value);
+
+    var cases: [3][]const u8 = undefined;
+    cases[0] = text_value;
+    var failed_out: std.Io.Writer.Allocating = .init(alloc);
+    defer failed_out.deinit();
+    try writeHistoryTurn(&failed_out.writer, .{ .interrupted = failed });
+    cases[1] = failed_out.written();
+    var call_out: std.Io.Writer.Allocating = .init(alloc);
+    defer call_out.deinit();
+    try writeHistoryTurn(&call_out.writer, .{ .interrupted = with_call });
+    cases[2] = call_out.written();
+    for (cases, 0..) |json, index| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ index, json });
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, parsed.value));
+    }
 }
 
 test "durable cancellation provenance roundtrips and cleans allocation failures" {

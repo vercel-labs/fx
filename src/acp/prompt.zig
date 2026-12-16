@@ -1497,9 +1497,7 @@ fn callHostToolWithSchemaTypes(
         // learns of a user cancel when the call comes back cancelled: the
         // cancel's journal mark goes now, before the turn's end.
         if (result) |_| {} else |err| {
-            if (err == error.Cancelled and js_host_steering.state() == .closed) {
-                if (state.active_session) |*session| server.markCancelling(session);
-            }
+            if (err == error.Cancelled and js_host_steering.state() == .closed) hearHostUserCancel(state);
         }
         return result;
     }
@@ -4336,7 +4334,7 @@ fn takeSteeringBoundary(
         // learns here or at a pulse: the cancel's journal mark goes before
         // the turn's end, as the native reader writes it.
         if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
-            if (ctx.state.active_session) |*session| server.markCancelling(session);
+            hearHostUserCancel(ctx.state);
         }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
@@ -4404,12 +4402,25 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
-    // The cancel's journal mark goes first, so the turn's end comes after it,
-    // as the native reader writes it (`server.markCancelling`).
+    const already_cancelled = session.cancel_flag.load(.seq_cst);
+    hearHostUserCancel(ctx.state);
+    if (already_cancelled) return;
+    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+}
+
+/// The web core reads no ACP message while a prompt runs, so it hears the
+/// user's cancel as closed host steering and does what the native reader's
+/// `server.handleCancel` does. The cancel's journal mark goes first, so the
+/// turn's end comes after it (`server.markCancelling`). The turn's steering
+/// learns that the user cancelled, so a handoff it noted earlier does not
+/// save the turn as a handoff (`sdk/tests/test-core-steering-tools.mjs`
+/// handoffThenCancel).
+fn hearHostUserCancel(state: *server.ServerState) void {
+    const session = if (state.active_session) |*active| active else return;
     server.markCancelling(session);
     session.turn_cancel.store(true, .seq_cst);
-    if (session.cancel_flag.swap(true, .seq_cst)) return;
-    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+    session.cancel_flag.store(true, .seq_cst);
+    if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
 }
 
 /// The turn's model stream: on the web core, `WebModelStream` over `inner`.
@@ -5454,6 +5465,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A card gets one final update. A call named like a provider search is
@@ -5476,6 +5488,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const acp_id = try pendingToolCallId(ctx, arena, call);
@@ -7335,7 +7348,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null, .{}));
 }
 
 test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
@@ -7351,7 +7364,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null, .{}));
 }
 
 test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be announced" {
@@ -10090,13 +10103,13 @@ test "ACP rejection of a finished provider search sends no second card or update
         .id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try recordToolCallRejected(&ctx, alloc, .{
         .id = "final_search",
         .provisional_id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try capture.sync(io_mod.getIo());
 
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-rejected-search.jsonl", .{});

@@ -127,7 +127,7 @@ const RunDeps = struct {
     write_stdout: WriteFn = writeRealStdout,
     format_unexpected_error: FormatUnexpectedErrorFn = formatUnexpectedError,
     replace_ctx: ?*anyopaque = null,
-    replace_process: ReplaceProcessFn = replaceProcessDefault,
+    replace_process: ReplaceProcessFn = replaceWithIo,
 };
 
 fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunOutcome {
@@ -353,7 +353,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (comptime cooperative) {
             app.deinit();
         } else {
-            var shutdown = app.shutdownForProcessExit();
+            var shutdown = app.shutdownForProcessExit(null);
             defer shutdown.deinit(alloc);
             if (app_lifecycle.claimExitLines()) writeLastWords(deps, shutdown.dropped_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
@@ -400,7 +400,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (comptime cooperative) {
                 app.deinit();
             } else {
-                var shutdown = app.shutdownForProcessExit();
+                var shutdown = app.shutdownForProcessExit(null);
                 defer shutdown.deinit(alloc);
                 if (shutdown.failure) |failure| {
                     reportShutdownFailure(deps, failure);
@@ -453,11 +453,21 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (folder_relaunch == null) app.clearProgramResume();
         }
     }
+    var upgrade_env = if (relaunch_request != null and @hasDecl(App, "putProgramResumeToken"))
+        relaunchEnvironWithResumeToken(App, alloc)
+    else
+        null;
+    defer if (upgrade_env) |*env| env.deinit();
+    const upgrade: ?Upgrade = if (relaunch_request) |*request| .{
+        .request = request,
+        .control = control_handoff,
+        .environ = if (upgrade_env) |*env| env else null,
+    } else null;
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
         app.deinit();
         break :blk .{};
-    } else app.shutdownForProcessExit();
+    } else app.shutdownForProcessExit(upgrade);
     // The exit's last words appear once: a close signal from here on ends fx
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
@@ -473,47 +483,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.SessionNotSaved);
         return .{ .exit = 1 };
     }
-    if (relaunch_request) |request| {
+    if (upgrade) |restart| {
         // Before the exec, which never returns when it starts the new fx.
         if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.UpdateRestartsInstead);
         if (handoff_value) |value| {
             var handoff = value;
             defer handoff.deinit(alloc);
-            var argv: [9][]const u8 = undefined;
-            var argc: usize = 0;
-            argv[argc] = request.executablePath();
-            argc += 1;
-            var key_fd_buf: [16]u8 = undefined;
-            if (control_handoff) |control| {
-                const key_fd_text = std.mem.print(&key_fd_buf, "{d}", .{control.read_fd}) catch unreachable;
-                for ([_][]const u8{ "--control-dir", control.root_dir, "--control-key-fd", key_fd_text }) |arg| {
-                    argv[argc] = arg;
-                    argc += 1;
-                }
-            }
-            for ([_][]const u8{ "resume", handoff.session_id, cli_surface.upgrade_relaunch_arg }) |arg| {
-                argv[argc] = arg;
-                argc += 1;
-            }
-            if (request.previousRevision()) |revision| {
-                argv[argc] = revision;
-                argc += 1;
-            }
-            const argv_slice = argv[0..argc];
-            var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
-                relaunchEnvironWithResumeToken(App, alloc)
-            else
-                null;
-            defer if (relaunch_environ) |*environ| environ.deinit();
-            const replace_err = deps.replace_process(
-                deps.replace_ctx,
-                io_mod.getIo(),
-                .{
-                    .argv = argv_slice,
-                    .environ_map = if (relaunch_environ) |*environ| environ else null,
-                },
-                if (control_handoff) |control| control.read_fd else null,
-            );
+            var args: UpgradeArgs = undefined;
+            const replace_err = deps.replace_process(deps.replace_ctx, io_mod.getIo(), .{
+                .argv = args.build(restart, handoff.session_id),
+                .environ_map = restart.environ,
+            }, restart.keepFd());
             writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
         } else {
             writeStderr(
@@ -614,15 +594,116 @@ test "a relaunch marks inherited fds close-on-exec" {
     try std.testing.expect(after & linux.FD_CLOEXEC != 0);
 }
 
-fn replaceProcessDefault(
-    _: ?*anyopaque,
-    zio: std.Io,
-    options: std.process.ReplaceOptions,
-    keep_fd: ?i32,
-) std.process.ReplaceError {
+const UpgradeArgs = struct {
+    argv: [9][]const u8,
+    key_fd: [16]u8,
+
+    fn build(self: *UpgradeArgs, upgrade: Upgrade, id: []const u8) []const []const u8 {
+        self.argv[0] = upgrade.request.executablePath();
+        var count: usize = 1;
+        if (upgrade.control) |control| {
+            const fd = std.mem.print(&self.key_fd, "{d}", .{control.read_fd}) catch unreachable;
+            self.argv[1..5].* = .{ "--control-dir", control.root_dir, "--control-key-fd", fd };
+            count = 5;
+        }
+        self.argv[count..][0..3].* = .{ "resume", id, cli_surface.upgrade_relaunch_arg };
+        count += 3;
+        if (upgrade.request.previousRevision()) |revision| {
+            self.argv[count] = revision;
+            count += 1;
+        }
+        return self.argv[0..count];
+    }
+};
+
+/// The entry point owns the request, control pipe and environment until shutdown returns.
+pub const Upgrade = struct {
+    request: *const auto_upgrade.RelaunchRequest,
+    control: ?app_control_runtime.Handoff,
+    environ: ?*const std.process.Environ.Map,
+
+    fn keepFd(self: Upgrade) ?i32 {
+        return if (self.control) |control| control.read_fd else null;
+    }
+
+    /// Freeze the session ID and all exec storage before teardown can free them.
+    fn prepareDeadline(self: Upgrade, arena: Allocator, id: []const u8) !app_lifecycle.DeadlineRestart {
+        var args: UpgradeArgs = undefined;
+        const words = args.build(self, id);
+        const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
+        for (words, 0..) |word, i| argv[i] = (try arena.dupeSentinel(u8, word, 0)).ptr;
+        const env = self.environ orelse &(try io_mod.cloneEnvironMap(arena));
+        const block = try env.createPosixBlock(arena, .{});
+        return .{ .argv = argv, .envp = block.slice, .keep_fd = self.keepFd(), .replace = replaceAtDeadline };
+    }
+};
+
+pub fn deadlineRestart(arena: Allocator, upgrade: ?Upgrade, session_id: ?[]const u8, save_failure: ?anyerror) app_lifecycle.RestartPlan {
+    const restart = upgrade orelse return .none;
+    if (save_failure != null or session_id == null) return .unavailable;
+    const prepared = restart.prepareDeadline(arena, session_id.?) catch |err| {
+        debug_trace.logf("upgrade", "event=deadline_relaunch_unavailable err={s}", .{@errorName(err)});
+        return .unavailable;
+    };
+    return .{ .ready = prepared };
+}
+
+test "deadline restart owns its arguments and environment and requires a valid handoff" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7, .previous_revision_len = 3 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    @memcpy(request.previous_revision_buf[0..3], "abc");
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/example");
+    var id = "before".*;
+    var root = "/control".*;
+    const upgrade: Upgrade = .{ .request = &request, .control = .{ .root_dir = &root, .read_fd = 27 }, .environ = &env };
+    const alloc = arena.allocator();
+    try std.testing.expect(deadlineRestart(alloc, null, &id, null) == .none);
+    try std.testing.expect(deadlineRestart(alloc, upgrade, null, null) == .unavailable);
+    try std.testing.expect(deadlineRestart(alloc, upgrade, &id, error.InputOutput) == .unavailable);
+    const plan = deadlineRestart(alloc, upgrade, &id, null);
+    try std.testing.expect(plan == .ready);
+    @memset(&id, 'x');
+    @memset(&root, 'x');
+    @memset(&request.executable_path_buf, 'x');
+    @memset(&request.previous_revision_buf, 'x');
+    env.clearRetainingCapacity();
+    const expected = [_][]const u8{ "/bin/fx", "--control-dir", "/control", "--control-key-fd", "27", "resume", "before", "--upgrade-relaunch", "abc" };
+    try std.testing.expectEqual(expected.len, plan.ready.argv.len);
+    for (expected, plan.ready.argv) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
+    try std.testing.expectEqual(@as(?i32, 27), plan.ready.keep_fd);
+    try std.testing.expectEqualStrings("HOME=/example", std.mem.span(plan.ready.envp[0].?));
+}
+
+const Replacement = union(enum) {
+    standard: struct { io: std.Io, options: std.process.ReplaceOptions },
+    prepared: *const app_lifecycle.DeadlineRestart,
+};
+
+fn replaceWithIo(_: ?*anyopaque, zio: std.Io, options: std.process.ReplaceOptions, keep_fd: ?i32) std.process.ReplaceError {
+    return replaceProcessDefault(.{ .standard = .{ .io = zio, .options = options } }, keep_fd);
+}
+
+fn replaceAtDeadline(restart: *const app_lifecycle.DeadlineRestart) void {
+    const err = replaceProcessDefault(.{ .prepared = restart }, restart.keep_fd);
+    debug_trace.logf("upgrade", "event=deadline_relaunch_failed err={s}", .{@errorName(err)});
+}
+
+fn replaceProcessDefault(replacement: Replacement, keep_fd: ?i32) std.process.ReplaceError {
     markFdsCloseOnExec();
     if (keep_fd) |fd| try keepAcrossExec(fd);
-    return std.process.replace(zio, options);
+    switch (replacement) {
+        .standard => |launch| return std.process.replace(launch.io, launch.options),
+        .prepared => |launch| {
+            // The main thread may be blocked in I/O. Use only the prebuilt vectors here.
+            const rc = std.c.execve(launch.argv[0].?, launch.argv.ptr, launch.envp.ptr);
+            debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{@tagName(std.posix.errno(rc))});
+            return error.SystemResources;
+        },
+    }
 }
 
 /// Lets `fd` alone cross the exec: every other fd is close-on-exec by then.
@@ -1313,7 +1394,7 @@ const TestApp = struct {
         self.* = undefined;
     }
 
-    fn shutdownForProcessExit(self: *TestApp) app_session_runtime.ShutdownOutcome {
+    fn shutdownForProcessExit(self: *TestApp, _: ?Upgrade) app_session_runtime.ShutdownOutcome {
         const handoff: ?app_session_runtime.ResumeHandoff = if (active_capture.?.resume_handoff_id) |id| blk: {
             const session_id = std.testing.allocator.dupe(u8, id) catch {
                 self.deinit();
