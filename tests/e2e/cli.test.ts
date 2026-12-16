@@ -49,7 +49,7 @@ import {
   tmuxAvailable,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { endedLogLines, onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
@@ -11155,6 +11155,121 @@ describe("cli: credits", () => {
       }
     },
     TIMEOUT,
+  );
+
+  // FX_PROVIDER applies to one run, so a session it started keeps the
+  // settings' own pair and never pairs the Token Pass start model with
+  // another provider; `--provider gateway` is kept, so its session saves it.
+  test(
+    "fx ask saves the Token Pass start model only into a saved AI Gateway pair",
+    async () => {
+      const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+      type Case = { name: string; args: string[]; env: Record<string, string>; localSettings: boolean; saved: string };
+      const cases: Case[] = [
+        { name: "no flag", args: [], env: {}, localSettings: false, saved: `gateway/${tokenPassDefault}` },
+        { name: "FX_PROVIDER=gateway", args: [], env: { FX_PROVIDER: "gateway" }, localSettings: false, saved: `gateway/${tokenPassDefault}` },
+        { name: "FX_PROVIDER=gateway over a local settings provider", args: [], env: { FX_PROVIDER: "gateway" }, localSettings: true, saved: "local/local-model" },
+        { name: "--provider gateway over a local settings provider", args: ["--provider", "gateway"], env: {}, localSettings: true, saved: `gateway/${tokenPassDefault}` },
+      ];
+      const results: Record<string, unknown> = {};
+      const expected: Record<string, unknown> = {};
+      for (const { name, args, env: caseEnv, localSettings, saved } of cases) {
+        const home = createIsolatedTestHome();
+        const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SAVED_PAIR_ASK"), {
+          usage: (url) => url.pathname === "/coding-agent/v1/credits"
+            ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+            : null,
+        });
+        try {
+          const local = {
+            provider: "local",
+            providers: { local: { protocol: "openai-chat-completions", base_url: `${gateway.baseUrl}/local/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } } },
+            models: { local: "local-model" },
+          };
+          mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...(localSettings ? local : {}) }));
+          const run = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-token-pass-saved-pair-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              ...caseEnv,
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(run.code, run.stderr).toBe(0);
+          const prefs = (endedLogLines(home, JSON.parse(run.stdout).session_id).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+          results[name] = { reported: JSON.parse(run.stdout).model, saved: `${prefs.provider?.name ?? prefs.provider}/${prefs.model}` };
+          expected[name] = { reported: tokenPassDefault, saved };
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+      expect(results).toEqual(expected);
+    },
+    TIMEOUT * 2,
+  );
+
+  // Token Pass credit pays only for standard speed, so a session that
+  // started on the Token Pass default saves standard speed over the
+  // settings' fast mode, and a resume stays there; `--fast` is kept.
+  test(
+    "fx ask --resume of a session on the Token Pass default keeps the speed it started at",
+    async () => {
+      const fastCatalog = tokenPassCatalog(true).map((model) => ({ ...model, fast_options: [{ type: "toggle" }], pricing: { fast: { input: "0.1", output: "0.2" } } }));
+      const results: Record<string, unknown> = {};
+      for (const flags of [[], ["--fast"]]) {
+        const home = createIsolatedTestHome();
+        const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("TOKEN_PASS_SPEED_ASK"), {
+          models: fastCatalog,
+          usage: (url) => url.pathname === "/coding-agent/v1/credits"
+            ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+            : null,
+        });
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true }));
+          const env = {
+            AI_GATEWAY_API_KEY: "fake-token-pass-speed-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          };
+          const first = await runFx(["ask", "--json", ...flags, "Which speed?"], { env, timeoutMs: TIMEOUT });
+          expect(first.code, first.stderr).toBe(0);
+          const sessionId = JSON.parse(first.stdout).session_id;
+          const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Which speed now?"], { env, timeoutMs: TIMEOUT });
+          expect(resumed.code, resumed.stderr).toBe(0);
+          const prefs = (endedLogLines(home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+          results[flags.join(" ") || "no flag"] = {
+            sent: gateway.requests
+              .filter((request) => request.headers.get("ai-language-model-id") === "deepseek/deepseek-v4.1-flash")
+              .map((request) => JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard"),
+            saved_fast_mode: prefs.fast_mode,
+          };
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+      expect(results).toEqual({
+        "no flag": { sent: ["standard", "standard"], saved_fast_mode: false },
+        "--fast": { sent: ["fast", "fast"], saved_fast_mode: true },
+      });
+    },
+    TIMEOUT * 2,
   );
 
   test(

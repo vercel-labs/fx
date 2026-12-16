@@ -21,6 +21,7 @@ const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
+const session_pair = @import("session_pair.zig");
 const prompt_handler = @import("prompt.zig");
 const catalog_update = @import("catalog_update.zig");
 const session_codec = @import("../core/session/session_codec.zig");
@@ -541,21 +542,21 @@ fn startV2Session(
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
-    // its log keeps the settings' pair, or the start model it runs
-    // (`session_pair.savedModel`), with `fx acp`'s flags over it
-    // (`nativeRunSources`).
+    // its log keeps the settings' pair with `fx acp`'s flags over it
+    // (`nativeRunSources`), and the start model it runs
+    // (`session_pair.savedPreferences`).
     const run_sources = nativeRunSources(state);
-    const seed_preferences = (session_codec.DurableSessionPreferences{
+    const seed_preferences = session_pair.savedPreferences(.{
         .provider = state.seed_provider,
         .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
         .fast_mode = pair.saved_fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
-    }).withRunChoices(session_codec.runChoices(.{
+    }, .{
         .provider = .{ .value = pair.provider, .source = run_sources.provider },
         .model = .{ .value = pair.model, .source = run_sources.model },
         .durable_provider_model = pair.flag_provider_model,
-    }));
+    }, if (pair.start_model) pair.model else null);
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
         .language = session_runtime.ConversationLanguage.default(),

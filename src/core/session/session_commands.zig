@@ -1931,12 +1931,12 @@ pub fn Commands(comptime App: type) type {
         /// Puts `agent` on `model` at `speeds`, without a notice: the model a
         /// new session starts on for its team, at the speeds
         /// `token_pass.runSpeeds` gives it (`src/core/app/token_pass_runtime.zig`).
-        /// The session saves the model and no setting changes. The launch's
-        /// flags stay the person's choice.
+        /// The session saves the model and its fast mode, and no setting
+        /// changes. The launch's flags stay the person's choice.
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, speeds: token_pass.Speeds) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
+            app_session_runtime.Runtime(App).saveStartModel(app, agent, model, speeds.fast_mode);
             if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
             if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
                 agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);
@@ -3985,7 +3985,7 @@ test "session_commands a Token Pass start model keeps the launch's speed flags, 
     try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
 }
 
-test "session_commands adoptStartModel turns ultrafast mode off for the start model without a notice or a save" {
+test "session_commands adoptStartModel turns ultrafast mode off for the start model without a notice or a settings save" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
     defer app.deinit();

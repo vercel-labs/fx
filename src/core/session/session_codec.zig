@@ -96,7 +96,37 @@ pub const DurableSessionPreferences = struct {
             .ultrafast_mode => |ultrafast| .{ .ultrafast_mode = ultrafast },
         });
     }
+
+    /// The preferences a new session keeps once it runs `start_model`, the
+    /// model a new AI Gateway session starts on when nothing chose one
+    /// (`token_pass.startModel`), at `fast_mode`, or null to keep the saved
+    /// fast mode: a resume runs the saved model, never a start model, so it
+    /// goes on with what the session ran. Null when the session saved
+    /// another provider: the run then took AI Gateway from FX_PROVIDER or a
+    /// launch profile, which a session never keeps, so the session keeps its
+    /// own pair and speeds. Borrows `start_model`.
+    pub fn withStartModel(self: DurableSessionPreferences, start_model: []const u8, fast_mode: ?bool) ?DurableSessionPreferences {
+        if (self.provider != .gateway) return null;
+        return self.withRunChoices(.{ .pair = .{ .provider = .gateway, .model = start_model }, .fast_mode = fast_mode });
+    }
 };
+
+test "a new session keeps its start model and speed only in a saved AI Gateway pair" {
+    var model = "google/gemini-4-neon".*;
+    const high = types.ReasoningEffort.parse("high").?;
+    const gateway: DurableSessionPreferences = .{ .model = &model, .effort = high, .fast_mode = true, .ultrafast_mode = false };
+    const started = gateway.withStartModel("deepseek/deepseek-v4.1-flash", false).?;
+    try std.testing.expect(started.provider == .gateway);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", started.model);
+    try std.testing.expectEqualDeep(high, started.effort);
+    try std.testing.expect(!started.fast_mode);
+    // A null fast mode keeps the saved one.
+    try std.testing.expect(gateway.withStartModel("deepseek/deepseek-v4.1-flash", null).?.fast_mode);
+
+    var local_model = "local-model".*;
+    const local: DurableSessionPreferences = .{ .provider = model_provider.parse("local").?, .model = &local_model, .effort = .auto, .fast_mode = true };
+    try std.testing.expect(local.withStartModel("deepseek/deepseek-v4.1-flash", false) == null);
+}
 
 /// A session's two speeds, which never both run.
 pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
