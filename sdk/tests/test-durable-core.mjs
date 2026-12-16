@@ -2765,6 +2765,33 @@ function watchedSignal() {
   return { controller, signal, letGo };
 }
 
+// An AbortSignal whose removeEventListener throws; `removing` resolves at its
+// first call, and `abort()` aborts the signal.
+function brokenSignal() {
+  const signal = Object.assign(new EventTarget(), { aborted: false });
+  let removingNow;
+  const removing = new Promise((resolve) => { removingNow = resolve; });
+  signal.removeEventListener = () => {
+    removingNow();
+    throw new Error("the signal broke");
+  };
+  const abort = () => {
+    signal.aborted = true;
+    signal.dispatchEvent(new Event("abort"));
+  };
+  return { signal, removing, abort };
+}
+
+// Whether a prompt in this process waits to hear that turn `messageId` of
+// session `sessionId` on `durability`'s store ended. A memory() store is its
+// backend, which memory() makes once.
+function waitsForTurnEnd(durability, sessionId, messageId) {
+  const registry = globalThis[Symbol.for("libfx.turnEndWatchers")];
+  const key = JSON.stringify([sessionId, messageId]);
+  const stores = durabilityKind === "memory" ? [registry.unnamed.get(durability.create())] : [...registry.named.values()];
+  return stores.some((entries) => entries?.has(key) === true);
+}
+
 // A memory() durability whose backend a test can change, with each session
 // log it opens passed through `wrap`.
 function changedMemory(wrap = (log) => log) {
@@ -2787,8 +2814,7 @@ test("a signal whose removeEventListener throws stops no worker, and the other p
   const session = agent.session();
   const held = holdStep("kappa-1");
   try {
-    const broken = Object.assign(new EventTarget(), { aborted: false });
-    broken.removeEventListener = () => { throw new Error("the signal broke"); };
+    const { signal: broken } = brokenSignal();
     await session.prompt("kappa", { messageId: "turn-k", signal: broken }).accepted;
     await held.holding;
     // The same turn, retried with a signal that works.
@@ -2802,6 +2828,34 @@ test("a signal whose removeEventListener throws stops no worker, and the other p
     held.release();
     await agent.close();
   }
+});
+
+test("a signal whose removeEventListener throws still cancels its running turn, and its prompt waits for nothing after", async () => {
+  const durability = await durabilityFor();
+  const agent = createAgent({ durability });
+  const held = holdStep("brokenabort-1");
+  try {
+    const id = await agent.newSessionId();
+    const broken = brokenSignal();
+    const turn = agent.session(id).prompt("brokenabort", { messageId: "turn-ba", signal: broken.signal });
+    await held.holding;
+    assert.equal(waitsForTurnEnd(durability, id, "turn-ba"), true, "the running turn's prompt waits for its end");
+    broken.abort();
+    assert.equal(waitsForTurnEnd(durability, id, "turn-ba"), false, "the aborted prompt waits for nothing");
+    assert.equal((await turn.result).stopReason, "cancelled");
+  } finally {
+    held.release();
+    await agent.close();
+  }
+});
+
+test("an image prompt whose signal's removeEventListener throws is stored and runs", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  const turn = agent.session().prompt([{ type: "text", text: "look" }, imageOf(41)], { signal: brokenSignal().signal });
+  await turn.accepted;
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image"]);
+  await agent.close();
 });
 
 test("a retried prompt whose turn already ended lets its signal go, though nobody reads it", async () => {
@@ -2830,6 +2884,19 @@ if (durabilityKind === "memory") {
     await letGo;
     controller.abort();
     assert.equal(sent.length, 1, "the abort sent nothing");
+    await agent.close();
+  });
+
+  test("a prompt whose send fails waits for nothing after, though its signal's removeEventListener throws", async () => {
+    const { durability, backend } = changedMemory();
+    const agent = createAgent({ durability });
+    backend.queue.send = async () => { throw new Error("the queue is down"); };
+    const id = await agent.newSessionId();
+    const broken = brokenSignal();
+    const turn = agent.session(id).prompt("omicron", { messageId: "turn-o", signal: broken.signal });
+    await assert.rejects(turn.accepted, /the queue is down/);
+    await broken.removing;
+    assert.equal(waitsForTurnEnd(durability, id, "turn-o"), false, "the failed prompt waits for no turn's end");
     await agent.close();
   });
 

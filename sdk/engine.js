@@ -2652,7 +2652,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         finished = true;
         resumeOutput?.();
         resumeOutput = null;
-        signal?.removeEventListener("abort", abort);
+        try {
+          signal?.removeEventListener("abort", abort);
+        } catch {
+          // The caller's signal keeps `abort`, which then cancels a finished
+          // turn and so does nothing.
+        }
         if (activeTurn === turn) activeTurn = null;
         // A steer the turn never took never reached the model: it goes back.
         for (const [id, local] of steers) {
