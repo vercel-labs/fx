@@ -261,8 +261,12 @@ const c06: Case = {
     // The control has the same length with a letter for each tab, in a
     // profile of its own.
     const controlRun = new Run(ctx.run.caseId, "control");
-    const control = await pagedRecordPeak({ ...ctx, run: controlRun }, "a" + "x\u200b".repeat(pairs) + "\nTABS_DONE", "TABS_DONE");
-    controlRun.remove();
+    let control: number;
+    try {
+      control = await pagedRecordPeak({ ...ctx, run: controlRun }, "a" + "x\u200b".repeat(pairs) + "\nTABS_DONE", "TABS_DONE");
+    } finally {
+      controlRun.remove();
+    }
     const tabs = await pagedRecordPeak(ctx, "a" + "\t\u200b".repeat(pairs) + "\nTABS_DONE", "TABS_DONE");
     ctx.note(`peak growth: control ${control} KiB, tabs ${tabs} KiB`);
     // #6138: 4 MiB of \t U+200B cost 78.7 MB more through the paged record.

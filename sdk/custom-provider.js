@@ -22,6 +22,8 @@ const modelFields = {
   reasoningEfforts: "reasoning_efforts",
 };
 const outputLimitFields = new Set(["max_tokens", "max_completion_tokens"]);
+// The definitions customProviderDefinition() returned.
+const definitions = new WeakSet();
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -79,7 +81,10 @@ function modelEntry(model, where) {
     }
     entry[name] = value;
   }
-  if (model.contextWindow !== undefined && model.maxOutputTokens !== undefined && model.maxOutputTokens >= model.contextWindow) {
+  // Checked on the copy, as each field is read once.
+  const contextWindow = entry[modelFields.contextWindow];
+  const maxOutputTokens = entry[modelFields.maxOutputTokens];
+  if (contextWindow !== undefined && maxOutputTokens !== undefined && maxOutputTokens >= contextWindow) {
     throw new RangeError(`${where}.maxOutputTokens must be less than contextWindow`);
   }
   return entry;
@@ -111,6 +116,9 @@ function helperModel(value, field) {
  * mistakes early with a clearer message.
  */
 export function customProviderDefinition(provider) {
+  // A definition this module made is already checked: options normalized
+  // twice read the caller's provider once. No caller can add to the set.
+  if (definitions.has(provider)) return provider;
   if (!isPlainObject(provider)) throw new TypeError("a custom provider must be an object { name, baseUrl, models? }");
   for (const field of Object.keys(provider)) {
     if (!providerFields.has(field)) throw new TypeError(`a custom provider has unknown field ${field}`);
@@ -130,7 +138,9 @@ export function customProviderDefinition(provider) {
     ...(modelDefaults === undefined ? {} : { model_defaults: modelEntry(modelDefaults, "provider.modelDefaults") }),
     ...(models === undefined ? {} : { model_metadata: modelMetadata(models) }),
   };
-  return { name, chatUrl, json: JSON.stringify({ [name]: definition }) };
+  const checked = Object.freeze({ name, chatUrl, json: JSON.stringify({ [name]: definition }) });
+  definitions.add(checked);
+  return checked;
 }
 
 /**
