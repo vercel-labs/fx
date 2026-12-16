@@ -3968,7 +3968,187 @@ const RenderedEntries = struct {
     target_entry_start_line: ?usize,
     target_entry_start_byte: ?usize,
     tail_start_byte: ?usize = null,
+    tail_emitted_kind: ?TranscriptBlockKind = null,
 };
+
+/// Tracks per-block overflow freezing for provisional tail tables and code
+/// blocks (`tests/tla/assistant_stream/BlockHandoff.tla`). Each slot stores at
+/// most one fitting preview (bounded by the terminal viewport) and stays paused
+/// until the block closes or the tail clears.
+pub const TailBlockPreviewState = struct {
+    pub const PreviewKind = enum {
+        assistant_table,
+        assistant_code_block,
+    };
+
+    const Slot = struct {
+        kind: ?PreviewKind = null,
+        paused: bool = false,
+        preview_entry: ?TranscriptEntry = null,
+        saved_generation: u64 = 0,
+
+        fn reset(self: *Slot, alloc: Allocator, next_kind: ?PreviewKind) void {
+            if (self.preview_entry) |*entry| entry.deinit(alloc);
+            self.* = .{ .kind = next_kind };
+        }
+    };
+
+    slots: std.ArrayList(Slot) = .empty,
+    owner_alloc: ?Allocator = null,
+    tail_generation: u64 = 0,
+
+    pub fn deinit(self: *TailBlockPreviewState, fallback_alloc: Allocator) void {
+        const alloc = self.owner_alloc orelse fallback_alloc;
+        for (self.slots.items) |*slot| {
+            if (slot.preview_entry) |*entry| entry.deinit(alloc);
+        }
+        self.slots.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn clear(self: *TailBlockPreviewState, fallback_alloc: Allocator) void {
+        self.deinit(fallback_alloc);
+    }
+
+    pub fn syncWithTail(self: *TailBlockPreviewState, alloc: Allocator, tail: []const TranscriptEntry) void {
+        if (tail.len == 0) {
+            self.clear(alloc);
+            return;
+        }
+        const slot_alloc = self.owner_alloc orelse alloc;
+        if (self.owner_alloc == null) self.owner_alloc = slot_alloc;
+        self.tail_generation +%= 1;
+        if (self.slots.items.len > tail.len) {
+            for (self.slots.items[tail.len..]) |*slot| {
+                if (slot.preview_entry) |*entry| entry.deinit(slot_alloc);
+            }
+            self.slots.items.len = tail.len;
+        }
+        for (self.slots.items, 0..) |*slot, i| {
+            const next_kind = previewKindOf(tail[i]);
+            if (slot.kind != next_kind) {
+                slot.reset(slot_alloc, next_kind);
+                continue;
+            }
+            if (slot.paused) {
+                if (slot.preview_entry) |saved| {
+                    if (!sameBlockContinuation(saved, tail[i])) {
+                        slot.reset(slot_alloc, next_kind);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sameBlockContinuation(saved: TranscriptEntry, incoming: TranscriptEntry) bool {
+        return switch (saved) {
+            .assistant_table => |cur| switch (incoming) {
+                .assistant_table => |cand| blk: {
+                    if (cur.table.column_count != cand.table.column_count) break :blk false;
+                    if (cur.table.rows.len == 0 or cand.table.rows.len < cur.table.rows.len) break :blk false;
+                    const cur_hdr = cur.table.rows[0].cells;
+                    const cand_hdr = cand.table.rows[0].cells;
+                    if (cur_hdr.len != cand_hdr.len) break :blk false;
+                    for (cur_hdr, cand_hdr) |a, b| {
+                        if (!std.mem.eql(u8, a, b)) break :blk false;
+                    }
+                    break :blk true;
+                },
+                else => false,
+            },
+            .assistant_code_block => |cur| switch (incoming) {
+                .assistant_code_block => |cand| std.mem.eql(u8, cur.block.language, cand.block.language) and
+                    cand.block.code.len >= cur.block.code.len and
+                    std.mem.startsWith(u8, cand.block.code, cur.block.code),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    pub const PausedBlock = struct {
+        index: usize,
+        kind: PreviewKind,
+    };
+
+    pub fn pausedBlock(self: *const TailBlockPreviewState) ?PausedBlock {
+        var i = self.slots.items.len;
+        while (i > 0) {
+            i -= 1;
+            const slot = self.slots.items[i];
+            if (slot.paused) {
+                if (slot.kind) |kind| return .{ .index = i, .kind = kind };
+            }
+        }
+        return null;
+    }
+
+    pub fn slotAt(self: *const TailBlockPreviewState, index: usize) ?Slot {
+        if (index >= self.slots.items.len) return null;
+        return self.slots.items[index];
+    }
+
+    fn previewKindOf(entry: TranscriptEntry) ?PreviewKind {
+        return switch (entry) {
+            .assistant_table => .assistant_table,
+            .assistant_code_block => .assistant_code_block,
+            else => null,
+        };
+    }
+
+    fn ensureSlot(self: *TailBlockPreviewState, fallback_alloc: Allocator, index: usize, kind: PreviewKind) !*Slot {
+        const alloc = self.owner_alloc orelse fallback_alloc;
+        if (self.owner_alloc == null) self.owner_alloc = alloc;
+        while (self.slots.items.len <= index) {
+            try self.slots.append(alloc, .{});
+        }
+        const slot = &self.slots.items[index];
+        if (slot.kind != kind) slot.reset(alloc, kind);
+        return slot;
+    }
+
+    fn replacePreview(self: *TailBlockPreviewState, fallback_alloc: Allocator, slot: *Slot, entry: TranscriptEntry) !void {
+        const alloc = self.owner_alloc orelse fallback_alloc;
+        if (self.owner_alloc == null) self.owner_alloc = alloc;
+        const cloned = try clonePreviewBlockEntry(alloc, entry);
+        if (slot.preview_entry) |*old| old.deinit(alloc);
+        slot.preview_entry = cloned;
+        slot.saved_generation = self.tail_generation;
+    }
+
+    fn dropPreview(self: *TailBlockPreviewState, fallback_alloc: Allocator, slot: *Slot) void {
+        const alloc = self.owner_alloc orelse fallback_alloc;
+        if (slot.preview_entry) |*old| old.deinit(alloc);
+        slot.preview_entry = null;
+    }
+};
+
+fn clonePreviewBlockEntry(alloc: Allocator, entry: TranscriptEntry) !TranscriptEntry {
+    return switch (entry) {
+        .assistant_table => |e| .{ .assistant_table = .{
+            .id = e.id,
+            .created_at_ms = e.created_at_ms,
+            .table = try e.table.clone(alloc),
+        } },
+        .assistant_code_block => |e| .{ .assistant_code_block = .{
+            .id = e.id,
+            .created_at_ms = e.created_at_ms,
+            .block = try e.block.clone(alloc),
+        } },
+        else => unreachable,
+    };
+}
+
+fn renderedVisualRows(bytes: []const u8, cols: u16) usize {
+    if (bytes.len == 0) return 0;
+    const trimmed = if (bytes[bytes.len - 1] == '\n') bytes[0 .. bytes.len - 1] else bytes;
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |line| {
+        total += visualRowsForLine(line, cols);
+    }
+    return total;
+}
 
 const BlockSequenceState = struct {
     previous_kind: ?TranscriptBlockKind = null,
@@ -4032,6 +4212,10 @@ const RenderEntriesOptions = struct {
     /// Rendered after the committed entries, and never captured in a prefix.
     tail: []const TranscriptEntry = &.{},
     tail_last_line: assistant_wrap.LastLine = .open,
+    tail_preview_max_rows: ?u16 = null,
+    tail_block_previews: ?*TailBlockPreviewState = null,
+    /// When true, reads existing paused previews without mutating live state.
+    read_only_tail_previews: bool = false,
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
@@ -4124,6 +4308,7 @@ const RenderEntriesBuilder = struct {
     record_marks: bool = false,
     marks: std.ArrayList(PreparationMark) = .empty,
     tail_start_byte: ?usize = null,
+    tail_emitted_kind: ?TranscriptBlockKind = null,
 
     fn deinit(self: *RenderEntriesBuilder, alloc: Allocator) void {
         self.out.deinit(alloc);
@@ -4324,6 +4509,7 @@ const RenderEntriesBuilder = struct {
             .target_entry_start_line = self.target_entry_start_line,
             .target_entry_start_byte = self.target_entry_start_byte,
             .tail_start_byte = self.tail_start_byte,
+            .tail_emitted_kind = self.tail_emitted_kind,
         };
     }
 };
@@ -4404,6 +4590,12 @@ fn renderEntriesInterruptible(
 /// Draws the provisional tail with the same per-entry renderer as committed
 /// entries. Its first rendered byte is the tail start, which the caller uses
 /// as a finality floor, so tail rows never enter native history.
+///
+/// Tables and code blocks update while their wrapped height (including borders
+/// and spacing) fits in `options.tail_preview_max_rows`. Once one overflows,
+/// only that block pauses at its last fitting preview (or is omitted when its
+/// first update already overflows, preserving prior text) until the block
+/// closes or the tail clears (`tests/tla/assistant_stream/BlockHandoff.tla`).
 fn appendTailEntries(
     builder: *RenderEntriesBuilder,
     alloc: Allocator,
@@ -4416,6 +4608,115 @@ fn appendTailEntries(
     for (tail, 0..) |entry, index| {
         try build_checkpoint.tick(checkpoint);
         if (!isEntryVisibleInCompactPresentation(entry)) continue;
+        if (options.tail_preview_max_rows) |max_rows| {
+            if (options.tail_block_previews) |previews| {
+                if (TailBlockPreviewState.previewKindOf(entry)) |preview_kind| {
+                    const block_kind: TranscriptBlockKind = switch (preview_kind) {
+                        .assistant_table => .assistant_table,
+                        .assistant_code_block => .assistant_code_block,
+                    };
+                    const gap_rows = builder.sequence.gapRowsBefore(block_kind);
+                    if (options.read_only_tail_previews) {
+                        const existing = previews.slotAt(index);
+                        const is_paused = existing != null and existing.?.kind == preview_kind and existing.?.paused;
+                        if (!is_paused) {
+                            const block = try renderEntryToBlockForPresentationInterruptible(
+                                alloc,
+                                entry,
+                                cols,
+                                styles,
+                                .compact,
+                                checkpoint,
+                            );
+                            defer block.deinit(alloc);
+                            if (!renderedBlockHasContent(block)) continue;
+                            if (gap_rows + renderedVisualRows(block.bytes, cols) <= max_rows) {
+                                if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+                                try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+                                builder.tail_emitted_kind = block.kind;
+                                continue;
+                            }
+                        }
+                        if (existing) |slot_copy| {
+                            if (slot_copy.kind == preview_kind) {
+                                if (slot_copy.preview_entry) |saved| {
+                                    const preview_block = try renderEntryToBlockForPresentationInterruptible(
+                                        alloc,
+                                        saved,
+                                        cols,
+                                        styles,
+                                        .compact,
+                                        checkpoint,
+                                    );
+                                    defer preview_block.deinit(alloc);
+                                    if (renderedBlockHasContent(preview_block) and
+                                        gap_rows + renderedVisualRows(preview_block.bytes, cols) <= max_rows)
+                                    {
+                                        if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+                                        try builder.appendBlock(alloc, saved, preview_block, options, &.{}, checkpoint);
+                                        builder.tail_emitted_kind = preview_block.kind;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    const slot = try previews.ensureSlot(alloc, index, preview_kind);
+                    if (!slot.paused) {
+                        const block = try renderEntryToBlockForPresentationInterruptible(
+                            alloc,
+                            entry,
+                            cols,
+                            styles,
+                            .compact,
+                            checkpoint,
+                        );
+                        defer block.deinit(alloc);
+                        if (!renderedBlockHasContent(block)) continue;
+                        const total_rows = gap_rows + renderedVisualRows(block.bytes, cols);
+                        if (total_rows <= max_rows) {
+                            if (slot.preview_entry == null or slot.saved_generation != previews.tail_generation) {
+                                try previews.replacePreview(alloc, slot, entry);
+                            }
+                            if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+                            try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+                            builder.tail_emitted_kind = block.kind;
+                            continue;
+                        }
+                        slot.paused = true;
+                        debug_trace.logf(
+                            "transcript",
+                            "tail block preview paused kind={s} rows={d} max_rows={d} has_preview={}",
+                            .{ @tagName(block.kind), total_rows, max_rows, slot.preview_entry != null },
+                        );
+                    }
+                    // Paused: skip rendering the growing incoming block (R2.1)
+                    // and show the last fitting preview only if it still fits.
+                    if (slot.preview_entry) |saved| {
+                        const preview_block = try renderEntryToBlockForPresentationInterruptible(
+                            alloc,
+                            saved,
+                            cols,
+                            styles,
+                            .compact,
+                            checkpoint,
+                        );
+                        defer preview_block.deinit(alloc);
+                        if (renderedBlockHasContent(preview_block)) {
+                            const preview_rows = gap_rows + renderedVisualRows(preview_block.bytes, cols);
+                            if (preview_rows <= max_rows) {
+                                if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+                                try builder.appendBlock(alloc, saved, preview_block, options, &.{}, checkpoint);
+                                builder.tail_emitted_kind = preview_block.kind;
+                                continue;
+                            }
+                        }
+                        previews.dropPreview(alloc, slot);
+                    }
+                    continue;
+                }
+            }
+        }
         // The tail's last text ends on the line that is still streaming.
         const open_text = index + 1 == tail.len and entry == .assistant_turn;
         const block = if (open_text)
@@ -4437,6 +4738,7 @@ fn appendTailEntries(
         } else {
             try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
         }
+        builder.tail_emitted_kind = block.kind;
     }
 }
 
@@ -4609,6 +4911,7 @@ pub const TranscriptPreparationBytes = struct {
     target_entry_start_line: ?usize = null,
     target_entry_start_byte: ?usize = null,
     tail_start_byte: ?usize = null,
+    tail_emitted_kind: ?TranscriptBlockKind = null,
     folded_summary_indices: []usize,
     line_provenance: []const LineProvenance = &.{},
 
@@ -4636,6 +4939,9 @@ pub const TranscriptPreparationOptions = struct {
     entry_overrides: []const EntryRenderOverride = &.{},
     tail: []const TranscriptEntry = &.{},
     tail_last_line: assistant_wrap.LastLine = .open,
+    tail_preview_max_rows: ?u16 = null,
+    tail_block_previews: ?*TailBlockPreviewState = null,
+    read_only_tail_previews: bool = false,
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -4691,6 +4997,9 @@ pub fn renderEntriesForPreparationInterruptible(
             .entry_overrides = options.entry_overrides,
             .tail = options.tail,
             .tail_last_line = options.tail_last_line,
+            .tail_preview_max_rows = options.tail_preview_max_rows,
+            .tail_block_previews = options.tail_block_previews,
+            .read_only_tail_previews = options.read_only_tail_previews,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,
@@ -4717,6 +5026,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .target_entry_start_line = rendered.target_entry_start_line,
             .target_entry_start_byte = rendered.target_entry_start_byte,
             .tail_start_byte = rendered.tail_start_byte,
+            .tail_emitted_kind = rendered.tail_emitted_kind,
             .folded_summary_indices = summary_indices,
             .line_provenance = owned_provenance,
         };
@@ -4730,6 +5040,7 @@ pub fn renderEntriesForPreparationInterruptible(
         .target_entry_start_line = rendered.target_entry_start_line,
         .target_entry_start_byte = rendered.target_entry_start_byte,
         .tail_start_byte = rendered.tail_start_byte,
+        .tail_emitted_kind = rendered.tail_emitted_kind,
         .folded_summary_indices = summary_indices,
         .line_provenance = owned_provenance,
     };

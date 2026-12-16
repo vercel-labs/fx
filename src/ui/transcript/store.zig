@@ -3073,16 +3073,21 @@ pub const tail_entry_id: u32 = std.math.maxInt(u32);
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
     const was_shown = self.assistant_tail.items.len > 0;
-    freeAssistantTail(self, alloc);
+    freeAssistantTailEntries(self, alloc);
     self.assistant_tail = .fromOwnedSlice(entries);
+    if (comptime @hasField(@TypeOf(self.*), "tail_block_previews")) {
+        self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
+    }
     noteTailShownChange(self, was_shown);
     requestTranscriptPaint(self);
 }
 
 /// Drops the assistant tail, as a committed append or a cancel does.
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
-    if (self.assistant_tail.items.len == 0) return;
-    freeAssistantTail(self, alloc);
+    const had_tail = self.assistant_tail.items.len > 0;
+    clearTailBlockPreviews(self, alloc);
+    if (!had_tail) return;
+    freeAssistantTailEntries(self, alloc);
     noteTailShownChange(self, true);
     requestTranscriptPaint(self);
 }
@@ -3099,8 +3104,13 @@ fn noteTailShownChange(self: anytype, was_shown: bool) void {
     derived.noteAt(&self.notebook, entries.len - 1);
 }
 
-/// Frees the assistant tail without a paint request.
+/// Frees the assistant tail and any paused block previews without a paint request.
 pub fn freeAssistantTail(self: anytype, alloc: Allocator) void {
+    clearTailBlockPreviews(self, alloc);
+    freeAssistantTailEntries(self, alloc);
+}
+
+fn freeAssistantTailEntries(self: anytype, alloc: Allocator) void {
     for (self.assistant_tail.items) |*entry| entry.deinit(alloc);
     self.assistant_tail.deinit(alloc);
     self.assistant_tail = .empty;
@@ -3178,6 +3188,7 @@ fn replaceOpenAssistantTailEntriesWithPrev(
     self.assistant_tail.items.len = keep_prefix_count;
     self.assistant_tail.appendSliceAssumeCapacity(open_entries);
     alloc.free(open_entries);
+    self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
     noteTailShownChange(self, was_shown);
     requestTranscriptPaint(self);
 }
@@ -3248,6 +3259,12 @@ pub fn safePrefixTrimStart(items: []const u8, cap: usize) usize {
         }
     }
     return @min(pos, items.len);
+}
+
+fn clearTailBlockPreviews(self: anytype, alloc: Allocator) void {
+    if (comptime @hasField(@TypeOf(self.*), "tail_block_previews")) {
+        self.tail_block_previews.clear(alloc);
+    }
 }
 
 /// Freezes the shown tail into committed entries, as it was drawn, when a turn

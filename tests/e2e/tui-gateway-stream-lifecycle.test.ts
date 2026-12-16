@@ -14359,3 +14359,188 @@ test.skipIf(!tmuxAvailable())(
   },
   60_000,
 );
+
+test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows once on unclosed EOF and stream failure", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-paused-block-end-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const tracePath = join(root, "trace.log"), stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), "{}");
+  writeFileSync(tracePath, "");
+  writeFileSync(stderrPath, "");
+
+  const makeGate = () => {
+    let done = false;
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => { resolveFn = resolve; });
+    return {
+      wait: () => promise,
+      release: () => {
+        if (done) return;
+        done = true;
+        resolveFn();
+      },
+    };
+  };
+  const eofOverflowGate = makeGate();
+  const eofEndGate = makeGate();
+  const failOverflowGate = makeGate();
+  const failEndGate = makeGate();
+
+  const encoder = new TextEncoder();
+  const heldSse = (
+    gates: Array<{ release: () => void }>,
+    run: (send: (event: object) => void, closeWithDone: () => void, isClosed: () => boolean) => Promise<void>,
+  ) => {
+    let closed = false;
+    const stop = () => {
+      closed = true;
+      for (const g of gates) g.release();
+    };
+    return new Response(new ReadableStream({
+      start(controller) {
+        const send = (event: object) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          } catch {
+            stop();
+          }
+        };
+        const closeWithDone = () => {
+          if (closed) return;
+          closed = true;
+          try {
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          } catch {
+            // Cancelled or already closed.
+          }
+        };
+        void run(send, closeWithDone, () => closed)
+          .catch(() => stop())
+          .finally(() => {
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            }
+          });
+      },
+      cancel() {
+        stop();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  };
+  const codeLines = (prefix: string, start: number, end: number) =>
+    Array.from({ length: end - start + 1 }, (_, i) => `const ${prefix}${String(start + i).padStart(2, "0")} = ${start + i};\n`).join("");
+
+  let failAttempts = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Stream end title");
+    if (raw.includes("TURN3_CLEAN_PROMPT")) return fakeGatewayFinalText("NEXT_TURN_OK");
+    if (raw.includes("TURN2_FAIL_PROMPT")) {
+      failAttempts += 1;
+      if (failAttempts === 1) {
+        return heldSse([failOverflowGate, failEndGate], async (send, _done, isClosed) => {
+          send({ type: "text-delta", id: "err_1", delta: "Error intro.\n\n```zig\n" + codeLines("FEND", 1, 5) });
+          await failOverflowGate.wait();
+          if (isClosed()) return;
+          send({ type: "text-delta", id: "err_1", delta: codeLines("FEND", 6, 28) });
+          await failEndGate.wait();
+          if (isClosed()) return;
+          send({ type: "error", errorText: "provider stream terminated" });
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: "provider stream terminated", type: "invalid_request_error" } }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return heldSse([eofOverflowGate, eofEndGate], async (send, closeWithDone, isClosed) => {
+      send({ type: "text-delta", id: "eof_1", delta: "Unclosed intro.\n\n```zig\n" + codeLines("UEND", 1, 5) });
+      await eofOverflowGate.wait();
+      if (isClosed()) return;
+      send({ type: "text-delta", id: "eof_1", delta: codeLines("UEND", 6, 30) });
+      await eofEndGate.wait();
+      if (isClosed()) return;
+      send({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 4 }, outputTokens: { total: 30 } } });
+      closeWithDone();
+    });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace,
+    width: 80,
+    height: 24,
+    isolated: true,
+    stderrPath,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-paused-block-end",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "ask",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "transcript",
+      NO_COLOR: "1",
+    },
+  });
+
+  const extractIds = (text: string, prefix: string) =>
+    [...text.matchAll(new RegExp(`${prefix}(\\d{2})`, "g"))].map((m) => Number(m[1]));
+
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+
+    // Turn 1: unclosed fence ends at EOF -> all 30 received lines appear once in order.
+    await session.sendText("stream unclosed code block");
+    await session.waitForText("UEND05", TIMEOUT);
+    eofOverflowGate.release();
+    await waitForFileState(tracePath, (text) => (text ?? "").includes("tail block preview paused"), TIMEOUT);
+    const eofPaused = await session.capturePane();
+    expect(eofPaused).toContain("UEND01");
+    expect(eofPaused).not.toContain("UEND30");
+    eofEndGate.release();
+    await session.waitForPane(
+      (text) => text.includes("UEND30") && turnSettled(text) && hasEmptyComposer(text),
+      TIMEOUT,
+    );
+    expect(extractIds(await session.captureFullScrollback(), "UEND")).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+
+    // Turn 2: stream failure mid-block -> all 28 received lines appear once in order with error notice.
+    const beforeFail = readFileSync(tracePath, "utf8").length;
+    await session.sendText("TURN2_FAIL_PROMPT");
+    await session.waitForText("FEND05", TIMEOUT);
+    failOverflowGate.release();
+    await waitForFileState(tracePath, (text) => (text ?? "").slice(beforeFail).includes("tail block preview paused"), TIMEOUT);
+    const failPaused = await session.capturePane();
+    expect(failPaused).toContain("FEND01");
+    expect(failPaused).not.toContain("FEND28");
+    failEndGate.release();
+    await session.waitForPane(
+      (text) => text.includes("provider stream terminated") && hasEmptyComposer(text),
+      TIMEOUT,
+    );
+    expect(extractIds(await session.captureFullScrollback(), "FEND")).toEqual(Array.from({ length: 28 }, (_, i) => i + 1));
+
+    // Turn 3: next turn stays clean.
+    await session.sendText("TURN3_CLEAN_PROMPT");
+    await session.waitForReplyAndTurnEnd("NEXT_TURN_OK", TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    eofOverflowGate.release();
+    eofEndGate.release();
+    failOverflowGate.release();
+    failEndGate.release();
+  }
+}, 90_000);
