@@ -3562,7 +3562,9 @@ fn hostLabelHoldsKey(label: []const u8) bool {
 fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
     var end = start + shape.prefix.len;
     while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
-    if (std.mem.endsWith(u8, text[start..end], "...")) return end;
+    // A body that holds dots takes the marker into its run; one that does
+    // not stops right before it.
+    if (std.mem.endsWith(u8, text[start..end], "...") or std.mem.startsWith(u8, text[end..], "...")) return end;
     var key_end = end;
     while (key_end > start + shape.prefix.len and text[key_end - 1] == '.') key_end -= 1;
     if (key_end - start < shape.min_bytes) return null;
@@ -5864,6 +5866,8 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
         "AKIAIOSFODNN7EXAMPLE.example.com",
         "a.b.akiaiosfodnn7example:8443",
         "api.akiaiosfod...:443",
+        "AIzaSyD...",
+        "api.aizasyd...:443",
     }) |host| try std.testing.expect(hostHoldsKey(host));
     for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "sk-docs.example.com", "akamai.example.com", "a.example.com...", "" }) |host| {
         try std.testing.expect(!hostHoldsKey(host));

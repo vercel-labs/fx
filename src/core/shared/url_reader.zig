@@ -1484,6 +1484,7 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
         .{ .url = "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1", .secret = "fakeAccess" },
         .{ .url = "https://SK-PROJ-ABC.../v1", .secret = "PROJ-ABC" },
         .{ .url = "https://api.akiaiosfod...:443/v1", .secret = "iosfod" },
+        .{ .url = "https://api.AIzaSyDfake.../x", .secret = "SyDfake" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(unreadable_text, shown);
