@@ -1163,17 +1163,16 @@ pub const Runtime = struct {
                             return self.refuse(alloc, .state_unavailable);
                         }
                         // It waits, and starts the child's next turn.
-                        self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, profiled, resolved_model) catch |err| switch (err) {
+                        self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, request.message.report, profiled, resolved_model) catch |err| switch (err) {
                             error.QueueFull => return self.refuse(alloc, .{ .queue_full = .subagent }),
                             error.ReceiverRestarting => return self.refuse(alloc, .child_restarting),
                             else => |other| return other,
                         };
-                        // Queued, the message's rule holds from now on.
-                        if (request.message.report) |rule| self.managed.setReportRule(target.child_id, rule);
                         keep_call = true;
                         if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = target.child_id, .work_id = operation_id, .phase = .dispatched } });
                         var buf: [sent_result_bytes]u8 = undefined;
-                        return self.encodeManaged(alloc, .{ .ok = true, .result = queuedResult(&buf, agent, self.reportRuleOf(agent)) });
+                        const rule = self.waitingRuleLocked(target.child_id) orelse self.reportRuleOf(agent);
+                        return self.encodeManaged(alloc, .{ .ok = true, .result = queuedResult(&buf, agent, rule) });
                     };
                     debug_trace.eventf("mailbox", "message", .{}, "child={s} work_id={s} delivery=joined receipt={s} operation={s}", .{ target.child_id, target.work_id, @tagName(delivery), operation_id });
                     if (options.observer) |observer| observer.emit(.{ .delegation = .{
@@ -1272,6 +1271,9 @@ pub const Runtime = struct {
         child_id: []u8,
         agent: []u8,
         work: child_state.ActiveWork,
+        /// The report rule the message names, which the work it starts
+        /// takes (`saveNextWorkLocked`). Null when it names none.
+        rule: ?reports.Rule = null,
 
         fn deinit(self: *Pending, alloc: Allocator) void {
             alloc.free(self.child_id);
@@ -1289,8 +1291,20 @@ pub const Runtime = struct {
         return false;
     }
 
-    /// Queues a message behind the child's running turn. A call replayed
-    /// with the same operation is queued once. Once fx waits to restart, it
+    /// The newest report rule a message waiting for `child_id` names, which
+    /// the work they start takes, or null when none names one.
+    fn waitingRuleLocked(self: *const Runtime, child_id: []const u8) ?reports.Rule {
+        var newest: ?reports.Rule = null;
+        for (self.pending.items) |item| {
+            if (!std.mem.eql(u8, item.child_id, child_id)) continue;
+            if (item.rule) |rule| newest = rule;
+        }
+        return newest;
+    }
+
+    /// Queues a message behind the child's running turn, under the report
+    /// `rule` it names, if any. A call replayed with the same operation is
+    /// queued once, and changes no rule. Once fx waits to restart, it
     /// refuses: fx would exit without the message. Ctrl+G reads the waiting
     /// messages again under this lock after it asks the turns to stop
     /// (`app_upgrade_runtime` `applyReadyUpgradeWithDeps`), so each one is
@@ -1303,6 +1317,7 @@ pub const Runtime = struct {
         operation_id: []const u8,
         fingerprint: [32]u8,
         request: model_contract.Request,
+        rule: ?reports.Rule,
         options: ExecuteOptions,
         resolved_model: ?[]const u8,
     ) !void {
@@ -1320,7 +1335,15 @@ pub const Runtime = struct {
         errdefer self.alloc.free(owned_child);
         const owned_agent = try self.alloc.dupe(u8, agent);
         errdefer self.alloc.free(owned_agent);
-        try self.pending.append(self.alloc, .{ .child_id = owned_child, .agent = owned_agent, .work = work });
+        try self.pending.append(self.alloc, .{ .child_id = owned_child, .agent = owned_agent, .work = work, .rule = rule });
+        // The rule holds from now on. The running work's end writes it. With
+        // no work running, as after an end the host has not settled, no line
+        // would, so only the work this message starts takes it, and a message
+        // dropped before then changes no rule
+        // (`tests/tla/subagent/SteerQueue.tla` IdleRuleLogged). No message
+        // joins the running turn past a waiting one, so the newest waiting
+        // rule is the newest rule.
+        if (rule) |value| _ = self.managed.setRunningReportRule(child_id, value);
         // A message waiting for this child's start now waits behind it.
         self.managed.noteStartChange();
         debug_trace.eventf("mailbox", "message", .{}, "child={s} work_id={s} delivery=queued waiting={d}", .{ child_id, operation_id, waiting + 1 });
@@ -2554,6 +2577,8 @@ pub const Runtime = struct {
         defer lock.release();
         var registry = try self.managed.state_store.load(self.alloc);
         defer registry.deinit(self.alloc);
+        // The work's spawn line writes the newest rule its messages name.
+        if (item.rule) |rule| try registry.setReportRule(item.child_id, rule);
         _ = try registry.startPersistentWork(self.alloc, item.agent, null, item.work);
         try self.managed.state_store.save(self.alloc, registry);
     }
@@ -2581,6 +2606,7 @@ pub const Runtime = struct {
             std.mem.swap([]u8, &head.work.root_user_intent_context, &next.work.root_user_intent_context);
             std.mem.swap([][]u8, &head.work.root_user_messages, &next.work.root_user_messages);
             std.mem.swap(bool, &head.work.root_user_evidence_complete, &next.work.root_user_evidence_complete);
+            if (next.rule) |rule| head.rule = rule;
             debug_trace.eventf("mailbox", "absorbed", .{}, "child={s} work_id={s} into={s}", .{ head.child_id, next.work.id, head.work.id });
             var absorbed = self.takePendingLocked(index);
             self.forgetCallLocked(absorbed.work.id);
@@ -6518,6 +6544,50 @@ fn reviewerId(runtime: *Runtime, arena: Allocator) ![]const u8 {
     return try arena.dupe(u8, registry.findPersistent("reviewer").?.id);
 }
 
+/// The `error_code` in a subagent tool answer, or null for none.
+fn answerErrorCode(answer: []const u8) ?[]const u8 {
+    const key = "\"error_code\":\"";
+    const start = (std.mem.find(u8, answer, key) orelse return null) + key.len;
+    const end = std.mem.findScalarPos(u8, answer, start, '"') orelse return null;
+    return answer[start..end];
+}
+
+/// The code the message past a full queue of a working `reviewer` returns:
+/// the unread messages in its running turn when `steerable`, else the ones
+/// that wait for its next turn.
+fn fullQueueCode(arena: Allocator, steerable: bool) ![]const u8 {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true, .steerable = steerable };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const cap = if (steerable) managed_owner.max_unread_feedback else Runtime.max_pending_per_child;
+    for (0..cap) |index| _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, try arena.print("fill-{d}", .{index}), null);
+    const over = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one too many" } }, "call-over", null);
+    const code = try arena.dupe(u8, answerErrorCode(over) orelse return error.TestUnexpectedResult);
+
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    return code;
+}
+
+test "FXC-4566: the subagent tool's description names the code each full queue of a working subagent returns" {
+    const description = @import("../../builtins/tools.zig").subagent.description;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |steerable| {
+        try expectBodyHas(description, try fullQueueCode(arena, steerable));
+    }
+}
+
 /// `reviewer`'s report rule as this process holds it.
 fn reviewerRule(runtime: *Runtime, arena: Allocator) !reports.Rule {
     var lock = runtime.managed.state_store.acquireLock();
@@ -6707,6 +6777,75 @@ test "FXC-4563: under report never, a message that waits for the next turn promi
 
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
+}
+
+test "FXC-4961: a waiting message's call sent again leaves the rule a newer waiting message set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const quiet: model_contract.RequestInput = .{ .message = .{ .agent = "reviewer", .message = "stay quiet", .report = "never" } };
+    try expectBodyHas(try callTool(runtime, arena, quiet, "op-1", null), "is busy, so the message waits");
+    try expectBodyHas(try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "report again", .report = "final" } }, "op-2", null), "is busy, so the message waits");
+    try std.testing.expectEqual(reports.Rule.final, try reviewerRule(runtime, arena));
+    // A retry of the first call finds its message still waiting, so it
+    // changes nothing.
+    _ = try callTool(runtime, arena, quiet, "op-1", null);
+    try std.testing.expectEqual(reports.Rule.final, try reviewerRule(runtime, arena));
+
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    // Both waiting messages run as one work. It and the work before it end
+    // under the newest rule, so each reports.
+    try std.testing.expectEqual(@as(usize, 2), fixture.runs.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 2), fixture.reportCount());
+    try std.testing.expectEqual(reports.Rule.final, try reviewerRule(runtime, arena));
+    try std.testing.expectEqual(reports.Rule.final, try reviewerRuleAfterRestart(&parent, arena));
+}
+
+/// Sends `reviewer` a message under report never while its first work has
+/// ended and the host has not yet settled it, so the message waits. With
+/// `drop`, main's stop drops the message before it runs. The rule this
+/// process holds afterwards is the one the next fx reads from the log.
+fn checkRuleWaitingBetweenWorks(drop: bool) !void {
+    start_test_controls.test_wait_limit_ms = 50;
+    defer start_test_controls.test_wait_limit_ms = null;
+    var gap: GapFixture = undefined;
+    try gap.init(.{});
+    defer gap.deinit();
+
+    _ = try gap.call(.{ .message = .{ .agent = "reviewer", .message = "go" } }, "call-1");
+    // The first work's finish is written, and the child still counts as
+    // working, so a message waits for its next turn.
+    SettleGap.entered.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.HostNeverReachedTheGap;
+    const queued = try gap.call(.{ .message = .{ .agent = "reviewer", .message = "stay quiet", .report = "never" } }, "call-2");
+    try expectBodyHas(queued, "is busy, so the message waits");
+    try expectNoReportPromised(queued);
+    if (drop) try expectBodyHas(try gap.call(.{ .stop = .{ .agent = "reviewer" } }, "call-3"), "the message waiting for it was dropped");
+    SettleGap.go.set(io_mod.getIo());
+    try waitUntilQuiet(gap.runtime);
+
+    // A dropped message never ran, so it changed no rule; one that ran set
+    // the rule its work's spawn line writes.
+    const rule: reports.Rule = if (drop) .final else .never;
+    try std.testing.expectEqual(@as(usize, if (drop) 1 else 2), gap.fixture.runs.load(.seq_cst));
+    try std.testing.expectEqual(rule, try reviewerRule(gap.runtime, gap.arena()));
+    try std.testing.expectEqual(rule, try reviewerRuleAfterRestart(&gap.parent, gap.arena()));
+}
+
+test "FXC-4961: a report rule that a message waiting between two works names is the rule a restart reads" {
+    try checkRuleWaitingBetweenWorks(true);
+    try checkRuleWaitingBetweenWorks(false);
 }
 
 test "a user's stop drops the parent's messages waiting for a subagent, and its report says how many" {

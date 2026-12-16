@@ -5,7 +5,7 @@ import re
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import top_level_block, trigger_blocks
+from scripts.tests.workflow_text import key_value, top_level_block, trigger_blocks
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -15,17 +15,33 @@ PGSO_WORKFLOWS = ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x8
 
 
 def workflow_name(workflow: str) -> str:
-    return re.search(r"^name: (.+)$", workflow, re.MULTILINE).group(1).strip()
+    """The workflow's top-level `name:`, read with key_value, so a comment is
+    never part of it. A workflow without one raises."""
+    name = key_value(workflow, "", "name")
+    if not name:
+        raise AssertionError("the workflow has no name")
+    return name
 
 
 def concurrency(workflow: str) -> tuple[str, str]:
     """The group and cancel-in-progress of the workflow's top-level
-    `concurrency:` block, read with top_level_block, so a header with a
-    comment after it is read as one."""
+    `concurrency:` block, read with top_level_block and key_value, so a header
+    with a comment after it is read as one, and a comment is never a key or
+    part of a value. A block without either raises."""
     block = top_level_block(workflow, "concurrency")
-    group = re.search(r"group: (.*)", block).group(1).strip()
-    cancel = re.search(r"cancel-in-progress: (.*)", block).group(1).strip()
-    return group, cancel
+    values = []
+    for key in ("group", "cancel-in-progress"):
+        value = key_value(block, "  ", key)
+        if not value:
+            raise AssertionError(f"the workflow's concurrency has no {key}")
+        values.append(value)
+    return values[0], values[1]
+
+
+def called_and_dispatched(workflow: str) -> bool:
+    """Whether the workflow's on: block, read with trigger_blocks, has both a
+    `workflow_call` and a `workflow_dispatch` trigger."""
+    return {"workflow_call", "workflow_dispatch"} <= set(trigger_blocks(workflow))
 
 
 def top_level_triggers(workflow: str) -> dict[str, str]:
@@ -65,8 +81,7 @@ class PgsoConcurrencyTests(unittest.TestCase):
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
-                self.assertIn("workflow_call:", workflow)
-                self.assertIn("workflow_dispatch:", workflow)
+                self.assertTrue(called_and_dispatched(workflow))
                 group, _ = concurrency(workflow)
                 main = "refs/heads/main"
                 from_release = render(group, {"workflow": "Release", "ref": main})
@@ -144,6 +159,34 @@ class PgsoConcurrencyTests(unittest.TestCase):
         for bad in ("concurrency:#one\n  group: g\n  cancel-in-progress: true\n", "jobs:\n  concurrency:\n    group: g\n"):
             with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
                 concurrency(bad)
+
+    def test_concurrency_reader_reads_no_comment_as_a_key_or_a_value(self) -> None:
+        # The deep review of #6524: a `# group:` comment read as the group,
+        # and a comment after a value read as part of it.
+        decoys = "# group: decoy\n  # cancel-in-progress: false\n"
+        workflow = f"concurrency: # one\n{decoys}  group: real # why\n  cancel-in-progress: true\t# why\njobs:\n"
+        self.assertEqual(("real", "true"), concurrency(workflow))
+        for missing in ("  group: g\n", "  cancel-in-progress: true\n"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(AssertionError, "has no"):
+                concurrency(f"concurrency:\n{decoys}{missing}jobs:\n")
+
+    def test_concurrency_reader_stops_at_a_key_with_a_comment_after_a_tab(self) -> None:
+        # The deep review of #6760: the block ran on past `env:\t# e`, so
+        # env's own `group:` read as a second group.
+        workflow = "concurrency:\n  group: g\n  cancel-in-progress: true\nenv:\t# e\n  group: decoy\njobs:\n"
+        self.assertEqual(("g", "true"), concurrency(workflow))
+
+    def test_name_reader_reads_the_top_level_name_without_its_comment(self) -> None:
+        # The deep review of #6760: `^name: (.+)$` read a comment as part of
+        # the name, which github.workflow does not have.
+        self.assertEqual("PGSO", workflow_name("name: PGSO # macOS\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n"))
+        self.assertEqual("PGSO", workflow_name("on:\n  workflow_call:\nname:\tPGSO\t# tab\njobs:\n"))
+        with self.assertRaisesRegex(AssertionError, "has no name"):
+            workflow_name("name: # none\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n")
+
+    def test_each_pgso_workflow_is_called_and_dispatched(self) -> None:
+        self.assertTrue(called_and_dispatched("on:\n  workflow_call: # from release\n  workflow_dispatch:\njobs:\n"))
+        self.assertFalse(called_and_dispatched("on:\n  # workflow_call:\n  workflow_dispatch:\njobs:\n  a:\n    workflow_call:\n"))
 
     def test_each_platform_keeps_its_own_group(self) -> None:
         context = {"workflow": "Release", "ref": "refs/heads/main"}

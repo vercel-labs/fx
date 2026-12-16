@@ -260,14 +260,15 @@ pub const ProvisionalToolStatuses = struct {
                 break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const raw_value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, .{ .id = "", .name = tool_name, .arguments_json = json });
+            const presentation = shown.presentation;
+            const raw_value = shown.value orelse break :resource null;
             const masked_value = try text_utils.maskSecrets(scratch.allocator(), raw_value);
             const bounded_value = text_utils.utf8PrefixByBytes(masked_value, provisional_target_max_bytes);
             if (bounded_value.len == 0) break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), masked_value, provisional_target_max_bytes) catch break :resource null;
             const shown_verb = if (hooks.pending_tool_headers)
-                tooling_presentation.pendingToolboxActionLabel(presentation.action_label)
+                pendingToolboxVerb(presentation)
             else
                 presentation.action_label;
             const formatted = formatProvisionalProgressLabel(&buf, shown_verb, encoded.bytes) catch break :resource null;
@@ -310,7 +311,7 @@ pub const ProvisionalToolStatuses = struct {
                     const value = if (parsed_args) |args| blk: {
                         const presentation = tool_dispatch.presentationForArgs(spec.*, args);
                         is_url_target = presentation.label_arg_kind == .url;
-                        break :blk try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null);
+                        break :blk try tooling_presentation.statusLabelValue(scratch.allocator(), presentation, args);
                     } else if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, json)) |streamed|
                         try tooling_presentation.shownLabelValue(scratch.allocator(), spec.label_arg_kind, streamed)
                     else
@@ -407,6 +408,14 @@ pub const ProvisionalToolStatuses = struct {
         };
         if (self.tracked.items[index].last_progress_label) |previous| alloc.free(previous);
         self.tracked.items[index].last_progress_label = owned_progress_label;
+    }
+
+    /// Maps `shownAction`'s live toolbox verb to its pending verb, falling
+    /// back to `Pending use` for MCP action verbs until execution starts.
+    fn pendingToolboxVerb(presentation: tool_dispatch.CallPresentation) []const u8 {
+        const mapped = tooling_presentation.pendingToolboxActionLabel(presentation.action_label);
+        if (presentation.activity_kind == .mcp and std.mem.eql(u8, mapped, "Pending toolbox")) return "Pending use";
+        return mapped;
     }
 
     /// Updates a streaming call's pending row in place as soon as its
@@ -1411,7 +1420,7 @@ test "read_tool_result rows name the earlier call whose output they read" {
         // The model may drop the `.txt` that `validate` restores.
         .{ .arguments_json = "{\"request\":{\"handle\":\"result-read_file-1\"}}", .expected = "more output from src/main.zig" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-ffff.bin\"}}", .expected = null },
-        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool call" },
+        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool output" },
     };
     for (cases) |case| {
         const call: ToolCall = .{ .id = "page", .name = "read_tool_result", .arguments_json = case.arguments_json };
@@ -1481,6 +1490,8 @@ pub noinline fn startToolVisibleLifecycle(
         .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
+        .toolbox_entry = toolbox.entryKind(call),
+        .mcp_server_hint = call.mcp_server_hint,
         .command_placement = call.command_placement,
         .step_order = call.step_order,
         .cancelled_summary = cancelled_summary,
@@ -2483,7 +2494,7 @@ fn failureStatusDetail(
             if (actionable.len > 0 and
                 std.mem.findScalar(u8, actionable, '\r') == null)
             {
-                const masked = try text_utils.maskSecretsCutShort(arena, actionable);
+                const masked = try url_reader.maskForDisplay(arena, actionable);
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
                 return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
@@ -2532,7 +2543,7 @@ pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
         try mcp_tool_result.protocolErrorWithoutData(server_text);
-    const masked_detail = try text_utils.maskSecretsCutShort(arena, detail);
+    const masked_detail = try url_reader.maskForDisplay(arena, detail);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked_detail, 256);
     return if (encoded.bytes.len == 0) null else encoded.bytes;
 }
@@ -3212,11 +3223,11 @@ test "provisional toolbox labels read as pending toolbox and refine to what the 
         // toolbox until its whole call is in.
         .{ .arguments_json = "{\"search\":\"list files\"", .label = "Pending toolbox" },
         .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Pending toolbox" },
-        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Pending list", .value = "fixture's tools" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Pending list", .value = "Fixture tools" },
         .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Pending open", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
-        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Pending open", .value = "ste-english" },
+        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Pending open", .value = "skill ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Pending match", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Pending read", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = "Pending use", .value = "Fixture to echo" },
@@ -4449,6 +4460,28 @@ test "MCP failure text masks a key the server cut short" {
     const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
     try std.testing.expect(std.mem.find(u8, cause, "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, cause, "[redacted]") != null);
+}
+
+test "MCP failure text shows a URL whose host holds a key as a redacted URL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"upstream refused https://api.sk-proj-abc.../v1 and https://ya29.a0AfBfakeAccessToken0123456789.example.com/v1 here"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expectEqualStrings("upstream refused [redacted URL] and [redacted URL] here", cause);
+}
+
+test "MCP failure text masks a JSON password whole when a key-host URL comes before an escaped quote in it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"bad config: {\"password\":\"https://AKIAIOSFODNN7EXAMPLE.example.com/x\\\"opaqueSuffix9876\"}"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "opaqueSuffix") == null);
+    try std.testing.expect(std.mem.find(u8, cause, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.startsWith(u8, cause, "bad config: "));
 }
 
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {

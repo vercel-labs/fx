@@ -44,6 +44,69 @@ def copy_notes(source: BaseException, target: BaseException) -> BaseException:
     return target
 
 
+# A function name in textual LLVM IR, from its `@` to the `(` that opens its
+# parameters. LLVM's AsmWriter prints quoted identifiers via printEscapedString:
+# `\\` for a literal backslash and `\XX` for `"` (`\22`) and non-printable or
+# non-ASCII bytes. Other names are plain identifiers.
+LLVM_FUNCTION_NAME = re.compile(
+    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
+)
+
+
+def skip_llvm_string(line: str, index: int) -> int:
+    """The index just past the quoted LLVM string that opens at `line[index]`."""
+    index += 1
+    while index < len(line) and line[index] != '"':
+        index += 2 if line[index] == "\\" else 1
+    if index >= len(line):
+        raise PgsoError("invalid LLVM function definition")
+    return index + 1
+
+
+def find_llvm_function_at(line: str) -> int:
+    """The index of the first `@` outside a quoted string, such as a Zig
+    return type `%"core.Wrap(@import(\\22std\\22))"`."""
+    index = 0
+    while index < len(line):
+        if line[index] == '"':
+            index = skip_llvm_string(line, index)
+        elif line[index] == "@":
+            return index
+        else:
+            index += 1
+    raise PgsoError("invalid LLVM function definition")
+
+
+def decode_llvm_identifier(value: str, *, encoding: str = "utf-8") -> str:
+    """`value` without its quotes and escapes. `encoding` is the one the IR
+    text was read with: each escape is one byte in that encoding."""
+    if not value.startswith('"'):
+        return value
+    raw = value[1:-1]
+    decoded = bytearray()
+    index = 0
+    while index < len(raw):
+        if raw[index] == "\\":
+            if index + 1 < len(raw) and raw[index + 1] == "\\":
+                decoded.append(0x5C)
+                index += 2
+            elif index + 2 < len(raw):
+                try:
+                    decoded.append(int(raw[index + 1 : index + 3], 16))
+                except ValueError as error:
+                    raise PgsoError("invalid escape in LLVM function name") from error
+                index += 3
+            else:
+                raise PgsoError("invalid escape in LLVM function name")
+        else:
+            decoded.extend(raw[index].encode(encoding))
+            index += 1
+    try:
+        return decoded.decode(encoding)
+    except UnicodeDecodeError as error:
+        raise PgsoError(f"invalid {encoding} in LLVM function name") from error
+
+
 @dataclasses.dataclass(frozen=True)
 class BuildIdentity:
     source_sha: str

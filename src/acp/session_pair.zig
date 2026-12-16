@@ -4,7 +4,8 @@
 //! puts the launch workspace on. `choose` runs first and may refuse, before
 //! the request changes anything; `finish` runs once the team's Token Pass
 //! answer is known and names the start model for a session that nothing
-//! chose a model for, and the speeds (`runSpeeds`). All are pure: the server
+//! chose a model for, and the speeds (`runSpeeds`); `savedModel` names the
+//! model such a session saves, so a load goes on with it. All are pure: the server
 //! reads the flags, the environment, the saved pair and the settings, and
 //! passes them in (`server.planSessionPair`, `server.speedInputs`).
 //!
@@ -150,6 +151,16 @@ pub fn finish(model: Model, builtin_default: []const u8, has_pass: bool, speeds:
     };
 }
 
+/// The model a new session saves before the flags: the start model it runs
+/// when nothing chose its model, since a load runs the saved model and never
+/// the start model (row X3); else `seed_model`.
+pub fn savedModel(model: Model, seed_model: []const u8, finished: Finished) []const u8 {
+    return switch (model) {
+        .chosen => seed_model,
+        .start_model => finished.model,
+    };
+}
+
 const testing = std.testing;
 const test_builtin = "fx/built-in";
 
@@ -171,7 +182,8 @@ const Row = struct {
     speed_flag: SpeedFlag = .none,
     expect: union(enum) {
         /// `speeds`: the speeds the session runs at; null for the profile's.
-        pair: struct { provider: ProviderId, model: []const u8, seed: ?[]const u8 = null, flag: ?[]const u8 = null, speeds: ?Speeds = null },
+        /// `saved`: the model a new session saves (`savedModel`); null for `seed`.
+        pair: struct { provider: ProviderId, model: []const u8, seed: ?[]const u8 = null, saved: ?[]const u8 = null, flag: ?[]const u8 = null, speeds: ?Speeds = null },
         refused: config_runtime.ModelSelectionError,
     },
 };
@@ -231,6 +243,7 @@ fn speedRow(name: []const u8, flag: SpeedFlag, has_pass: bool, place: Place, spe
             .provider = .gateway,
             .model = if (place == .other_own) "openai/own" else start_model,
             .seed = if (place == .other_own) "openai/own" else test_builtin,
+            .saved = if (place == .other_own) null else start_model,
             .speeds = speeds,
         } },
     };
@@ -254,15 +267,15 @@ test "the session pair rule, row by row" {
         .{ .name = "N8 --provider with FX_MODEL saves the workspace's model", .run_provider = .{ .id = remote(), .origin = .flag }, .run_model = "env-model", .models = &.{.{ remote(), "w-remote" }}, .expect = .{ .pair = .{ .provider = remote(), .model = "env-model", .seed = test_builtin, .flag = "w-remote" } } },
         .{ .name = "N9 (row B, open) a new session keeps initialize's provider", .initialize_provider = .gateway, .models = &.{.{ remote(), "w-remote" }}, .has_pass = false, .expect = .{ .pair = .{ .provider = .gateway, .model = test_builtin, .seed = test_builtin } } },
         // Row C: a new AI Gateway session nothing chose a model for.
-        .{ .name = "N11 Token Pass in a workspace with no AI Gateway model", .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
+        .{ .name = "N11 Token Pass in a workspace with no AI Gateway model", .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .saved = token_pass.default_model, .speeds = standard } } },
         .{ .name = "N14 no Token Pass takes the built-in default", .expect = .{ .pair = .{ .provider = .gateway, .model = test_builtin, .seed = test_builtin } } },
-        .{ .name = "X1 --provider gateway still takes the start model", .run_provider = .{ .id = .gateway, .origin = .flag }, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .flag = test_builtin, .speeds = standard } } },
+        .{ .name = "X1 --provider gateway still takes the start model", .run_provider = .{ .id = .gateway, .origin = .flag }, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .saved = token_pass.default_model, .flag = test_builtin, .speeds = standard } } },
         .{ .name = "N13 the workspace's own AI Gateway model wins", .has_pass = true, .models = &.{.{ .gateway, "w-gateway" }}, .expect = .{ .pair = .{ .provider = .gateway, .model = "w-gateway", .seed = "w-gateway" } } },
         .{ .name = "N7 FX_MODEL is chosen, so no start model", .run_model = "env-model", .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = "env-model", .seed = test_builtin } } },
         .{ .name = "X2 choosing the Token Pass default keeps the profile's speeds", .run_model = token_pass.default_model, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin } } },
         // New sessions in the launch workspace keep initialize's pair (row D, open).
         .{ .name = "N1 the launch workspace keeps initialize's model", .launch = .{ .model = "launch-model", .start_model = false, .seed_model = "launch-model", .flag_provider_model = null }, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = "launch-model", .seed = "launch-model" } } },
-        .{ .name = "N10 the launch workspace's start model follows the answer", .launch = .{ .model = "stale", .start_model = true, .seed_model = test_builtin, .flag_provider_model = null }, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
+        .{ .name = "N10 the launch workspace's start model follows the answer", .launch = .{ .model = "stale", .start_model = true, .seed_model = test_builtin, .flag_provider_model = null }, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .saved = token_pass.default_model, .speeds = standard } } },
         .{ .name = "N3 --provider in the launch workspace saves initialize's model for it", .run_provider = .{ .id = remote(), .origin = .flag }, .launch = .{ .model = "remote-model", .start_model = false, .seed_model = "local-model", .flag_provider_model = "remote-model" }, .expect = .{ .pair = .{ .provider = remote(), .model = "remote-model", .seed = "local-model", .flag = "remote-model" } } },
         // Loads keep the saved pair and run the flags over it (row A).
         .{ .name = "L1 a saved model", .saved = .{ .provider = remote(), .model = "saved-model" }, .models = &.{.{ remote(), "w-remote" }}, .expect = .{ .pair = .{ .provider = remote(), .model = "saved-model" } } },
@@ -311,8 +324,8 @@ test "the session pair rule, row by row" {
         // Fast and ultrafast never run together: ultrafast wins.
         .{ .name = "S32 fast and ultrafast in the settings, chosen model", .profile = both, .models = &.{.{ .gateway, "openai/own" }}, .expect = .{ .pair = .{ .provider = .gateway, .model = "openai/own", .seed = "openai/own", .speeds = ultrafast } } },
         .{ .name = "S33 fast and ultrafast in the settings, start model, no Token Pass", .profile = both, .expect = .{ .pair = .{ .provider = .gateway, .model = test_builtin, .seed = test_builtin, .speeds = ultrafast } } },
-        .{ .name = "S34 fast and ultrafast in the settings, start model, Token Pass", .profile = both, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
-        .{ .name = "S31 ultrafast in the settings, Token Pass, start model", .profile = ultrafast, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .speeds = standard } } },
+        .{ .name = "S34 fast and ultrafast in the settings, start model, Token Pass", .profile = both, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .saved = token_pass.default_model, .speeds = standard } } },
+        .{ .name = "S31 ultrafast in the settings, Token Pass, start model", .profile = ultrafast, .has_pass = true, .expect = .{ .pair = .{ .provider = .gateway, .model = token_pass.default_model, .seed = test_builtin, .saved = token_pass.default_model, .speeds = standard } } },
     };
     for (rows) |row| {
         var models: model_preferences.Preferences = .{};
@@ -343,6 +356,7 @@ test "the session pair rule, row by row" {
                 try testing.expect(choice.provider.eql(expected.provider));
                 try testing.expectEqualStrings(expected.model, done.model);
                 try testing.expectEqualDeep(expected.seed, choice.seed_model);
+                if (choice.seed_model) |seed| try testing.expectEqualStrings(expected.saved orelse seed, savedModel(choice.model, seed, done));
                 try testing.expectEqualDeep(expected.flag, choice.flag_provider_model);
                 try testing.expectEqual(expected.speeds orelse row.profile, done.speeds);
             },

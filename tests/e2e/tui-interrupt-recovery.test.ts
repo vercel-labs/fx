@@ -1374,6 +1374,90 @@ while :; do sleep 1; done
     TIMEOUT * 3,
   );
 
+  // Deep review of the unsent-text change: a draft that came back is kept on
+  // disk from the moment it shows, so a hard stop right after a reopen
+  // keeps it.
+  test("a draft that came back survives a hard stop right after the reopen", async () => {
+    const lab = startDraftLab("fx-draft-reopen-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("REOPEN_DRAFT_6410");
+    await waitForCondition(() => lab.newDraft().includes("REOPEN_DRAFT_6410"), "the saved draft");
+    await killPane(session);
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("REOPEN_DRAFT_6410", TIMEOUT);
+    await waitForTrace(lab.tracePath, "event=restored", TIMEOUT);
+    await killPane(session);
+    expect(lab.newDraft()).toContain("REOPEN_DRAFT_6410");
+    expect(readTrace(lab.tracePath)).not.toContain("event=save_started bytes=0");
+  }, TIMEOUT * 3);
+
+  // A menu that borrows the box as its search keeps the person's draft
+  // aside: its query is never the draft, and opening it removes nothing.
+  test("a menu opened over a draft neither removes the draft nor keeps its query", async () => {
+    const lab = startDraftLab("fx-draft-menu-", []);
+    writeFileSync(join(lab.home, ".fx", "settings.json"), JSON.stringify({ shortcuts: { F8: "/help" } }));
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("MENU_DRAFT_6410");
+    await waitForCondition(() => lab.newDraft().includes("MENU_DRAFT_6410"), "the saved draft");
+    await session.sendKeys("F8");
+    await session.sendLiteral("HELPQUERY");
+    await session.waitForText("HELPQUERY", TIMEOUT);
+    await session.sendKeys("Escape");
+    await session.waitForText("MENU_DRAFT_6410", TIMEOUT);
+    await session.sendLiteral("X");
+    await waitForCondition(() => lab.newDraft().includes("MENU_DRAFT_6410X"), "the draft after the menu");
+    const writes = [...readTrace(lab.tracePath).matchAll(/event=save_started bytes=(\d+)/g)].map((match) => Number(match[1]));
+    expect(writes).toEqual(["MENU_DRAFT_6410".length, "MENU_DRAFT_6410X".length]);
+  }, TIMEOUT * 2);
+
+  // `/new` sends its own text: the next new session in the workspace starts
+  // with an empty box, not with the command or the old draft.
+  test("/new in a new session leaves no draft for the next one", async () => {
+    const lab = startDraftLab("fx-draft-new-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("/new");
+    await waitForCondition(() => lab.newDraft().includes("/new"), "the typed command saved as a draft");
+    await session.sendKeys("Enter");
+    await waitForCondition(() => lab.newDraft() === "", "the draft's removal");
+    await session.sendLiteral("AFTER_NEW_6410");
+    await waitForCondition(() => lab.newDraft().includes("AFTER_NEW_6410"), "the next session's draft");
+    expect(JSON.parse(lab.newDraft()).text).toBe("AFTER_NEW_6410");
+  }, TIMEOUT * 2);
+
+  // An unsent prompt pulled back with Up and edited is a prompt being
+  // written, so it survives a hard stop.
+  test("an edited recalled prompt survives a hard stop", async () => {
+    const lab = startDraftLab("fx-draft-recall-", [fakeGatewayFinalText("RECALL_REPLY_6410")]);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("FIRST_PROMPT_6410");
+    await session.waitForReplyAndTurnEnd("RECALL_REPLY_6410", TIMEOUT);
+    const id = onlySessionId(lab.home);
+    const draftPath = join(sessionDir(lab.home, id), "draft.json");
+    await session.sendKeys("Up");
+    await session.waitForText("FIRST_PROMPT_6410", TIMEOUT);
+    await session.sendLiteral(" EDITED");
+    await waitForCondition(() => existsSync(draftPath) && readFileSync(draftPath, "utf8").includes("FIRST_PROMPT_6410 EDITED"), "the edited prompt saved");
+    await killPane(session);
+
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("FIRST_PROMPT_6410 EDITED", TIMEOUT);
+  }, TIMEOUT * 3);
+
+  // A profile with no ~/.fx yet keeps a new session's draft as any other.
+  test("a fresh profile keeps a new session's draft", async () => {
+    const lab = startDraftLab("fx-draft-fresh-", [], { profile: false });
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("FRESH_PROFILE_6410");
+    await waitForCondition(() => lab.newDraft().includes("FRESH_PROFILE_6410"), "the saved draft");
+    expect(statSync(join(lab.home, ".fx")).mode & 0o777).toBe(0o700);
+  }, TIMEOUT * 2);
+
   // Release QA: the request left fx before the prompt reached the session log,
   // so a hard stop in that gap lost a prompt the model already had. The fake
   // gateway kills fx the moment the request arrives.
@@ -1460,6 +1544,48 @@ while :; do sleep 1; done
     expect(existsSync(receipt)).toBe(true);
     expect(gateway.requests).toHaveLength(1);
     expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_520"))).toBe(false);
+  }, TIMEOUT * 3);
+
+  // A machine crash keeps only synced bytes, so a tool may run only once the
+  // write that saves its call as running is synced: else the next launch
+  // could lose the call and run it again unwarned (D124).
+  test.skipIf(!PRELOADS_LIBRARIES)("a tool call the disk does not take never runs", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-sync-before-tools-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {} }));
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    const effect = join(workspace, "effect.txt");
+    gateway = startFakeGateway([
+      fakeGatewayFinalText("SEED_REPLY_525"),
+      fakeShellRun("call_effect_525", `printf X > ${shellQuote(effect)}`),
+      fakeGatewayFinalText("MUST_NOT_BE_ASKED_525"),
+    ]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-sync-before-tools", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt");
+    writeFileSync(arm, "armed");
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
+      isolated: true, width: 110, height: 30,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: join(sessionDir(home, id), "log.jsonl"), FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: '"type":"tool_running"' } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("RUN_EFFECT_525");
+    await session.waitForAllText(["RUN_EFFECT_525", "Couldn't save this turn"], TIMEOUT);
+    expect(existsSync(receipt)).toBe(true);
+    expect(existsSync(effect)).toBe(false);
+    expect(gateway.requests).toHaveLength(2);
   }, TIMEOUT * 3);
 
   // The same failed sync under `fx ask`: the turn fails without its request,
@@ -1580,6 +1706,47 @@ function heldUntilReleasedResponse(state: HoldState, text = "ACTIVE_RESPONSE_HEL
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+}
+
+type DraftLab = {
+  home: string;
+  workspace: string;
+  tracePath: string;
+  env: Record<string, string | undefined>;
+  /** The text of the one new-session draft file, or "" when there is none. */
+  newDraft: () => string;
+};
+
+/** A home, a workspace, and a fake gateway for the unsent-text tests, with the draft trace on. */
+function startDraftLab(prefix: string, replies: Parameters<typeof startFakeGateway>[0], options = { profile: true }): DraftLab {
+  root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(options.profile ? join(home, ".fx") : home, { recursive: true });
+  mkdirSync(workspace);
+  gateway = startFakeGateway(replies);
+  const tracePath = join(root, "trace.log");
+  const draftsRoot = join(home, ".fx", "drafts");
+  const newDraft = () => {
+    if (!existsSync(draftsRoot)) return "";
+    for (const name of readdirSync(draftsRoot)) {
+      const path = join(draftsRoot, name, "draft.json");
+      if (existsSync(path)) return readFileSync(path, "utf8");
+    }
+    return "";
+  };
+  const env = {
+    HOME: home, AI_GATEWAY_API_KEY: "fake-draft", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+    FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_SCOPES: "draft", FX_TRACE_LOG: tracePath,
+  };
+  return { home, workspace, tracePath, env, newDraft };
+}
+
+/** Ends fx with SIGKILL, as a crash does, and closes its pane. */
+async function killPane(pane: TmuxSession): Promise<void> {
+  process.kill(pane.processPid(), "SIGKILL");
+  await pane.waitForPane(() => pane.paneStatus().dead, TIMEOUT);
+  await pane.kill();
 }
 
 async function waitForTrace(path: string, needle: string, timeoutMs: number): Promise<string> {
