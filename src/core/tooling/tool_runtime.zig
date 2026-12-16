@@ -1278,9 +1278,16 @@ const BridgeImages = struct {
 /// for the next shell call, or are dropped when it ends (R3.8).
 fn attachViewedImages(alloc: Allocator, execution: *ToolExecutionResult, command: u64) !void {
     if (execution.cancelled) {
+        if (execution.tool_result_memory) |*memory| if (memory.tool_images.len > 0) {
+            debug_trace.logf("mcp-call", "dropped {d} viewed images of a canceled bash call", .{memory.tool_images.len});
+            types.freeToolImages(alloc, memory.tool_images);
+            memory.tool_images = &.{};
+        };
         debug_trace.logf("mcp-call", "a canceled bash call leaves its viewed images in its program's registration", .{});
         return;
     }
+    // The program's bash call handed its images over as it returned (bash.zig `handOffViewedImages`).
+    if (execution.tool_result_memory) |memory| if (memory.tool_images.len > 0) return;
     try attachTakenImages(execution, try tool_bridge.bridge.takeImages(command, alloc));
 }
 

@@ -51,6 +51,19 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
     };
 }
 
+/// Hands the images that the program's `fx tool view` requests added to this call's result. It runs
+/// as the call returns, before the registration can end: a program that ends inside the call ends
+/// its registration then, and a later shell call finds nothing to take.
+fn handOffViewedImages(ctx: tool_dispatch.DispatchContext, registration: *mcp_call_bridge.Registration) void {
+    if (ctx.tool_result_memory_sink == null) return;
+    const images = mcp_call_bridge.takeImages(mcp_call_bridge.commandId(registration), ctx.allocator) catch |err| {
+        traceError("viewed images not handed to the call", err);
+        return;
+    };
+    if (images.len == 0) return;
+    tool_dispatch.reportToolResultMemory(ctx, .{ .tool_images = images });
+}
+
 /// Tells the bridge when this program ends, so its token ends with it.
 fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
     return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
@@ -334,6 +347,8 @@ fn callRunLimited(
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
+    // Declared last, so it runs first: the images are handed over before the registration ends.
+    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| handOffViewedImages(ctx, registration);
     // The bridge's variables, then `$FX_OUT`. The saved state never keeps `$FX_OUT` (`fx_variables`).
     var program_environment: std.ArrayList(managed_execution.EnvironmentVariable) = .empty;
     if (bridge_registration) |registration| {
