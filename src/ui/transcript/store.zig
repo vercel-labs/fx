@@ -1826,6 +1826,9 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     if (comptime hasNotebookField(Runtime, "command_output_block_cap")) {
         shadow.notebook.command_output_block_cap = self.notebook.command_output_block_cap;
     }
+    if (comptime hasNotebookField(Runtime, "command_entries_sync_key")) {
+        shadow.notebook.command_entries_sync_key = self.notebook.command_entries_sync_key;
+    }
     if (comptime @hasDecl(Runtime, "borrowedFrozenPrefix")) {
         shadow.frozen_prefix_source = self.borrowedFrozenPrefix();
     }
@@ -1969,6 +1972,9 @@ fn commitMutationStateWithReconciliationSource(
     self.notebook.command_output_display = shadow.notebook.command_output_display;
     self.notebook.replaceable_last_line = shadow.notebook.replaceable_last_line;
     self.notebook.replaceable_start = shadow.notebook.replaceable_start;
+    if (comptime hasNotebookField(Runtime, "command_entries_sync_key")) {
+        self.notebook.command_entries_sync_key = shadow.notebook.command_entries_sync_key;
+    }
     self.adoptCommittedTranscriptView(shadow);
     if (requested) {
         if (!preserves_entry_prefix) {
@@ -2552,6 +2558,9 @@ pub fn swapNotebookLists(target: anytype, built: anytype) void {
     std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &built.notebook.entries);
     std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &built.notebook.tool_details);
     std.mem.swap(@TypeOf(target.notebook.command_output_blocks), &target.notebook.command_output_blocks, &built.notebook.command_output_blocks);
+    if (comptime hasNotebookField(@TypeOf(target.*), "command_entries_sync_key")) {
+        target.notebook.command_entries_sync_key = built.notebook.command_entries_sync_key;
+    }
 }
 
 pub fn appendRawBytesEntryClassified(
