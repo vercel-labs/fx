@@ -38,17 +38,21 @@ export function holdWrites(durability, held, { landFirst = false, unreported = f
     });
     return done;
   };
+  // Sends the write, which lands `lag(entry)` ms after it goes out.
+  const send = async (entry, write) => {
+    const lagMs = lag(entry);
+    if (lagMs > 0) await new Promise((wait) => setTimeout(wait, lagMs));
+    return write();
+  };
   const after = async (entry, write) => {
     if (landFirst) {
-      const landed = await write();
+      const landed = await send(entry, write);
       (await pause(entry))();
       return landed;
     }
     const done = await pause(entry);
     try {
-      const lagMs = lag(entry);
-      if (lagMs > 0) await new Promise((wait) => setTimeout(wait, lagMs));
-      return await write();
+      return await send(entry, write);
     } catch (error) {
       if (unreported && error?.code === "FX_FENCED" && held(entry)) return entry.a;
       throw error;

@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
+import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -3974,15 +3975,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && nextStep.started,
         "next model step after tool completion",
       );
+      // The step after the tool keeps Running until its model writes, so the
+      // row does not flip Running, Working, Running between calls.
       const nextStepPane = await waitForScrollback(
         session!,
         (value) =>
-          /• Working \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
+          /• Running \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
             value,
           ) && !value.includes(finalSentinel),
-        "working activity during the next admitted model step",
+        "running activity during the next admitted model step",
       );
       expect(nextStepPane).not.toContain(finalSentinel);
+      expect(nextStepPane).not.toMatch(/• Working \(/);
       nextStep.release?.();
       await session!.waitForText(finalSentinel, TIMEOUT);
       expect(queuedGateway.classifierRequests).toHaveLength(0);
@@ -4527,7 +4531,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
-      await session!.waitForText("⚠ Your team has restricted access to this provider.", TIMEOUT);
+      await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
       await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
@@ -4537,7 +4541,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests.length).toBe(1);
-      const restrictedNotice = "⚠ Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
+      const restrictedNotice = "! Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
       const flatScrollback = scrollback.replace(/\s+/g, " ");
       expect(countOccurrences(flatScrollback, restrictedNotice)).toBe(1);
       expect(scrollback).not.toContain("API access denied");
@@ -4812,6 +4816,38 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(4);
       expect(scrollback).not.toContain("Try again later");
       expect(scrollback).not.toContain("Request failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's refusal ends the turn on its whole message and a working link, naming the model",
+    async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-provider-refusal-",
+        [() => fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error", raw: "error" } },
+        ])],
+      );
+
+      await session!.sendText("Review this code.");
+      // The prompt comes back to the composer, so the screen is not empty.
+      await session!.waitForPane((pane) => pane.includes("retrying.") && turnSettled(pane), TIMEOUT);
+      const scrollback = await session!.captureFullScrollback();
+      const escapes = await session!.captureFullScrollbackEscapes();
+
+      expect(queuedGateway.requests).toHaveLength(1);
+      // The refusal is the turn's last line: it names the model, and no
+      // "Request failed" line of fx's own repeats it.
+      expect(scrollback).toContain(`✗ The provider refused the request to ${MODEL}.`);
+      expect(scrollback.replace(/\s+/g, " ")).toContain("└ cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).toContain("retrying.");
+      expect(scrollback).not.toContain("Request failed");
+      expect(scrollback).not.toContain("...");
+      // The link opens the provider's whole address.
+      expect(escapes).toContain(`\x1b]8;;${CYBER_POLICY_LINK}\x1b\\`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -9165,9 +9201,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(lastUser(prompts[3]!)).not.toContain("project-rules");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      // A new process gathers the instructions again. A file an update note
-      // covers that changed while fx was closed comes whole, so the older
-      // note does not contradict the instructions.
+      // A new process sends the instructions the session saved, so the
+      // provider's cached prefix stays (PromptCache.tla closed_edit). A file
+      // that changed while fx was closed rides on the turn's message, whole,
+      // since fx kept only its stamp from the earlier note.
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -9184,7 +9221,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await turn("Go on after the resume.", "RULE_UPDATE_DONE_4");
       const resumed = promptOf(ruleGateway.requests[4]!.body);
-      expect(instructions(resumed)).toContain(rootEditWhileClosed);
+      expect(instructions(resumed)).toBe(instructions(prompts[0]!));
+      expect(instructions(resumed)).not.toContain(rootEditWhileClosed);
       const resumedTurn = lastUser(resumed);
       expect(resumedTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
       expect(resumedTurn).toContain("The rules below replace the earlier copy from the same file.");
@@ -10360,14 +10398,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
-      // Each cancelled search keeps its own row, and its notice names it as
-      // the row does: by the file's name and the search, never the handle.
+      // Each cancelled search keeps its own row, named by the file's name and
+      // the search, never the handle, and the one cancel shows one notice.
       const live = compactRows(await session.captureFullScrollback());
       expect(live.filter((row) => row.includes("Cancelled"))).toEqual([
         `├ ${cancelled[0]}`,
         `└ ${cancelled[1]}`,
-        `▪ ${cancelled[0]} · What can fx do differently?`,
-        `▪ ${cancelled[1]} · What can fx do differently?`,
+        "▪ Cancelled · What can fx do differently?",
       ]);
       expect(live.filter((row) => row.includes("result-") || row.includes("/reference-notes.md"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -13171,6 +13208,37 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   }
 }, 60_000);
 
+test.skipIf(!tmuxAvailable())("a provider-run search without an input start appears between the two text segments", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-search-order-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const host = startGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "opening", delta: "Checking sources. " },
+    { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "Zig" }, providerExecuted: true },
+    { type: "tool-result", toolCallId: "s", result: { results: [{ url: "https://example.org" }] } },
+    { type: "text-delta", id: "answer", delta: "Found the release." },
+    { type: "finish", finishReason: { unified: "stop" } },
+  ]));
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 70, height: 26, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  await session.waitForStableComposer(TIMEOUT);
+  await session.sendText("Look up the release.");
+  await session.waitForReplyAndTurnEnd("Found the release.", TIMEOUT);
+  for (const width of [70, 48, 110]) {
+    if (width !== 70) await session.resizeWindow(width, 26);
+    const screen = (await session.capturePaneGrid()).join("\n");
+    expect(screen).toMatch(/Checking sources\.[\s\S]*Searched[\s\S]*Found the release\./);
+  }
+}, 60_000);
+
 // AI Gateway runs its own searches, so one reply streams the searches, their
 // results, and then the whole answer. Rows after a live search row stay out
 // of terminal history, so each search row must end when its result streams
@@ -13257,6 +13325,7 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
     return new Response(new ReadableStream({
       async start(controller) {
         const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "STEER_SEARCH_INTRO\n" }));
         controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
         controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
         controller.enqueue(frame({ type: "tool-input-end", id }));
@@ -13295,6 +13364,11 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
   await session.waitForReplyAndTurnEnd("STEERED_AFTER_SEARCH_DONE", TIMEOUT);
   expect(turnBodies).toHaveLength(2);
   expect(turnBodies[1]).toContain("SEARCH_ANSWER_DONE");
+  const replies = JSON.parse(turnBodies[1]).prompt.filter((message: any) => message.role === "assistant");
+  expect(replies.map((message: any) => message.content.map((part: any) => part.text ?? part.toolCallId))).toEqual([
+    ["STEER_SEARCH_INTRO\n", "provider_search"],
+    ["HELD_AFTER_SEARCH\nSEARCH_ANSWER_DONE\n"],
+  ]);
   expect(turnBodies[1]).toContain("<user_steering>");
   expect(turnBodies[1]).toContain(steer);
   expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");

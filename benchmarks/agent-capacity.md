@@ -19,6 +19,10 @@ The output folder must not exist yet. The benchmark makes a fresh profile in
 it, drives fx on a 200×50 pseudo-terminal, and never contacts a model. A run
 with 64 subagents and 10 rounds takes about two minutes. Use `--children 8
 --rounds 2` for a short smoke run, and `--binary` to measure another build.
+`--children` and `--rounds` take 1 or more, and `--timeout` takes a finite
+number of seconds above 0. When a flag is out of range or the output folder
+exists, the benchmark prints the problem and exits with code 2 before it
+starts fx.
 
 To run it on a CI runner, start the benchmark workflow on a branch:
 
@@ -27,7 +31,7 @@ gh workflow run bench.yml --ref your-branch -f agent_capacity=true
 ```
 
 The `Agent capacity` job writes the table to its summary and uploads
-`measurements.json`.
+`measurements.json` and fx's host trace, `trace.log`, also when the run fails.
 
 ## What each round does
 
@@ -56,13 +60,21 @@ checks:
 * The subagent's own saved session holds its task, its answer, and a
   committed turn.
 
-The benchmark prints each missing token with the checks it failed, and it
-exits with code 1.
+On stderr, the benchmark prints the first 20 missing tokens, each with the
+checks it failed, and it exits with code 1. `measurements.json` lists every
+missing token.
+
+When a round times out, or fx ends or stops reading its terminal, the run
+stops there and fails the same way. The benchmark stops fx, writes
+`measurements.json` with the samples it took, prints the error and the table,
+and names the tokens that have not passed all three checks. A request that
+the fixture still held when fx stopped counts as not answered.
 
 ## Read the results
 
 `measurements.json` records the binary's path and SHA-256, the settings, every
-sample, the missing tokens, and whether the run completed. Each sample holds:
+sample, the missing tokens, fx's exit code, the `error` that stopped a failed
+run, and whether the run completed. Each sample holds:
 
 | Field | Meaning |
 | --- | --- |

@@ -29,6 +29,8 @@ const model_capabilities = @import("../core/config/model_capabilities.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
 const shared_types = @import("../core/shared/types.zig");
 const web_search_contract = @import("../core/tooling/web_search_contract.zig");
@@ -153,6 +155,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .stream_fn = streamAgentCompletion,
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
+    .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
@@ -821,6 +824,7 @@ fn streamAgentCompletion(
         },
         .conversation = .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         .shared_pool = shared_pool,
+        .stopped_receipt = &request.attempt_evidence.stopped_receipt,
     };
     const result = (if (request.deadline) |deadline|
         gateway_client.streamGatewayCompletionBounded(
@@ -1093,8 +1097,8 @@ test "the Gateway stream says a reasoning start with no text before the answer" 
 test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
-    const cut = 600;
+    // Where the Gateway client cuts a failure detail: its limit less the "..." that marks the cut.
+    const cut = shared_types.provider_failure_detail_max_bytes - "...".len;
     const before_cut = 9;
     const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
     defer alloc.free(message);
@@ -1139,8 +1143,7 @@ test "a Gateway reply's detail cut inside the key it quotes shows none of the ke
     var result = try streamed;
     defer result.deinit(alloc);
     const detail = result.completed.completion.provider_failure_detail.?;
-    try std.testing.expectEqual(@as(usize, cut), detail.len);
-    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+    try std.testing.expectEqualStrings("*********...", detail[cut - before_cut ..]);
 }
 
 fn fetchCredits(
@@ -1939,8 +1942,8 @@ fn normalizeGatewayCompletion(
         .content = try content.toOwnedSlice(alloc),
         .stop_reason = stop_reason,
         .usage = .{
-            .input_tokens = completion.usage.input_tokens orelse 0,
-            .output_tokens = completion.usage.output_tokens orelse 0,
+            .input_tokens = completion.usage.input_tokens,
+            .output_tokens = completion.usage.output_tokens,
             .web_search_requests = search_requests,
         },
     };
@@ -2339,6 +2342,29 @@ test "gateway worker returns one bounded error for malformed provider result ide
         try std.testing.expectEqualStrings(expected, response.content[0].error_text);
         try std.testing.expectEqual(@as(u32, 0), response.usage.?.web_search_requests);
     }
+}
+
+test "a web search reply keeps only the token counts its provider reported" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const request = Request{
+        .backend = perplexity_search_backend_id,
+        .query = "latest Zig release",
+        .cancel_flag = &cancel_flag,
+    };
+
+    var unreported = try normalizeGatewayCompletion(alloc, request, .{ .finish_reason = .stop }, null, null);
+    defer unreported.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, null), unreported.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(?u64, null), unreported.usage.?.output_tokens);
+
+    var reported = try normalizeGatewayCompletion(alloc, request, .{
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 2, .output_tokens = 3 },
+    }, null, null);
+    defer reported.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), reported.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 3), reported.usage.?.output_tokens);
 }
 
 test "gateway worker rejects unstorable provider identities without returning search results" {
@@ -3327,21 +3353,51 @@ pub fn modelCatalogTeamPath(
 }
 
 /// The place a catalog fetch for `path` and `access` reads: the URL with its
-/// team, the test override that replaces it, the team header, and the
-/// account. Two fetches with the same scope read the same catalog. Owned by
-/// the caller; null for a host that manages the catalog itself.
+/// team, the test override that replaces it, the team header, the account,
+/// and the credential's name. Two fetches with the same scope read the same
+/// catalog. Owned by the caller; null for a host that manages the catalog
+/// itself, and for a credential that cannot be named.
 fn modelCatalogCopyScope(alloc: Allocator, path: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
     if (access == .host_managed) return null;
+    const credential = modelCatalogCopyCredential(alloc, access) orelse return null;
     const team_path = try modelCatalogTeamPath(alloc, path, access);
     defer if (team_path) |owned| alloc.free(owned);
     const url = try modelCatalogUrl(alloc, team_path orelse path, io_mod.getenv(gateway_base_url.env_name));
     defer alloc.free(url);
-    return try alloc.print("{s}\n{s}\n{s}\n{s}", .{
+    return try alloc.print("{s}\n{s}\n{s}\n{s}\n{s}", .{
         url,
         io_mod.getenv(e2e_gateway_models_url_env) orelse "",
         modelCatalogHeaderTeam(access) orelse "",
         access.accountId() orelse "",
+        credential.text(),
     });
+}
+
+/// What names a credential's catalog copy apart from the URL and the team:
+/// nothing when those name the catalog alone.
+const CopyCredential = struct {
+    name: ?[token_pass.identity_len]u8 = null,
+
+    fn text(self: *const CopyCredential) []const u8 {
+        return if (self.name) |*name| name else "";
+    }
+};
+
+/// Public access and an fx login, whose team is in the URL, need no name. An
+/// API key or an OIDC token without a team header can read a private catalog
+/// of its own team, so it is named as its saved Token Pass answer is
+/// (`token_pass_check.name`): a hash of the key, or of the team and project
+/// the OIDC token names, never the secret. Null when it cannot be named,
+/// such as an OIDC token without those claims.
+fn modelCatalogCopyCredential(alloc: Allocator, access: credentials.CatalogAccess) ?CopyCredential {
+    const authenticated = switch (access) {
+        .public_only => return .{},
+        .host_managed => return null,
+        .authenticated => |value| value,
+    };
+    if (authenticated.source == .fx_login) return .{};
+    const named = token_pass_check.name(alloc, access.credentialSource() orelse return null, authenticated.credential, null, access.teamContext()) orelse return null;
+    return .{ .name = named.saved_as orelse return null };
 }
 
 test "each gateway, team, and account names its own catalog copy scope" {
@@ -3360,6 +3416,40 @@ test "each gateway, team, and account names its own catalog copy scope" {
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_team.?));
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, key_team.?));
     try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, .host_managed)) == null);
+}
+
+test "each API key and OIDC team names its own catalog copy scope, and an unnamed credential keeps no copy" {
+    const alloc = std.testing.allocator;
+    const Scope = struct {
+        fn of(source: credentials.Source, credential: []const u8) !?[]u8 {
+            return modelCatalogCopyScope(std.testing.allocator, models_path, credentials.catalogAccessForCredential(source, credential, null));
+        }
+    };
+    const key_a = (try Scope.of(.ai_gateway_api_key, "vck_team_a_key")).?;
+    defer alloc.free(key_a);
+    const key_a_again = (try Scope.of(.ai_gateway_api_key, "vck_team_a_key")).?;
+    defer alloc.free(key_a_again);
+    const key_b = (try Scope.of(.ai_gateway_api_key, "vck_team_b_key")).?;
+    defer alloc.free(key_b);
+    const stored_b = (try Scope.of(.stored_key, "vck_team_b_stored")).?;
+    defer alloc.free(stored_b);
+    try std.testing.expectEqualStrings(key_a, key_a_again);
+    try std.testing.expect(!std.mem.eql(u8, key_a, key_b));
+    try std.testing.expect(!std.mem.eql(u8, key_a, stored_b));
+    try std.testing.expect(std.mem.find(u8, key_a, "vck_team_a_key") == null);
+
+    // An OIDC token is named by the team and project it names, so a renewed
+    // token keeps the copy and another team has its own.
+    const header = "eyJhbGciOiJSUzI1NiJ9.";
+    const oidc_a = (try Scope.of(.vercel_oidc_token, header ++ "eyJvd25lcl9pZCI6InRlYW1fYSIsInByb2plY3RfaWQiOiJwcmpfYSIsImV4cCI6MX0.c2ln")).?;
+    defer alloc.free(oidc_a);
+    const oidc_a_renewed = (try Scope.of(.vercel_oidc_token, header ++ "eyJvd25lcl9pZCI6InRlYW1fYSIsInByb2plY3RfaWQiOiJwcmpfYSIsImV4cCI6Mn0.c2ln")).?;
+    defer alloc.free(oidc_a_renewed);
+    const oidc_b = (try Scope.of(.vercel_oidc_token, header ++ "eyJvd25lcl9pZCI6InRlYW1fYiIsInByb2plY3RfaWQiOiJwcmpfYSIsImV4cCI6MX0.c2ln")).?;
+    defer alloc.free(oidc_b);
+    try std.testing.expectEqualStrings(oidc_a, oidc_a_renewed);
+    try std.testing.expect(!std.mem.eql(u8, oidc_a, oidc_b));
+    try std.testing.expect((try Scope.of(.vercel_oidc_token, "opaque-oidc-token")) == null);
 }
 
 /// Returns the `x-vercel-ai-gateway-team` value for a catalog request, borrowed

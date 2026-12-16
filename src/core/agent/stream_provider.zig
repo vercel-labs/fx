@@ -7,6 +7,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -230,6 +231,10 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
+    /// A request that a stop ended after its reply's finish, with the price
+    /// that reply confirmed, so fx can still record it. Only AI Gateway's
+    /// native transport sets it; the host transport returns such a reply.
+    stopped_receipt: ?session_usage.Receipt = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,
@@ -1053,6 +1058,15 @@ pub const BuildRequestFn = *const fn (
     request: RequestData,
 ) anyerror![]u8;
 
+/// A provider that continued after its last tool returned kept two history
+/// messages in one reply. Both projections belong to the turn arena.
+pub const TerminalReplay = struct {
+    step: types.ProviderReplay,
+    reply: ?types.ProviderReplay = null,
+    step_end: usize,
+    reply_start: usize,
+};
+
 pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
@@ -1065,6 +1079,7 @@ pub const Provider = struct {
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
+    split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
@@ -1077,14 +1092,28 @@ pub const Provider = struct {
     /// `provider_compaction_fn` answers true for every model whose
     /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
-    /// A reply's provider replay parts hold one compaction block.
-    holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
+    /// A reply's provider replay parts, with its text, hold one whole
+    /// compaction block of the `expected` provider.
+    holds_compaction_block_fn: ?*const fn (alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool = null,
     /// `model` takes a change of reasoning effort as a message in the
     /// conversation through this provider (D106).
     effort_updates_fn: ?*const fn (model: []const u8) bool = null,
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// The only effort levels this provider sends for `model`, known without
+    /// a model catalog, in the provider's order; none for a model that takes
+    /// none. Google's adapter fixes them in its code, and a custom
+    /// connection's settings declare them. Null when the provider reads them
+    /// from its catalog.
+    fixed_efforts_fn: ?*const fn (context: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions = null,
+
+    /// The levels `model` takes on this provider, when its adapter or its
+    /// settings fix them, so they are known without waiting for a catalog.
+    pub fn fixedEfforts(self: Provider, model: []const u8) ?model_capabilities.ReasoningEffortOptions {
+        const fixed = self.fixed_efforts_fn orelse return null;
+        return fixed(self.context, model);
+    }
 
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
@@ -1109,9 +1138,9 @@ pub const Provider = struct {
         return self.providerCompaction(model) != null;
     }
 
-    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
+    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
         const holds = self.holds_compaction_block_fn orelse return false;
-        return holds(alloc, parts_json);
+        return holds(alloc, expected, parts_json, text);
     }
     /// Borrows unchanged payloads; projected payloads live in the caller's arena.
     pub fn projectReplay(self: Provider, arena: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {

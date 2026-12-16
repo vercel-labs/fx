@@ -4,6 +4,7 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const loop_wake = @import("../agent/loop_wake.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_saver = @import("draft_saver.zig");
 const builtin = @import("builtin");
@@ -341,12 +342,34 @@ pub const SessionPickerCatalogCache = struct {
     loaded_at_ns: i128 = 0,
     active_id: ?[]u8 = null,
     catalog: session_catalog_cache.ActionableSessionCatalog = .{},
+    /// Set while the catalog is one scope's first page from the store's
+    /// recent file (D124): it lists nothing past that page, nor any other
+    /// scope.
+    page_scope: ?PageScope = null,
+
+    pub const PageScope = struct {
+        /// Null for every workspace.
+        workspace: ?[]u8,
+    };
 
     pub fn deinit(self: *SessionPickerCatalogCache) void {
         const alloc = std.heap.c_allocator;
         if (self.active_id) |id| alloc.free(id);
+        if (self.page_scope) |scope| if (scope.workspace) |root| alloc.free(root);
         self.catalog.deinit(alloc);
         self.* = .{};
+    }
+
+    /// Whether the catalog lists every session of `workspace`'s scope (every
+    /// workspace when null) that it shows, not one other scope's page.
+    pub fn covers(self: *const SessionPickerCatalogCache, workspace: ?[]const u8) bool {
+        const scope = self.page_scope orelse return true;
+        return optionalStringEql(scope.workspace, workspace);
+    }
+
+    /// Whether the catalog is a first page, which lists no more than it shows.
+    pub fn holdsPageOnly(self: *const SessionPickerCatalogCache) bool {
+        return self.page_scope != null;
     }
 
     pub fn matches(
@@ -370,15 +393,20 @@ pub const SessionPickerCatalogCache = struct {
         return self.installAt(source, active_id, io_mod.nanoTimestamp());
     }
 
-    /// Installs a listing's first part, v2's sessions alone, until the
-    /// whole listing replaces it.
+    /// Installs a listing's first part, v2's sessions alone or the first
+    /// page of `page_workspace`'s scope, until the whole listing replaces it.
     pub fn installFirstPart(
         self: *SessionPickerCatalogCache,
         source: *session_catalog_cache.ActionableSessionCatalog,
         active_id: ?[]const u8,
+        page: ?PageScope,
     ) !void {
+        const alloc = std.heap.c_allocator;
+        const owned: ?PageScope = if (page) |scope| .{ .workspace = if (scope.workspace) |root| try alloc.dupe(u8, root) else null } else null;
+        errdefer if (owned) |scope| if (scope.workspace) |root| alloc.free(root);
         try self.installAt(source, active_id, io_mod.nanoTimestamp());
         self.complete = false;
+        self.page_scope = owned;
     }
 
     fn installAt(
@@ -580,6 +608,15 @@ pub const SessionPickerLoad = struct {
     pub const PageRequest = struct {
         generation: u64,
         active_id: ?[]u8 = null,
+        /// The page the picker shows first, which the worker reads from the
+        /// store's recent file before it lists every session (D124).
+        first_page: ?FirstPage = null,
+
+        pub const FirstPage = struct {
+            /// Null for every workspace.
+            workspace: ?[]u8,
+            limit: usize,
+        };
 
         pub fn init(
             generation: u64,
@@ -592,8 +629,16 @@ pub const SessionPickerLoad = struct {
             return request;
         }
 
+        /// Asks the worker for the picker's first page of `workspace`, or of
+        /// every workspace when it is null.
+        pub fn withFirstPage(self: *PageRequest, workspace: ?[]const u8, limit: usize) !void {
+            const owned = if (workspace) |root| try std.heap.c_allocator.dupe(u8, root) else null;
+            self.first_page = .{ .workspace = owned, .limit = limit };
+        }
+
         pub fn deinit(self: *PageRequest) void {
             if (self.active_id) |id| std.heap.c_allocator.free(id);
+            if (self.first_page) |page| if (page.workspace) |root| std.heap.c_allocator.free(root);
             self.* = undefined;
         }
     };
@@ -616,6 +661,12 @@ pub const SessionPickerLoad = struct {
         first_part_ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         /// Main-loop-owned: `takeFirstPart` took it.
         first_part_taken: bool = false,
+        /// The first part is the request's first page alone, for its scope,
+        /// not every v2 session.
+        first_part_is_page: bool = false,
+        /// The worker is past its try of the recent file's first page, so the
+        /// loop need not arm its wake for it any more.
+        first_page_tried: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         /// Shared with the app. A listing that still runs when its owner
         /// ends goes to `handed_off` with it.
         store: *session_adapter.Store,
@@ -666,6 +717,9 @@ pub const SessionPickerLoad = struct {
     task: ?*Task = null,
     pending: ?PageRequest = null,
     next_generation: u64 = 1,
+    /// Main-loop-owned: a first page was just put in the picker, so the
+    /// loop draws its frame without sleeping first (S4.10).
+    page_frame_due: bool = false,
 
     /// The owner's end, such as an agent's close on the input loop: stops
     /// the listing, frees it if its worker ended, and otherwise hands it to
@@ -806,6 +860,31 @@ pub const SessionPickerLoad = struct {
         self.task = task;
     }
 
+    /// Whether the running listing's first page may come at any moment: the
+    /// worker has not tried the recent file yet, or the page waits to be
+    /// taken. The loop then arms its wake before it sleeps, and the worker
+    /// wakes it once the page is ready, so the page shows within S4.10's 5 ms.
+    pub fn firstPagePending(self: *const SessionPickerLoad) bool {
+        const task = self.task orelse return false;
+        if (task.request.first_page == null) return false;
+        if (!task.first_page_tried.load(.seq_cst)) return true;
+        return self.firstPageReady();
+    }
+
+    /// Whether a first page waits to be taken. Read after the loop arms its
+    /// wake: a page that came before the arm is found here, and one after it
+    /// wakes the loop (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
+    pub fn firstPageReady(self: *const SessionPickerLoad) bool {
+        const task = self.task orelse return false;
+        return task.first_part_ready.load(.seq_cst) and !task.first_part_taken;
+    }
+
+    /// Whether a first page waits for its frame; says so once.
+    pub fn takePageFrameDue(self: *SessionPickerLoad) bool {
+        defer self.page_frame_due = false;
+        return self.page_frame_due;
+    }
+
     /// The running listing's first part, once the worker has it; taken once.
     pub fn takeFirstPart(self: *SessionPickerLoad) ?*Task {
         const task = self.task orelse return null;
@@ -821,6 +900,34 @@ pub const SessionPickerLoad = struct {
         return task;
     }
 
+    /// Hands the loop the request's first page from the store's recent file,
+    /// when it can say, before the whole listing starts (D124).
+    fn showRecentPage(task: *Task) void {
+        defer {
+            task.first_page_tried.store(true, .seq_cst);
+            loop_wake.notify();
+        }
+        const page = task.request.first_page orelse return;
+        const started = io_mod.nanoTimestamp();
+        const summaries = session_adapter.listRecentPage(
+            task.store,
+            std.heap.c_allocator,
+            page.workspace,
+            page.limit,
+            task.request.active_id,
+        ) catch |err| {
+            debug_trace.logf("core", "session picker first page not read err={s}", .{@errorName(err)});
+            return;
+        } orelse {
+            debug_trace.logf("core", "session picker first page unknown", .{});
+            return;
+        };
+        task.first_part = .{ .summaries = summaries };
+        task.first_part_is_page = true;
+        task.first_part_ready.store(true, .seq_cst);
+        debug_trace.logf("core", "session picker first page listed sessions={d} elapsed_us={d}", .{ summaries.items.len, @divTrunc(io_mod.nanoTimestamp() - started, std.time.ns_per_us) });
+    }
+
     fn threadMain(task: *Task) void {
         // After `done`: wakes an exit that waits for handed-off tasks.
         defer hand_off.noteTaskEnded();
@@ -831,6 +938,9 @@ pub const SessionPickerLoad = struct {
             task: *Task,
 
             pub fn v2Listed(first: @This(), listed: []const session_store.SessionSummary) void {
+                // The recent file's page already shows; the whole listing
+                // replaces it.
+                if (first.task.first_part_ready.load(.acquire)) return;
                 const alloc = std.heap.c_allocator;
                 var part: session_catalog_cache.ActionableSessionCatalog = .{};
                 part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
@@ -850,6 +960,7 @@ pub const SessionPickerLoad = struct {
                 debug_trace.logf("core", "session picker first part listed sessions={d}", .{listed.len});
             }
         };
+        showRecentPage(task);
         const summaries = session_adapter.listSummariesWith(
             task.store,
             std.heap.c_allocator,
@@ -932,7 +1043,8 @@ pub const SessionPickerOpen = struct {
         /// turn yet.
         holds_previous_cycle: bool = false,
         /// The cycle failed to compact, so `cycle` holds only its newest
-        /// turns and Ctrl+O reads nothing older.
+        /// turns, the install says so before them, and Ctrl+O reads nothing
+        /// older.
         cycle_cut: bool = false,
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
@@ -1056,12 +1168,6 @@ pub const SessionPickerOpen = struct {
                     try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
                     visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
-
-                /// The install shows the notices before the turns, where the
-                /// cut cycle starts.
-                pub fn cycleCut(visitor: *@This()) !void {
-                    keepNotice(visitor.task, session_adapter.open_cut_notice);
-                }
             };
             var visitor = Visitor{ .task = self };
             const visit = try session.visitHistorySinceCompaction(alloc, &visitor);
@@ -1107,9 +1213,8 @@ pub const SessionPickerOpen = struct {
             return false;
         }
 
-        /// Keeps a line for the install: what the conversion says, or that
-        /// the open cut a cycle. The line that the open is slow is not kept:
-        /// the row shows the open meanwhile.
+        /// Keeps a line the conversion says for the install. The line that
+        /// the open is slow is not kept: the row shows the open meanwhile.
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
@@ -1973,15 +2078,19 @@ pub const TranscriptArchiveRead = struct {
         back: u32,
         /// The compaction line the cycle opens at, or null at the log's start.
         start: ?session_adapter.LogCursor,
+        /// The compaction line that ends the cycle, or null when it runs to
+        /// the log's end; it bounds the read of a cycle that failed to
+        /// compact.
+        end: ?session_adapter.LogCursor = null,
         /// The transcript's archive generation when the read started: a
         /// compaction, resume, or drop since then makes the read stale.
         generation: u64,
     };
 
-    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
-    /// and `read_ns` until `done`: the input loop reads them only after the
-    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
-    /// rest, and `request` never changes after `start`; `done` and
+    /// Once the read runs, its thread owns `turns`, `damaged`, `cut`,
+    /// `failure`, and `read_ns` until `done`: the input loop reads them only
+    /// after the task's await (`completed`, `reapRetired`, `deinit`). The loop
+    /// owns the rest, and `request` never changes after `start`; `done` and
     /// `cancel_requested` are the two sides' sync points. A cancel that
     /// retires a running read touches only what the loop owns.
     pub const Task = struct {
@@ -1998,6 +2107,9 @@ pub const TranscriptArchiveRead = struct {
         turns: std.ArrayList(types.HistoryTurn) = .empty,
         /// Reading stopped at a damaged line, so turns are missing.
         damaged: bool = false,
+        /// The cycle failed to compact, so `turns` holds only its newest
+        /// turns, and the page says so before them.
+        cut: bool = false,
         failure: ?anyerror = null,
         /// The main thread's replay of the turns read, which runs a few
         /// turns per loop turn so no frame waits for the whole cycle. The
@@ -2032,9 +2144,13 @@ pub const TranscriptArchiveRead = struct {
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
+
+                pub fn cycleCut(visitor: *@This()) !void {
+                    visitor.task.cut = true;
+                }
             };
             var visitor = Visitor{ .task = self };
-            self.damaged = self.reader.visitHistoryCycle(alloc, self.request.start, &visitor) catch |err| blk: {
+            self.damaged = self.reader.visitHistoryCycle(alloc, .{ .start = self.request.start, .end = self.request.end }, &visitor) catch |err| blk: {
                 self.failure = err;
                 break :blk false;
             };
@@ -4432,7 +4548,7 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
         .conversation_language = types.ConversationLanguage.default(),
         .history_len = 1,
     });
-    try cache.installFirstPart(&part, null);
+    try cache.installFirstPart(&part, null, null);
     try std.testing.expect(cache.matches(null));
     // A reopen shows these rows and lists again for v1's.
     try std.testing.expect(!cache.isFresh());

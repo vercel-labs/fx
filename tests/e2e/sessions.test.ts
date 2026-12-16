@@ -888,15 +888,17 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103) and the runtime
-    // context it captured (D94) right after its user message, checkpoints
-    // recovery before the model call and clears it after the call
-    // completes, alongside the model call (D96).
+    // The first turn saves the toolbox menu it sent (D103), the rules its
+    // instructions hold (D93), and the runtime context it captured (D94)
+    // right after its user message, checkpoints recovery before the model
+    // call and clears it after the call completes, alongside the model call
+    // (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
       "item:toolbox_menu",
+      "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
       "item:model_call",
@@ -928,6 +930,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
     gateway.stop();
@@ -1301,7 +1304,15 @@ test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and e
     const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
-    expect(JSON.parse(result.stdout).output).toBe("DANGLING_ANSWER");
+    const answer = JSON.parse(result.stdout);
+    expect(answer.output).toBe("DANGLING_ANSWER");
+    // A script reads the warning in `notices` too, and has no session to resume.
+    expect(answer.session_id).toBe("");
+    expect(answer.notices).toContainEqual({
+      topic: "session",
+      tone: "warning",
+      text: "session persistence unavailable; error=NotDir; continuing without saving",
+    });
     expect(existsSync(join(fixture.root, "missing"))).toBe(false);
   } finally {
     gateway.stop();
@@ -2067,9 +2078,9 @@ test("a full disk fails the turn cleanly and the session resumes after", async (
   }
 }, TIMEOUT * 3);
 
-// A compaction whose save the disk refuses: part of its line may be in the
-// log, and the session takes no more writes (D29, D40), so fx says to reopen
-// the session, and the reopened session reads the log as it is.
+// A compaction whose save the disk refuses: its batch is cut back (D123), and
+// the session takes no more writes (D29, D40), so fx says to reopen the
+// session, and the reopened session reads the log as it is.
 
 const compactionFaultReply = (tag: string) => `${tag}\n` + "Compaction fault reference line. ".repeat(200);
 const compactionFaultModel = "fixture/compaction-fault";
@@ -2155,12 +2166,15 @@ async function blocksInsideCompaction(fixture: Fixture, gateway: any, id: string
   }
 }
 
-/// The log ends in the torn start of a compaction line: nothing was written
+/// The compaction's batch that the disk refused is cut back whole (D123): the
+/// log ends with a complete line and holds no compaction line. Returns the
+/// log's length, which a test compares later to show nothing was written
 /// after the write that failed.
-function expectTornCompactionTail(path: string) {
+function expectCompactionCutBack(path: string): number {
   const text = readFileSync(path, "utf8");
-  const tail = text.slice(text.lastIndexOf("\n") + 1);
-  expect(tail).toContain('"kind":"compacted"');
+  expect(text.endsWith("\n")).toBe(true);
+  expect(text).not.toContain('"kind":"compacted"');
+  return statSync(path).size;
 }
 
 test.skipIf(!tmuxAvailable())("a /compact whose save the disk refuses says to reopen the session, and the reopened session goes on without it", async () => {
@@ -2170,8 +2184,9 @@ test.skipIf(!tmuxAvailable())("a /compact whose save the disk refuses says to re
     await app.session.sendText("/compact");
     await app.session.waitForText(reopenText, TIMEOUT);
     expect(await app.session.capturePane()).not.toContain("Try /compact again");
+    const cutBack = expectCompactionCutBack(log);
     await quitApp(app);
-    expectTornCompactionTail(log);
+    expect(statSync(log).size).toBe(cutBack);
 
     const reopened = await ask(fixture, gateway, ["--resume", id, "Compaction fault after the reopen."], faultEnv);
     expect(reopened.code).toBe(0);
@@ -2192,6 +2207,7 @@ test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused
     await app.session.sendText("/compact");
     await app.session.waitForText(reopenText, TIMEOUT);
     await app.session.waitForComposer(TIMEOUT);
+    const cutBack = expectCompactionCutBack(log);
     await app.session.sendText("/compact");
     // The second compaction has failed once the trace holds two failures; its
     // row then replaces the first one's.
@@ -2203,7 +2219,7 @@ test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused
     const pane = await app.session.capturePane();
     expect(pane).toContain(reopenText);
     expect(pane).not.toContain("Try /compact again");
-    expectTornCompactionTail(log);
+    expect(expectCompactionCutBack(log)).toBe(cutBack);
     await quitApp(app);
   } finally {
     gateway.stop();
@@ -2222,7 +2238,7 @@ test("a turn whose own compaction the disk refuses ends fx ask with the reopen a
     const failed = await askWithSizeLimit(fixture, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
     expect(failed.code).toBe(1);
     expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
-    expectTornCompactionTail(log);
+    expectCompactionCutBack(log);
     const traced = readFileSync(trace, "utf8");
     expect(traced).toContain("event=sessions_v2_compaction_uncertain");
     // The turn ends with no write to end it: none could land.
@@ -2254,10 +2270,11 @@ test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses show
     const pane = await app.session.capturePane();
     expect(pane).not.toContain("Try /compact again");
     expect(pane).not.toContain("Request failed");
-    expectTornCompactionTail(log);
+    const cutBack = expectCompactionCutBack(log);
     await app.session.sendText("/quit");
     expect(await app.session.waitForSessionEnd()).toBe(true);
     await app.session.kill();
+    expect(statSync(log).size).toBe(cutBack);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -2274,12 +2291,12 @@ test("an ACP turn whose own compaction the disk refuses tells the client to reop
     await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
     const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
     expect(failed.error?.message).toBe(reopenText);
-    expectTornCompactionTail(log);
+    const cutBack = expectCompactionCutBack(log);
     // The session takes no more writes (D40), so the next prompt's own
     // compaction cannot save its records either, and says the same.
     const next = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault after the reopen.") }, TIMEOUT);
     expect(next.error?.message).toBe(reopenText);
-    expectTornCompactionTail(log);
+    expect(expectCompactionCutBack(log)).toBe(cutBack);
   } finally {
     await client?.close();
     gateway.stop();
@@ -2293,10 +2310,11 @@ const compactionFaultFile = "fault-notes.txt";
 test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
   const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
   writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
-  // The session's last request is about 15.6K tokens and the file adds about
-  // 7K, so at 65% of the window the turn's first request stays under the
-  // threshold and its second, after the tool step, compacts (60% to 70% do).
-  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "65" };
+  // The session's last request is about 15.5K tokens, about 4.9K of them
+  // instructions and tools, and the file adds about 3.7K, so at 55% of the
+  // room those leave the turn's first request stays under the threshold and
+  // its second, after the tool step, compacts (50% to 60% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "55" };
   const args = ["--resume", id, compactionFaultToolPrompt];
   const acpHome = join(fixture.root, "acp-home");
   let client: AcpRpc | undefined;
@@ -2307,7 +2325,7 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
     const failed = await askWithSizeLimit(fixture, gateway, blocks, args, compactEnv);
     expect(failed.code).toBe(1);
     expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
-    expectTornCompactionTail(log);
+    expectCompactionCutBack(log);
     expect(readFileSync(log, "utf8")).toContain('"read_file"');
 
     const acp: Fixture = { ...fixture, home: acpHome };
@@ -2316,7 +2334,7 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
     await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
     const answered = await client.request("session/prompt", { sessionId: id, ...acpPrompt(compactionFaultToolPrompt) }, TIMEOUT);
     expect(answered.error?.message).toBe(reopenText);
-    expectTornCompactionTail(acpLog);
+    expectCompactionCutBack(acpLog);
     expect(readFileSync(acpLog, "utf8")).toContain('"read_file"');
   } finally {
     await client?.close();
@@ -2472,7 +2490,7 @@ test("a turn with work of its own whose compaction the disk refuses still ends f
     // The turn's own save fails with the disk error too (D40), but the
     // error fx reports is still the compaction's.
     expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
-    expectTornCompactionTail(log);
+    expectCompactionCutBack(log);
     expect(readFileSync(trace, "utf8")).toContain("event=sessions_v2_compaction_uncertain");
   } finally {
     gateway.stop();
@@ -2491,7 +2509,7 @@ test("an ACP turn with work of its own whose compaction the disk refuses still t
     await client.ok("session/load", { sessionId: id, cwd: other.workspace, mcpServers: [] });
     const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
     expect(failed.error?.message).toBe(reopenText);
-    expectTornCompactionTail(log);
+    expectCompactionCutBack(log);
   } finally {
     await client?.close();
     gateway.stop();
@@ -3278,7 +3296,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
 /// then the command alone on its line, so selecting that line copies it.
 function expectForkNoticeAfterReplay(lines: string[], lastReplayed: string, title: string, source: string) {
   const replayed = lines.findLastIndex((line) => line.includes(lastReplayed));
-  const notice = lines.lastIndexOf(`* session forked: ${title}`);
+  const notice = lines.lastIndexOf(`» session forked: ${title}`);
   const label = lines.lastIndexOf(FORK_RESUME_LABEL);
   expect(replayed).toBeGreaterThanOrEqual(0);
   expect(notice).toBeGreaterThan(replayed);
@@ -8749,6 +8767,78 @@ test.skipIf(!tmuxAvailable())("text typed while the app answers steers that turn
   }
 }, TIMEOUT * 4);
 
+for (const input of ["skill", "image"] as const) {
+  test.skipIf(!tmuxAvailable())(`${input} handoff keeps the reply without a cancellation on resume`, async () => {
+    const fixture = createFixture("fx-v2-handoff-");
+    const hold: Hold = { started: false, cancelled: false };
+    const gateway = startFakeGateway([
+      () => heldReply(hold, "BEFORE_HANDOFF\nSTILL_WORKING\n"),
+      fakeGatewayFinalText("AFTER_HANDOFF"),
+      fakeGatewayFinalText("AFTER_REOPEN"),
+      fakeGatewayFinalText("AFTER_CLI"),
+    ], VISION_MODEL);
+    try {
+      const skill = join(fixture.home, ".fx", "skills", "change-focus");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: change-focus\ndescription: Change focus.\n---\nReview the details.\n");
+      const app = await startApp(fixture, gateway, []);
+      await app.session.sendText("Start a long answer.");
+      await app.session.waitForText("BEFORE_HANDOFF", TIMEOUT);
+      if (input === "skill") {
+        await app.session.sendLiteralText("$change-focus");
+        await app.session.waitForText("enter use", TIMEOUT);
+        await app.session.sendKeys("Enter");
+      } else {
+        const image = join(fixture.workspace, "dot.png");
+        writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+        await app.session.pasteText(droppedPath(image));
+        await app.session.waitForText("[Image 1]", TIMEOUT);
+      }
+      await app.session.sendText(" Check the details.");
+      await app.session.waitForReplyAndTurnEnd("AFTER_HANDOFF", TIMEOUT);
+      expect(gateway.requests[1]!.body).toContain("<user_steering>");
+      expect(gateway.requests[1]!.body).not.toContain("<turn_aborted>");
+      await quitApp(app);
+
+      const id = onlySessionId(fixture.home);
+      const resumed = await startApp(fixture, gateway, ["-c"]);
+      const shown = await scrollbackContains(resumed.session, "AFTER_HANDOFF");
+      await resumed.session.sendText("What changed?");
+      await resumed.session.waitForReplyAndTurnEnd("AFTER_REOPEN", TIMEOUT);
+      await quitApp(resumed);
+      const client = await AcpRpc.start(fixture, gateway);
+      try {
+        await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+      } finally {
+        await client.close();
+      }
+      const replay = client.texts("agent_message_chunk").join("\n");
+      const request = gateway.requests.at(-1)!.body;
+      for (const text of [shown, replay, request]) {
+        expect(text).toContain("BEFORE_HANDOFF");
+        expect(text).toContain("AFTER_HANDOFF");
+      }
+      expect(shown).not.toContain("Cancelled");
+      expect(replay).not.toContain("Cancelled");
+      expect(request).not.toContain("<turn_aborted>");
+      const cli = await ask(fixture, gateway, ["--resume", id, "Check once more."]);
+      expect(cli.code).toBe(0);
+      expect(gateway.requests.at(-1)!.body).toContain("AFTER_REOPEN");
+      expect(gateway.requests.at(-1)!.body).not.toContain("<turn_aborted>");
+      const detail = await command(fixture, gateway, ["session", id, "--json"]);
+      expect(JSON.parse(detail.stdout).history[0]).toMatchObject({ kind: "interrupted", steering_handoff: true });
+      const text = await command(fixture, gateway, ["session", id]);
+      expect(text.stdout).toContain("[steering handoff]");
+      expect(text.stdout).not.toContain("[interrupted]");
+      expectWholeLog(fixture, id);
+    } finally {
+      hold.release?.();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+}
+
 test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and the session continues after a resume", async () => {
   const fixture = createFixture("fx-v2-app-cancel-");
   const hold: Hold = { started: false, cancelled: false };
@@ -8784,6 +8874,7 @@ test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and 
     const resumed = await startApp(fixture, gateway, ["-c"]);
     const shown = await scrollbackContains(resumed.session, "AFTER_CANCEL_ANSWER");
     expect(shown).toContain("PARTIAL_BEFORE_CANCEL");
+    expect(countIn(shown, "Cancelled")).toBe(1);
     await resumed.session.sendText("Continue after the resume.");
     await resumed.session.waitForText("AFTER_CANCEL_RESUME", TIMEOUT);
     await quitApp(resumed);

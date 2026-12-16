@@ -16,6 +16,7 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin = @import("builtin");
 const frozen_prefix = @import("frozen_prefix.zig");
 const derived = @import("derived/derived.zig");
+const transcript_store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 const transcript_blocks = render_engine.transcript_blocks;
@@ -1637,8 +1638,6 @@ pub var override_refreshes_for_test: usize = 0;
 /// In test builds, the command blocks the memo's preparations rendered for
 /// their overrides.
 pub var override_blocks_rendered_for_test: usize = 0;
-/// Override refreshes whose entries were out of order, so they mapped them.
-pub var override_index_maps_for_test: usize = 0;
 
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
@@ -1762,6 +1761,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        transcript_store.replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,
@@ -1970,6 +1970,7 @@ fn takeProjectionFromMemo(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
+        transcript_store.replyFollows(self),
         projectionStyle(),
         self.command_output_render.styles,
         checkpoint,
@@ -2092,7 +2093,7 @@ fn commandOutputOverridesFrom(
     const blocks = self.notebook.command_output_blocks.items;
     if (self.layout.cols == 0 or (details.len == 0 and blocks.len == 0)) return overrides;
 
-    var index_of = try EntryIndex.init(alloc, entries, start, checkpoint);
+    var index_of = try command_output_runtime.EntryIndex.init(alloc, entries, start, checkpoint);
     defer index_of.deinit(alloc);
     const lowest_id = index_of.lowest_id;
 
@@ -2174,7 +2175,7 @@ const BlockRows = enum { render, all_hidden };
 
 /// The test-build check of `BlockRows.all_hidden`: every row a block's
 /// compact render names from the start is a command output entry.
-fn expectBlockRowsHidden(self: anytype, alloc: Allocator, index_of: *const EntryIndex, lowest_id: u32) !void {
+fn expectBlockRowsHidden(self: anytype, alloc: Allocator, index_of: *const command_output_runtime.EntryIndex, lowest_id: u32) !void {
     const entries = self.notebook.entries.items;
     for (self.notebook.command_output_blocks.items) |block| {
         if (blockHighestEntryId(&block) < lowest_id) continue;
@@ -2205,75 +2206,6 @@ fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) 
     }
     return highest;
 }
-
-/// Where each entry from `start` on is, by its id. Entries go in with rising
-/// ids, so the walk that finds the lowest id usually finds them in order, and
-/// a lookup is then a binary search; a running command's thousands of output
-/// rows then cost one comparison each, with no map. Entries out of order, as
-/// an insert leaves them, get a map, which keeps an id's first entry.
-const EntryIndex = struct {
-    entries: []const transcript_blocks.TranscriptEntry,
-    start: usize,
-    lowest_id: u32,
-    ascending: bool,
-    map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
-
-    fn init(
-        alloc: Allocator,
-        entries: []const transcript_blocks.TranscriptEntry,
-        start: usize,
-        checkpoint: ?*build_checkpoint.BuildCheckpoint,
-    ) !EntryIndex {
-        var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
-        var previous: ?u32 = null;
-        for (entries[start..]) |entry| {
-            try build_checkpoint.tick(checkpoint);
-            const id = entry.id();
-            if (previous) |before| {
-                if (id <= before) self.ascending = false;
-            }
-            previous = id;
-            self.lowest_id = @min(self.lowest_id, id);
-        }
-        if (self.ascending) return self;
-        if (builtin.is_test) override_index_maps_for_test += 1;
-        errdefer self.map.deinit(alloc);
-        for (entries[start..], start..) |entry, index| {
-            try build_checkpoint.tick(checkpoint);
-            const result = try self.map.getOrPut(alloc, entry.id());
-            if (!result.found_existing) result.value_ptr.* = index;
-        }
-        return self;
-    }
-
-    fn deinit(self: *EntryIndex, alloc: Allocator) void {
-        self.map.deinit(alloc);
-    }
-
-    fn get(self: *const EntryIndex, id: u32) ?usize {
-        if (!self.ascending) return self.map.get(id);
-        var low = self.start;
-        var high = self.entries.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            const middle_id = self.entries[middle].id();
-            if (middle_id == id) return middle;
-            if (middle_id < id) low = middle + 1 else high = middle;
-        }
-        return null;
-    }
-
-    /// Whether `block` shows a line on an entry from `start` on. With the
-    /// entries in order, a block whose highest id reaches the lowest one may
-    /// show none of them only when entries before `start` are out of order;
-    /// its render then finds no entry and adds no override.
-    fn blockShowsAny(self: *const EntryIndex, block: *const command_output_runtime.CommandOutputBlock) bool {
-        if (self.ascending) return true;
-        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
-        while (ids.next()) |id| if (self.map.contains(id)) return true;
-        return false;
-    }
-};
 
 /// The oracle for a projection taken from the memo: builds it in full and
 /// compares. It leaves the test build counters as they were.
@@ -2627,16 +2559,16 @@ test "command output overrides from an entry leave out what the compact projecti
         }
     };
 
-    // Entries in the order of their ids, as appends leave them, and out of
-    // it, as an insert can.
-    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 } };
+    // Entries in the order of their ids, as appends leave them; out of it, as
+    // an insert can; and with an id twice.
+    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 }, .{ 1, 2, 2 } };
     for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
         var source: TestSource = .{ .layout = .{ .cols = cols } };
         defer source.deinit(alloc);
         for (order) |id| {
             try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
         }
-        const maps = override_index_maps_for_test;
+        const maps = command_output_runtime.entry_index_maps_for_test;
         // The block shows entry 2 only on its line, and entry 3 only on a
         // range of pruned lines.
         try source.notebook.command_output_blocks.append(alloc, .{ .total_lines = 2 });
@@ -2649,16 +2581,18 @@ test "command output overrides from an entry leave out what the compact projecti
         var from = try commandOutputOverridesFrom(&source, alloc, 1, .render, null);
         defer derived.freeOverrides(alloc, &from);
         // Only entries out of order need a map to find their rows.
-        const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
-        try std.testing.expectEqual(mapped, override_index_maps_for_test - maps);
+        const ascending = order[0] < order[1] and order[1] < order[2];
+        const mapped: usize = if (cols != 0 and !ascending) 1 else 0;
+        try std.testing.expectEqual(mapped, command_output_runtime.entry_index_maps_for_test - maps);
 
         // A full build draws no overrides at no width. Its two land on
         // command output entries, which the compact projection hides, so the
-        // memo's overrides from an entry leave them out.
+        // memo's overrides from an entry leave them out. With no entry 3, the
+        // pruned range's override lands on no entry.
         try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
         for (full.items.items) |want| {
             try std.testing.expectEqual(transcript_blocks.TranscriptBlockKind.command_output, want.kind);
-            const index = full.entry_indices.get(want.entry_id).?;
+            const index = full.entry_indices.get(want.entry_id) orelse continue;
             try std.testing.expectEqual(@as(?transcript_blocks.RawEntryClass, .command_output), derived.rawClass(source.notebook.entries.items[index]));
         }
         try std.testing.expectEqual(@as(usize, 0), from.items.len);

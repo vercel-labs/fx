@@ -25,9 +25,26 @@ pub fn renderServerNotFound(alloc: Allocator) ![]u8 {
 }
 
 /// `page`, a search's JSON object, with why each server it couldn't look in
-/// was skipped, so a model that found nothing hears why. Takes `page`.
-pub fn withUnavailable(alloc: Allocator, page: []u8, reasons: []const []const u8) ![]u8 {
+/// was skipped, so a model that found nothing hears why, within `max_bytes`:
+/// the last reasons that don't fit give way to one that counts them, and
+/// `page` stays as it is when not even that fits. Takes `page`.
+pub fn withUnavailable(alloc: Allocator, page: []u8, reasons: []const []const u8, max_bytes: usize) ![]u8 {
     if (page.len == 0 or page[page.len - 1] != '}') return page;
+    var shown = reasons.len;
+    while (true) : (shown -= 1) {
+        const candidate = try renderWithUnavailable(alloc, page, reasons[0..shown], reasons.len - shown);
+        if (candidate.len <= max_bytes) {
+            alloc.free(page);
+            return candidate;
+        }
+        alloc.free(candidate);
+        if (shown == 0) return page;
+    }
+}
+
+/// `page` with `reasons`, then a count of the `left_out` ones. The caller
+/// owns the result.
+fn renderWithUnavailable(alloc: Allocator, page: []const u8, reasons: []const []const u8, left_out: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll(page[0 .. page.len - 1]);
@@ -36,22 +53,46 @@ pub fn withUnavailable(alloc: Allocator, page: []u8, reasons: []const []const u8
         if (i > 0) try out.writer.writeByte(',');
         try writeEncodedJsonScalar(alloc, &out.writer, reason);
     }
+    if (left_out > 0) {
+        if (reasons.len > 0) try out.writer.writeByte(',');
+        if (left_out == 1)
+            try out.writer.writeAll("\"1 more MCP server is unavailable too.\"")
+        else
+            try out.writer.print("\"{d} more MCP servers are unavailable too.\"", .{left_out});
+    }
     try out.writer.writeAll("]}");
-    const result = try out.toOwnedSlice();
-    alloc.free(page);
-    return result;
+    return out.toOwnedSlice();
 }
 
 test "a page that matched nothing names the servers the search couldn't look in" {
     const alloc = std.testing.allocator;
     const page = try alloc.dupe(u8, "{\"tools\":[],\"count\":0}");
     // Text for the model is encoded as everywhere else on the page.
-    const out = try withUnavailable(alloc, page, &.{ "MCP server 'linear' needs a login.", "MCP server 'say \"hi\"' is unavailable: it did not start" });
+    const out = try withUnavailable(alloc, page, &.{ "MCP server 'linear' needs a login.", "MCP server 'say \"hi\"' is unavailable: it did not start" }, 4096);
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
         "{\"tools\":[],\"count\":0,\"unavailable\":[\"MCP server 'linear' needs a login.\",\"MCP server 'say &quot;hi&quot;' is unavailable: it did not start\"]}",
         out,
     );
+}
+
+test "the servers a search couldn't look in stay within its limit, and the ones left out are counted" {
+    const alloc = std.testing.allocator;
+    const reasons: []const []const u8 = &.{ "MCP server 'a' needs a login.", "MCP server 'b' needs a login.", "MCP server 'c' is unavailable: it did not start, and it said so at length." };
+    const cases = [_]struct { max_bytes: usize, expected: []const u8 }{
+        .{ .max_bytes = 179, .expected = "{\"tools\":[],\"count\":0,\"unavailable\":[\"MCP server 'a' needs a login.\",\"MCP server 'b' needs a login.\",\"MCP server 'c' is unavailable: it did not start, and it said so at length.\"]}" },
+        .{ .max_bytes = 178, .expected = "{\"tools\":[],\"count\":0,\"unavailable\":[\"MCP server 'a' needs a login.\",\"MCP server 'b' needs a login.\",\"1 more MCP server is unavailable too.\"]}" },
+        .{ .max_bytes = 141, .expected = "{\"tools\":[],\"count\":0,\"unavailable\":[\"MCP server 'a' needs a login.\",\"2 more MCP servers are unavailable too.\"]}" },
+        .{ .max_bytes = 111, .expected = "{\"tools\":[],\"count\":0,\"unavailable\":[\"3 more MCP servers are unavailable too.\"]}" },
+        .{ .max_bytes = 79, .expected = "{\"tools\":[],\"count\":0}" },
+    };
+    for (cases) |case| {
+        const page = try alloc.dupe(u8, "{\"tools\":[],\"count\":0}");
+        const out = try withUnavailable(alloc, page, reasons, case.max_bytes);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.expected, out);
+        try std.testing.expect(out.len <= case.max_bytes);
+    }
 }
 
 /// One tool a search may return. The strings and the tool are borrowed for
@@ -109,9 +150,10 @@ pub fn rank(
             mcp_tool_schema_search_bytes,
         )];
         // In a search of one server, its name is in every tool's server field,
-        // alias, and tags (`tool_names.tagsFor`), so those say nothing about
-        // which tool fits and stay out; the alias still names its tool
-        // exactly as an identity, and the tags add only the tool's own name.
+        // alias, and tags (`tool_names.tagsFor`), and its instructions are the
+        // same for every tool, so those say nothing about which tool fits and
+        // stay out; the alias still names its tool exactly as an identity, and
+        // the tags add only the tool's own name.
         const scoped = request.server != null;
         document.* = .{
             .identities = .{ tool.original_name, tool.prefixed_name },
@@ -126,7 +168,7 @@ pub fn rank(
             .secondary = .{
                 searchable_description,
                 searchable_schema,
-                searchable_instructions,
+                if (scoped) "" else searchable_instructions,
             },
         };
     }
@@ -1026,6 +1068,23 @@ fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: contex
     return rank(alloc, &f.candidates, .{ .query = &query, .kind = .mcp, .server = "srv", .load_schemas = false, .schemas_in_result = true }, limits, null);
 }
 
+test "a page with room for no row offers no cursor, so a search never hands back its own page" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 100, 100, 100 });
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = 64 }, .source = .command_line };
+    var result = try searchWithArguments(&f, alloc, limits);
+    defer result.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const page = parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 0), page.get("tools").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 3), page.get("total_matches").?.integer);
+    try std.testing.expect(page.get("next_cursor").? == .null);
+    try std.testing.expectEqual(@as(i64, 3), page.get("context_limit").?.object.get("omitted_count").?.integer);
+}
+
 test "a search of one server finds its tools by their own words, and a search of every server by the server's name" {
     const alloc = std.testing.allocator;
     const alias_texts = [_][]const u8{ "mcp_shop_get_receipt", "mcp_shop_list_orders", "mcp_shop_echo" };
@@ -1050,7 +1109,8 @@ test "a search of one server finds its tools by their own words, and a search of
         tags_made += 1;
         candidate.* = .{
             .server_name = "shop",
-            .instructions = null,
+            // The server's own instructions, the same for each of its tools.
+            .instructions = "Use the shop server for any receipt.",
             .tool = tool,
             .binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
         };
@@ -1058,6 +1118,10 @@ test "a search of one server finds its tools by their own words, and a search of
     const Case = struct { server: ?[]const u8, query: []const u8, found: []const []const u8 };
     const cases = [_]Case{
         .{ .server = "shop", .query = "shop whalebone zzz", .found = &.{} },
+        // The instructions name the server and its words for every tool, so
+        // they say nothing about which tool fits.
+        .{ .server = "shop", .query = "receipt", .found = &.{"mcp_shop_get_receipt"} },
+        .{ .server = "shop", .query = "shop receipt extra", .found = &.{} },
         .{ .server = "shop", .query = "shop invoice", .found = &.{"mcp_shop_get_receipt"} },
         .{ .server = "shop", .query = "shop invoice extra", .found = &.{} },
         // Its own description holds the server's name, which counts there.

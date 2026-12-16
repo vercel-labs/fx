@@ -1989,6 +1989,49 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     expect(results).toEqual(expected);
   }, 180_000);
 
+  // A session that started on the Token Pass default keeps it as its own
+  // model, so a session/load in a new fx acp runs and shows the model the
+  // session ran, not fx's own AI Gateway default.
+  test("a session that started on the Token Pass default goes on with it after session/load", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    const root = createIsolatedRoot("fx-acp-token-pass-load-");
+    const gateway = startDynamicFakeGateway(() => finalText("TOKEN_PASS_LOAD_OK"), {
+      models: tokenPassCatalog(true),
+      usage: tokenPassCreditsReply(true),
+      titleResponses: Array.from({ length: 4 }, () => finalText("Token Pass Load Title")),
+    } as any);
+    try {
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
+      const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+      const turn = async (savedId: string | null) => {
+        const acp = await AcpClient.create({ cwd: root.workspace, env });
+        try {
+          await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+          const opened = await acp.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd: root.workspace, mcpServers: [] }) as any;
+          if (opened.error) throw new Error(JSON.stringify(opened));
+          const sessionId: string = savedId ?? opened.result.sessionId;
+          const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+          const since = gateway.requests.length;
+          const prompted = await acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Which model answers?" }] }) as any;
+          if (prompted.error) throw new Error(JSON.stringify(prompted));
+          const sent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+          acp.endStdin();
+          await acp.waitForExit();
+          return { sessionId, shown, sent };
+        } finally { await acp.close(); }
+      };
+      const created = await turn(null);
+      const loaded = await turn(created.sessionId);
+      expect({ created: { shown: created.shown, sent: created.sent }, loaded: { shown: loaded.shown, sent: loaded.sent } }).toEqual({
+        created: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+        loaded: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+      });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // Rows S1 to S24: a speed flag of `fx acp` sets the speed of every new
   // session, as it does for `fx ask`, also over the Token Pass start model,
   // which turns off only the speeds no flag set. Each flag runs over the
@@ -2127,11 +2170,17 @@ describe("ACP session pair rule, row by row against fx ask", () => {
           const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
           writeFileSync(join(root.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [identity]: "has_pass" } }));
         }
-        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env };
+        const tracePath = join(root.root, "trace.log");
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env, ...(testCase.saved ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "credits" } : {}) };
         const acp = await AcpClient.create({ cwd: root.workspace, env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
           if (initialized.error) throw new Error(JSON.stringify(initialized));
+          // A saved answer starts a new session at once, without waiting for
+          // the credits check (`requestWaitMs` in token_pass_check.zig). The
+          // session must start after the check replaced the saved answer, so
+          // wait for the check to finish first.
+          if (testCase.saved) await waitForCondition("the credits check to finish", () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("lookup finished"));
           const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
           if (created.error) throw new Error(JSON.stringify(created));
           const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
@@ -3448,10 +3497,11 @@ function acpConversation(body: string): string {
   return JSON.stringify(first < 0 ? [] : prompt.slice(first));
 }
 
-// What an attached file's folder brings: the folder's rules, as a block or
-// as the reminder a later attachment from the same folder gets (D93).
+// What an attached file's folder brings: the folder's rules with fx's note
+// after them, as a block or as the reminder a later attachment from the same
+// folder gets (D93).
 function acpRulesBlock(folder: string, rules: string): string {
-  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>`;
+  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`;
 }
 
 function acpRulesReminder(folder: string): string {
@@ -3564,7 +3614,7 @@ function noticeWrongLanguageReply() {
   ]);
 }
 
-const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const PROVIDER_ERROR_TEXT = `The provider refused the request to ${FAKE_GATEWAY_MODEL}.\n└ invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR`;
 const LANGUAGE_FAILURE_TEXT =
   "The model answered in a different language.\n└ Retry, or name the language in your message.";
 
@@ -10129,6 +10179,37 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const notices of [false, true]) test(
+    `ACP keeps shortened skill descriptions in the trace only ${notices ? "with" : "without"} client notices`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-skill-limit-");
+      const trace = join(root.root, "trace.log");
+      const gateway = startFakeGateway([finalText("ACP_SKILL_REPLY")]);
+      try {
+        const dir = join(root.home, ".fx", "skills", "long-summary");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "SKILL.md"), `---\nname: long-summary\ndescription: Summary ${"word ".repeat(60)}TAIL_SENTINEL\n---\nFull instructions.\n`);
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "skills" },
+        });
+        await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+        const turn = await noticeTurn(client, "Say hello.");
+        const menu = acpTaggedBlock(gateway.requests[0]!.body, "toolbox");
+        expect(menu).toContain("Summary word");
+        expect(menu).not.toContain("TAIL_SENTINEL");
+        expect(turn.messages.map((message) => message.text).join("")).toBe("ACP_SKILL_REPLY");
+        expect(turn.notices).toEqual([]);
+        expect(readFileSync(trace, "utf8")).toContain("1 skill description was cut to the skill_description_bytes limit set by default");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "context limit warnings use ACP session updates and dedupe for the live session",
     async () => {
@@ -10482,7 +10563,10 @@ describe("acp: model-independent", () => {
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
         // An open names the tool by its server and name, never its alias.
-        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
+        expect(toolCall("select_http")?.title).toBe("Loading Fixture echo tool");
+        const completed = prompt.messages.map((message) => message.params?.update).filter((update) => update?.sessionUpdate === "tool_call_update" && update.status === "completed");
+        expect(completed.find((update) => update.toolCallId === "select_http")?.title).toBe("Loaded Fixture echo tool");
+        expect(completed.find((update) => update.toolCallId === "search_http")?.title).toBe("Searched fixture's tools for echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -13696,6 +13780,7 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
+        fakeGatewayToolCall("open_server", "toolbox", { open: "my_srv" }),
         fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
         fakeGatewayToolCall("open_uni", "toolbox", { open: uniEcho }),
         finalText("ACP MCP opened"),
@@ -13704,7 +13789,12 @@ describe("acp: model-independent", () => {
         .map((message) => message.params?.update)
         .filter((update) => update?.sessionUpdate === "tool_call" && update.toolCallId.startsWith("open_"))
         .map((update) => [update.toolCallId, update.title]));
-      const expected = { open_us: "Opening My_srv to echo", open_uni: "Opening ünï to echo" };
+      const expected = { open_server: "Listing My_srv tools", open_us: "Loading My_srv echo tool", open_uni: "Loading ünï echo tool" };
+      const completed = (messages: any[]) => Object.fromEntries(messages
+        .map((message) => message.params?.update)
+        .filter((update) => update?.sessionUpdate === "tool_call_update" && update.status === "completed" && update.toolCallId.startsWith("open_"))
+        .map((update) => [update.toolCallId, update.title]));
+      const done = { open_server: "Listed My_srv tools", open_us: "Loaded My_srv echo tool", open_uni: "Loaded ünï echo tool" };
       try {
         const env = fakeGatewayEnv(root, gateway);
         client = await AcpClient.create({ cwd: root.workspace, env });
@@ -13717,6 +13807,7 @@ describe("acp: model-independent", () => {
         const prompt = await runPrompt(client, "Open the echo tools.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         expect(titles(prompt.messages)).toEqual(expected);
+        expect(completed(prompt.messages)).toEqual(done);
         await client.close();
 
         // The session recorded what each open opened, so a load with no
@@ -13727,6 +13818,7 @@ describe("acp: model-independent", () => {
         const loaded = await readUntilResponses(client, [2]);
         expect(loaded.responses.get(2)!.error).toBeUndefined();
         expect(titles(loaded.messages)).toEqual(expected);
+        expect(completed(loaded.messages)).toEqual(done);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -14063,6 +14155,60 @@ describe("acp: model-independent", () => {
       LIVE_TIMEOUT,
     );
   }
+
+  // Before, an ACP session's host had no folder for the names of each server's tools, so it neither kept them nor named
+  // them at the next launch, as the terminal app and fx ask do.
+  test(
+    "ACP keeps the names of a server's tools, and the next session names them while the server has not answered",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-tool-names-");
+      const hold = join(root.root, "hold");
+      // While `hold` is there, the server waits before it starts, so it answers nothing.
+      const server = {
+        name: "fixture",
+        command: "/bin/sh",
+        args: ["-c", 'while [ -e "$FX_TEST_HOLD" ]; do sleep 0.05; done; exec "$0" "$1"', process.execPath, MCP_STDIO_FIXTURE],
+        env: [{ name: "FX_TEST_HOLD", value: hold }],
+        // A server that is always loaded is waited for before the turn; this one's tools show in the toolbox menu.
+        _meta: { fx: { shared: false, alwaysLoaded: false } },
+      };
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_fixture_echo" }),
+        finalText("LISTED"),
+        finalText("NAMED"),
+      ]);
+      const savedDir = join(root.home, ".fx", "mcp-tools");
+      const startSession = async () => {
+        const started = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await started.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await started.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        return started;
+      };
+      let client: AcpClient | undefined;
+      try {
+        client = await startSession();
+        const listed = await runPrompt(client, "Open the fixture's echo tool.", TIMEOUT);
+        expect(listed.promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+        const files = existsSync(savedDir) ? readdirSync(savedDir) : [];
+        expect(files).toHaveLength(1);
+        expect(JSON.parse(readFileSync(join(savedDir, files[0]!), "utf8"))).toEqual({ version: 1, names: ["echo"] });
+
+        writeFileSync(hold, "");
+        client = await startSession();
+        const named = await runPrompt(client, "Which MCP tools are there?", TIMEOUT);
+        expect(named.promptResult.result.stopReason).toBe("end_turn");
+        expect(acpTaggedBlock(gateway.requests.at(-1)!.body, "toolbox")).toContain("- fixture (1 tool): echo");
+      } finally {
+        rmSync(hold, { force: true });
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 
   // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
   // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
@@ -21766,6 +21912,40 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "session/prompt carries the person's own AGENTS.md edited mid-session as a global-rules update without fx's repository note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-profile-update-");
+      const homePath = join(root.home, ".fx", "AGENTS.md");
+      const homeRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are."];
+      const laterHomeGrant = "ACP_LATER_HOME_GRANT: commit when the tests pass.";
+      writeFileSync(homePath, `${homeRules.join("\n")}\n`);
+      const gateway = startFakeGateway([finalText("first profile turn complete"), finalText("second profile turn complete")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Fix the typo in notes.txt.", TIMEOUT);
+        writeFileSync(homePath, `${[...homeRules, laterHomeGrant].join("\n")}\n`);
+        const second = await runPrompt(client, "Fix the next typo.", TIMEOUT);
+
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const conversation = acpConversation(gateway.requests[1]!.body);
+        const update = conversation.slice(conversation.lastIndexOf("<global-rules-update from="));
+        expect(update).toContain(`+${laterHomeGrant}`);
+        expect(update).toContain("</global-rules-update>");
+        expect(conversation).not.toContain("<project-rules-update");
+        expect(conversation).not.toContain(REPOSITORY_RULES_NOTE);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-context-refresh-");
@@ -21814,6 +21994,59 @@ describe("acp: model-independent", () => {
         const secondTurn = JSON.stringify(secondPrompt.at(-1));
         expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
         expect(secondTurn).toContain(secondMarker);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "session/load in a new process sends the instructions the session saved and carries a rule file edited while it was closed",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-closed-rule-edit-");
+      const firstMarker = "ACP_CLOSED_EDIT_FIRST_SENTINEL";
+      const closedMarker = "ACP_CLOSED_EDIT_WHILE_CLOSED_SENTINEL";
+      const rulesPath = join(root.workspace, "AGENTS.md");
+      writeFileSync(rulesPath, `${firstMarker}\n`);
+      const gateway = startFakeGateway([
+        finalText("first closed edit turn complete"),
+        finalText("resumed closed edit turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        const first = await runPrompt(client, "Run the probe before the restart.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        expect(client.stderr).toBe("");
+        await client.close();
+
+        writeFileSync(rulesPath, `${firstMarker}\n${closedMarker}\n`);
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 });
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }) as any;
+        if (loaded.error) throw new Error(JSON.stringify(loaded));
+        const second = await runPrompt(client, "Run the probe after the restart.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+
+        // The new process sends the instructions the provider cached
+        // (PromptCache.tla closed_edit); the edit rides on its turn's message.
+        type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+        const firstPrompt = (JSON.parse(gateway.requests[0]!.body) as Prompt).prompt;
+        const secondPrompt = (JSON.parse(gateway.requests[1]!.body) as Prompt).prompt;
+        const instructions = (prompt: Prompt["prompt"]) =>
+          JSON.stringify(prompt.filter((message) => message.role === "system"));
+        expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+        expect(instructions(secondPrompt)).not.toContain(closedMarker);
+        const secondTurn = JSON.stringify(secondPrompt.at(-1));
+        expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+        expect(secondTurn).toContain(closedMarker);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -22017,6 +22250,126 @@ describe("acp: model-independent", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "an outside rule file whose folder became a link to a file in a denied folder gets no note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-outside-rule-link-to-denied-");
+      const pkg = join(root.external, "pkg");
+      const secret = join(root.external, "secret");
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(join(pkg, "sub"), { recursive: true });
+      writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
+      writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
+      mkdirSync(secret, { recursive: true });
+      writeFileSync(join(secret, "plain"), "secret plain file\n");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { [`${secret}/**`]: "deny" } } }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "sub", "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("PKG_SUB_RULE_SENTINEL");
+
+        // The rule file's path now runs through the link into the denied
+        // folder, so ask mode must judge it there and say nothing about it.
+        rmSync(pkg, { recursive: true, force: true });
+        symlinkSync(join(secret, "plain"), pkg);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file that a stopped turn's note said was deleted gets no reminder in the continued turn",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-recovered-deleted-rule-");
+      const sub = join(root.workspace, "sub");
+      const rules = join(sub, "AGENTS.md");
+      mkdirSync(join(sub, "child"), { recursive: true });
+      writeFileSync(rules, "SUB_RULE_SENTINEL\n");
+      writeFileSync(join(sub, "file.txt"), "sub file\n");
+      writeFileSync(join(sub, "child", "file.txt"), "child file\n");
+      const stoppedPrompt = "Run the stopped probe.";
+      const notice = "Resuming from unexpected session interruption.";
+      const read = (id: string, path: string) => fakeGatewayToolCall(id, "read_file", { path });
+      let stoppedSends = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Stopped rule probe");
+        if (body.includes(notice)) {
+          if (body.includes("child_read")) return finalText("continued turn complete");
+          if (body.includes("repaired_read")) return read("child_read", join(sub, "child", "file.txt"));
+          // The file is readable again before the continued turn reaches it.
+          rmSync(rules, { force: true });
+          writeFileSync(rules, "SUB_RULE_REPAIRED\n");
+          return read("repaired_read", join(sub, "file.txt"));
+        }
+        // fx dies while the stopped turn's first request is out, after the
+        // turn saved its note that the file is gone.
+        if (body.includes(stoppedPrompt)) {
+          stoppedSends += 1;
+          return new Promise<Response>(() => {});
+        }
+        if (body.includes("first_read")) {
+          rmSync(rules);
+          return finalText("first turn complete");
+        }
+        return read("first_read", join(sub, "file.txt"));
+      });
+      let stopped: AcpClient | null = null;
+      try {
+        stopped = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(stopped);
+        await runPrompt(stopped, "Read the sub file.", TIMEOUT);
+        sendPrompt(stopped, 40, stoppedPrompt);
+        await waitForCondition("the stopped turn's request", () => stoppedSends === 1, TIMEOUT);
+        expect(gateway.requests.at(-1)!.body).toContain("deleted or emptied");
+        const exited = stopped.waitForExit();
+        stopped.kill("SIGKILL");
+        await exited;
+
+        // A link to itself is there but cannot be read, so fx cannot stamp it.
+        symlinkSync("AGENTS.md", rules);
+        client = await loadAcpSession(root, gateway, sessionId);
+        const continued = await continueRecovery(client, 13);
+        expect(continued.error).toBeUndefined();
+        expect(continued.result.stopReason).toBe("end_turn");
+        const bodies = gateway.requests.map((request) => request.body).filter((body) => body.includes(notice));
+        expect(bodies).toHaveLength(3);
+        expect(bodies[1]).toContain("SUB_RULE_REPAIRED");
+        // The rules this turn just sent need no reminder that they still apply.
+        expect(bodies[2]).not.toContain("still apply");
+        expect(client.stderr).toBe("");
+      } finally {
+        await stopped?.close();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
   );
 
   test(
@@ -25639,6 +25992,166 @@ describe("acp: model-independent", () => {
           { session: sessionA, call: "start_a", status: undefined, text: "A-MARK-1" },
           { session: sessionB, call: "start_b", status: undefined, text: "B-MARK-1" },
         ]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // Every `_meta.fx.status` update fx sent, after a round trip with request
+  // `id`, so every line fx wrote before it has been read.
+  const commandStatuses = async (acp: AcpClient, id: number) => {
+    await acp.request("session/set_mode", { modeId: "full-access" }, id);
+    return acp.rawLines.map((line) => JSON.parse(line))
+      .filter((message: any) => message.method === "session/update" && message.params?.update?._meta?.fx?.status !== undefined)
+      .map((message: any) => ({ call: message.params.update.toolCallId, status: message.params.update.status, text: message.params.update._meta.fx.status }));
+  };
+
+  test(
+    "ACP: with experimental.child_cooperation on, a command's status is cleaned and cut, an empty one clears it, none shows while no shell call follows, and an interact that follows again shows the next on its own card",
+    async () => {
+      const root = mcpCallRoot("status-follow", { experimental: { child_cooperation: true } });
+      const fx = JSON.stringify(FX_BIN);
+      const command = [
+        `${fx} session status 'say "hi" \\ back'`,
+        `${fx} session status "$(printf 'red \\033[31mX\\nnext')"`,
+        // 150 two-byte characters: 300 bytes, past the 200 a status keeps.
+        `${fx} session status "$(printf 'α%.0s' $(seq 150))"`,
+        `${fx} session status ''`,
+        "while [ ! -f go ]; do sleep 0.1; done",
+        `${fx} session status WHILE-UNFOLLOWED; echo $? > unfollowed.code`,
+        "while [ ! -f go2 ]; do sleep 0.1; done",
+        `${fx} session status PHASE-2; echo $? > phase2.code`,
+      ].join("; ");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        const prompt = acpLatestPromptText(body);
+        if (prompt.includes("START_STATUS")) {
+          if (body.includes('"toolCallId":"status_run"')) return finalText("RUN_YIELDED");
+          return fakeGatewayToolCall("status_run", "shell", { action: "run", command, yield_time_ms: 2000 });
+        }
+        if (prompt.includes("FOLLOW_STATUS")) {
+          if (body.includes('"toolCallId":"status_interact"')) return finalText("INTERACT_DONE");
+          // The yielded run's result names its shell session.
+          const session = body.slice(body.indexOf('"toolCallId":"status_run"')).match(/shell-\d+/)?.[0];
+          if (!session) throw new Error("expected a yielded shell session");
+          return fakeGatewayToolCall("status_interact", "shell", { action: "interact", session_id: session, yield_time_ms: 20000 });
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "START_STATUS");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        // The run yielded and its turn ended: no shell call follows the command.
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(join(root.workspace, "unfollowed.code"), 15_000)).toBe("0");
+
+        sendPrompt(acp, 31, "FOLLOW_STATUS");
+        const followed = readUntilResponses(acp, [31], TIMEOUT);
+        expect(await waitForTrace(root, "a shell call follows command", 15_000)).toBe(true);
+        writeFileSync(join(root.workspace, "go2"), "");
+        expect((await followed).responses.get(31).result.stopReason).toBe("end_turn");
+        expect(fileValue(join(root.workspace, "phase2.code"))).toBe("0");
+
+        expect(await commandStatuses(acp, 32)).toEqual([
+          { call: "status_run", status: undefined, text: 'say "hi" \\ back' },
+          { call: "status_run", status: undefined, text: "red \\x1b[31mX next" },
+          { call: "status_run", status: undefined, text: "α".repeat(98) + "..." },
+          { call: "status_run", status: undefined, text: "" },
+          { call: "status_interact", status: undefined, text: "PHASE-2" },
+        ]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: with experimental.child_cooperation on, a subagent's command sets a status and hears ok, and no card shows it",
+    async () => {
+      const root = mcpCallRoot("status-subagent", { experimental: { child_cooperation: true } });
+      writeAcpProfile(root.workspace, "worker", { description: "Runs one command", tools: ["shell"] });
+      const fx = JSON.stringify(FX_BIN);
+      let childTurns = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        if (!body.includes('"name":"subagent"')) {
+          childTurns += 1;
+          if (childTurns === 1) return fakeGatewayToolCall("child_command", "shell", { action: "run", command: `${fx} session status CHILD-MARK; echo $? > child.code` });
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "worker", message: "Run the command." },
+        });
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "Delegate the command.");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        expect(await waitForValue(join(root.workspace, "child.code"), 15_000)).toBe("0");
+        expect(await commandStatuses(acp, 31)).toEqual([]);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A command that speaks the bridge's protocol itself, as `fx session
+  // status` does, and keeps the reply's header line.
+  const rawStatusCommand = (text: string) => [
+    "python3 - <<'PY' > reply.txt; echo $? > call.code",
+    "import json, os, socket",
+    "conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "conn.connect(os.environ['FX_MCP_CALL_SOCKET'])",
+    `conn.sendall((json.dumps({'v': 1, 'token': os.environ['FX_MCP_CALL_TOKEN'], 'op': 'status', 'text': ${JSON.stringify(text)}}) + chr(10)).encode())`,
+    "data = b''",
+    "while True:",
+    "    chunk = conn.recv(65536)",
+    "    if not chunk:",
+    "        break",
+    "    data += chunk",
+    "print(data.decode().split(chr(10))[0])",
+    "PY",
+  ].join("\n");
+
+  test(
+    "ACP: with experimental.child_cooperation off, a command that sends a status over the bridge itself hears ok, and no card shows it",
+    async () => {
+      // The session's MCP tools give the command the bridge, with the experiment off.
+      const root = mcpCallRoot("status-off", {});
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        if (body.includes('"toolCallId":"off_shell"')) return finalText("RAW_DONE");
+        if (acpLatestPromptText(body).includes("RAW_STATUS")) {
+          return fakeGatewayToolCall("off_shell", "shell", { action: "run", command: rawStatusCommand("RAW-WHILE-OFF") });
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "RAW_STATUS");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        expect(JSON.parse(fileValue(join(root.workspace, "reply.txt"))).status).toBe("ok");
+        expect(await commandStatuses(acp, 31)).toEqual([]);
         expect(acp.stderr).toBe("");
       } finally {
         await acp?.close();
@@ -29859,6 +30372,10 @@ test(
         const starts = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === call.id);
         expect(JSON.stringify(starts.map((update: any) => update.rawInput)), call.id).toContain("http://[redacted]@example.com/a");
       }
+      // The carried run keeps the spaces around its name, and is a fetch all the same (FXC-4944).
+      const padded = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === "run_padded");
+      expect(padded.length).toBeGreaterThan(0);
+      for (const update of padded) expect(update.kind).toBe("fetch");
     };
 
     let client: AcpClient | undefined;
