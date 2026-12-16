@@ -12552,6 +12552,21 @@ test "a subagent's report after a live command group leaves the reply from the a
     try expectGridContains(&h, "The check passed.");
 }
 
+test "a late output append keeps the shown reply and the completed command mark" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    try runLiveGroupedPrintf(&h);
+    try showReplyTail(&h);
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&h.shell, alloc, &h.metrics, "late output\n", .command_output);
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    try expectGridContains(&h, "The check passed.");
+}
+
 test "a store write that keeps the shown reply projects the group it closes as the screen shows it" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 92, 15, 3);
@@ -18226,4 +18241,188 @@ test "short-screen chains whose cut step landed on a pending reset frame keep ev
     // ends fx by design (`TerminalRedrawCut`). The step now waits until no
     // reset is pending.
     for ([_]u64{ 30128, 30187, 30236 }) |seed| _ = try expectShortStartChainKeepsEveryRowOnce(seed, false);
+}
+
+fn captureVisibleGridLines(h: *Harness, alloc: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= h.vt.rows) : (row += 1) {
+        row_buf.clearRetainingCapacity();
+        try h.vt.rowText(row, &row_buf);
+        try out.appendSlice(alloc, std.mem.trimEnd(u8, row_buf.items, " "));
+        try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn runLateCommandOutputGridScenario(
+    cols: u16,
+    rows: u16,
+    emit_output: bool,
+) ![]u8 {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, cols, rows, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "earlier-bg-cmd" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = cmd_id,
+        .text = "● Running sh bg.sh",
+    } });
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    // First line committed into assistant_turn, second line live in assistant_tail.
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, "Committed intro line.\nLIVE_REPLY_VISIBLE while command runs and more ", &committed);
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    const intro_row = try findRowContaining(&h, "Committed intro line.");
+    const live_row = try findRowContaining(&h, "LIVE_REPLY_VISIBLE");
+    try std.testing.expectEqual(intro_row + 1, live_row);
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "LIVE_REPLY_VISIBLE"));
+
+    const styles: transcript_runtime.Styles = .{};
+    if (emit_output) {
+        // Earlier command emits three lines during the live reply pause, then flushes
+        // summary and updates its own status with a nonzero process presentation.
+        for ([_][]const u8{ "bg warn one\n", "bg warn two\n", "bg warn three\n" }) |line| {
+            try h.shell.writeCommandOutputChunkForLifecycle(alloc, &h.metrics, styles, cmd_id, .stdout, line, true);
+            try h.renderTranscriptFrame();
+            try h.flush();
+            try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "LIVE_REPLY_VISIBLE"));
+            try std.testing.expectEqual(intro_row + 1, try findRowContaining(&h, "LIVE_REPLY_VISIBLE"));
+        }
+        try h.shell.flushCommandOutputSummaryForLifecycle(alloc, &h.metrics, styles, cmd_id, true);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "LIVE_REPLY_VISIBLE"));
+    }
+
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = cmd_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran sh bg.sh" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+    } });
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "LIVE_REPLY_VISIBLE"));
+    try std.testing.expectEqual(intro_row + 1, try findRowContaining(&h, "LIVE_REPLY_VISIBLE"));
+
+    // Live reply finishes and hands off atomically to its own committed rows.
+    try processor.push(alloc, "done.\n", &committed);
+    try processor.flush(alloc, &committed);
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+    try std.testing.expectEqual(@as(usize, 0), h.shell.assistant_tail.items.len);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "LIVE_REPLY_VISIBLE"));
+    try std.testing.expectEqual(intro_row + 1, try findRowContaining(&h, "LIVE_REPLY_VISIBLE"));
+    _ = try findRowContaining(&h, "done.");
+
+    return captureVisibleGridLines(&h, alloc);
+}
+
+test "earlier command output keeps live reply visible on every frame and matches silent completion at 80x24 and 155x79" {
+    const alloc = std.testing.allocator;
+    for ([_][2]u16{ .{ 80, 24 }, .{ 155, 79 } }) |size| {
+        const with_output = try runLateCommandOutputGridScenario(size[0], size[1], true);
+        defer alloc.free(with_output);
+        const silent = try runLateCommandOutputGridScenario(size[0], size[1], false);
+        defer alloc.free(silent);
+        try std.testing.expectEqualStrings(silent, with_output);
+    }
+}
+
+test "cancel after late command output freezes partial live reply once and ignores stale turn finish" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    // Finalize turn 1 so a stale turn_finished(1) can be replayed during turn 2.
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 2, .call_id = "bg-before-cancel" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = cmd_id,
+        .text = "● Running sh bg.sh",
+    } });
+
+    h.shell.markAssistantAttemptStart();
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, "Committed before cancel.\nPARTIAL_LIVE_CANCEL still streaming now ", &committed);
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const intro_row = try findRowContaining(&h, "Committed before cancel.");
+
+    // Late command output and a stale turn_finished from turn 1 keep turn 2's live reply.
+    try h.shell.writeCommandOutputChunkForLifecycle(alloc, &h.metrics, .{}, cmd_id, .stdout, "late-1\nlate-2\nlate-3\n", true);
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 1), h.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(intro_row + 1, try findRowContaining(&h, "PARTIAL_LIVE_CANCEL"));
+
+    // Deliberate cancellation freezes partial text once (continuing without a blank gap) and marks Cancelled.
+    try h.shell.freezeAssistantTail(alloc, "cancel");
+    try h.shell.writeTurnCancellation(alloc, &h.metrics, true, .none);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 0), h.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "PARTIAL_LIVE_CANCEL"));
+    try std.testing.expectEqual(intro_row + 1, try findRowContaining(&h, "PARTIAL_LIVE_CANCEL"));
+    _ = try findRowContaining(&h, "Cancelled");
+
+    // Attempt restart discards stale tail text from a failed attempt.
+    h.shell.markAssistantAttemptStart();
+    const retry_events = try alloc.alloc(assistant_presentation.Event, 1);
+    retry_events[0] = .{ .text = try alloc.dupe(u8, "STALE_FAILED_ATTEMPT_TAIL") };
+    const staged_id = h.shell.stageAssistantTail(alloc, retry_events);
+    h.shell.applyStagedAssistantTail(alloc, staged_id);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    _ = try findRowContaining(&h, "STALE_FAILED_ATTEMPT_TAIL");
+
+    try std.testing.expect(try h.shell.discardAssistantAttempt(alloc));
+    try std.testing.expectEqual(@as(usize, 0), h.shell.assistant_tail.items.len);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "STALE_FAILED_ATTEMPT_TAIL"));
 }

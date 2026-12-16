@@ -572,9 +572,8 @@ ShownMatchesFull ==
 \* memo and floors with its own notes (`source_preparation.zig`
 \* `takeProjectionFromMemo`), is a full render of what it holds: every test
 \* build compares the two (`projection_oracle`). It projects the reply its
-\* commit leaves on screen, its source's (`replyFollows`; here a commit
-\* keeps the tail, while the code's drops it when the commit appends a row,
-\* and the shadow then projects none). Mutant "shadow-drops-tail" projects
+\* commit leaves on screen (`replyFollows`). Late output keeps the source's
+\* reply until a handoff or turn boundary. Mutant "shadow-drops-tail" projects
 \* none, as a shadow that reads its own empty tail does, and so reuses a
 \* memo its source built with the reply.
 ShadowTail(s) == IF Mutant = "shadow-drops-tail" THEN FALSE ELSE tail[s]
