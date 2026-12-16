@@ -1893,7 +1893,12 @@ fn configureCommandTrace(alloc: Allocator) void {
 /// to why. The caller owns the text.
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch, kept_text: ?*?[]u8) !void {
     var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
-    const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |catalog|
+    // While the gateway endpoint is set, the login goes to no Gateway
+    // address, so no team is checked: the new login is saved for when the
+    // endpoint is removed, and `runLoginCommand` says the endpoint is in use.
+    const team_check: ?auth_runtime.GatewayTeamCheck = if (credentials.gatewayEndpointRefuses(.fx_login))
+        null
+    else if (cfg.provider_set.gateway.model_catalog) |catalog|
         .{ .catalog_provider = catalog, .models_path = cfg.models_path }
     else
         null;

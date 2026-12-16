@@ -16473,6 +16473,36 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
+  test("fx login vercel with a gateway endpoint set saves the new login over the earlier one without a team check, and says the endpoint is in use", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-endpoint-")));
+    const issuer = startCliLoginIssuer({ id: "team_new", slug: "new-team", name: "New Team" });
+    const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      chmodSync(join(home, ".fx"), 0o700);
+      writeFileSync(
+        join(home, ".fx", "settings.json"),
+        JSON.stringify({ gateway_endpoint: { base_url: gateway.baseUrl, key_file: "endpoint.key" } }) + "\n",
+        { mode: 0o600 },
+      );
+      writeFileSync(join(home, ".fx", "endpoint.key"), "vck_endpoint_secret\n", { mode: 0o600 });
+      const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
+      expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(r.stdout).toContain("Signed in to Vercel.");
+      expect(r.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.\n");
+      // While the endpoint is set, the login goes to no Gateway address, so no
+      // team is checked and the new login is saved for when it is removed.
+      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+      expect(saved.team_id).toBe("team_new");
+      expect(issuer.revocations).toEqual([]);
+      expect(modelRequests.filter((request) => request.authorization === "Bearer cli-login-token")).toEqual([]);
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("a first fx login vercel saves its login when AI Gateway refuses its team, as no other login is lost", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-first-refused-")));
     const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
