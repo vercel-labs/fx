@@ -1879,6 +1879,8 @@ async function launchRouteRecoveryTui(
     cmd?: string;
     /// Trace scopes fx writes to the returned `tracePath`.
     traceScopes?: string;
+    width?: number;
+    height?: number;
   } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -1900,8 +1902,8 @@ async function launchRouteRecoveryTui(
   session = await TmuxSession.create({
     cmd: options.cmd,
     cwd: workspace,
-    width: 72,
-    height: 24,
+    width: options.width ?? 72,
+    height: options.height ?? 24,
     minimumHistoryLines: 200,
     stderrPath,
     env: {
@@ -3417,6 +3419,200 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       await session!.kill();
       session = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview past 4 KiB shows held eligible chunk before finish and commits full reply once",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-accept-",
+          [() => held.response],
+        );
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged accept request",
+        );
+
+        let sentBytes = 0;
+        const send = (chunk: string) => {
+          sentBytes += Buffer.byteLength(chunk);
+          held.send(chunk);
+        };
+        send("```txt\n");
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          send(`row-${id} 1234567890 1234567890 1234567890 123456789\n`);
+        }
+        send("```\n");
+        expect(sentBytes).toBeGreaterThan(4096);
+        send("HELD_AFTER_4K_READY ");
+
+        await session!.waitForText("HELD_AFTER_4K_READY", TIMEOUT);
+
+        held.release("DONE_AFTER_4K.");
+        await session!.waitForReplyAndTurnEnd("DONE_AFTER_4K.", TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).toContain("row-001");
+        expect(scrollback).toContain("row-085");
+        expect(scrollback).toContain("DONE_AFTER_4K.");
+        expect(scrollback.split("HELD_AFTER_4K_READY").length - 1).toBe(1);
+        expect(queuedGateway.requests).toHaveLength(1);
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview at 155x79 keeps all 45x105 visible lines past 4 KiB together and retains partial rows once on cancel",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const nextReply = "NEXT_TURN_CLEAN_45X105.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-45x105-",
+          [() => held.response, fakeGatewayFinalText(nextReply)],
+          { width: 155, height: 79 },
+        );
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged 45x105 request",
+        );
+
+        let sentBytes = 0;
+        const send = (chunk: string) => {
+          sentBytes += Buffer.byteLength(chunk);
+          held.send(chunk);
+        };
+        send("```txt\n");
+        const filler = "1234567890 ".repeat(8) + "12345678";
+        for (let i = 1; i <= 45; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `vis-${id} ${filler}\n`;
+          expect(Buffer.byteLength(line)).toBe(105);
+          send(line);
+        }
+        send("```\n");
+        expect(sentBytes).toBeGreaterThan(4096);
+        send("EXTRA_VISIBLE_45X105");
+
+        const pane = await session!.waitForText("EXTRA_VISIBLE_45X105", TIMEOUT);
+        for (let i = 1; i <= 45; i++) {
+          expect(pane).toContain(`vis-${String(i).padStart(3, "0")}`);
+        }
+
+        await session!.sendInterruptEscapePair(TIMEOUT);
+        await session!.waitForText("Cancelled", TIMEOUT);
+        held.dispose();
+        await session!.waitForComposer(TIMEOUT);
+
+        await session!.sendText("Say hello in one word.");
+        await session!.waitForReplyAndTurnEnd(nextReply, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback.split("vis-001").length - 1).toBe(1);
+        expect(scrollback.split("vis-045").length - 1).toBe(1);
+        expect(scrollback.split("EXTRA_VISIBLE_45X105").length - 1).toBe(1);
+        expect(scrollback.split(nextReply).length - 1).toBe(1);
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "staged language preview past 4 KiB shows held chunk before rejection retry and never commits rejected text",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const accepted = "RETRY_ENGLISH_ACCEPTED_4K.";
+      try {
+        const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+          "fx-tui-staged-4k-reject-",
+          [() => held.response, fakeGatewayFinalText(accepted)],
+        );
+        const home = join(root!, "home");
+
+        await session!.sendText(
+          "The lockfile is broken again. Say what you will inspect next.",
+        );
+        await waitForCondition(
+          () => queuedGateway.requests.length === 1,
+          "staged reject request",
+        );
+
+        let sentBytes = 0;
+        for (let i = 1; i <= 85; i++) {
+          const id = String(i).padStart(3, "0");
+          const line = `第${id}行：我会先检查锁文件和依赖清单配置。\n`;
+          sentBytes += Buffer.byteLength(line);
+          held.send(line);
+        }
+        expect(sentBytes).toBeGreaterThan(4096);
+        held.send("末尾待检行继续检查锁文件。\n");
+
+        await session!.waitForText("末尾待检行继续检查锁文件", TIMEOUT);
+
+        held.release("");
+        await session!.waitForReplyAndTurnEnd(accepted, TIMEOUT);
+        await session!.waitForComposer(TIMEOUT);
+
+        const scrollback = await session!.captureFullScrollback();
+        expect(scrollback).toContain(accepted);
+        expect(scrollback.split(accepted).length - 1).toBe(1);
+        expect(scrollback).not.toContain("末尾待检行继续检查锁文件");
+        expect(scrollback).not.toContain("第001行");
+        expect(queuedGateway.requests).toHaveLength(2);
+        expect(queuedGateway.requests[1]!.body).toContain(
+          "The previous candidate used a different language",
+        );
+
+        const sessions = rootSessionIds(home);
+        expect(sessions).toHaveLength(1);
+        const stored = savedText(home, sessions[0]!);
+        expect(stored).toContain(accepted);
+        expect(stored).not.toContain("末尾待检行继续检查锁文件");
+        expect(stored).not.toContain("第001行");
+        expect(session!.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session!.kill();
+        session = null;
+      } finally {
+        held.dispose();
+      }
     },
     TIMEOUT * 2,
   );

@@ -1644,11 +1644,11 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushThematicRule(app, agent);
         }
 
-        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, events);
-            assistant_presentation.freeEventSlice(alloc, events);
+            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, update);
+            update.deinit(alloc);
         }
 
         fn agentPushToolLifecycle(
@@ -1953,15 +1953,22 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
-                assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+            if (update.mode == .replace and update.events.len == 0 and !app.pacer.hasPendingText()) {
+                update.deinit(std.heap.c_allocator);
+                app.pacer.dropTail();
+                app.shell.discardStagedAssistantTail();
                 app.shell.clearAssistantTail(app.alloc);
                 return;
             }
-            const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
+            const id = app.shell.stageAssistantTailUpdate(
+                std.heap.c_allocator,
+                update.mode,
+                update.prefix_delta,
+                update.events,
+            );
             try app.pacer.setTail(app.alloc, id);
         }
 
@@ -2252,7 +2259,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }
@@ -2403,7 +2410,20 @@ const FakeShell = struct {
         return 0;
     }
 
+    fn stageAssistantTailUpdate(
+        _: *FakeShell,
+        alloc: std.mem.Allocator,
+        _: assistant_presentation.AssistantTailMode,
+        prefix_delta: []u8,
+        events: []assistant_presentation.Event,
+    ) u64 {
+        if (prefix_delta.len > 0) alloc.free(prefix_delta);
+        assistant_presentation.freeEventSlice(alloc, events);
+        return 0;
+    }
+
     pub fn clearAssistantTail(_: *FakeShell, _: std.mem.Allocator) void {}
+    pub fn discardStagedAssistantTail(_: *FakeShell) void {}
 
     pub fn replaceableEntryId(self: *FakeShell) ?u32 {
         _ = self;

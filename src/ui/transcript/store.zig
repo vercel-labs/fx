@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -3148,6 +3149,150 @@ pub fn freeAssistantTail(self: anytype, alloc: Allocator) void {
     for (self.assistant_tail.items) |*entry| entry.deinit(alloc);
     self.assistant_tail.deinit(alloc);
     self.assistant_tail = .empty;
+    if (comptime @hasField(@TypeOf(self.*), "staged_tail_prefix")) {
+        self.staged_tail_prefix.active = false;
+        self.staged_tail_prefix.capped_traced = false;
+    }
+}
+
+/// Applies only the staged prefix delta of a skipped incremental tail update,
+/// without touching committed entries or requesting a paint yet.
+pub fn applyStagedTailPrefixOnly(
+    self: anytype,
+    alloc: Allocator,
+    mode: assistant_presentation.AssistantTailMode,
+    prefix_delta: []const u8,
+) !void {
+    const was_shown = self.assistant_tail.items.len > 0;
+    switch (mode) {
+        .replace => {
+            freeAssistantTail(self, alloc);
+            noteTailShownChange(self, was_shown);
+            return;
+        },
+        .staged_start => freeAssistantTail(self, alloc),
+        .staged_extend => {},
+    }
+    if (prefix_delta.len > 0) {
+        try appendStagedTailPrefix(self, alloc, prefix_delta);
+    }
+    noteTailShownChange(self, was_shown);
+}
+
+/// Applies an incremental staged-tail update: `.staged_start` clears any prior
+/// tail, installs `prefix_delta` as entry 0 when non-empty, and places
+/// `open_entries` after it; `.staged_extend` appends `prefix_delta` in-place
+/// without copying earlier lines on open-line updates and replaces only the
+/// open entries after entry 0. Staged entries stay in `assistant_tail` and
+/// never enter `notebook.entries` or scrollback history before accept
+/// (`tests/tla/assistant_stream/StagedPreview.tla` `StagedNeverInHistory`).
+pub fn applyStagedTailUpdate(
+    self: anytype,
+    alloc: Allocator,
+    mode: assistant_presentation.AssistantTailMode,
+    prefix_delta: []const u8,
+    open_entries: []TranscriptEntry,
+) !void {
+    var handed_off = false;
+    errdefer if (!handed_off) {
+        for (open_entries) |*entry| entry.deinit(alloc);
+        alloc.free(open_entries);
+    };
+    const was_shown = self.assistant_tail.items.len > 0;
+    if (mode == .staged_start) freeAssistantTail(self, alloc);
+    if (prefix_delta.len > 0) {
+        try appendStagedTailPrefix(self, alloc, prefix_delta);
+    }
+    handed_off = true;
+    try replaceOpenAssistantTailEntriesWithPrev(self, alloc, open_entries, was_shown);
+}
+
+fn replaceOpenAssistantTailEntriesWithPrev(
+    self: anytype,
+    alloc: Allocator,
+    open_entries: []TranscriptEntry,
+    was_shown: bool,
+) !void {
+    errdefer {
+        for (open_entries) |*entry| entry.deinit(alloc);
+        alloc.free(open_entries);
+    }
+    const keep_prefix_count: usize = if (self.staged_tail_prefix.active) 1 else 0;
+    try self.assistant_tail.ensureTotalCapacity(alloc, keep_prefix_count + open_entries.len);
+    for (self.assistant_tail.items[keep_prefix_count..]) |*old_entry| old_entry.deinit(alloc);
+    self.assistant_tail.items.len = keep_prefix_count;
+    self.assistant_tail.appendSliceAssumeCapacity(open_entries);
+    alloc.free(open_entries);
+    noteTailShownChange(self, was_shown);
+    requestTranscriptPaint(self);
+}
+
+fn appendStagedTailPrefix(
+    self: anytype,
+    alloc: Allocator,
+    prefix_delta: []const u8,
+) !void {
+    if (self.staged_tail_prefix.active) {
+        std.debug.assert(self.assistant_tail.items.len > 0 and self.assistant_tail.items[0] == .assistant_turn);
+        try self.assistant_tail.items[0].assistant_turn.segments.text.appendSlice(alloc, prefix_delta);
+    } else {
+        var segments: AssistantTurnSegments = .{};
+        errdefer segments.deinit(alloc);
+        try segments.text.appendSlice(alloc, prefix_delta);
+        try self.assistant_tail.insert(alloc, 0, .{ .assistant_turn = .{
+            .id = tail_entry_id,
+            .segments = segments,
+        } });
+        self.staged_tail_prefix.active = true;
+    }
+    capStagedTailPrefix(self, alloc);
+}
+
+/// Bounds the retained staged prefix to `notebook.max_transcript_bytes`
+/// (`RULES.md` R1.8, R3.7), far past any terminal viewport so visible lines
+/// stay intact while multi-megabyte staged replies stay bounded.
+fn capStagedTailPrefix(self: anytype, alloc: Allocator) void {
+    const cap = self.notebook.max_transcript_bytes;
+    if (cap == 0 or !self.staged_tail_prefix.active) return;
+    var text = &self.assistant_tail.items[0].assistant_turn.segments.text;
+    if (text.items.len <= cap) return;
+    const cut = safePrefixTrimStart(text.items, cap);
+    if (cut == 0) return;
+    if (!self.staged_tail_prefix.capped_traced) {
+        self.staged_tail_prefix.capped_traced = true;
+        debug_trace.logf(
+            "transcript",
+            "staged tail prefix trimmed kind=staged_tail_prefix size={d} cap_bytes={d} reason=max_transcript_bytes",
+            .{ cut, cap },
+        );
+    }
+    const kept = text.items.len - cut;
+    if (kept > 0) @memmove(text.items[0..kept], text.items[cut..]);
+    text.items.len = kept;
+    if (text.capacity > cap *| 2) text.shrinkAndFree(alloc, kept);
+}
+
+pub fn safePrefixTrimStart(items: []const u8, cap: usize) usize {
+    if (items.len <= cap) return 0;
+    const excess = items.len - cap;
+    if (std.mem.findScalarPos(u8, items, excess - 1, '\n')) |nl| {
+        if (nl + 1 < items.len) return nl + 1;
+    }
+    const line_start = if (std.mem.findScalarLast(u8, items[0 .. excess - 1], '\n')) |prev_nl|
+        prev_nl + 1
+    else
+        0;
+    var pos = line_start;
+    while (pos < excess) {
+        if (items[pos] == 0x1b) {
+            const seq_end = display_width.ansiSequenceEnd(items, pos);
+            pos = if (seq_end > pos) seq_end else pos + 1;
+        } else {
+            const unit_len = display_width.displayUnitAt(items, pos).byte_len;
+            pos += @max(@as(usize, 1), unit_len);
+        }
+    }
+    return @min(pos, items.len);
 }
 
 /// Freezes the shown tail into committed entries, as it was drawn, when a turn
@@ -3260,7 +3405,7 @@ pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_present
             try entries.append(alloc, .{ .assistant_code_block = .{ .id = tail_entry_id, .block = owned } });
         },
         .thematic_rule => try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = tail_entry_id } }),
-        .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+        .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
     };
     return entries.toOwnedSlice(alloc);
 }
