@@ -238,16 +238,7 @@ pub const Agent = struct {
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {
-        if (comptime builtin.single_threaded) {
-            if (self.trace_chat == 0) self.trace_chat = diagnostics.openChat();
-            return self.trace_chat;
-        }
-        const chat = @atomicLoad(u64, &self.trace_chat, .acquire);
-        if (chat != 0) return chat;
-        const opened = diagnostics.openChat();
-        const raced = @cmpxchgStrong(u64, &self.trace_chat, 0, opened, .acq_rel, .acquire) orelse return opened;
-        diagnostics.closeChat(opened);
-        return raced;
+        return diagnostics.chatIn(&self.trace_chat);
     }
 
     /// Closes this instance's chat, as its session ends; its next use opens
@@ -298,4 +289,41 @@ test "an agent's worker that ended is joined at once, and one that runs past the
     go.set(io);
     try std.testing.expect(agent.waitWorkerEnded(io, now + 60_000));
     try std.testing.expectEqual(@as(?std.Thread, null), agent.worker_thread);
+}
+
+test "agents that race to open the last free trace totals keep them in every recorder" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    const capacity = @import("../shared/chat_totals.zig").capacity;
+    const Racer = struct {
+        fn run(agent: *Agent, go: *std.Io.Event) void {
+            go.waitUncancelable(std.testing.io);
+            _ = agent.traceChat();
+        }
+    };
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    for (0..capacity - 1) |_| _ = diagnostics.openChat();
+    for (0..200) |_| {
+        var agent: Agent = .{};
+        var go: std.Io.Event = .unset;
+        var racers: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (racers[0..started]) |racer| racer.join();
+        errdefer go.set(io);
+        for (&racers) |*racer| {
+            racer.* = try std.Thread.spawn(.{}, Racer.run, .{ &agent, &go });
+            started += 1;
+        }
+        go.set(io);
+        for (racers) |racer| racer.join();
+        started = 0;
+        const chat = agent.trace_chat;
+        try std.testing.expect(diagnostics.chatNetworkLifetimeStats(chat) != null);
+        try std.testing.expect(diagnostics.chatToolCallLifetimeStats(chat) != null);
+        try std.testing.expect(diagnostics.chatSubagentTurnTotal(chat) != null);
+        try std.testing.expect(diagnostics.chatAutoReviewCounts(chat) != null);
+        try std.testing.expect(diagnostics.chatCompactionFailureCount(chat) != null);
+        agent.closeTraceChat();
+    }
 }

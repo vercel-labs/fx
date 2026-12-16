@@ -97,6 +97,10 @@ pub const Review = struct {
     reused: bool = false,
     /// See `Record.chat`.
     chat: u64 = 0,
+    /// The newest open chat when it was kept, set by the recorder: a review
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
     call_id_len: u8 = 0,
     tool_name_buf: [max_tool_name_len]u8 = @splat(0),
@@ -242,6 +246,7 @@ fn fill(slot: *Review, input: Record) void {
         .origin = input.origin,
         .reused = input.reused,
         .chat = input.chat,
+        .newest_chat = chat_counts.newest,
         .action_total_bytes = @intCast(@min(input.action.len, std.math.maxInt(u32))),
         .rationale_total_bytes = @intCast(@min(input.rationale.len, std.math.maxInt(u32))),
     };
@@ -266,7 +271,7 @@ pub fn record(input: Record) void {
     fill(recent.next(), input);
     if (input.outcome != .clear) fill(held.next(), input);
     count(&counts, input);
-    chat_counts.add(input.chat, count, input);
+    chat_counts.add(input.chat, chat_counts.newest, count, input);
 }
 
 fn count(into: *Counts, input: Record) void {

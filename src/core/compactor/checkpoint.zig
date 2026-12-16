@@ -349,12 +349,13 @@ pub fn legacyStateRef(summary: []const u8) ?LegacyStateRef {
 /// Reads the previous compactor's state file. Its user messages become
 /// unnumbered turns, since that compactor saved no turns or tool calls.
 /// Returns null when the bytes do not match the checkpoint or do not parse.
-/// `arena` owns the result.
-pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8) Allocator.Error!?Payload {
+/// `arena` owns the result. A file that does not match leaves a note in the
+/// trace of the compaction `trace_ctx` names.
+pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8, trace_ctx: debug_trace.TraceContext) Allocator.Error!?Payload {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     if (bytes.len != ref.bytes or !std.mem.eql(u8, &digest, &ref.sha256)) {
-        trace.log(true, "earlier state file does not match its checkpoint handle={s} bytes={d}", .{ ref.handle, bytes.len });
+        trace.log(trace_ctx, true, "earlier state file does not match its checkpoint handle={s} bytes={d}", .{ ref.handle, bytes.len });
         return null;
     }
     const State = struct { summary: []const u8, users: []const []const u8 };
@@ -366,7 +367,7 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            trace.log(true, "earlier state file unreadable handle={s} err={s}", .{ ref.handle, @errorName(err) });
+            trace.log(trace_ctx, true, "earlier state file unreadable handle={s} err={s}", .{ ref.handle, @errorName(err) });
             return null;
         },
     };
@@ -973,7 +974,7 @@ test "older checkpoints yield their exact users from the named state file" {
     const summary = try arena.print("{s}\n## Conversation summary\n> fx-compaction-state-v1 result-state-1-2.txt {d} {x}\n> Task state:\n", .{ legacy_handoff_open, state.len, digest });
     const ref = legacyStateRef(summary).?;
     try testing.expectEqualStrings("result-state-1-2.txt", ref.handle);
-    const payload = (try parseLegacyState(arena, ref, state)).?;
+    const payload = (try parseLegacyState(arena, ref, state, .{})).?;
     try testing.expectEqual(@as(usize, 2), payload.turns.len);
     try testing.expectEqualStrings("okay so you saying that if 2 GB exeeds then what happens ? ", payload.turns[0].users[0]);
     try testing.expectEqual(@as(usize, 0), payload.turns[0].number);
@@ -982,7 +983,7 @@ test "older checkpoints yield their exact users from the named state file" {
     try testing.expectEqual(@as(usize, 0), payload.tool_count);
     try testing.expectEqual(@as(usize, 0), payload.turn_count);
     // Bytes that do not match the checkpoint are not trusted.
-    try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1]) == null);
+    try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1], .{}) == null);
     try testing.expect(legacyStateRef(legacy_handoff_open ++ "no state here") == null);
     try testing.expect(legacyStateRef(marker ++ "{}") == null);
 }
@@ -1009,7 +1010,7 @@ test "a payload or an older state file whose text is an array of numbers is not 
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(state, &digest, .{});
         const summary = try arena.print("{s}\n## Conversation summary\n> fx-compaction-state-v1 result-state-1-2.txt {d} {x}\n", .{ legacy_handoff_open, state.len, digest });
-        const read = try parseLegacyState(arena, legacyStateRef(summary).?, state);
+        const read = try parseLegacyState(arena, legacyStateRef(summary).?, state, .{});
         try testing.expectEqual(readable, read != null);
     }
 }

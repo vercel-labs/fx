@@ -9116,8 +9116,8 @@ test "invalid automatic review returns to the agent before prompting" {
 }
 
 test "every automatic review and every review that could not start is recorded for the trace" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

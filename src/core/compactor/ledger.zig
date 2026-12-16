@@ -17,6 +17,7 @@
 const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -201,7 +202,7 @@ const max_candidate_line_bytes = 400;
 /// quotes, so a turn still in progress at each compaction is not filed
 /// again. They are recall only: the model decides which still apply. `arena`
 /// owns the result.
-pub fn candidates(arena: Allocator, messages: []const Message, filed: []const checkpoint.Entry) Allocator.Error![]const Candidate {
+pub fn candidates(arena: Allocator, messages: []const Message, filed: []const checkpoint.Entry, trace_ctx: debug_trace.TraceContext) Allocator.Error![]const Candidate {
     var out: std.ArrayList(Candidate) = .empty;
     var bytes: usize = 0;
     for (messages) |message| {
@@ -236,7 +237,7 @@ pub fn candidates(arena: Allocator, messages: []const Message, filed: []const ch
                 } else false;
                 if (seen or quoted) continue;
                 if (bytes + text.len > max_candidate_bytes) {
-                    trace.log(false, "rule candidates over their room; the newest are left out candidates={d} bytes={d}", .{ out.items.len, bytes });
+                    trace.log(trace_ctx, false, "rule candidates over their room; the newest are left out candidates={d} bytes={d}", .{ out.items.len, bytes });
                     return out.items;
                 }
                 bytes += text.len;
@@ -421,7 +422,7 @@ const max_unread_bytes = 8 * 1024;
 /// in none of the asked form becomes the notes of the newest turn, or with no
 /// turn asked for, the summary of earlier compactions. `arena` owns the
 /// result.
-pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const checkpoint.Entry, highest: [entry_kinds.len]usize) Allocator.Error!Written {
+pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const checkpoint.Entry, highest: [entry_kinds.len]usize, trace_ctx: debug_trace.TraceContext) Allocator.Error!Written {
     const Building = struct { number: usize, text: std.ArrayList(u8) = .empty, limit: usize };
     var works: std.ArrayList(Building) = .empty;
     var tool_notes: std.ArrayList(Building) = .empty;
@@ -524,7 +525,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
             const text = std.mem.trim(u8, note.text.items, " ");
             if (text.len == 0 or isNone(text) or noteFor(notes.items, note.number).len > 0) continue;
             const cut = text_utils.utf8BackwardBoundary(text, @min(text.len, note.limit));
-            if (cut < text.len) trace.log(false, "a compaction note was cut to {d} bytes number={d} bytes={d}", .{ cut, note.number, text.len });
+            if (cut < text.len) trace.log(trace_ctx, false, "a compaction note was cut to {d} bytes number={d} bytes={d}", .{ cut, note.number, text.len });
             try notes.append(arena, .{ .number = note.number, .text = text[0..cut] });
         }
         out.* = notes.items;
@@ -533,7 +534,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     const summary = std.mem.trim(u8, earlier_summary.items, " \t\r\n");
     if (!isNone(summary)) {
         const cut = text_utils.utf8BackwardBoundary(summary, @min(summary.len, max_earlier_bytes));
-        if (cut < summary.len) trace.log(false, "the summary of earlier compactions was cut to {d} bytes bytes={d}", .{ cut, summary.len });
+        if (cut < summary.len) trace.log(trace_ctx, false, "the summary of earlier compactions was cut to {d} bytes bytes={d}", .{ cut, summary.len });
         written.earlier = summary[0..cut];
     }
 
@@ -584,7 +585,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         };
         try entries.append(arena, .{ .id = id, .text = try std.mem.concat(arena, u8, &.{ id, entryRest(item) }) });
     }
-    if (written.renumbered > 0) trace.log(false, "compaction entries renumbered because their IDs were taken or far above the highest count={d}", .{written.renumbered});
+    if (written.renumbered > 0) trace.log(trace_ctx, false, "compaction entries renumbered because their IDs were taken or far above the highest count={d}", .{written.renumbered});
     written.entries = entries.items;
     return written;
 }
@@ -995,7 +996,7 @@ test "notes are read per turn and tool call, and entries only ever add" {
         \\none
     ;
     const earlier = [_]checkpoint.Entry{.{ .id = "D1", .text = "D1 (M2): cache in a pickle file" }};
-    const written = try read(arena, reply, .{ .turns = &.{ 3, 4 }, .tools = &.{ 8, 9 }, .open = true }, &earlier, @splat(0));
+    const written = try read(arena, reply, .{ .turns = &.{ 3, 4 }, .tools = &.{ 8, 9 }, .open = true }, &earlier, @splat(0), .{});
 
     try testing.expectEqualStrings("Read the loader and found dates kept as text, then fixed the parser.", written.work(3));
     try testing.expectEqualStrings("", written.work(4));
@@ -1026,7 +1027,7 @@ test "notes are read per turn and tool call, and entries only ever add" {
         \\- D5 (M2): cache on disk (replaced by D6).
         \\- D8 (M5): the old loader (replaced by a new one) stays for tests
         \\- D4 (M5): keep the pickle cache
-    , .{ .turns = &.{5}, .tools = &.{} }, &earlier, .{ 0, 0, 6, 0, 0 });
+    , .{ .turns = &.{5}, .tools = &.{} }, &earlier, .{ 0, 0, 6, 0, 0 }, .{});
     try testing.expectEqual(@as(usize, 3), again.repeated);
     try testing.expectEqual(@as(usize, 2), again.entries.len);
     try testing.expectEqualStrings("D8 (M5): the old loader (replaced by a new one) stays for tests", again.entries[0].text);
@@ -1034,18 +1035,18 @@ test "notes are read per turn and tool call, and entries only ever add" {
 
     // Asked for no turn, only for the summary of earlier compactions, a
     // reply without its heading is that summary.
-    const summary_only = try read(arena, "The user fixed the build; the tests pass.", .{ .turns = &.{}, .tools = &.{8} }, &earlier, @splat(0));
+    const summary_only = try read(arena, "The user fixed the build; the tests pass.", .{ .turns = &.{}, .tools = &.{8} }, &earlier, @splat(0), .{});
     try testing.expectEqualStrings("The user fixed the build; the tests pass.", summary_only.earlier);
     try testing.expectEqual(@as(usize, 0), summary_only.works.len);
 
     // An ID far above the highest is renumbered, so numbers never run out.
-    const far = try read(arena, "Facts:\n- F18446744073709551615 (T8): the parser is slow\n- F1000 (T8): the loader is fast", .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0));
+    const far = try read(arena, "Facts:\n- F18446744073709551615 (T8): the parser is slow\n- F1000 (T8): the loader is fast", .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0), .{});
     try testing.expectEqual(@as(usize, 1), far.renumbered);
     try testing.expectEqualStrings("F1001 (T8): the parser is slow", far.entries[0].text);
     try testing.expectEqualStrings("F1000 (T8): the loader is fast", far.entries[1].text);
 
     // Without a turn in progress, its notes are left out.
-    const closed = try read(arena, reply, .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0));
+    const closed = try read(arena, reply, .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0), .{});
     try testing.expectEqualStrings("", closed.work(0));
     try testing.expectEqualStrings("", closed.work(4));
 }
@@ -1068,7 +1069,7 @@ test "a run of tool calls may share a note, kept on its first call" {
         \\T: none.
     ;
     const known: Known = .{ .turns = &.{ 2, 3 }, .tools = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } };
-    const written = try read(arena, reply, known, &.{}, @splat(0));
+    const written = try read(arena, reply, known, &.{}, @splat(0), .{});
     try testing.expectEqualStrings("T1–T4: located the loader and its callers", written.tool(1));
     try testing.expectEqualStrings("", written.tool(2));
     try testing.expectEqualStrings("T5–T6: ran the tests", written.tool(5));
@@ -1084,14 +1085,14 @@ test "a reply in none of the asked form becomes the newest turn's notes" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const prose = "The reads completed.\nKeep SENTINEL_42 in mind.";
-    const complete = try read(arena, prose, .{ .turns = &.{ 3, 4 }, .tools = &.{7} }, &.{}, @splat(0));
+    const complete = try read(arena, prose, .{ .turns = &.{ 3, 4 }, .tools = &.{7} }, &.{}, @splat(0), .{});
     try testing.expectEqual(@as(usize, 1), complete.works.len);
     try testing.expectEqualStrings(prose, complete.work(4));
     try testing.expectEqualStrings("", complete.work(3));
-    const running = try read(arena, prose, .{ .turns = &.{3}, .tools = &.{}, .open = true }, &.{}, @splat(0));
+    const running = try read(arena, prose, .{ .turns = &.{3}, .tools = &.{}, .open = true }, &.{}, @splat(0), .{});
     try testing.expectEqualStrings(prose, running.work(0));
     // A reply in the asked form for other turns is not taken as prose.
-    const misplaced = try read(arena, "Turn 9\nIn between: elsewhere", .{ .turns = &.{3}, .tools = &.{} }, &.{}, @splat(0));
+    const misplaced = try read(arena, "Turn 9\nIn between: elsewhere", .{ .turns = &.{3}, .tools = &.{} }, &.{}, @splat(0), .{});
     try testing.expectEqual(@as(usize, 0), misplaced.works.len);
     try testing.expectEqual(@as(usize, 1), misplaced.unknown);
 }
@@ -1137,7 +1138,7 @@ test "sentences that may set rules are found in the user's messages, with what a
         .{ .turn = 24, .text = "Never modify anything under src/, the tool only reads it." },
         .{ .turn = 0, .text = "Keep going, but don't touch the tests.", .in_progress = true },
     };
-    const found = try candidates(arena, &messages, &.{});
+    const found = try candidates(arena, &messages, &.{}, .{});
     const expected = [_]Candidate{
         .{ .turn = 2, .text = "Before you start, some rules for this whole task: use only the Python standard library, no third-party packages." },
         .{ .turn = 2, .text = "Never modify anything under src/, the tool only reads it." },
@@ -1168,7 +1169,7 @@ test "sentences that may set rules are found in the user's messages, with what a
         .{ .id = "F2", .text = "F2 (M5): the user said \"Never use eval() or exec() for this.\"" },
     };
     const later = [_]Message{ messages[1], messages[6] };
-    const unfiled = try candidates(arena, &later, &filed);
+    const unfiled = try candidates(arena, &later, &filed, .{});
     try testing.expectEqual(@as(usize, 1), unfiled.len);
     try testing.expectEqualStrings("Never use eval() or exec() for this.", unfiled[0].text);
 }

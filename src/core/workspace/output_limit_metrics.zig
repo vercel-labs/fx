@@ -52,6 +52,10 @@ pub const Stop = struct {
     subagent_id: u64 = 0,
     /// See `Record.chat`.
     chat: u64 = 0,
+    /// The newest open chat when it was kept, set by the recorder: a stop
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     turn_id: u64 = 0,
     step_id: u64 = 0,
     output_limit: u32 = 0,
@@ -119,6 +123,9 @@ const Ring = struct {
 var mutex: std.Io.Mutex = .init;
 // Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring = std.mem.zeroes(Ring);
+/// The newest chat opened (`chat_totals.ChatTotals.newest`); this recorder
+/// keeps no totals.
+var newest_chat: u64 = 0;
 
 fn saturate32(value: usize) u32 {
     return std.math.cast(u32, value) orelse std.math.maxInt(u32);
@@ -152,11 +159,21 @@ fn stopFrom(input: Record) Stop {
 }
 
 pub fn record(input: Record) void {
-    const stop = stopFrom(input);
+    var stop = stopFrom(input);
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
+    stop.newest_chat = newest_chat;
     ring.append(stop);
+}
+
+/// Notes that `chat` opened, so a stop kept from now on that names no chat
+/// belongs to it too.
+pub fn openChat(chat: u64) void {
+    const io = io_mod.getIo();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    newest_chat = @max(newest_chat, chat);
 }
 
 /// Copies the newest kept stops into `out`, oldest first.
@@ -172,6 +189,7 @@ pub fn reset() void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     ring.clear();
+    newest_chat = 0;
 }
 
 test "output limit stops keep the newest in order, cut long names, and reset" {

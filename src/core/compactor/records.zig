@@ -18,6 +18,7 @@
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -28,6 +29,9 @@ const Allocator = std.mem.Allocator;
 pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
+    /// The compaction the store serves, so the notes its failures leave are
+    /// in that chat's trace (`trace.log`).
+    trace_ctx: debug_trace.TraceContext = .{},
 
     /// `SessionPersistenceUncertain`: the store's session takes no more
     /// writes after an earlier one may have landed; only a reopen helps.
@@ -35,23 +39,23 @@ pub const Store = struct {
 
     pub const VTable = struct {
         /// Saves `content` as `name`, replacing any file of that name.
-        write: *const fn (context: *anyopaque, alloc: Allocator, name: []const u8, content: []const u8) Error!void,
+        write: *const fn (context: *anyopaque, trace_ctx: debug_trace.TraceContext, alloc: Allocator, name: []const u8, content: []const u8) Error!void,
         /// The name of every file. `arena` owns the list.
-        list: *const fn (context: *anyopaque, arena: Allocator) Error![]const []const u8,
+        list: *const fn (context: *anyopaque, trace_ctx: debug_trace.TraceContext, arena: Allocator) Error![]const []const u8,
         /// Up to `max_bytes` from the start of `name`. `arena` owns them.
-        read: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) Error![]const u8,
+        read: *const fn (context: *anyopaque, trace_ctx: debug_trace.TraceContext, arena: Allocator, name: []const u8, max_bytes: usize) Error![]const u8,
     };
 
     pub fn write(self: Store, alloc: Allocator, name: []const u8, content: []const u8) Error!void {
-        return self.vtable.write(self.context, alloc, name, content);
+        return self.vtable.write(self.context, self.trace_ctx, alloc, name, content);
     }
 
     pub fn list(self: Store, arena: Allocator) Error![]const []const u8 {
-        return self.vtable.list(self.context, arena);
+        return self.vtable.list(self.context, self.trace_ctx, arena);
     }
 
     pub fn read(self: Store, arena: Allocator, name: []const u8, max_bytes: usize) Error![]const u8 {
-        return self.vtable.read(self.context, arena, name, max_bytes);
+        return self.vtable.read(self.context, self.trace_ctx, arena, name, max_bytes);
     }
 };
 
@@ -166,7 +170,7 @@ pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
     for (try store.list(arena)) |name| {
         const id = parseFileName(name) orelse continue;
         if (id.number > max_number) {
-            trace.log(true, "a saved record numbered past every session is left out of the numbering name={s}", .{name});
+            trace.log(store.trace_ctx, true, "a saved record numbered past every session is left out of the numbering name={s}", .{name});
             continue;
         }
         switch (id.kind) {
@@ -192,7 +196,7 @@ pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize)
         if (content.len == bytes) return content;
         break :problem "ResultSizeMismatch";
     };
-    trace.log(true, "earlier state file unavailable handle={s} err={s}", .{ name, problem });
+    trace.log(store.trace_ctx, true, "earlier state file unavailable handle={s} err={s}", .{ name, problem });
     return null;
 }
 
@@ -661,7 +665,7 @@ pub const MemoryStore = struct {
         return self.files.get(fileName(&buffer, .{ .kind = kind, .number = number }));
     }
 
-    fn write(context: *anyopaque, _: Allocator, name: []const u8, content: []const u8) Store.Error!void {
+    fn write(context: *anyopaque, _: debug_trace.TraceContext, _: Allocator, name: []const u8, content: []const u8) Store.Error!void {
         const self: *MemoryStore = @ptrCast(@alignCast(context));
         if (self.fail) return error.StoreFailed;
         const copy = try self.alloc.dupe(u8, content);
@@ -678,12 +682,12 @@ pub const MemoryStore = struct {
         entry.value_ptr.* = copy;
     }
 
-    fn list(context: *anyopaque, arena: Allocator) Store.Error![]const []const u8 {
+    fn list(context: *anyopaque, _: debug_trace.TraceContext, arena: Allocator) Store.Error![]const []const u8 {
         const self: *MemoryStore = @ptrCast(@alignCast(context));
         return arena.dupe([]const u8, self.files.keys());
     }
 
-    fn read(context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) Store.Error![]const u8 {
+    fn read(context: *anyopaque, _: debug_trace.TraceContext, arena: Allocator, name: []const u8, max_bytes: usize) Store.Error![]const u8 {
         const self: *MemoryStore = @ptrCast(@alignCast(context));
         const content = self.files.get(name) orelse return error.FileNotFound;
         return arena.dupe(u8, content[0..@min(content.len, max_bytes)]);

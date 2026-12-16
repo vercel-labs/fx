@@ -620,7 +620,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
-                .trace_chat = traceChat(app, agent),
+                .trace_chat = agents.traceChatIn(app, agent),
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
@@ -1849,7 +1849,8 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
+            const trace_ctx: debug_trace.TraceContext = .{ .turn_id = job.turn_id, .chat = agents.traceChatIn(app, agent) };
+            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model, trace_ctx);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
@@ -1901,7 +1902,7 @@ pub fn Runtime(comptime App: type) type {
             // Raw turns fx's own summary kept with reasoning this route binds
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history, trace_ctx);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
@@ -1917,7 +1918,7 @@ pub fn Runtime(comptime App: type) type {
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
-                    .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
+                    .trace_ctx = trace_ctx,
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
@@ -2316,14 +2317,8 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
-                .trace_chat = traceChat(app, agent),
+                .trace_chat = agents.traceChatIn(app, agent),
             };
-        }
-
-        /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
-        pub fn traceChat(app: *App, agent: *AppAgent) u64 {
-            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
-            return agents.traceChatOf(agent, &app.main_agent);
         }
     };
 }

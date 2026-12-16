@@ -98,6 +98,10 @@ pub const ToolCallMetric = struct {
     step_id: u64 = 0,
     /// See `ToolCallRecord.chat`.
     chat: u64 = 0,
+    /// The newest open chat when it was kept, set by the recorder: a call
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id: KeptCallId = .{},
@@ -251,6 +255,8 @@ pub const FailedToolCall = struct {
     step_id: u64 = 0,
     /// See `ToolCallRecord.chat`.
     chat: u64 = 0,
+    /// See `ToolCallMetric.newest_chat`.
+    newest_chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id: KeptCallId = .{},
@@ -410,13 +416,15 @@ pub fn record(call: ToolCallMetric) void {
     recordLocked(stored_call);
 }
 
-fn recordLocked(stored_call: ToolCallMetric) void {
+fn recordLocked(call: ToolCallMetric) void {
+    var stored_call = call;
+    stored_call.newest_chat = chat_lifetimes.newest;
     ring[head] = stored_call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
 
     addCall(&lifetime, stored_call);
-    chat_lifetimes.add(stored_call.chat, addCall, stored_call);
+    chat_lifetimes.add(stored_call.chat, stored_call.newest_chat, addCall, stored_call);
 }
 
 fn addCall(stats: *LifetimeStats, call: ToolCallMetric) void {
@@ -440,6 +448,7 @@ fn recordFailureLocked(input: ToolCallRecord, call_id: *const KeptCallId, durati
     slot.turn_id = input.turn_id;
     slot.step_id = input.step_id;
     slot.chat = input.chat;
+    slot.newest_chat = chat_lifetimes.newest;
     const name_len = @min(input.name.len, max_name_len);
     @memcpy(slot.name_buf[0..name_len], input.name[0..name_len]);
     slot.name_len = @intCast(name_len);
@@ -914,7 +923,7 @@ test "a cut call ID keeps its first bytes, its length, and a key of the whole ID
     try std.testing.expect(window[3].call_id.isCut());
 }
 
-test "a session reset clears the failure ring" {
+test "a reset clears the failure ring" {
     resetForTest();
     defer resetForTest();
 
