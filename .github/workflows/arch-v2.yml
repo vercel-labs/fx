@@ -7,7 +7,8 @@ name: arch-v2
 # A pull request without the label gets the lane check instead
 # (scripts/check_architecture_lane.py): it may not create the new folders or
 # move the files that the v2 work moves. Editing the text or a label runs it
-# again. Task 11 of the plan removes it.
+# again. The runner comes from the base commit, so a pull request cannot pass
+# by editing it (FXC-4677). Task 11 of the plan removes it.
 
 on:
   pull_request:
@@ -31,8 +32,12 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      # The runner reads the base (the merge commit's first parent), the
+      # head (its second parent) and their merge base, so it needs the merge
+      # commit's history, not every branch and tag.
+      - name: Fetch the history of the merge commit
+        run: git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"
 
       # Check files that read Zig source, such as the architecture ratchet,
       # use Zig's own parser (scripts/zig_facts.py). It never builds fx. The
@@ -49,9 +54,22 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # The base is main as the merge commit has it, its first parent: the
         # base the pull request recorded lags behind once main moves.
+        # The runner, the lane check and the ratchet, with the scripts they
+        # import, are the base commit's; the check files, their commands and
+        # the tree are the pull request's. Only the base that came before the
+        # runner took --tree, whose run.py is the blob below, runs the pull
+        # request's runner.
         run: |
           base="$(scripts/ci-diff-base.sh)"
-          python3 ci/arch-v2/run.py ci \
+          runner="$RUNNER_TEMP/arch-v2-base"
+          mkdir "$runner"
+          git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"
+          if [ "$(git rev-parse "$base:ci/arch-v2/run.py")" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then
+            echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
+            runner="$GITHUB_WORKSPACE"
+          fi
+          python3 "$runner/ci/arch-v2/run.py" ci \
+            --tree "$GITHUB_WORKSPACE" \
             --base "$base" \
             --head "$HEAD_SHA" \
             --event "$GITHUB_EVENT_PATH" \
