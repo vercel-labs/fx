@@ -19,14 +19,16 @@
 //! A connect that fails with `error.Unexpected` notes its errno in
 //! `os_errors.zig` for `/trace`.
 //!
-//! Remove the TCP wrapper and its use in `io.zig` once fx builds with a Zig whose
-//! `posixConnect` no longer calls connect(2) after EINTR
+//! Keep the Termux DNS adapter when retiring the TCP workaround once
+//! Zig's `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const os_errors = @import("os_errors.zig");
+const poll_once = @import("poll_once.zig");
+const termux = @import("termux.zig");
 
 const posix = std.posix;
 const net = std.Io.net;
@@ -54,9 +56,14 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
+        if (builtin.target.os.tag == .linux) wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
+}
+
+fn netLookup(userdata: ?*anyopaque, host: net.HostName, queue: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+    return termux.lookup(.{ .userdata = userdata, .vtable = wrapped_inner.? }, host, queue, options);
 }
 
 /// Whether `tunnelHost` connects reach `takeTunnel`. False where `wrap`
@@ -254,7 +261,7 @@ fn resultName(err: net.IpAddress.ConnectError) []const u8 {
 fn awaitConnected(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
     while (true) {
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        const ready = posix.system.poll(&fds, fds.len, cancel_check_ms);
+        const ready = poll_once.pollRaw(&fds, fds.len, cancel_check_ms);
         switch (posix.errno(ready)) {
             .SUCCESS => if (ready > 0) return socketError(fd),
             .INTR => traceConnect(fd, "intr", null),

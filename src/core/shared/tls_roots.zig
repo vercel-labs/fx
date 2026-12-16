@@ -1,11 +1,12 @@
-//! Trusted roots for fx's TLS connections. The system store loads first.
-//! SSL_CERT_FILE adds its certificates to it, or stands in for it when the
-//! system store cannot load, such as a sandbox that blocks the macOS keychain.
+//! SSL_CERT_FILE adds to the system roots, or stands in for an unavailable
+//! system store. Without it, Termux uses its own CA file only if the system
+//! store is unavailable or empty.
 //! Every client that verifies a server takes its roots from here, so model
 //! requests, MCP, web_fetch, sign-in, and upgrades follow one rule.
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
+const termux = @import("termux.zig");
 
 const Bundle = std.crypto.Certificate.Bundle;
 const base64_decode = @import("base64_decode.zig");
@@ -14,8 +15,7 @@ const cert_der_check = @import("cert_der_check.zig");
 /// Names a PEM file of extra trusted certificates.
 pub const cert_file_env = "SSL_CERT_FILE";
 
-/// What `load` returns: a system-store error, or the file error.
-pub const LoadError = Bundle.RescanError || error{SslCertFileUnusable};
+pub const LoadError = Bundle.RescanError || error{ CertificateBundleLoadFailure, SslCertFileUnusable };
 
 /// What `prepareClient` returns, matching std's own TLS preamble errors.
 pub const PrepareError = error{ Canceled, CertificateBundleLoadFailure, SslCertFileUnusable };
@@ -32,7 +32,39 @@ pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp
 /// Fills `bundle`, which the caller owns and frees, with the roots for one
 /// connection.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle) LoadError!void {
-    return loadFrom(gpa, io, now, bundle, io_mod.getenv(cert_file_env), Bundle.rescan);
+    const cert_file = io_mod.getenv(cert_file_env);
+    if (termux.active()) {
+        return loadOnTermux(gpa, io, now, bundle, cert_file, Bundle.rescan, termux.prefix ++ "/etc/tls/cert.pem");
+    }
+    return loadFrom(gpa, io, now, bundle, cert_file, Bundle.rescan);
+}
+
+fn loadOnTermux(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    now: std.Io.Timestamp,
+    bundle: *Bundle,
+    cert_file: ?[]const u8,
+    scan: Scan,
+    fallback: []const u8,
+) LoadError!void {
+    if (nonEmpty(cert_file) != null) return loadFrom(gpa, io, now, bundle, cert_file, scan);
+    if (scan(bundle, gpa, io, now)) {
+        if (bundle.map.count() != 0) return;
+    } else |err| switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => {},
+        else => return err,
+    }
+
+    // Neither a partial system scan nor a malformed file may contribute roots.
+    var roots: Bundle = .empty;
+    defer roots.deinit(gpa);
+    addFile(gpa, io, now, &roots, fallback) catch |err| return switch (err) {
+        error.SslCertFileUnusable => error.CertificateBundleLoadFailure,
+        else => err,
+    };
+    if (roots.map.count() == 0) return error.CertificateBundleLoadFailure;
+    std.mem.swap(Bundle, bundle, &roots);
 }
 
 /// `load` with its environment value and system scan passed in, so tests can
@@ -270,6 +302,84 @@ fn makeFifo(tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
     errdefer gpa.free(path);
     if (fifo_c.mkfifo(path.ptr, 0o600) != 0) return error.TestFifoNotMade;
     return path;
+}
+
+fn missingScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+    return error.FileNotFound;
+}
+
+test "Termux loads its CA file when the system store is empty" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "cert.pem", test_ca_pem);
+    defer gpa.free(path);
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(gpa);
+    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, "", emptyScan, path);
+    try std.testing.expectEqual(1, bundle.map.count());
+}
+
+test "Termux loads its CA file when the system store is missing or inaccessible" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "cert.pem", test_ca_pem);
+    defer gpa.free(path);
+    for ([_]Scan{ missingScan, failingScan }) |scan| {
+        var bundle: Bundle = .empty;
+        defer bundle.deinit(gpa);
+        try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, scan, path);
+        try std.testing.expectEqual(1, bundle.map.count());
+    }
+}
+
+test "Termux keeps a nonempty system store and honors SSL_CERT_FILE before fallback" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "cert.pem", test_ca_pem);
+    defer gpa.free(path);
+    const system_path = try writeTestFile(&tmp, "system.pem", test_ca2_pem);
+    defer gpa.free(system_path);
+    OneRootScan.path = system_path;
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(gpa);
+    const missing = "/nonexistent/fx-ca.pem";
+    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, OneRootScan.scan, missing);
+    try std.testing.expectEqual(1, bundle.map.count());
+    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, path, OneRootScan.scan, missing);
+    try std.testing.expectEqual(2, bundle.map.count());
+    try std.testing.expectError(error.SslCertFileUnusable, loadOnTermux(gpa, std.testing.io, .zero, &bundle, missing, emptyScan, path));
+}
+
+test "Termux rejects an unusable fallback without blaming SSL_CERT_FILE" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "", test_ca_pem ++ one_byte_block_pem }) |pem| {
+        const path = try writeTestFile(&tmp, "cert.pem", pem);
+        defer gpa.free(path);
+        var bundle: Bundle = .empty;
+        defer bundle.deinit(gpa);
+        try std.testing.expectError(error.CertificateBundleLoadFailure, loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, emptyScan, path));
+        try std.testing.expectEqual(0, bundle.map.count());
+    }
+}
+
+fn canceledScan(_: *Bundle, _: std.mem.Allocator, _: std.Io, _: std.Io.Timestamp) Bundle.RescanError!void {
+    return error.Canceled;
+}
+
+test "Termux keeps cancellation and allocation errors and reports a missing fallback" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const missing = "/nonexistent/fx-ca.pem";
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(gpa);
+    try std.testing.expectError(error.OutOfMemory, loadOnTermux(gpa, io, .zero, &bundle, null, outOfMemoryScan, missing));
+    try std.testing.expectError(error.Canceled, loadOnTermux(gpa, io, .zero, &bundle, null, canceledScan, missing));
+    try std.testing.expectError(error.CertificateBundleLoadFailure, loadOnTermux(gpa, io, .zero, &bundle, null, missingScan, missing));
 }
 
 test "SSL_CERT_FILE adds its certificate to the system roots" {

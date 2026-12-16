@@ -9,6 +9,7 @@ const agent_stream_provider_contract = @import("../core/agent/stream_provider.zi
 const credentials = @import("../core/auth/credentials.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");
+const sign_in_trace = @import("../core/auth/sign_in_trace.zig");
 const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
@@ -1540,6 +1541,7 @@ fn validateApiKey(
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
+        sign_in_trace.record(.api_key_validation, true, "outcome=unavailable err={s}", .{@errorName(err)});
         return .unavailable;
     };
     defer result.deinit(alloc);
@@ -1552,6 +1554,23 @@ fn apiKeyValidationForStatus(status: std.http.Status) api_key_validator_contract
         .unauthorized, .forbidden => .refused,
         else => .unavailable,
     };
+}
+
+test "trace keeps the DNS error but not the key for failed Gateway API key validation" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ gateway_base_url.env_name, "http://localhost:8080" }});
+    defer env.deinit();
+    var lookup = @import("../gateway/stuck_lookup_testing.zig").StuckLookups.install();
+    defer lookup.deinit();
+    lookup.release();
+
+    try std.testing.expectEqual(api_key_validator_contract.Result.unavailable, api_key_validator.validate(alloc, "private-key"));
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+    try std.testing.expectEqualStrings("api_key_validation", events[0].name());
+    try std.testing.expectEqualStrings("outcome=unavailable err=UnknownHostName", events[0].detail());
 }
 
 test "API key validator preserves Gateway status mapping" {
@@ -3271,7 +3290,9 @@ fn fetchCatalogForProvider(
         input.connected,
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = catalogRequestFailure(err) };
+        var failure = catalogRequestFailure(err);
+        failure.cause = err;
+        return .{ .failure = failure };
     };
     const json_text = switch (response) {
         .success => |body| body,
@@ -3284,7 +3305,7 @@ fn fetchCatalogForProvider(
 
     const catalog = parseModelCatalogForView(alloc, json_text, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = .{ .category = .malformed_response, .http_status = .ok } };
+        return .{ .failure = .{ .category = .malformed_response, .http_status = .ok, .cause = err } };
     };
     return .{ .catalog = catalog };
 }
