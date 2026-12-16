@@ -57,7 +57,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
-import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
@@ -2204,6 +2204,55 @@ test.skipIf(!tmuxAvailable())(
       }
       gateway.stop();
       resumedGateway?.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D124)",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-first-page-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const other = join(root, "other");
+    const trace = join(root, "trace.log");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(other);
+    // Two workspaces, so the page must hold this one's sessions only.
+    writeListedSessions(home, 900, (i) => (i % 3 === 0 ? other : workspace), "first page row ");
+    let active: TmuxSession | null = null;
+    try {
+      // The first listing reads every session and writes the recent file.
+      const listed = await runFx(["sessions", "--json"], { cwd: workspace, env: { HOME: home } });
+      expect(listed.code, listed.stderr).toBe(0);
+      expect(existsSync(join(storeRoot(home), ".index-recent"))).toBe(true);
+
+      active = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: "fake-tui-resume-key", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0", NO_COLOR: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "core" },
+        stderrPath: join(root, "stderr.log"),
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      const rowsOf = (pane: string) => [...stripAnsi(pane).matchAll(/first page row (\d+)\b/g)].map((match) => Number(match[1]));
+      // The newest session of this workspace is 899; 897 is the other one's.
+      const firstPane = await active.waitForPane((pane) => rowsOf(pane).includes(899), TIMEOUT);
+      const firstRows = rowsOf(firstPane);
+      const expected = Array.from({ length: firstRows.length }, (_, n) => 899 - Math.floor(n / 2) * 3 - (n % 2));
+      expect(firstRows).toEqual(expected);
+      expect(readFileSync(trace, "utf8")).toContain("session picker first page listed");
+
+      // The whole listing lands and shows the same rows.
+      await waitForCondition(() => readFileSync(trace, "utf8").includes("session picker catalog shown"), "the whole listing shown");
+      expect(rowsOf(await active.capturePane())).toEqual(firstRows);
+      await active.sendKeys("Escape");
+    } finally {
+      if (active) await active.kill();
       rmSync(root, { recursive: true, force: true });
     }
   },
@@ -19993,6 +20042,87 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
       expect(trace()).toContain("model catalog copy adopted entries=1");
       expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A model released after the first launch saved its catalog is not in the
+// copy, so the second launch waits for its own fetch to judge the launch's
+// --model and --effort (`src/core/app/model_cache_runtime.zig` `copyAnswerFor`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --model and --effort newer than the saved catalog waits for the fetch and keeps both",
+  async () => {
+    const fixture = resumeFixture("fx-resume-newer-than-copy-");
+    const savedModel = "test/cap-model";
+    const newModel = "test/new-release";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let listNew = false;
+    let holdModels = false;
+    let modelsAsked = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_ON_NEW_RELEASE_4707");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsAsked = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        const levels = [{ type: "effort", values: ["low", "medium", "high"] }];
+        const saved = { id: savedModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels };
+        return listNew ? [saved, { id: newModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels }] : [saved];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: savedModel })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      listNew = true;
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, `-c --model ${newModel} --effort high`, "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => modelsAsked && trace().includes("model catalog copy adopted entries=1") && trace().includes("launch effort catalog wait begin"),
+        "the resumed turn waiting for the launch's own catalog",
+      );
+      // The copy cannot name the new model's levels, so the request has not gone out.
+      expect(resumedBodies).toHaveLength(0);
+      releaseModels();
+
+      await active.waitForReplyAndTurnEnd("RESUMED_ON_NEW_RELEASE_4707", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBe("high");
+      expect(trace()).toContain("launch effort checked effort=high verdict=listed turn_effort=high");
+      const screen = await active.captureFullScrollback();
+      expect(screen).not.toContain("is not kept for this session");
+      expect(screen).not.toContain("is not available for model");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       releaseModels();

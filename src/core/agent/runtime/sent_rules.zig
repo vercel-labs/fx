@@ -1,11 +1,13 @@
 //! The project rules a conversation sent: the project-rules text of its
 //! instructions, which later requests send unchanged, and the copy of each
 //! rule file the model holds, which each turn checks for changes
-//! (`src/core/rule_updates/rule_updates.zig`). In memory only: a new process
-//! gathers the instructions again.
+//! (`src/core/rule_updates/rule_updates.zig`). The turn that gathers them
+//! saves them, so a new process that resumes the conversation sends the same
+//! instructions (D93, `tests/tla/prompt_context/PromptCache.tla` closed_edit).
 
 const std = @import("std");
 const context_contract = @import("../../workspace/context_contract.zig");
+const types = @import("../../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -31,6 +33,8 @@ pub const SentRules = struct {
     /// a compaction, which starts a new prefix.
     instructions: ?[]u8 = null,
     copies: std.ArrayList(Copy) = .empty,
+    /// `take` gathered these rules and no turn has saved them yet.
+    unsaved: bool = false,
 
     pub fn clear(self: *SentRules, alloc: Allocator) void {
         if (self.instructions) |text| alloc.free(text);
@@ -50,6 +54,46 @@ pub const SentRules = struct {
             try self.put(alloc, entry.path, entry.stamp, entry.text);
             self.copies.items[self.index(entry.path).?].seeded = true;
         }
+        self.unsaved = true;
+    }
+
+    /// Starts from rules a turn saved: the same instructions and copies.
+    /// Copies its input.
+    pub fn restore(self: *SentRules, alloc: Allocator, from: types.SavedSentRules) Allocator.Error!void {
+        self.clear(alloc);
+        errdefer self.clear(alloc);
+        self.instructions = try alloc.dupe(u8, from.instructions);
+        for (from.copies) |copy| {
+            try self.put(alloc, copy.path, copy.stamp, copy.text);
+            self.copies.items[self.index(copy.path).?].seeded = copy.seeded;
+        }
+    }
+
+    /// The model got each file a saved note names, at the note's stamp, after
+    /// these rules were saved; fx keeps no text for it. A stamp of 0 says
+    /// the file is gone.
+    pub fn notedAll(self: *SentRules, alloc: Allocator, notes: []const types.PersistedContextNote) Allocator.Error!void {
+        for (notes) |note| for (note.sources) |source| try self.put(alloc, source.path, source.stamp, null);
+    }
+
+    /// These rules as a turn saves them, with `workspace_root` and the
+    /// conversation's `compaction_count`. Allocated in `arena`.
+    pub fn saved(self: *const SentRules, arena: Allocator, workspace_root: []const u8, compaction_count: usize) Allocator.Error!types.SavedSentRules {
+        const copies = try arena.alloc(types.SavedRuleCopy, self.copies.items.len);
+        for (self.copies.items, copies) |copy, *entry| {
+            entry.* = .{
+                .path = try arena.dupe(u8, copy.path),
+                .stamp = copy.stamp,
+                .text = if (copy.text) |text| try arena.dupe(u8, text) else null,
+                .seeded = copy.seeded,
+            };
+        }
+        return .{
+            .workspace_root = try arena.dupe(u8, workspace_root),
+            .instructions = try arena.dupe(u8, self.instructions orelse ""),
+            .copies = copies,
+            .compaction_count = compaction_count,
+        };
     }
 
     pub fn holds(self: *const SentRules, path: []const u8) bool {
@@ -120,6 +164,33 @@ test "take starts copies from stamps, put replaces a copy, and remove drops it" 
 
     rules.remove(alloc, "/w/AGENTS.md");
     try std.testing.expect(!rules.holds("/w/AGENTS.md"));
+}
+
+test "saved rules restore the same instructions and copies, and a restore is not saved again" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rules: SentRules = .{};
+    defer rules.clear(alloc);
+    var path = "/w/AGENTS.md".*;
+    try rules.take(alloc, "<project-rules>", &.{.{ .path = &path, .stamp = 7 }});
+    try std.testing.expect(rules.unsaved);
+    try rules.put(alloc, "/w/sub/AGENTS.md", 9, "sub rules");
+    const kept = try rules.saved(arena, "/w", 2);
+    try std.testing.expectEqual(@as(usize, 2), kept.compaction_count);
+    try std.testing.expectEqualStrings("/w", kept.workspace_root);
+    try std.testing.expectEqual(@as(usize, 2), kept.copies.len);
+
+    var restored: SentRules = .{};
+    defer restored.clear(alloc);
+    try restored.restore(alloc, kept);
+    try std.testing.expectEqualStrings("<project-rules>", restored.instructions.?);
+    try std.testing.expect(restored.isSeed("/w/AGENTS.md"));
+    try std.testing.expect(!restored.isSeed("/w/sub/AGENTS.md"));
+    try std.testing.expectEqualStrings("sub rules", restored.copies.items[1].text.?);
+    try std.testing.expectEqual(@as(u64, 9), restored.copies.items[1].stamp);
+    try std.testing.expect(!restored.unsaved);
 }
 
 test "take frees what it held on every allocation failure" {
