@@ -1,6 +1,7 @@
 const std = @import("std");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
+const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_runtime = @import("../../skills/skill_runtime.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
@@ -4441,6 +4442,7 @@ fn toolboxSubject(
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
+    marked.mcp_server_hint = mcp_tool_words.serverHint(lookup.target, servers);
     debug_trace.logf("toolbox", "lookup admitted as call={s} permission={s}", .{ call.id, lookup.permission });
     return marked;
 }
@@ -7919,6 +7921,24 @@ test "an HTTP error detail clipped inside a key leaves out the key's start, for 
             try std.testing.expect(detail.len <= http_error_detail_max_bytes);
         }
     }
+    // A key the provider cut short with `…`, three bytes, whose marker the
+    // clip splits or drops: it starts 2, 1, or 0 bytes before the clip.
+    const key = "vck_LeakEllip";
+    for ([_]usize{ 2, 1, 0 }) |marker_before_clip| {
+        const marker_start = http_error_detail_max_bytes - marker_before_clip;
+        const lead = try arena.alloc(u8, marker_start - key.len - 1);
+        @memset(lead, 'a');
+        const body = try std.mem.concat(arena, u8, &.{ lead, " ", key, "\u{2026} and more of the provider's text" });
+        const failure = agent_stream_provider.Failure{
+            .kind = agent_stream_provider.FailureKind.fromHttpStatus(.forbidden),
+            .http_status = .forbidden,
+            .detail = body,
+        };
+        const detail = try httpFailureDetail(arena, failure, job, .{}, false);
+        const masked = try text_utils.maskSecretsCutShort(arena, detail);
+        try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        try std.testing.expect(std.mem.startsWith(u8, detail, lead));
+    }
 }
 
 /// Shows the provider's reason in the transcript while a request waits for
@@ -10485,7 +10505,11 @@ fn processQueuedPromptInner(
     }
     agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    // A resumed conversation sends the rules its instructions held (D93).
+    const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
+    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
     try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
+    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
     if (turn_hooks.sessionContext(arena)) |session_context| {
@@ -11201,8 +11225,31 @@ fn appendStablePromptContext(
     markCacheBreakpoint(messages.items[start..]);
 }
 
-/// The instructions' project rules as this conversation first sent them in
-/// this process, so an edited rule file does not rewrite the cached prefix;
+/// The rules every save of the turn carries (D93): what its first attempt
+/// saved, when it is being recovered, or the rules this turn gathered. A
+/// turn saves rules once, so an item near its start never changes; rules
+/// gathered again after a compaction inside it wait for the next turn.
+fn keepSentRules(
+    arena: Allocator,
+    agent: *runtime_agent.Agent,
+    attempt: ?types.ExecutionMemory,
+    workspace_root: []const u8,
+    compaction_count: usize,
+    finalization: *TurnFinalizationGuard,
+) Allocator.Error!void {
+    if (finalization.saved_sent_rules != null) return;
+    if (attempt) |execution| if (execution.sent_rules) |saved| {
+        finalization.saved_sent_rules = try types.dupeSavedSentRules(arena, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count);
+        return;
+    };
+    if (!agent.sent_rules.unsaved) return;
+    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    agent.sent_rules.unsaved = false;
+}
+
+/// The instructions' project rules as this conversation first sent them,
+/// in this process or, after a resume, as the turn that gathered them saved
+/// them, so an edited rule file does not rewrite the cached prefix;
 /// the edit reaches the model as a note on a later turn's message
 /// (`queueRuleUpdates`, `tests/tla/prompt_context/PromptCache.tla`
 /// MidSessionKeepsHistory). `owner` holds the agent's copy.
@@ -16770,7 +16817,11 @@ fn processQueuedPromptLoop(
                         if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
-                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+                // A group that ran to its end as the step's last calls ends the
+                // step as a last single call does: the step's end reads the
+                // cancel, so steering can join there (RULES.md R3.8).
+                const group_ends_step = cancelled_call == null and later_calls.len == 0;
+                if (!group_ends_step and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     try finishPendingCancelledCalls(
                         deps,
@@ -17587,7 +17638,82 @@ fn processQueuedPromptLoop(
                     if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-            if (maybe_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+            // A cancel at any wait of the call's check, its permission or a
+            // subagent's live check again after it, ends the call and each
+            // call after it as cancelled (RULES.md R2.4).
+            const checked_permission: ?command_admission.PermissionOutcome = checked: {
+                var permission_result = maybe_permission orelse break :checked null;
+                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
+                var validated_permission_generation = permission_authority_generation;
+                var exact_human_approval = permission_result.human_approval;
+                while (permission_result.tool_failure == null and
+                    !permission_result.decision.isDenied() and
+                    deps.live_tool_authority != null)
+                {
+                    const refreshed = switch (resolveLiveToolAuthority(
+                        deps,
+                        arena,
+                        tool_call,
+                        config.workspace_root,
+                        advertised_dynamic_tool_names,
+                        live_authority_target,
+                    ) catch |err| {
+                        if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
+                        break :checked null;
+                    }) {
+                        .resolved => |value| value,
+                        .tool_failure => |failure| {
+                            permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
+                            break;
+                        },
+                    };
+                    live_authority = refreshed;
+                    if (refreshed.authority.generation == validated_permission_generation) {
+                        if (liveAuthorityUnavailable(refreshed)) {
+                            debug_trace.eventf(
+                                "subagent",
+                                "live_authority_rejected",
+                                step_ctx,
+                                "call_id={s} tool_name={s} generation={d} outcome=unavailable",
+                                .{ tool_call.id, tool_call.name, refreshed.authority.generation },
+                            );
+                            rejectPermissionForLiveAuthority(&permission_result);
+                        }
+                        break;
+                    }
+
+                    validated_permission_generation = refreshed.authority.generation;
+                    const prepared_authority = permission_result.execution_authority orelse
+                        return error.MissingToolExecutionAuthority;
+                    const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
+                        deps,
+                        call_allocator,
+                        execution_call,
+                        review_context,
+                        refreshed.authority.permission_mode,
+                        refreshed.authority.grants,
+                        refreshed.authority,
+                        .{ .action = .{
+                            .authority = prepared_authority,
+                            .human_approval = exact_human_approval,
+                        } },
+                        advertised_dynamic_tool_names,
+                        advertised_dynamic_tools,
+                        config.workspace_root,
+                        step_ctx,
+                    ) catch |err| blk: {
+                        if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
+                        break :blk null;
+                    };
+                    if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
+                    permission_result = maybe_revalidated.?;
+                    if (permission_result.human_approval.kind != .none) {
+                        exact_human_approval = permission_result.human_approval;
+                    }
+                }
+                break :checked permission_result;
+            };
+            const permission_result = checked_permission orelse {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
@@ -17626,129 +17752,7 @@ fn processQueuedPromptLoop(
                 try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                 finish_trace.finish("interrupted");
                 return;
-            }
-            var permission_result = maybe_permission.?;
-            var validated_permission_generation = permission_authority_generation;
-            var exact_human_approval = permission_result.human_approval;
-            while (permission_result.tool_failure == null and
-                !permission_result.decision.isDenied() and
-                deps.live_tool_authority != null)
-            {
-                const refreshed = switch (resolveLiveToolAuthority(
-                    deps,
-                    arena,
-                    tool_call,
-                    config.workspace_root,
-                    advertised_dynamic_tool_names,
-                    live_authority_target,
-                ) catch |err| {
-                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
-                    // Cancelled while the check read the tool's names again:
-                    // the same end as a cancelled check of the call below.
-                    runtime_telemetry.traceCancelObserved(step_ctx, true);
-                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
-                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
-                            deps,
-                            call_allocator,
-                            turn_id,
-                            null,
-                            execution_call,
-                            tool_display_target,
-                            advertised_dynamic_tool_names,
-                        );
-                    }
-                    try runtime_tool_presentation.finishDeniedToolStatus(
-                        deps,
-                        call_allocator,
-                        turn_id,
-                        execution_call,
-                        status_started,
-                        tool_display_target,
-                        "Cancelled",
-                        advertised_dynamic_tool_names,
-                    );
-                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
-                }) {
-                    .resolved => |value| value,
-                    .tool_failure => |failure| {
-                        permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
-                        break;
-                    },
-                };
-                live_authority = refreshed;
-                if (refreshed.authority.generation == validated_permission_generation) {
-                    if (liveAuthorityUnavailable(refreshed)) {
-                        debug_trace.eventf(
-                            "subagent",
-                            "live_authority_rejected",
-                            step_ctx,
-                            "call_id={s} tool_name={s} generation={d} outcome=unavailable",
-                            .{ tool_call.id, tool_call.name, refreshed.authority.generation },
-                        );
-                        rejectPermissionForLiveAuthority(&permission_result);
-                    }
-                    break;
-                }
-
-                validated_permission_generation = refreshed.authority.generation;
-                const prepared_authority = permission_result.execution_authority orelse
-                    return error.MissingToolExecutionAuthority;
-                const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
-                    deps,
-                    call_allocator,
-                    execution_call,
-                    review_context,
-                    refreshed.authority.permission_mode,
-                    refreshed.authority.grants,
-                    refreshed.authority,
-                    .{ .action = .{
-                        .authority = prepared_authority,
-                        .human_approval = exact_human_approval,
-                    } },
-                    advertised_dynamic_tool_names,
-                    advertised_dynamic_tools,
-                    config.workspace_root,
-                    step_ctx,
-                ) catch |err| blk: {
-                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
-                    break :blk null;
-                };
-                if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-                    runtime_telemetry.traceCancelObserved(step_ctx, true);
-                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
-                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
-                            deps,
-                            call_allocator,
-                            turn_id,
-                            null,
-                            execution_call,
-                            tool_display_target,
-                            advertised_dynamic_tool_names,
-                        );
-                    }
-                    try runtime_tool_presentation.finishDeniedToolStatus(
-                        deps,
-                        call_allocator,
-                        turn_id,
-                        execution_call,
-                        status_started,
-                        tool_display_target,
-                        "Cancelled",
-                        advertised_dynamic_tool_names,
-                    );
-                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
-                }
-                permission_result = maybe_revalidated.?;
-                if (permission_result.human_approval.kind != .none) {
-                    exact_human_approval = permission_result.human_approval;
-                }
-            }
+            };
             if (external_file_action_identity) |identity| {
                 try turn_file_mutation_denials.rememberHumanDenial(
                     arena,

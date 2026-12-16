@@ -420,6 +420,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
+        toolbox_entry: ?ToolboxEntryKind = null,
+        mcp_server_hint: []const u8 = "",
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
@@ -1398,6 +1400,8 @@ pub const ToolboxLookup = struct {
     target: []const u8,
 };
 
+pub const ToolboxEntryKind = enum { skill, mcp_server, tool };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
@@ -1424,6 +1428,10 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Display only. A replay infers this from the result, not the current menu.
+    toolbox_entry: ?ToolboxEntryKind = null,
+    /// Borrowed display hint only, never a tool identity or an authority.
+    mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -2310,6 +2318,73 @@ pub const SavedToolboxMenu = struct {
     entries_hash: u64,
 };
 
+/// One rule file as the model holds it (`src/core/agent/runtime/sent_rules.zig`).
+pub const SavedRuleCopy = struct {
+    path: []u8,
+    stamp: u64,
+    /// Null when fx knew only the file's stamp.
+    text: ?[]u8 = null,
+    /// The copy came from the gather that the instructions hold, and no turn
+    /// has checked it yet.
+    seeded: bool = false,
+};
+
+/// The project rules a conversation's instructions hold and the copy of each
+/// rule file the model holds, as a turn left them. A resumed conversation in
+/// the same workspace sends these instructions again and notes what changed
+/// since (D93, `tests/tla/prompt_context/PromptCache.tla` closed_edit).
+pub const SavedSentRules = struct {
+    workspace_root: []u8,
+    /// The project-rules text of the instructions, empty when they held none.
+    instructions: []u8,
+    copies: []SavedRuleCopy = &.{},
+    /// The conversation's compactions before the turn gathered them: a
+    /// compaction gathers the rules again (D93), so only rules saved since
+    /// the newest one are restored.
+    compaction_count: usize = 0,
+};
+
+/// A copy of the rules with these parts. Caller owns the result; free it with
+/// `freeSavedSentRules`.
+pub fn dupeSavedSentRules(
+    alloc: std.mem.Allocator,
+    workspace_root_source: []const u8,
+    instructions_source: []const u8,
+    copies_source: []const SavedRuleCopy,
+    compaction_count: usize,
+) std.mem.Allocator.Error!SavedSentRules {
+    const workspace_root = try alloc.dupe(u8, workspace_root_source);
+    errdefer alloc.free(workspace_root);
+    const instructions = try alloc.dupe(u8, instructions_source);
+    errdefer alloc.free(instructions);
+    const copies = try alloc.alloc(SavedRuleCopy, copies_source.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |copy| freeSavedRuleCopy(alloc, copy);
+        alloc.free(copies);
+    }
+    for (copies_source, copies) |source, *copy| {
+        const path = try alloc.dupe(u8, source.path);
+        errdefer alloc.free(path);
+        const text: ?[]u8 = if (source.text) |value| try alloc.dupe(u8, value) else null;
+        copy.* = .{ .path = path, .stamp = source.stamp, .text = text, .seeded = source.seeded };
+        initialized += 1;
+    }
+    return .{ .workspace_root = workspace_root, .instructions = instructions, .copies = copies, .compaction_count = compaction_count };
+}
+
+pub fn freeSavedSentRules(alloc: std.mem.Allocator, saved: SavedSentRules) void {
+    for (saved.copies) |copy| freeSavedRuleCopy(alloc, copy);
+    alloc.free(saved.copies);
+    alloc.free(saved.instructions);
+    alloc.free(saved.workspace_root);
+}
+
+fn freeSavedRuleCopy(alloc: std.mem.Allocator, copy: SavedRuleCopy) void {
+    alloc.free(copy.path);
+    if (copy.text) |text| alloc.free(text);
+}
+
 /// What a toolbox change note told the conversation the toolbox holds (D103).
 pub const ToolboxNoted = struct {
     /// `toolbox.entriesHash` of what the toolbox held.
@@ -2347,6 +2422,11 @@ pub const ExecutionMemory = struct {
     /// way, so the turn's bytes never change (D106). Set only with
     /// `turn_effort`.
     effort_update: ?ReasoningEffort = null,
+    /// The project rules this turn gathered for the conversation's
+    /// instructions and the copy of each rule file the model held then.
+    /// Every save of that turn carries them, and a resumed conversation
+    /// sends the newest ones saved since the last compaction (D93).
+    sent_rules: ?SavedSentRules = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -3855,6 +3935,9 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
     /// What the turn's "Cancelled" line asked, live and in a replay. A v2
     /// session saves `none` as a `cancel_question` item right before the
     /// turn's interruption piece; a turn without one asks.
@@ -4369,6 +4452,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
                 .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,
@@ -4477,6 +4561,8 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
     else
         null;
     errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
+    const sent_rules = if (memory.sent_rules) |saved| try dupeSavedSentRules(alloc, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count) else null;
+    errdefer if (sent_rules) |saved| freeSavedSentRules(alloc, saved);
     const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
     errdefer freeModelCallRecords(alloc, model_calls);
     const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
@@ -4490,6 +4576,7 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .toolbox_noted = memory.toolbox_noted,
         .turn_effort = memory.turn_effort,
         .effort_update = memory.effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -4505,6 +4592,7 @@ pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) vo
     freePersistedContextNotes(alloc, memory.context_notes);
     if (memory.runtime_context) |texts| freeRuntimeContext(alloc, texts);
     if (memory.toolbox_menu) |menu| alloc.free(menu.text);
+    if (memory.sent_rules) |saved| freeSavedSentRules(alloc, saved);
 }
 
 /// Caller owns the result; free it with `freeRuntimeContext`.

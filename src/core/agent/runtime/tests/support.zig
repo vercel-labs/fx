@@ -1212,6 +1212,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .turn_handed_off = turnHandedOff,
             .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
@@ -1669,6 +1670,12 @@ pub const FakeAgentRuntimeDeps = struct {
         self.finalized_disposition = disposition;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
+    }
+
+    fn turnHandedOff(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.steering_worker) |worker| return worker.handedOff(turn_id);
+        return self.steering_handoff and self.steering_take_count >= self.steering_take_at;
     }
 
     fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {

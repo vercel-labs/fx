@@ -392,6 +392,8 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// True only when steering ended this turn to run the next prompt.
+    turn_handed_off: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
     /// What the "Cancelled" line of turn `turn_id` asked, which its saved
     /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
     /// leave it unset, and the turn asks.

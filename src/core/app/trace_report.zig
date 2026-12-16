@@ -2073,7 +2073,7 @@ noinline fn writeCompactionEventFields(r: *Records, event: *const diagnostics.Co
 fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHistoryTurn {
     if (items.len == 0) return null;
     return switch (items[items.len - 1]) {
-        .interrupted => |entry| entry,
+        .interrupted => |entry| if (entry.steering_handoff) null else entry,
         else => null,
     };
 }
@@ -8644,6 +8644,18 @@ test "trace failed calls and in-flight arguments mask a secret that a line break
     try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
     try expectNotIn(w.out.written(), "LEAK");
     try expectNotIn(w.out.written(), "AAAA");
+}
+
+test "a steering handoff is not an interrupted turn problem in the trace" {
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .steering_handoff = true,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    try writeInterruptedTurnProblem(&w.records, &history);
+    try std.testing.expectEqual(@as(usize, 0), w.out.written().len);
 }
 
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
