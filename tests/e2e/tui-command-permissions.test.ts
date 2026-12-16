@@ -3756,6 +3756,53 @@ describe("effect-aware command permissions", () => {
     TIMEOUT * 2,
   );
 
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace reads a request that steering replaced as replaced, not as a failed call",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const prompt = "Start the long answer.";
+      const steer = "STEER_NOW: answer this instead.";
+      // The first send streams a few words and holds; steering cancels it, and the turn goes on with the steering.
+      const held = heldFinalText();
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes(steer)) return finalText("STEERED_ANSWER");
+        return held.response;
+      });
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      held.send("partial words ");
+      await activeSession.waitForText("partial", TIMEOUT);
+      await activeSession.sendText(steer);
+      await activeSession.waitForReplyAndTurnEnd("STEERED_ANSWER", TIMEOUT);
+      const report = await runTrace(activeSession, root.root);
+      await activeSession.kill();
+      activeSession = null;
+
+      const turnCalls = report.all("network_call").filter((call) => call.turn_id !== undefined);
+      expect(turnCalls.map((call) => [call.step_id, call.error, call.outcome])).toEqual([
+        [1, "Cancelled", "replaced_by_steering"],
+        [2, undefined, undefined],
+      ]);
+      const network = report.one("network");
+      expect(network).toMatchObject({ errors: 0, replaced: 1, kept_failures: 0 });
+      expect(network.session).toMatchObject({ errors: 0, replaced: 1 });
+      expect(report.all("failed_network_call")).toEqual([]);
+      expect(report.problems("network_call")).toEqual([]);
+      expect(report.all("network_turn").map((turn) => turn.errors)).toEqual([0]);
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
     "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
     async () => {

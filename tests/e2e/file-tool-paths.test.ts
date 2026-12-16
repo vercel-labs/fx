@@ -2002,7 +2002,7 @@ describe("filesystem path handling", () => {
         ]);
         expect(outputs.slice(0, 3)).toEqual([
           'glob_files has no field "head_limit"; its fields are pattern, path, mode',
-          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'edit_file has no field "replace_all"; its fields are path, old_string, edit_range, new_string',
           'write_file has no field "mode"; its fields are path, content',
         ]);
         // Nothing ran: the file keeps both words and no file was made.
@@ -2028,7 +2028,7 @@ describe("filesystem path handling", () => {
           { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
         ]);
         expect(outputs[0]).toBe(
-          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
+          'edit_file has no fields "old_text", "new_text"; requires string field "new_string"; requires string field "old_string" or "edit_range"; its fields are path, old_string, edit_range, new_string',
         );
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
       } finally {
@@ -2054,7 +2054,7 @@ describe("filesystem path handling", () => {
           { name: "read_file", input: { path: "notes.txt" } },
         ]);
         expect(outputs.slice(0, 6)).toEqual([
-          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count',
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
           'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
           'monitor has no field "mode"; requires string field "action"; its fields are action, command, every, prompt, until, label, id',
