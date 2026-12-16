@@ -89,7 +89,15 @@ export function readSignInAddress(text, { prefix, issuer, redirectUri }) {
 export function wait(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    const timer = setTimeout(() => {
+      try {
+        signal?.removeEventListener("abort", onAbort);
+      } catch {
+        // The signal keeps onAbort, which can then only clear a spent timer
+        // and reject a settled promise.
+      }
+      resolve();
+    }, ms);
     const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new DOMException("Aborted", "AbortError")); };
     signal?.addEventListener("abort", onAbort, { once: true });
   });

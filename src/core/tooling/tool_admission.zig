@@ -8540,6 +8540,49 @@ test "an instruction file outside the workspace whose folder became a file gets 
     }
 }
 
+test "an instruction file below a symlink to a file in a denied folder gets the denied folder's answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "secret");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var plain = try tmp.dir.createFile(io_mod.getIo(), "secret/plain", .{ .truncate = true });
+    plain.close(io_mod.getIo());
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain", "front/to_file", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain/inner", "front/through_file", .{});
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front");
+    defer alloc.free(front);
+    const secret = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "secret");
+    defer alloc.free(secret);
+    const secret_pattern = try alloc.print("{s}/**", .{secret});
+    defer alloc.free(secret_pattern);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = secret_pattern,
+        .action = .deny,
+    }};
+
+    for ([_][]const u8{ "to_file/AGENTS.md", "to_file/sub/AGENTS.md", "through_file/AGENTS.md" }) |below| {
+        const rules_path = try std.Io.Dir.path.join(arena, &.{ front, below });
+        input.permission_rules = .{};
+        try std.testing.expect(try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+        input.permission_rules = .{ .rules = &rules };
+        try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    }
+}
+
 test "an instruction file is never readable without a built-in read_file, whatever the rules say" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
