@@ -176,6 +176,9 @@ pub const ToolExecutionRequest = struct {
     expected_mcp_runtime_generation: ?u64 = null,
     expected_mcp_binding: ?types.McpToolBinding = null,
     advertised_dynamic_tool_names: []const []const u8,
+    /// The built-in tools the model's request offered, which the text for a
+    /// call of a tool fx does not know may name (`tool_dispatch.OfferedTools`).
+    offered_builtin_tool_names: []const []const u8 = &.{},
     /// The turn's settings, borrowed from its job (`QueuedPrompt.agent_settings`).
     /// The executor gives them to the tool context for this call, so a tool
     /// reads the result limit, a subagent's starting settings, the reviewer's
