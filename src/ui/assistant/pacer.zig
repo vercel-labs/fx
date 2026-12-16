@@ -35,6 +35,10 @@ pub const DeferredPresentation = struct {
             .token_progress = if (finished.summary) |s| s.token_progress else null,
         };
     }
+
+    pub fn completesReply(self: DeferredPresentation) bool {
+        return self.is_assistant and self.terminal_outcome == .completed;
+    }
 };
 
 pub const FinishFn = *const fn (*anyopaque, DeferredPresentation) anyerror!FinishResult;
@@ -862,6 +866,9 @@ pub const AssistantPacer = struct {
     deferred_presentation: ?DeferredPresentation = null,
     /// A first reveal or completed reply can paint without another input wait.
     reply_edge_this_tick: bool = false,
+    /// A reply finished with nothing left to pace, before the tick that
+    /// marks its edge.
+    finished_reply_awaits_tick: bool = false,
     deferred_started_ns: ?i128 = null,
     /// Calls whose Ctrl+O lines wait for the text before them, which is still
     /// pending. Owned; written once that text is shown, before a deferred
@@ -1251,6 +1258,13 @@ pub const AssistantPacer = struct {
 
     pub fn pause(self: *AssistantPacer, _: i128) void {
         self.reply_edge_this_tick = false;
+        self.finished_reply_awaits_tick = false;
+    }
+
+    /// The worker drains a finish before the pacer ticks, so the tick after
+    /// a finish that `deferFinish` refused marks the reply's edge.
+    pub fn noteImmediateFinish(self: *AssistantPacer, presentation: DeferredPresentation) void {
+        self.finished_reply_awaits_tick = presentation.completesReply();
     }
 
     /// Rewrites the theme colors of the restore log and of the text not shown
@@ -1308,6 +1322,7 @@ pub const AssistantPacer = struct {
 
     fn resetRevealRate(self: *AssistantPacer) void {
         self.reply_edge_this_tick = false;
+        self.finished_reply_awaits_tick = false;
         self.last_reveal_ns = null;
         self.last_tick_ns = null;
         self.rate_samples.clearRetainingCapacity();
@@ -1393,7 +1408,8 @@ pub const AssistantPacer = struct {
     }
 
     pub fn tick(self: *AssistantPacer, alloc: Allocator, now_ns: i128, cb: TickCallbacks) !void {
-        self.reply_edge_this_tick = false;
+        self.reply_edge_this_tick = self.finished_reply_awaits_tick;
+        self.finished_reply_awaits_tick = false;
         const raw_tick_elapsed_ns: i128 = if (self.last_tick_ns) |prev| now_ns - prev else reveal_frame_ns;
         const tick_elapsed_ns: i128 = std.math.clamp(raw_tick_elapsed_ns, reveal_frame_ns, reveal_max_tick_elapsed_ns);
         defer self.last_tick_ns = now_ns;
@@ -1489,10 +1505,7 @@ pub const AssistantPacer = struct {
                 // again (FXC-4029).
                 try self.showDueSlot(self.tailAt(due_count - 1), cb);
                 self.popOldestTails(due_count);
-                // A final line break or style reset has no word left to pace.
-                if (self.deferred_presentation != null and !self.hasTail() and self.hasPendingText() and
-                    !holdsVisibleText(self.pending.items) and self.emittablePrefixLen() == self.pending.items.len)
-                {
+                if (!self.hasTail() and self.finishHasNoWordAfter(0)) {
                     try self.emitLen(cb, self.pending.items.len);
                 }
             }
@@ -1508,10 +1521,14 @@ pub const AssistantPacer = struct {
             }
         } else {
             const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
-            const k = if (overflows_screen) word_backlog_at_entry else @min(word_backlog_at_entry, plan.steps);
+            var k = if (overflows_screen) word_backlog_at_entry else @min(word_backlog_at_entry, plan.steps);
             if (k == 0) return;
 
-            const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
+            var emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
+            if (self.finishHasNoWordAfter(emit_len)) {
+                k = word_backlog_at_entry;
+                emit_len = self.pending.items.len;
+            }
             if (emit_len > 0) {
                 // Only words that went out leave the backlog, so a failed
                 // emit leaves them queued with their arrival times.
@@ -1709,7 +1726,7 @@ pub const AssistantPacer = struct {
                 return;
             };
             switch (result) {
-                .committed => self.reply_edge_this_tick = presentation.is_assistant and presentation.terminal_outcome == .completed,
+                .committed => self.reply_edge_this_tick = presentation.completesReply(),
                 .presentation_failed => |err| debug_trace.logf(
                     "pacer",
                     "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -1717,6 +1734,14 @@ pub const AssistantPacer = struct {
                 ),
             }
         }
+    }
+
+    /// A finishing reply's bytes from `start` on, such as a final line break
+    /// or style reset, hold no word to pace and end in no cut sequence.
+    fn finishHasNoWordAfter(self: *const AssistantPacer, start: usize) bool {
+        return self.deferred_presentation != null and
+            self.emittablePrefixLen() == self.pending.items.len and
+            !holdsVisibleText(self.pending.items[start..]);
     }
 
     fn emitCompletePrefix(self: *AssistantPacer, cb: TickCallbacks) !void {
@@ -5680,6 +5705,153 @@ test "a live stream keeps whitespace and styles after its latest tail" {
         try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
         try std.testing.expectEqualStrings("done\n", cap.emitted.items);
         try std.testing.expectEqualStrings(trailing, pacer.pending.items);
+        try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+    }
+}
+
+test "a finishing reply ends with its last tail's trailing style reset" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 0, .bytes = 0 });
+    try pacer.enqueue(alloc, "\x1b[0m");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n\x1b[0m", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a finishing reply never shows a cut escape after its last tail" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 0, .bytes = 0 });
+    try pacer.enqueue(alloc, "\n\x1b[");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+    var now_ns: i128 = 2 * reveal_frame_ns;
+    while (pacer.hasPending()) : (now_ns += reveal_frame_ns) {
+        try pacer.tick(alloc, now_ns, cap.callbacks());
+    }
+    try std.testing.expectEqualStrings("done\n\n\xef\xbf\xbd\x1b[0m", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+}
+
+test "a finishing reply with no tail shows its trailing style reset with its last word" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "done\n\x1b[0m", "done \x1b[0m", "done\x1b[0m\n" }) |reply| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, reply);
+        try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqualStrings(reply, cap.emitted.items);
+        try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expect(pacer.reply_edge_this_tick);
+    }
+}
+
+test "a finishing reply with no tail still paces the words after its first" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "one two three four five six seven eight nine ten\x1b[0m");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expect(pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+}
+
+test "only a completed assistant reply marks its finish as a reply edge" {
+    const alloc = std.testing.allocator;
+    const Case = struct { presentation: DeferredPresentation, result: enum { committed, failed, callback_error }, edge: bool };
+    const cases = [_]Case{
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .committed, .edge = true },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .interrupted }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .terminal_outcome = .completed }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .failed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .callback_error, .edge = false },
+    };
+    for (cases) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        const Finish = struct {
+            result: @TypeOf(case.result),
+            fn run(raw: *anyopaque, _: DeferredPresentation) !FinishResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return switch (self.result) {
+                    .committed => .committed,
+                    .failed => .{ .presentation_failed = error.InjectedPresentationFailure },
+                    .callback_error => error.InjectedPresentationCallbackError,
+                };
+            }
+        };
+        var finish = Finish{ .result = case.result };
+        var callbacks = cap.callbacks();
+        callbacks.finish_ctx = &finish;
+        callbacks.finish_fn = Finish.run;
+        // The first word is out, so only the finish can mark this tick.
+        try pacer.enqueue(alloc, "first ");
+        try pacer.tick(alloc, 0, callbacks);
+        try pacer.enqueue(alloc, "done");
+        try std.testing.expect(pacer.deferFinish(case.presentation));
+        try pacer.tick(alloc, reveal_frame_ns, callbacks);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
+    }
+}
+
+test "a pause ends the reply edge of the tick before it" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "first ");
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expect(pacer.reply_edge_this_tick);
+    pacer.pause(reveal_frame_ns);
+    try std.testing.expect(!pacer.reply_edge_this_tick);
+}
+
+test "a reply that finished with nothing to pace marks only the next tick as its edge" {
+    const alloc = std.testing.allocator;
+    const Case = struct { presentation: DeferredPresentation, pause_first: bool, edge: bool };
+    const cases = [_]Case{
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .pause_first = false, .edge = true },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .interrupted }, .pause_first = false, .edge = false },
+        .{ .presentation = .{ .terminal_outcome = .completed }, .pause_first = false, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .pause_first = true, .edge = false },
+    };
+    for (cases) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try std.testing.expect(!pacer.deferFinish(case.presentation));
+        pacer.noteImmediateFinish(case.presentation);
+        if (case.pause_first) pacer.pause(0);
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
+        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        try std.testing.expect(!pacer.reply_edge_this_tick);
         try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
     }
 }

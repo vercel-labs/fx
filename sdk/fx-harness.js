@@ -1,7 +1,7 @@
 // fx as a harness of the durable core in durable.js: `createFxAgent` is that
 // core running fx engines. Everything the core needs to know about fx is
 // here; the core itself knows only the harness contract.
-import { checkPromptInput, coreAnswered, engineInternals, journalMarksWanted, normalizeInstructions, normalizeModelChoice, resumeAfterCutoff, resumeCancelled, resumeOutputShown } from "./engine.js";
+import { checkPromptInput, coreAnswered, engineInternals, hostToolFields, journalMarksWanted, normalizeInstructions, normalizeModelChoice, resumeAfterCutoff, resumeCancelled, resumeOutputShown } from "./engine.js";
 import { createCredentialMemory, credentialMemory } from "./subscription.js";
 
 const encoder = new TextEncoder();
@@ -22,7 +22,10 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
     for (const name of ["env", "persistence", "checkpointAfterBytes", "sessionId", "inputsDurable", "toolContext"]) {
       if (Object.hasOwn(engineOptions, name)) throw new TypeError(`createFxAgent() does not accept ${name}`);
     }
-    const idempotent = idempotentTools(engineOptions.tools);
+    // Read once: the engine of each session gets this copy, so it runs the
+    // tools that were checked here, and reruns only those checked idempotent.
+    const tools = toolSnapshot(engineOptions.tools);
+    const idempotent = idempotentTools(tools);
     // One for all of this agent's sessions, so they refresh an account once.
     const credentials = createCredentialMemory();
     return {
@@ -38,7 +41,7 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
         const engine = await createEngine({
           ...withSettings(engineOptions, settings),
           ...(apiKey === undefined ? {} : { apiKey }),
-          ...(ready === undefined || engineOptions.tools === undefined ? {} : { tools: claimedTools(engineOptions.tools, ready) }),
+          ...(tools === undefined ? {} : { tools: ready === undefined ? tools : claimedTools(tools, ready) }),
           sessionId,
           [credentialMemory]: credentials,
           // The core folds the session from the marks on each record.
@@ -176,32 +179,46 @@ function fxSession(engine, idempotent) {
   };
 }
 
-// Read by index, as an Array subclass can make its own methods return
-// anything. A keyed tool is copied once, and named by its key when it has no
+// The caller's tools, read once, in their shape: a list by index, as an Array
+// subclass can make its own methods return anything, and each tool's fields
+// once. A tool's execute() still runs as a method of the caller's tool.
+// Anything that is not a tool stays as it is, for the engine to refuse.
+function toolSnapshot(tools) {
+  const copy = (tool) => {
+    if (!tool || typeof tool !== "object") return tool;
+    const fields = hostToolFields(tool);
+    const { execute } = fields;
+    return typeof execute !== "function" ? fields : { ...fields, execute: (...args) => Reflect.apply(execute, tool, args) };
+  };
+  if (Array.isArray(tools)) return Array.from({ length: tools.length }, (_, index) => copy(tools[index]));
+  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, copy(tool)]));
+  return tools;
+}
+
+// A snapshot's tools as a list, a keyed tool named by its key when it has no
 // name of its own.
 function toolEntries(tools) {
-  if (Array.isArray(tools)) return Array.from({ length: tools.length }, (_, index) => tools[index]);
-  if (tools && typeof tools === "object") {
-    return Object.entries(tools).map(([key, tool]) => {
-      const copy = { ...tool };
-      return { ...copy, name: copy.name ?? key };
-    });
-  }
+  if (Array.isArray(tools)) return tools;
+  if (tools && typeof tools === "object") return Object.entries(tools).map(([key, tool]) => (tool && typeof tool === "object" ? { ...tool, name: tool.name ?? key } : tool));
   return [];
 }
 
-// The tools as a worker runs them: a turn can start before the worker's
-// claim on the session lands, and no tool runs before it does.
+// A snapshot's tools as a worker runs them: a turn can start before the
+// worker's claim on the session lands, and no tool runs before it does.
 function claimedTools(tools, ready) {
-  const claimed = (tool) => (typeof tool?.execute !== "function" ? tool : {
-    ...tool,
-    async execute(...args) {
-      if (!(await ready)) throw new Error("this worker's claim on the session failed");
-      return tool.execute(...args);
-    },
-  });
+  const claimed = (tool) => {
+    if (typeof tool?.execute !== "function") return tool;
+    const { execute } = tool;
+    return {
+      ...tool,
+      async execute(...args) {
+        if (!(await ready)) throw new Error("this worker's claim on the session failed");
+        return execute(...args);
+      },
+    };
+  };
   if (Array.isArray(tools)) return tools.map(claimed);
-  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, claimed(tool)]));
+  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, claimed(tool)]));
   return tools;
 }
 
