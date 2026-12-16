@@ -420,6 +420,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
+        toolbox_entry: ?ToolboxEntryKind = null,
+        mcp_server_hint: []const u8 = "",
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
@@ -1398,6 +1400,8 @@ pub const ToolboxLookup = struct {
     target: []const u8,
 };
 
+pub const ToolboxEntryKind = enum { skill, mcp_server, tool };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
@@ -1424,6 +1428,10 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Display only. A replay infers this from the result, not the current menu.
+    toolbox_entry: ?ToolboxEntryKind = null,
+    /// Borrowed display hint only, never a tool identity or an authority.
+    mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -3927,6 +3935,9 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
     /// What the turn's "Cancelled" line asked, live and in a replay. A v2
     /// session saves `none` as a `cancel_question` item right before the
     /// turn's interruption piece; a turn without one asks.
@@ -4441,6 +4452,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
                 .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,

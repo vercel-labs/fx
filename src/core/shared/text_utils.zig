@@ -1794,9 +1794,12 @@ const token_prefixes = inline_key_prefixes ++ github_token_prefixes ++ aws_key_p
 
 /// `end`, moved back past the run of secret bytes it splits, if any; in a
 /// run longer than `max_split_secret_run`, only past a key or token that
-/// starts within `secret_prefix_window` bytes of it.
+/// starts within `secret_prefix_window` bytes of it. A `…` at `end` counts
+/// as part of the run: it is a cut marker that `maskSecretsCutShort` needs
+/// to find a key cut short, and the cut drops it.
 fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
-    if (end == 0 or end >= value.len or !inSecretRun(value[end]) or !inSecretRun(value[end - 1])) return end;
+    if (end == 0 or end >= value.len or !inSecretRun(value[end - 1])) return end;
+    if (!inSecretRun(value[end]) and !std.mem.startsWith(u8, value[end..], "\u{2026}")) return end;
     var start = end;
     while (start > 0 and inSecretRun(value[start - 1])) : (start -= 1) {
         if (end - start == max_split_secret_run) break;
@@ -6919,6 +6922,25 @@ test "secretSafePrefixLen never keeps part of a key or token the cut splits" {
             try std.testing.expect(std.mem.find(u8, masked, case.probe) == null);
         }
         _ = arena_state.reset(.retain_capacity);
+    }
+}
+
+test "secretSafePrefixLen leaves out a key whose cut marker the cut splits or drops" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each key is too short for `maskSecrets` to find whole, so only its cut
+    // marker lets a mask find it. A cut at or inside the marker drops it.
+    const head = "the provider said ";
+    for ([_][]const u8{ "\u{2026}", "..." }) |marker| {
+        const value = try std.mem.concat(arena, u8, &.{ head, "vck_LeakCut", marker, " and more" });
+        const marker_start = head.len + "vck_LeakCut".len;
+        for (head.len..marker_start + marker.len + 1) |cut| {
+            const kept = value[0..secretSafePrefixLen(value, cut)];
+            const masked = try maskSecretsCutShort(arena, kept);
+            try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        }
     }
 }
 

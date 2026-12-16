@@ -10489,7 +10489,10 @@ describe("acp: model-independent", () => {
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
         // An open names the tool by its server and name, never its alias.
-        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
+        expect(toolCall("select_http")?.title).toBe("Loading Fixture echo tool");
+        const completed = prompt.messages.map((message) => message.params?.update).filter((update) => update?.sessionUpdate === "tool_call_update" && update.status === "completed");
+        expect(completed.find((update) => update.toolCallId === "select_http")?.title).toBe("Loaded Fixture echo tool");
+        expect(completed.find((update) => update.toolCallId === "search_http")?.title).toBe("Searched fixture's tools for echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -13703,6 +13706,7 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
+        fakeGatewayToolCall("open_server", "toolbox", { open: "my_srv" }),
         fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
         fakeGatewayToolCall("open_uni", "toolbox", { open: uniEcho }),
         finalText("ACP MCP opened"),
@@ -13711,7 +13715,12 @@ describe("acp: model-independent", () => {
         .map((message) => message.params?.update)
         .filter((update) => update?.sessionUpdate === "tool_call" && update.toolCallId.startsWith("open_"))
         .map((update) => [update.toolCallId, update.title]));
-      const expected = { open_us: "Opening My_srv to echo", open_uni: "Opening ünï to echo" };
+      const expected = { open_server: "Listing My_srv tools", open_us: "Loading My_srv echo tool", open_uni: "Loading ünï echo tool" };
+      const completed = (messages: any[]) => Object.fromEntries(messages
+        .map((message) => message.params?.update)
+        .filter((update) => update?.sessionUpdate === "tool_call_update" && update.status === "completed" && update.toolCallId.startsWith("open_"))
+        .map((update) => [update.toolCallId, update.title]));
+      const done = { open_server: "Listed My_srv tools", open_us: "Loaded My_srv echo tool", open_uni: "Loaded ünï echo tool" };
       try {
         const env = fakeGatewayEnv(root, gateway);
         client = await AcpClient.create({ cwd: root.workspace, env });
@@ -13724,6 +13733,7 @@ describe("acp: model-independent", () => {
         const prompt = await runPrompt(client, "Open the echo tools.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         expect(titles(prompt.messages)).toEqual(expected);
+        expect(completed(prompt.messages)).toEqual(done);
         await client.close();
 
         // The session recorded what each open opened, so a load with no
@@ -13734,6 +13744,7 @@ describe("acp: model-independent", () => {
         const loaded = await readUntilResponses(client, [2]);
         expect(loaded.responses.get(2)!.error).toBeUndefined();
         expect(titles(loaded.messages)).toEqual(expected);
+        expect(completed(loaded.messages)).toEqual(done);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

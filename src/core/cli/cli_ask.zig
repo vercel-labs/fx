@@ -107,6 +107,7 @@ const tool_args = @import("../tooling/tool_args.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
@@ -958,6 +959,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
+    tool_identities: tool_call_identities.SessionRecord = .{},
     mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
@@ -1118,6 +1120,7 @@ const AskContext = struct {
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (self.user_hooks) |*rt| rt.deinit();
+        self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -4105,6 +4108,18 @@ fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
 }
 
+/// The first lookup can start the server. Its identity is known only after it returns.
+fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
+    const session = ctx.v2 orelse return;
+    const h = ctx.mcp_host orelse return;
+    if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
+    var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer scratch.deinit();
+    const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
+    const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
+    try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
+}
+
 fn executeToolCallAuthorized(
     raw_ctx: *anyopaque,
     request: agent_runtime.ToolExecutionRequest,
@@ -4130,6 +4145,9 @@ fn executeToolCallAuthorized(
     ) catch |err| {
         captureToolExecutionError(ctx, request, err);
         return err;
+    };
+    rememberMcpTool(ctx, request.call) catch |err| {
+        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
     };
     captureToolExecutionResult(ctx, request, result);
     return result;
@@ -7515,7 +7533,7 @@ test "fx ask lines name an MCP tool by its server and name, never its alias" {
     const cases = [_]struct { call: ToolCall, line: []const u8 }{
         .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}" }, .line = "Using ünï to echo" },
         .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using ünï to echo" },
-        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Loading ünï echo tool" },
         // With no names, a guess from the alias.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
     };
@@ -14014,6 +14032,11 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
         .{ .working, .working },
         .{ .thinking, .thinking },
         .{ .running, .hidden },
+        // The step after a call begins as working before its model does
+        // anything: the row stays hidden, as the TUI keeps Running.
+        .{ .working, .hidden },
+        .{ .thinking, .thinking },
+        .{ .generating, .hidden },
         .{ .working, .working },
     };
     for (steps) |step| {

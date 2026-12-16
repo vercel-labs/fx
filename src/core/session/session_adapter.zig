@@ -4719,6 +4719,9 @@ pub const Session = struct {
             if (try encodeCancelledWait(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_wait_type, data) });
             }
+            if (event == .interrupted and event.interrupted.steering_handoff) {
+                try batch.append(a, .{ .item = .{ .type = steering_handoff_type, .data = "{}" } });
+            }
             if (cancelAskedNothing(event)) {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
             }
@@ -8784,6 +8787,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
                 .cancel_question = value.cancel_question,
+                .steering_handoff = value.steering_handoff,
                 .stopped_by_exit = value.stopped_by_exit,
                 .yielded = value.yielded,
             } };
@@ -8841,6 +8845,7 @@ noinline fn replay(
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
     var interrupted_item = false;
+    var steering_handoff = false;
     var superseded = false;
     // The open turn's newest item is the yield marker, and the open turn
     // started with the marker that it continues a held turn.
@@ -8905,6 +8910,7 @@ noinline fn replay(
                     open_kept = false;
                     copy_prompt = false;
                     interrupted_item = false;
+                    steering_handoff = false;
                     superseded = false;
                     yield_item = false;
                     continues = false;
@@ -8989,6 +8995,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
                         try noteCancelledWait(src, pa, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
+                        steering_handoff = !builder.isIdle() and std.mem.eql(u8, piece.data, "{}");
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -9107,7 +9117,9 @@ noinline fn replay(
                         .interrupted => |value| {
                             interrupted_item = true;
                             dropReplaced(alloc, &replaced);
-                            const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
+                            var interruption = value;
+                            interruption.steering_handoff = steering_handoff;
+                            const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(interruption));
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
@@ -9542,6 +9554,9 @@ fn resumeError(err: sm.OpenError, target: Target) ResumeError {
 /// Item type of a turn closed because its streamed pieces did not match
 /// the final turn; resume drops that turn.
 const superseded_type = "superseded";
+/// A marker before the interruption, not a new reason in the strict wire
+/// format. Older releases skip unknown items and can still open the log.
+const steering_handoff_type = "steering_handoff";
 /// The last item of a turn that stopped between steps for an upgrade's
 /// restart: the next launch continues it as the same turn
 /// (`tests/tla/recovery/Resume.tla` Relaunch).
@@ -22803,6 +22818,30 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     try testing.expectEqualStrings("lander", forked.history[0].interrupted.cancelled_wait.?.waited_for.?);
     try testing.expect(forked.history[1].interrupted.cancelled_wait.?.waited_for == null);
     try testing.expect(forked.history[2].interrupted.cancelled_wait == null);
+}
+
+test "a fork keeps a steering handoff separate from the next turn's real cancel" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const lang = types.ConversationLanguage.default();
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true, .cancellation_origin = .compaction } }, lang);
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("redirect") } } }, lang);
+    try s.commitTurn(assistantTurn("later", "answer"), lang);
+    const points = try s.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    try testing.expectEqual(@as(usize, 3), points.len);
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), forked.history.len);
+    try testing.expect(forked.history[0].interrupted.steering_handoff);
+    try testing.expectEqual(types.CancellationOrigin.compaction, forked.history[0].interrupted.cancellation_origin);
+    try testing.expect(!forked.history[1].interrupted.steering_handoff);
 }
 
 test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {

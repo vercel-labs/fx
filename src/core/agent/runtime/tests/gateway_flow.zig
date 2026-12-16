@@ -6834,6 +6834,7 @@ test "a steer that hands off after a resumed turn's first step compacts keeps th
     try std.testing.expect(hooks.history_turns.items[0] == .compacted_summary);
     const handed_off = hooks.history_turns.items[1];
     try std.testing.expect(handed_off == .interrupted);
+    try std.testing.expect(handed_off.interrupted.steering_handoff);
     try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", handed_off.interrupted.assistant orelse "");
 }
 

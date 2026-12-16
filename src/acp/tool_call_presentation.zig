@@ -4,6 +4,7 @@ const acp_types = @import("types.zig");
 const server = @import("server.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
@@ -69,8 +70,11 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     // does not know is only what the model sent: it reads in words when its
     // alias does, and as typed otherwise, since it may be no tool fx has.
     if (types.isMcpToolName(call.name)) {
-        if (call.carried_by != null) return mcp_tool_words.words(arena, call.name, call.mcp_tool, "");
-        if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
+        const words = if (call.carried_by != null)
+            try mcp_tool_words.words(arena, call.name, call.mcp_tool, call.mcp_server_hint)
+        else
+            try mcp_tool_words.guess(arena, call.name, call.mcp_server_hint);
+        if (words) |shown| return mcpTitle(arena, try mcp_tool_words.action(arena, shown), shown);
     }
     return arena.print("{s}", .{call.name});
 }
@@ -89,6 +93,31 @@ pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     return shown;
 }
 
+pub const Action = mcp_tool_words.Action;
+pub const End = enum { completed, failed, cancelled };
+
+/// Only fx's own action titles change with status. A server's title is its own.
+pub fn progressAction(arena: Allocator, call: ToolCall, identity: ?catalog_state.ToolIdentity, title: []const u8) Allocator.Error!?Action {
+    if (std.mem.eql(u8, call.name, "read_tool_result")) {
+        // A later history page may retitle a saved output by its source. Only
+        // conversation records have a final title independent of earlier pages.
+        if (try read_result_presentation.openedRecordId(arena, call.arguments_json) == null) return null;
+    } else if (identity) |known| {
+        if (!toolbox.isCall(call.name) and (known.title != null or std.mem.eql(u8, known.tool, title))) return null;
+    } else if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return null;
+    return mcp_tool_words.fromProgress(title);
+}
+
+/// The caller owns the returned title.
+pub fn finalTitle(alloc: Allocator, action: mcp_tool_words.Action, end: End) Allocator.Error![]u8 {
+    const verb = action.verb;
+    return switch (end) {
+        .completed => alloc.print("{s} {s}", .{ verb.done, action.target }),
+        .failed => alloc.print("Couldn't {s} {s}", .{ verb.base, action.target }),
+        .cancelled => alloc.print("Cancelled {c}{s} {s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..], action.target }),
+    };
+}
+
 pub const ToolCallPresentation = struct {
     title: []const u8,
     meta: acp_types.ToolCallMeta,
@@ -103,9 +132,14 @@ pub fn mcpTarget(registry: tool_dispatch.Registry, arena: Allocator, shown: Tool
     return toolbox.mcpToolTarget(arena, shown.name, shown.arguments_json);
 }
 
+fn mcpTitle(arena: Allocator, known: ?mcp_tool_words.Action, fallback: []const u8) Allocator.Error![]const u8 {
+    const action = known orelse return fallback;
+    return arena.print("{s} {s}", .{ action.verb.active, action.target });
+}
+
 /// Title and host metadata for one tool call. `mcp_identity`, resolved from
 /// the session's MCP catalog for `mcpTarget`, gives MCP calls the server's
-/// display title or the tool's own name, and a toolbox open the tool it
+/// display title or a description of the action, and a toolbox open the tool it
 /// opens in words. Out of memory reaches the caller; other title failures
 /// show the generic "Tool call".
 pub fn describeToolCall(
@@ -123,8 +157,9 @@ pub fn describeToolCall(
         };
     }
     if (mcp_identity) |identity| {
+        const name: types.McpToolName = .{ .server = identity.server, .tool = identity.tool };
         return .{
-            .title = identity.title orelse identity.tool,
+            .title = identity.title orelse try mcpTitle(arena, try mcp_tool_words.namedAction(arena, name), identity.tool),
             .meta = .{ .mcp = .{ .server = identity.server, .tool = identity.tool } },
         };
     }
@@ -305,15 +340,15 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     try std.testing.expectEqualStrings("Searching skills and tools for echo", search.title);
     const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
     try std.testing.expect(open.meta.internal);
-    try std.testing.expectEqualStrings("Opening demo-review", open.title);
+    try std.testing.expectEqualStrings("Loading demo-review", open.title);
     // An open of an MCP tool names it by the catalog's names, which only
     // they know for a server whose name has a "_" or is not ASCII.
     const open_mcp: ToolCall = .{ .id = "g", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" };
     try std.testing.expectEqualStrings("mcp___n___echo", (try mcpTarget(registry, arena, open_mcp)).?);
     var unicode_server = "\u{00fc}n\u{00ef}".*;
     var echo_tool = "echo".*;
-    try std.testing.expectEqualStrings("Opening \u{00fc}n\u{00ef} to echo", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
-    try std.testing.expectEqualStrings("Opening an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
+    try std.testing.expectEqualStrings("Loading \u{00fc}n\u{00ef} echo tool", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
+    try std.testing.expectEqualStrings("Loading an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
     try std.testing.expect(try mcpTarget(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }) == null);
     // An MCP tool the catalog does not know reads in words, never its alias.
     const unknown = try describeToolCall(registry, arena, .{ .id = "f", .name = "mcp_fixture_nosuch", .arguments_json = "{}" }, null);
@@ -321,6 +356,16 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
     try std.testing.expect(!read.meta.internal);
     try std.testing.expect(read.meta.mcp == null);
+
+    var service = "slack".*;
+    var search_name = "slack_search_messages".*;
+    const messages = try describeToolCall(registry, arena, .{ .id = "messages", .name = "mcp_slack_slack_search_messages", .arguments_json = "{}" }, .{ .server = &service, .tool = &search_name });
+    try std.testing.expectEqualStrings("Searching Slack messages", messages.title);
+    try std.testing.expectEqualStrings("slack_search_messages", messages.meta.mcp.?.tool);
+    const action = mcp_tool_words.fromProgress(messages.title).?;
+    try std.testing.expectEqualStrings("Searched Slack messages", try finalTitle(arena, action, .completed));
+    try std.testing.expectEqualStrings("Couldn't search Slack messages", try finalTitle(arena, action, .failed));
+    try std.testing.expectEqualStrings("Cancelled searching Slack messages", try finalTitle(arena, action, .cancelled));
 
     var server_name = "mini".*;
     var tool_name = "browser_eval".*;
@@ -352,6 +397,11 @@ test "read titles say what they read while other tools keep their verb" {
         .resolved_display_target = "zig build test output for \"error:\"",
     };
     try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read, null)).title);
+    try std.testing.expect(try progressAction(arena, read, null, "Searching command output") == null);
+    const earlier: ToolCall = .{ .id = "earlier", .name = "read_tool_result", .arguments_json = "{\"handle\":\"T5\"}", .resolved_display_target = "earlier tool output" };
+    const title = (try describeToolCall(registry, arena, earlier, null)).title;
+    const action = (try progressAction(arena, earlier, null, title)) orelse return error.MissingAction;
+    try std.testing.expectEqualStrings("Read earlier tool output", try finalTitle(arena, action, .completed));
     var unresolved = read;
     unresolved.resolved_display_target = null;
     try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved, null)).title);
@@ -369,7 +419,7 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
     const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
 
-    // With an MCP identity, the title comes from the identity and nothing allocates.
+    // A tool without an action verb borrows its name from the identity.
     var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var server_name = "fake".*;
     var tool_name = "echo".*;
