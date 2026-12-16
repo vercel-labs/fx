@@ -611,6 +611,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "handedOff")) deps.turn_handed_off = agentTurnHandedOff;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
@@ -627,6 +628,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentTurnHandedOff(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.handedOff(turn_id);
         }
 
         fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
@@ -1316,14 +1322,17 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
         }
@@ -1335,16 +1344,26 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        /// The chat of the agent behind `ctx`, for a tool call's trace record.
+        fn traceChatOfContext(ctx: *anyopaque) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agents.traceChatOf(agent, &appOf(agent).main_agent);
         }
 
         fn agentPublishCommittedFileHandoff(
@@ -2142,7 +2161,7 @@ pub fn Bindings(comptime App: type) type {
             if (app.pacer.deferFinish(presentation)) return .retained;
             if (comptime @hasDecl(App, "finishPromptPresentation")) {
                 switch (app.finishPromptPresentation(presentation)) {
-                    .committed => {},
+                    .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
                         "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -2361,6 +2380,8 @@ const FakePacer = struct {
         _ = presentation;
         return self.defer_history;
     }
+
+    pub fn noteImmediateFinish(_: *FakePacer, _: assistant_pacer.DeferredPresentation) void {}
 
     pub fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
         return null;
@@ -3278,7 +3299,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null, .{ .turn_id = 7, .step_id = 12 });
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
@@ -3288,6 +3309,8 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expect(std.mem.find(u8, buf[0].args(), "touch /tmp/denied") != null);
     try std.testing.expect(std.mem.find(u8, buf[0].result(), "tool_permission_denied") != null);
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
+    try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
+    try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {

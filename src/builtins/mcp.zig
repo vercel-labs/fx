@@ -422,7 +422,7 @@ pub fn loadHost(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
-    const tool_names_dir: ?[]u8 = if (fx_home) |path| try std.Io.Dir.path.join(alloc, &.{ path, profile_paths.mcp_tool_names_dir_name }) else null;
+    const tool_names_dir: ?[]u8 = if (fx_home != null) try profile_paths.mcpToolNamesDir(alloc, home) else null;
     defer if (tool_names_dir) |path| alloc.free(path);
     const h = try mcp_host.Host.create(alloc, io_mod.getIo(), loaded.configs.items, &inherited, .{
         .client_version = build_options.app_version,

@@ -31,7 +31,6 @@ from scripts.pgso.pipeline import (
     link_candidate,
     merge_profile_batch,
     run_with_cold_pre_minsize_fallback,
-    run_with_outliner_suffix_fallback,
 )
 from scripts.pgso.profile_supplement import (
     MappedProfile,
@@ -970,15 +969,11 @@ def relink_profile_linked_benchmarks(
                 production_flags=True,
                 **extra_kwargs,
             )
-            built_candidate = run_with_outliner_suffix_fallback(
+            built_candidate = link_candidate(
+                toolchain,
                 pair_paths,
-                lambda enable_suffix: link_candidate(
-                    toolchain,
-                    pair_paths,
-                    require_release_safe_evidence=False,
-                    production_flags=True,
-                    **({} if enable_suffix else {"enable_outliner_suffix": False}),
-                ),
+                require_release_safe_evidence=False,
+                production_flags=True,
             )
             verify_supplement_functions(
                 read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),
