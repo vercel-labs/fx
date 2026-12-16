@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -4719,6 +4721,9 @@ pub const Session = struct {
             if (try encodeCancelledWait(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_wait_type, data) });
             }
+            if (event == .interrupted and event.interrupted.steering_handoff) {
+                try batch.append(a, .{ .item = .{ .type = steering_handoff_type, .data = "{}" } });
+            }
             if (cancelAskedNothing(event)) {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
             }
@@ -8721,6 +8726,11 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         if (toolbox_menu == null) toolbox_menu = menu else alloc.free(menu.text);
     }
     const toolbox_noted = tail.toolbox_noted orelse head.execution.toolbox_noted;
+    // The rules the later turn left win: it changed them last (D93).
+    var sent_rules = tail.sent_rules;
+    if (head.execution.sent_rules) |saved| {
+        if (sent_rules == null) sent_rules = saved else types.freeSavedSentRules(alloc, saved);
+    }
     const turn_summary = tail.turn_summary orelse head.execution.turn_summary;
     const execution: types.ExecutionMemory = .{
         .tool_steps = tool_steps,
@@ -8733,6 +8743,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         // The effort and update of the turn that started the chain, as its first request sent them.
         .turn_effort = head.execution.turn_effort orelse tail.turn_effort,
         .effort_update = if (head.execution.turn_effort != null) head.execution.effort_update else tail.effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -8778,6 +8789,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
                 .cancel_question = value.cancel_question,
+                .steering_handoff = value.steering_handoff,
                 .stopped_by_exit = value.stopped_by_exit,
                 .yielded = value.yielded,
             } };
@@ -8835,6 +8847,7 @@ noinline fn replay(
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
     var interrupted_item = false;
+    var steering_handoff = false;
     var superseded = false;
     // The open turn's newest item is the yield marker, and the open turn
     // started with the marker that it continues a held turn.
@@ -8872,9 +8885,9 @@ noinline fn replay(
     defer turn_arena.deinit();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
-    // The text of the message whose calls are running, until a finished
-    // step's own assistant piece supersedes it (D51).
-    var running_text: ?[]const u8 = null;
+    // Each streamed prefix starts a new batch of calls. A finished step's
+    // own assistant piece supersedes those prefixes (D51).
+    var prefixes: std.ArrayList(RunningPrefix) = .empty;
     var from = start;
     reading: while (true) {
         var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
@@ -8887,7 +8900,7 @@ noinline fn replay(
                 // A held turn ended before this line, so it stays kept; the
                 // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
-                const running_step = running_text != null or hasUnfinishedRunning(running.items, represented.items);
+                const running_step = prefixes.items.len != 0 or hasUnfinishedRunning(running.items, represented.items);
                 open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
                 continue;
             };
@@ -8899,6 +8912,7 @@ noinline fn replay(
                     open_kept = false;
                     copy_prompt = false;
                     interrupted_item = false;
+                    steering_handoff = false;
                     superseded = false;
                     yield_item = false;
                     continues = false;
@@ -8906,7 +8920,7 @@ noinline fn replay(
                     _ = turn_arena.reset(.retain_capacity);
                     running = .empty;
                     represented = .empty;
-                    running_text = null;
+                    prefixes = .empty;
                 },
                 .item => |piece| {
                     if (std.mem.eql(u8, piece.type, yielded_type)) {
@@ -8966,7 +8980,7 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
                         const value = try decodePiece(ta, .assistant, try src.pieceData(ta, piece), .alloc_always);
-                        running_text = value.assistant.text;
+                        try prefixes.append(ta, .{ .first = running.items.len, .text = value.assistant.text });
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, file_review_type)) {
@@ -8983,6 +8997,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
                         try noteCancelledWait(src, pa, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
+                        steering_handoff = !builder.isIdle() and std.mem.eql(u8, piece.data, "{}");
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -9068,7 +9086,7 @@ noinline fn replay(
                         // Read above, leaving out one that fails its checks.
                         .model_call => unreachable,
                         .assistant => |value| {
-                            running_text = null;
+                            prefixes.clearRetainingCapacity();
                             try builder.appendAssistant(value);
                             if (copy_prompt and value.provider_replay != null) {
                                 const digest = KeptCopy.replyDigest(value.provider_replay.?);
@@ -9090,6 +9108,7 @@ noinline fn replay(
                         .turn_effort => |value| try builder.setTurnEffort(value.effort, value.update),
                         .toolbox_menu => |value| try builder.setToolboxMenu(value.text, value.entries_hash),
                         .toolbox_noted => |value| try builder.setToolboxNoted(value),
+                        .sent_rules => |value| try builder.setSentRules(value),
                         .turn_completed => |value| {
                             dropReplaced(alloc, &replaced);
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
@@ -9100,7 +9119,16 @@ noinline fn replay(
                         .interrupted => |value| {
                             interrupted_item = true;
                             dropReplaced(alloc, &replaced);
-                            const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
+                            var interruption = value;
+                            interruption.steering_handoff = steering_handoff;
+                            var turn = try builder.finishInterrupted(interruption);
+                            if (interruption.reason == .cancelled) {
+                                _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
+                                    types.freeHistoryTurn(alloc, turn);
+                                    return err;
+                                };
+                            }
+                            const finished = try presentStoredResults(src, alloc, turn);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
@@ -9139,7 +9167,7 @@ noinline fn replay(
                         .crash, .closed => true,
                         .cancel, .failed => false,
                     };
-                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, running_text) catch |err| {
+                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .all) catch |err| {
                         types.freeHistoryTurn(alloc, turn);
                         return err;
                     };
@@ -9330,41 +9358,74 @@ fn withoutCreatedAt(a: Allocator, bytes: []const u8) ![]u8 {
     return jsonValue(a, value);
 }
 
-/// Gives each call that was saved as running but that `represented` does not
-/// name a failed result saying it may have partly run (D28), as one more
-/// step of `turn`, so every call keeps its result. That step keeps `text`,
-/// the text of the message that issued them (D51). Returns how many.
+const RunningPrefix = struct { first: usize, text: []const u8 };
+
+/// The open log needs an answer for every pending call (D28). A turn
+/// explicitly cancelled already accounts for local tools, but not for
+/// searches the provider finished before returning the reply.
 fn answerRunning(
     alloc: Allocator,
     turn: *types.InterruptedHistoryTurn,
     running: []const session_event.ConversationToolCall,
     represented: []const []const u8,
-    text: ?[]const u8,
+    prefixes: []const RunningPrefix,
+    mode: enum { all, recorded_only },
 ) !usize {
+    if (running.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var calls: std.ArrayList(types.ToolCall) = .empty;
-    var results: std.ArrayList(types.PersistedToolResult) = .empty;
-    for (running) |call| {
+    const calls = try a.alloc(types.ToolCall, running.len);
+    const results = try a.alloc(types.PersistedToolResult, running.len);
+    var batches: std.ArrayList(types.ToolExecutionStep) = .empty;
+    var count: usize = 0;
+    var first: usize = 0;
+    var text: ?[]const u8 = null;
+    var previous: []const u8 = "";
+    var remaining = prefixes;
+    for (running, 0..) |call, i| {
+        while (remaining.len > 0 and remaining[0].first == i) {
+            if (count > first) {
+                try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+                first = count;
+            }
+            // The stream saves its text so far. Only the new bytes belong
+            // between the previous search results and this batch.
+            const prefix = remaining[0].text;
+            text = if (std.mem.startsWith(u8, prefix, previous)) prefix[previous.len..] else prefix;
+            previous = prefix;
+            remaining = remaining[1..];
+        }
         if (containsId(represented, call.call_id)) continue;
-        try calls.append(a, historyToolCall(call));
-        try results.append(a, session_codec.answeredResult(call.call_id, call.tool_name, null));
+        const recorded: ?session_codec.RecordedResult = if ((turn.stopped_by_exit or mode == .recorded_only) and
+            call.provenance == .provider_executed and tool_presentation.isProviderSearchAlias(call.tool_name) and call.provider_result != null)
+            .{ .output = call.provider_result.?, .failed = tool_result_errors.isToolOutputError(call.provider_result.?) }
+        else
+            null;
+        if (mode == .recorded_only and recorded == null) continue;
+        calls[count] = historyToolCall(call);
+        results[count] = session_codec.answeredResult(call.call_id, call.tool_name, recorded);
+        count += 1;
     }
-    if (calls.items.len == 0) return 0;
-    const owned_calls = try types.dupeToolCallSlice(alloc, calls.items);
-    errdefer types.freeToolCallSlice(alloc, owned_calls);
-    const owned_results = try types.dupePersistedToolResults(alloc, results.items);
-    errdefer types.freePersistedToolResults(alloc, owned_results);
-    const owned_text = if (text) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (owned_text) |value| alloc.free(value);
+    if (count == 0) return 0;
+    if (count > first) try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
     const old = turn.execution.tool_steps;
-    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + 1);
+    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.items.len);
+    errdefer alloc.free(steps);
+    const owned = try types.dupeToolExecutionSteps(alloc, batches.items);
+    errdefer types.freeToolExecutionSteps(alloc, owned);
+    if (mode == .recorded_only and previous.len > 0) if (turn.assistant) |partial| {
+        if (std.mem.startsWith(u8, partial, previous)) {
+            turn.assistant = if (partial.len == previous.len) null else try alloc.dupe(u8, partial[previous.len..]);
+            alloc.free(partial);
+        }
+    };
     @memcpy(steps[0..old.len], old);
-    steps[old.len] = .{ .assistant = owned_text, .tool_calls = owned_calls, .tool_results = owned_results };
+    @memcpy(steps[old.len..], owned);
+    alloc.free(owned);
     if (old.len > 0) alloc.free(old);
     turn.execution.tool_steps = steps;
-    return calls.items.len;
+    return count;
 }
 
 fn containsId(ids: []const []const u8, id: []const u8) bool {
@@ -9535,6 +9596,9 @@ fn resumeError(err: sm.OpenError, target: Target) ResumeError {
 /// Item type of a turn closed because its streamed pieces did not match
 /// the final turn; resume drops that turn.
 const superseded_type = "superseded";
+/// A marker before the interruption, not a new reason in the strict wire
+/// format. Older releases skip unknown items and can still open the log.
+const steering_handoff_type = "steering_handoff";
 /// The last item of a turn that stopped between steps for an upgrade's
 /// restart: the next launch continues it as the same turn
 /// (`tests/tla/recovery/Resume.tla` Relaunch).
@@ -10664,6 +10728,7 @@ fn itemType(kind: PieceKind) ?[]const u8 {
         .toolbox_menu => "toolbox_menu",
         .toolbox_noted => "toolbox_noted",
         .turn_effort => "turn_effort",
+        .sent_rules => "sent_rules",
         .model_call => "model_call",
     };
 }
@@ -22303,6 +22368,69 @@ test "a turn's effort and update come back on resume, saved once right after its
     // A turn on a model without effort updates saves none.
     try testing.expect(restored.history[2].assistant.execution.turn_effort == null);
 }
+
+test "the rules a turn gathered come back on resume, saved once right after its toolbox menu and ahead of its runtime context (D93)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var fixture: NoteTestSteps = .{};
+    fixture.init();
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("TOOLBOX_MENU_BYTES"), .entries_hash = 3 };
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 9, .text = @constCast("SUB_RULES_TEXT") },
+    };
+    const rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast("SENT_RULES_INSTRUCTIONS"),
+        .copies = &copies,
+        .compaction_count = 1,
+    };
+    const user: types.UserTurn = .{ .text = @constCast("two steps") };
+    try s.appendProgress(user, .{ .toolbox_menu = menu, .sent_rules = rules }, .{});
+    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules }, .{});
+    try s.commitTurn(.{ .assistant = .{
+        .user = user,
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules },
+    } }, types.ConversationLanguage.default());
+    try s.commitTurn(assistantTurn("plain", "turn"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"type\":\"sent_rules\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "SENT_RULES_INSTRUCTIONS"));
+    const menu_at = std.mem.find(u8, bytes, "\"type\":\"toolbox_menu\"").?;
+    const rules_at = std.mem.find(u8, bytes, "\"type\":\"sent_rules\"").?;
+    const runtime_at = std.mem.find(u8, bytes, "permission mode is ask").?;
+    try testing.expect(menu_at < rules_at and rules_at < runtime_at);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    const kept = restored.history[0].assistant.execution.sent_rules.?;
+    try testing.expectEqualStrings("/w", kept.workspace_root);
+    try testing.expectEqualStrings("SENT_RULES_INSTRUCTIONS", kept.instructions);
+    try testing.expectEqual(@as(usize, 1), kept.compaction_count);
+    try testing.expectEqual(@as(usize, 2), kept.copies.len);
+    try testing.expect(kept.copies[0].seeded and kept.copies[0].text == null);
+    try testing.expectEqual(@as(u64, 9), kept.copies[1].stamp);
+    try testing.expectEqualStrings("SUB_RULES_TEXT", kept.copies[1].text.?);
+    try testing.expect(restored.history[1].assistant.execution.sent_rules == null);
+}
+
 test "a turn stopped right after fx's summary cut it comes back with its runtime context, and the summary with the copy it saved (D94)" {
     var t: TestHome = undefined;
     try t.init();
@@ -22732,6 +22860,30 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     try testing.expectEqualStrings("lander", forked.history[0].interrupted.cancelled_wait.?.waited_for.?);
     try testing.expect(forked.history[1].interrupted.cancelled_wait.?.waited_for == null);
     try testing.expect(forked.history[2].interrupted.cancelled_wait == null);
+}
+
+test "a fork keeps a steering handoff separate from the next turn's real cancel" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const lang = types.ConversationLanguage.default();
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true, .cancellation_origin = .compaction } }, lang);
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("redirect") } } }, lang);
+    try s.commitTurn(assistantTurn("later", "answer"), lang);
+    const points = try s.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    try testing.expectEqual(@as(usize, 3), points.len);
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), forked.history.len);
+    try testing.expect(forked.history[0].interrupted.steering_handoff);
+    try testing.expectEqual(types.CancellationOrigin.compaction, forked.history[0].interrupted.cancellation_origin);
+    try testing.expect(!forked.history[1].interrupted.steering_handoff);
 }
 
 test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {

@@ -219,10 +219,6 @@ const ServerScreen = struct {
     tool_name_width: usize = tool_name_width,
 };
 
-/// The most bytes of a tool's name measured for its column. A name that
-/// long is wider than any column, which is at most half a row.
-const tool_name_measured_bytes: usize = 4096;
-
 /// The columns of a server screen's tool name column at `width`: its widest
 /// tool name as a row draws it, at least `tool_name_width` and at most half
 /// the row after its indent. Every tool counts, so typing a filter never
@@ -233,8 +229,7 @@ fn toolNameWidth(tools: menu.Tools, width: u16) usize {
     var widest: usize = 0;
     switch (tools) {
         .ready => |all| for (all) |tool| {
-            const measured = tool.name[0..@min(tool.name.len, tool_name_measured_bytes)];
-            widest = @max(widest, text_utils.terminalSafeVisibleWidth(measured));
+            widest = @max(widest, row_text.terminalSafeSingleLineWidth(tool.name));
             if (widest >= most) break;
         },
         else => {},
@@ -794,6 +789,7 @@ fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const at = l.line(position);
     if (at < top) top = at;
     if (at >= top + shown) top = at + 1 - shown;
+    top = @min(top, l.lines() - shown);
     if (position == 0) top = 0;
     var lines = window;
     if (top + lines < l.lines()) lines -= 1;
@@ -1518,6 +1514,32 @@ test "a tool filter that keeps no tool, or waits for the tools, draws nothing se
         }
         try testing.expectEqual(@as(usize, 1), removes);
         try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+    }
+}
+
+test "on a short panel, a tool filter that keeps no tool, or waits for the tools, still shows why" {
+    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
+    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
+        for ([_]u16{ 3, 4, 5, 6, 8 }) |budget| {
+            var p: Projection = .{ .rows = &rows, .tools = listed };
+            menu.open(&p.state);
+            _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+            p.state.window = serverWindow(budget);
+            p.filter = if (listed == .ready) "zzz" else "echo";
+            const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
+            try testing.expect(l.lines() > l.window);
+            menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            const text = try renderIn(p, 88, budget);
+            defer testing.allocator.free(text);
+            const why = if (listed == .ready) "  no matching tools.\n" else "loading tools…\n";
+            try testing.expect(std.mem.find(u8, text, why) != null);
+            // Only the row kept for what's below stays blank.
+            try testing.expect(!std.mem.endsWith(u8, text, "\n\n\n"));
+            // The panel scrolls the lines as the menu's next key finds them.
+            try testing.expectEqual(p.state.top, scrolled(p.state, l, p.state.window).top);
+        }
     }
 }
 
@@ -2330,6 +2352,39 @@ test "a tool's name column measures each name as its row draws it" {
                     try testing.expectEqual(column, display_width.visibleWidth(line[0..at]));
                 }
             }
+        }
+    }
+}
+
+test "a tool's name column counts emoji sequences, flattened whitespace, and escapes as its row draws them" {
+    const Case = struct { name: []const u8, drawn: usize };
+    const cases = [_]Case{
+        // A heart with its emoji variation selector takes two columns.
+        .{ .name = "\u{2764}\u{fe0f}export_quarterly_report", .drawn = 25 },
+        // A waving hand with its skin tone is one emoji, two columns.
+        .{ .name = "\u{1f44b}\u{1f3fd}" ++ text_utils.repeat("w", 22), .drawn = 24 },
+        // Leading spaces go, and a run of tabs and line breaks is one space.
+        .{ .name = text_utils.repeat(" ", 40) ++ "echo", .drawn = 4 },
+        .{ .name = "tab\tseparated\t\ttool\r\nname\n\n\nhere", .drawn = 28 },
+        // A control byte draws as its four-column escape.
+        .{ .name = "ctl\x1b" ++ text_utils.repeat("z", 20), .drawn = 27 },
+    };
+    for (cases) |case| {
+        var srv = testStatus("odd", .ready);
+        srv.tools = 1;
+        const rows = [_]menu.Row{.{ .status = srv, .target = "https://o/mcp" }};
+        const tools = [_]menu.Tool{.{ .name = case.name, .description = "the description" }};
+        var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        for ([_]u16{ 80, 160 }) |width| {
+            const text = try render(p, width);
+            defer testing.allocator.free(text);
+            const tool_row = std.mem.trimEnd(u8, toolRowsOf(text), "\n");
+            // Every name fits half of either row, so it shows whole.
+            try testing.expect(std.mem.find(u8, tool_row, "…") == null);
+            const at = std.mem.find(u8, tool_row, "the description").?;
+            try testing.expectEqual(row_indent + @max(tool_name_width, case.drawn) + tool_name_gap, display_width.visibleWidth(tool_row[0..at]));
         }
     }
 }

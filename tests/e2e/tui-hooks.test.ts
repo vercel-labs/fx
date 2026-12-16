@@ -3501,6 +3501,7 @@ async function handoffSteerDuringStep1PreCompact(handoff: HandoffSteer): Promise
     expect(interruptions[0]!.turn).toBe(promptTurn);
     expect(interruptions[0]!.data?.reason).toBe("cancelled");
     expect(interruptions[0]!.data?.cancellation_origin).toBe("compaction");
+    expect(lines().some((line) => line.type === "steering_handoff" && line.turn === promptTurn)).toBe(true);
     expect(promptTurn).toBeDefined();
     expect(steerTurn()).toBeGreaterThan(promptTurn!);
     expect(lines().some((line) =>
