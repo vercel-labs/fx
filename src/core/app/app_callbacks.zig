@@ -2505,7 +2505,7 @@ pub fn Bindings(comptime App: type) type {
             if (app.pacer.deferFinish(presentation)) return .retained;
             if (comptime @hasDecl(App, "finishPromptPresentation")) {
                 switch (app.finishPromptPresentation(presentation)) {
-                    .committed => {},
+                    .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
                         "immediate finish presentation failed kind=turn_summary size=1 reason={s}",

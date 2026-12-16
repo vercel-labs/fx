@@ -9,6 +9,7 @@ const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const share_key = @import("share_key.zig");
+const tools_feature = @import("../mcp/features/tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -16,8 +17,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// A file larger than this is neither read nor written.
 const max_file_bytes: usize = 1024 * 1024;
 const max_names: usize = 4096;
-/// The longest tool name fx reads from a server (`tools_feature.Limits`).
-const max_name_bytes: usize = 256;
+/// The longest tool name fx reads from a server.
+const max_name_bytes = (tools_feature.Limits{}).max_name_bytes;
 const format_version: u32 = 1;
 
 pub const ReadError = error{InvalidNames};
@@ -123,8 +124,10 @@ pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try filePath(&buf, dir, key);
     const io = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+    // A symlink, a hardlink, or a fifo, which an open would wait on for a writer, is refused before it opens.
+    var file = io_mod.openExistingRegularFile(.cwd(), path, .read_only) catch |err| switch (err) {
         error.FileNotFound => return null,
+        error.DurablePathUnsafe => return error.InvalidNames,
         else => return err,
     };
     defer file.close(io);
@@ -225,6 +228,86 @@ test "written names are private and read back, and a file others can read is ref
     file.close(io);
     try testing.expectError(error.InvalidNames, read(alloc, dir, key));
 }
+
+test "names past the count or byte limit are dropped, and what is kept reads back" {
+    const alloc = testing.allocator;
+    const many = try alloc.alloc([]const u8, max_names + 1);
+    defer alloc.free(many);
+    for (many) |*name| name.* = "echo";
+    const counted = try encodeAlloc(alloc, many);
+    defer alloc.free(counted);
+    const kept = try decode(alloc, counted);
+    defer freeNames(alloc, kept);
+    try testing.expectEqual(max_names, kept.len);
+
+    // Each long name costs its bytes and three more, so only so many fit in half the file's limit.
+    const long: [max_name_bytes]u8 = @splat('x');
+    const fitting = (max_file_bytes / 2) / (long.len + 3);
+    const big = try alloc.alloc([]const u8, fitting + 1);
+    defer alloc.free(big);
+    for (big) |*name| name.* = &long;
+    const sized = try encodeAlloc(alloc, big);
+    defer alloc.free(sized);
+    try testing.expect(sized.len <= max_file_bytes);
+    const fit = try decode(alloc, sized);
+    defer freeNames(alloc, fit);
+    try testing.expectEqual(fitting, fit.len);
+}
+
+/// A folder for saved names in a test's own temporary folder, with one file of names for `key`. The caller owns
+/// the folder's path and the file's.
+fn savedForTest(alloc: Allocator, tmp: *testing.TmpDir, key: Key) !struct { dir: []u8, file: []u8 } {
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dir = try std.Io.Dir.path.join(alloc, &.{ root, "mcp-tools" });
+    errdefer alloc.free(dir);
+    try write(alloc, dir, key, &.{"echo"});
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return .{ .dir = dir, .file = try alloc.dupe(u8, try filePath(&buf, dir, key)) };
+}
+
+test "a symlink or a hardlink in a saved file's place is refused, and the file it points at is left as it is" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const key = keyOf(@splat('k'), "/w");
+    const saved = try savedForTest(alloc, &tmp, key);
+    defer alloc.free(saved.dir);
+    defer alloc.free(saved.file);
+    const io = io_mod.getIo();
+    const other = try std.Io.Dir.path.join(alloc, &.{ saved.dir, "other.json" });
+    defer alloc.free(other);
+
+    try std.Io.Dir.renameAbsolute(saved.file, other, io);
+    try std.Io.Dir.symLinkAbsolute(io, other, saved.file, .{});
+    try testing.expectError(error.InvalidNames, read(alloc, saved.dir, key));
+
+    try std.Io.Dir.deleteFileAbsolute(io, saved.file);
+    try std.Io.Dir.hardLink(.cwd(), other, .cwd(), saved.file, io, .{});
+    try testing.expectError(error.InvalidNames, read(alloc, saved.dir, key));
+    var file = try std.Io.Dir.openFileAbsolute(io, other, .{});
+    defer file.close(io);
+    try testing.expectEqual(@as(u64, 2), (try file.stat(io)).nlink);
+}
+
+test "a fifo in a saved file's place is refused at once, and nothing waits for a writer to open it" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const key = keyOf(@splat('k'), "/w");
+    const saved = try savedForTest(alloc, &tmp, key);
+    defer alloc.free(saved.dir);
+    defer alloc.free(saved.file);
+    try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), saved.file);
+    const fifo = try alloc.dupeSentinel(u8, saved.file, 0);
+    defer alloc.free(fifo);
+    if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
+    try testing.expectError(error.InvalidNames, read(alloc, saved.dir, key));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 const fuzz_buffer_bytes = 4096;
 

@@ -543,8 +543,8 @@ fn answerPolledPick(state: *State, failure: Failure, now_ms: u64) Plan {
         .rejected => if (failure.updates_refused and !state.no_effort_updates)
             resendWithoutEffortUpdates(state, now_ms)
         else
-            answerWait(state, now_ms),
-        .too_long, .sign_in, .quota, .daily_limit, .content_filter, .not_sent => answerWait(state, now_ms),
+            answerWait(state, .model_picked, now_ms),
+        .too_long, .sign_in, .quota, .daily_limit, .content_filter, .not_sent => answerWait(state, .model_picked, now_ms),
     };
 }
 
@@ -659,7 +659,7 @@ fn onAnswer(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
         return .{};
     }
     if (state.phase != .need_user) return .{};
-    return answerWait(state, now_ms);
+    return answerWait(state, answer, now_ms);
 }
 
 /// Whether a plain continue answers a wait for this need; a wait that
@@ -668,16 +668,15 @@ fn needTakesContinue(need: ?Status.Need) bool {
     return if (need) |value| value.takesContinue() else true;
 }
 
-/// The person answered the wait: the request goes out at once.
-fn answerWait(state: *State, now_ms: u64) Plan {
+/// The person answered the wait: the request goes out at once. Only a
+/// continue for a sign-in wait says the person signed in; a picked model
+/// says nothing of a sign-in they did not make.
+fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
     // The user's answer starts the content filter's count over, so the
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
     if (state.streak_kind == .content_filter) state.streak = 0;
-    const label: RetryLabel = if (state.need) |need| switch (need) {
-        .sign_in => .after_sign_in,
-        .quota, .content_filter, .rejected, .too_long, .daily_limit => .after_user,
-    } else .after_user;
+    const label: RetryLabel = if (answer == .user_continue and state.need == .sign_in) .after_sign_in else .after_user;
     state.need = null;
     state.retry_label = label;
     return sendNow(state, now_ms, .{});
@@ -2012,6 +2011,20 @@ test "a model pick during a sign-in wait's resend answers each failure that woul
         try testing.expectEqualStrings("Retrying (try 3)", resent.status.?.text.slice());
         try testing.expect(!waitsForUser(&state));
     }
+}
+
+test "a model picked for a sign-in wait sends at once and says nothing of a sign-in, while a continue says signed in" {
+    var picked: State = .{};
+    _ = startNew(&picked, 0, false);
+    _ = fail(&picked, .sign_in, 1_000);
+    const resent = step(&picked, .model_picked, 2_000);
+    try testing.expectEqual(Send{}, resent.send.?);
+    try testing.expectEqualStrings("Retrying (try 2)", resent.status.?.text.slice());
+    var signed_in: State = .{};
+    _ = startNew(&signed_in, 0, false);
+    _ = fail(&signed_in, .sign_in, 1_000);
+    const continued = step(&signed_in, .user_continue, 2_000);
+    try testing.expectEqualStrings("Signed in · retrying (try 2)", continued.status.?.text.slice());
 }
 
 test "a model pick during a sign-in wait's resend waits out a failure on the way, then sends" {
