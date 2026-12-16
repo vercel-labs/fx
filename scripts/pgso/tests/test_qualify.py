@@ -157,6 +157,7 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertTrue(all(plan.function_prefixes for plan in BENCHMARK_PLANS))
         ui_plan = next(plan for plan in BENCHMARK_PLANS if plan.selector == "ui_activity")
         self.assertIn("core.agent.presentation.inline_render.", ui_plan.function_prefixes)
+        self.assertIn("core.shared.link_rows.", ui_plan.function_prefixes)
 
     def test_benchmark_plan_function_prefixes_match_existing_source_modules(self) -> None:
         repo_src = pathlib.Path(__file__).resolve().parents[3] / "src"

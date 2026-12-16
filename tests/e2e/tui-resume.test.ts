@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -511,6 +511,61 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
     TIMEOUT * 2,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "resume at the bottom keeps the shell still until first paint and the transcript still on exit",
+  async () => {
+    const home = createIsolatedTestHome();
+    const tape = join(home, "resume.fxtape");
+    const stderrPath = join(home, "stderr.log");
+    const size = { cols: 100, rows: 24 };
+    const prior = "LAST_SHELL_LINE";
+    const last = "LAST_REPLY_LINE";
+    const gateway = startFakeGateway([fakeGatewayFinalText("filler\n".repeat(40) + last)]);
+    const env = gatewayEnv(home, gateway);
+    let active: TmuxSession | undefined;
+    try {
+      const seed = await runFx(["ask", "--json", "Fill the screen."], { cwd: home, env, timeoutMs: TIMEOUT });
+      expect(seed.code).toBe(0);
+      const id = sessionIdFromHome(home);
+      const shell = `\x1b[${size.rows - 1};1H${prior}\r\n`;
+      const launch = `printf '%s' ${shellQuote(shell)}; ${shellQuote(FX_BIN)} --resume ${shellQuote(id)}; printf 'SHELL_STATUS_%s' "$?"; read -r line`;
+      active = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: home,
+        env: { ...env, FX_RECORD: tape },
+        width: size.cols, height: size.rows, stderrPath,
+      });
+      await active.waitForText(last, TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      const before = await active.capturePaneGrid();
+      const lastRow = before.findIndex(row => row.includes(last));
+      expect(lastRow).toBeGreaterThan(0);
+      await active.sendKeys("C-c");
+      await active.waitForText("again to exit", TIMEOUT);
+      await active.sendKeys("C-c");
+      await active.waitForText("SHELL_STATUS_0", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const after = await active.capturePaneGrid();
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, prior)).toBe(1);
+      expect(scrollback).toContain(`${RESUME_LABEL}\n${RESUME_COMMAND} ${id}`);
+
+      // Replay up to the cursor hide that starts the first paint, even on a fast resume.
+      const bytes = writtenBytesAfterExit(tape);
+      const paint = bytes.indexOf("\x1b[?25l");
+      expect(paint).toBeGreaterThan(0);
+      const gap = replayPaneBytes(home, home, "gap", size, Buffer.concat([Buffer.from(shell), bytes.subarray(0, paint)]));
+      expect({ shell: gap.indexOf(prior), reply: after.findIndex(row => row.includes(last)) })
+        .toEqual({ shell: size.rows - 2, reply: lastRow });
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  },
+  TIMEOUT * 2,
+);
 
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",
@@ -15558,6 +15613,88 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed!.body).toContain("Plan the trip.");
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// One step's three shell calls. The first touches `.ready-<tag>` once it
+/// runs; the others wait for it, since fx runs commands one at a time.
+function threeShellCalls(tag: string): Response {
+  const commands = [`touch .ready-${tag} && sleep 30`, "sleep 30", "sleep 30"];
+  return fakeGatewaySse([
+    ...commands.map((command, index) => ({
+      type: "tool-call",
+      toolCallId: `${tag}-${index + 1}`,
+      toolName: "shell",
+      input: { request: { action: "run", command, yield_time_ms: 30_000, timeout_ms: 600_000 } },
+    })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "one Ctrl+C over the three commands a resumed request ran asks once, live and after resume",
+  async () => {
+    const fixture = resumeFixture("fx-resume-one-cancel-");
+    const tracePath = join(fixture.root, "trace.log");
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) return threeShellCalls("resumed");
+      if (body.includes("Check the disk.")) return threeShellCalls("first");
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      // fx dies while the step's commands run, as with a kill -9.
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText("Check the disk.");
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-first")), "the first command to run");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The resume sends the request again, the model runs three commands
+      // again, and one Ctrl+C stops them all.
+      const second = await launchFx(fixture, gateway, "--resume last", "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "session,interrupt",
+      });
+      active = second.session;
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-resumed")), "the resumed command to run");
+      await active.sendKeys("C-c");
+      await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, "└ Cancelled sleep 30"]);
+      await waitForCondition(
+        () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
+        "the cancelled turn on disk",
+      );
+      const live = await active.captureFullScrollback();
+      // Each command keeps its row, and the cancel shows one notice.
+      const resumedRequest = live.slice(live.indexOf("Resuming the interrupted request"));
+      expect(compactToolRows(resumedRequest)).toEqual([
+        "● 3 tool calls · 3 commands · 3 cancelled",
+        "├ Cancelled touch, sleep",
+        "├ Cancelled sleep 30",
+        "└ Cancelled sleep 30",
+        CANCELLED_COMMAND_NOTICE,
+      ]);
+      expect(countOccurrences(live, "What can fx do differently?")).toBe(1);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+
+      // The saved turn shows one notice too.
+      const requestsBefore = gateway.requests.length;
+      const third = await launchFx(fixture, gateway, "--resume last", "third");
+      active = third.session;
+      const resumed = await waitForScrollbackMarkers(active, ["Resuming the interrupted request", CANCELLED_COMMAND_NOTICE]);
+      expect(countOccurrences(resumed, "What can fx do differently?")).toBe(1);
+      expect(gateway.requests.length).toBe(requestsBefore);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();

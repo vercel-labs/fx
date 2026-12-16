@@ -25,9 +25,18 @@
 //!
 //! Bytes that arrive after raw mode turned on are never changed
 //! (`tests/e2e/tui-resume-open.test.ts` "a /new and Enter typed in the
-//! cooked tty before fx sets raw mode wait unsent in the composer (D112)").
+//! cooked tty before fx sets raw mode wait unsent in the composer (D112)"),
+//! but for the ones that wait in the tty when the paste is about to end
+//! (`join`). They came while the type-ahead was read, with no pause: a key
+//! typed right after raw mode, or the tail of a paste that raw mode cut.
+//! Their text, up to the first byte that is no text, joins the paste, so a
+//! key typed then is not lost as the paste's suffix and a tail's carriage
+//! returns send nothing (`RULES.md` R3.8). The byte that is no text, such as
+//! the ESC of a key or of a terminal reply, and every byte after it, come
+//! right after the paste's end marker, as they came.
 
 const std = @import("std");
+const display_width = @import("../../core/shared/display_width.zig");
 
 /// The tty settings fx found at startup that made queued bytes cooked.
 pub const FoundMode = struct {
@@ -60,6 +69,8 @@ const Phase = enum {
     /// The rest of the type-ahead waits in the tty, inside the paste.
     body,
     end_marker,
+    /// The bytes `join` read past its text, handed on after the end marker.
+    after,
 };
 
 /// Where the type-ahead reader is: in text, or in an escape sequence. It
@@ -100,6 +111,20 @@ pub const Typeahead = struct {
     dropped_sequences: usize = 0,
     /// Whether the count went to the trace (`report`).
     reported: bool = false,
+    /// Whether the line feed that ended the type-ahead's text was dropped as
+    /// its last byte, which `join` gives back when text follows it.
+    final_lf: bool = false,
+    /// Whether the bytes waiting when the paste was about to end were read.
+    joined: bool = false,
+    /// Whether that read took every byte that waited and all of it was
+    /// text, so nothing waited when the paste ended: its end is a delivery's.
+    end_is_boundary: bool = false,
+    /// The end marker of a paste whose end is a delivery's was handed on, and
+    /// no reader took that yet (`takeEnd`).
+    ended: bool = false,
+    /// The bytes `join` read past its text, in `held`.
+    after_at: usize = 0,
+    after_len: usize = 0,
 
     /// `queued` is the count of bytes that waited in the tty right after
     /// raw mode turned on.
@@ -111,7 +136,7 @@ pub const Typeahead = struct {
     /// Whether bytes wait in fx to be handed on without reading the tty.
     pub fn waiting(self: Typeahead) bool {
         return switch (self.phase) {
-            .start_marker, .held, .end_marker => true,
+            .start_marker, .held, .end_marker, .after => true,
             .done, .unread, .body => false,
         };
     }
@@ -131,7 +156,10 @@ pub const Typeahead = struct {
         const at = self.held_len;
         self.held_len = at + self.keep(self.held[at..][0..n]);
         if (self.left > 0 and self.held_len < held_capacity) return;
-        if (self.left == 0 and self.held_len > 0 and self.held[self.held_len - 1] == '\n') self.held_len -= 1;
+        if (self.left == 0 and self.held_len > 0 and self.held[self.held_len - 1] == '\n') {
+            self.held_len -= 1;
+            self.final_lf = true;
+        }
         self.sent = 0;
         // A hold with no text is not full, so all of it was read.
         self.phase = if (self.held_len > 0) .start_marker else .done;
@@ -144,6 +172,7 @@ pub const Typeahead = struct {
             .start_marker => paste_start,
             .held => self.held[0..self.held_len],
             .end_marker => paste_end,
+            .after => self.held[self.after_at..][0..self.after_len],
             .done, .unread, .body => unreachable,
         };
         const count = @min(out.len, run.len - self.sent);
@@ -151,13 +180,64 @@ pub const Typeahead = struct {
         self.sent += count;
         if (self.sent == run.len) {
             self.sent = 0;
+            if (self.phase == .end_marker and self.end_is_boundary) self.ended = true;
             self.phase = switch (self.phase) {
                 .start_marker => .held,
                 .held => if (self.left == 0) .end_marker else .body,
+                .end_marker => if (self.after_len > 0) .after else .done,
                 else => .done,
             };
         }
         return count;
+    }
+
+    /// Whether the paste is about to end, and the bytes that wait in the tty
+    /// now were not read yet (`join`).
+    pub fn ending(self: Typeahead) bool {
+        return self.phase == .end_marker and self.sent == 0 and !self.joined;
+    }
+
+    /// Whether the read that just handed bytes on ended a paste whose end is
+    /// a delivery's, once: nothing but its text waited in the tty then, so a
+    /// byte read after it came later, and is a delivery of its own.
+    pub fn takeEnd(self: *Typeahead) bool {
+        defer self.ended = false;
+        return self.ended;
+    }
+
+    /// Where the bytes waiting in the tty as the paste is about to end are
+    /// read to: the hold, whose text was handed on. Its first byte stays free
+    /// for the line feed `join` may give back.
+    pub fn joinSpace(self: *Typeahead) []u8 {
+        return self.held[1..];
+    }
+
+    /// Takes the `n` bytes read into `joinSpace`. Their text, up to the first
+    /// byte that is no text, joins the paste before its end marker, without
+    /// the Enter that ended it, as the type-ahead's text does. That byte and
+    /// the rest come right after the end marker, as they came. `drained` says
+    /// the read took every byte that waited in the tty.
+    pub fn join(self: *Typeahead, n: usize, drained: bool) void {
+        std.debug.assert(self.ending() and n <= held_capacity - 1);
+        self.joined = true;
+        defer self.end_is_boundary = drained and self.after_len == 0;
+        const read = self.held[1..][0..n];
+        const run = textRun(read);
+        var text = run;
+        if (text > 0 and (read[text - 1] == '\r' or read[text - 1] == '\n')) text -= 1;
+        // Read at offset 1; with a line feed to give back the text starts at
+        // 0, else every byte moves to the front.
+        const base: usize = if (text > 0 and self.final_lf) 1 else 0;
+        if (base == 1) {
+            self.held[0] = '\n';
+        } else {
+            @memmove(self.held[0..n], self.held[1..][0..n]);
+        }
+        self.after_at = base + run;
+        self.after_len = n - run;
+        if (text == 0) return;
+        self.held_len = base + text;
+        self.phase = .held;
     }
 
     /// The most bytes the next tty read into the caller's buffer may take,
@@ -173,7 +253,10 @@ pub const Typeahead = struct {
         if (self.phase != .body) return bytes.len;
         var kept = self.keep(bytes);
         if (self.left == 0) {
-            if (kept > 0 and bytes[kept - 1] == '\n') kept -= 1;
+            if (kept > 0 and bytes[kept - 1] == '\n') {
+                kept -= 1;
+                self.final_lf = true;
+            }
             self.phase = .end_marker;
         }
         return kept;
@@ -314,16 +397,46 @@ pub const Typeahead = struct {
     }
 };
 
+/// How many of `bytes`, from the front, are text a paste keeps: valid UTF-8
+/// with no control character but a carriage return, a line feed, or a tab.
+fn textRun(bytes: []const u8) usize {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const byte = bytes[i];
+        if (byte < 0x80) {
+            if ((byte < 0x20 and byte != '\r' and byte != '\n' and byte != '\t') or byte == 0x7f) return i;
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(byte) catch return i;
+        if (i + len > bytes.len) return i;
+        const code_point = display_width.decodeUtf8Sequence(bytes[i..][0..len]) catch return i;
+        if (code_point < 0xa0) return i;
+        i += len;
+    }
+    return bytes.len;
+}
+
 const cooked: FoundMode = .{ .canonical = true, .cr_to_nl = true };
 
 /// Hands on everything `typeahead` makes of `tty`, the bytes the tty holds,
-/// in reads of at most `read_size` bytes, as `TerminalState.read` does.
-fn drain(typeahead: *Typeahead, tty: []const u8, read_size: usize, out: []u8) []const u8 {
+/// in reads of at most `read_size` bytes, as `TerminalState.read` does. The
+/// first `ready_at_end` bytes past the type-ahead wait in the tty when its
+/// paste is about to end; the rest come after.
+fn drain(typeahead: *Typeahead, tty: []const u8, ready_at_end: usize, read_size: usize, out: []u8) []const u8 {
+    const ready_end = typeahead.left + ready_at_end;
     var tty_at: usize = 0;
     var len: usize = 0;
     var buf: [64]u8 = undefined;
     while (true) {
         const chunk = buf[0..read_size];
+        if (typeahead.ending()) {
+            const space = typeahead.joinSpace();
+            const n = @min(space.len, ready_end - tty_at);
+            @memcpy(space[0..n], tty[tty_at..][0..n]);
+            tty_at += n;
+            typeahead.join(n, tty_at == ready_end);
+        }
         if (typeahead.waiting()) {
             const n = typeahead.handOn(chunk);
             @memcpy(out[len..][0..n], chunk[0..n]);
@@ -350,15 +463,47 @@ fn drain(typeahead: *Typeahead, tty: []const u8, read_size: usize, out: []u8) []
 
 /// What `queued`, all of it type-ahead, followed by `later`, reads as.
 fn expectReads(expected: []const u8, queued: []const u8, later: []const u8) !void {
+    try expectReadsJoined(expected, queued, "", later);
+}
+
+/// What `queued`, all of it type-ahead, reads as with `ready` waiting in the
+/// tty when its paste is about to end, and `later` coming after.
+fn expectReadsJoined(expected: []const u8, queued: []const u8, ready: []const u8, later: []const u8) !void {
     var tty: [16384]u8 = undefined;
     @memcpy(tty[0..queued.len], queued);
-    @memcpy(tty[queued.len..][0..later.len], later);
+    @memcpy(tty[queued.len..][0..ready.len], ready);
+    @memcpy(tty[queued.len + ready.len ..][0..later.len], later);
     for ([_]usize{ 1, 2, 3, 7, 64 }) |read_size| {
         var typeahead = Typeahead.start(cooked, queued.len);
         var out: [16384]u8 = undefined;
-        const got = drain(&typeahead, tty[0 .. queued.len + later.len], read_size, &out);
+        const got = drain(&typeahead, tty[0 .. queued.len + ready.len + later.len], ready.len, read_size, &out);
         try std.testing.expectEqualStrings(expected, got);
     }
+}
+
+test "a key typed right after raw mode, waiting as the paste ends, joins it as text and is not lost" {
+    try expectReadsJoined("\x1b[200~ab\ne\x1b[201~", "ab\n", "e", "");
+    try expectReadsJoined("\x1b[200~abe\x1b[201~x", "ab", "e", "x");
+    const line: [held_capacity + 64]u8 = @splat('a');
+    try expectReadsJoined("\x1b[200~" ++ line ++ "\ne\x1b[201~", line ++ "\n", "e", "");
+}
+
+test "the tail of a paste that raw mode cut joins it, and its carriage returns send nothing" {
+    try expectReadsJoined("\x1b[200~one\ntwo\rrm -rf ~\x1b[201~", "one\n", "two\rrm -rf ~\r", "");
+    // An Enter alone right after the type-ahead is the one that ended the typed line.
+    try expectReadsJoined("\x1b[200~ab\x1b[201~", "ab\n", "\r", "");
+}
+
+test "from the first byte that is no text, the waiting bytes come right after the end marker as they came" {
+    try expectReadsJoined("\x1b[200~ab\ncd\x1b[201~\x1b[12;1Rx\r", "ab\n", "cd\x1b[12;1Rx\r", "");
+    try expectReadsJoined("\x1b[200~ab\x1b[201~\x1b[12;1R", "ab\n", "\x1b[12;1R", "");
+    try expectReadsJoined("\x1b[200~ab\x1b[201~\x03", "ab\n", "\x03", "");
+    try expectReadsJoined("\x1b[200~ab\n\xc3\xa9\x1b[201~\x80x\x7f", "ab\n", "\xc3\xa9\x80x\x7f", "");
+    try expectReadsJoined("\x1b[200~ab\x1b[201~\xc2\x9bx", "ab\n", "\xc2\x9bx", "");
+}
+
+test "type-ahead that makes no paste leaves the waiting bytes as they came" {
+    try expectReadsJoined("e\r", "\n", "e", "\r");
 }
 
 test "cooked type-ahead reads as one paste that keeps its inner line breaks, and later bytes as they came" {
@@ -400,11 +545,11 @@ test "a tty without ICRNL or without canonical input, or with nothing queued, ha
     }) |found| {
         var typeahead = Typeahead.start(found, 4);
         var out: [64]u8 = undefined;
-        try std.testing.expectEqualStrings("ab\n\r", drain(&typeahead, "ab\n\r", 64, &out));
+        try std.testing.expectEqualStrings("ab\n\r", drain(&typeahead, "ab\n\r", 0, 64, &out));
     }
     var empty = Typeahead.start(cooked, 0);
     var out: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("\n", drain(&empty, "\n", 64, &out));
+    try std.testing.expectEqualStrings("\n", drain(&empty, "\n", 0, 64, &out));
 }
 
 test "type-ahead cannot end its paste early or become keys: its escape sequences are dropped whole" {
@@ -565,7 +710,7 @@ test "the trace counts the sequences dropped, once the type-ahead was read" {
     var typeahead = Typeahead.start(cooked, queued.len);
     try std.testing.expect(typeahead.report() == null);
     var out: [64]u8 = undefined;
-    _ = drain(&typeahead, queued, 64, &out);
+    _ = drain(&typeahead, queued, 0, 64, &out);
     try std.testing.expectEqual(@as(?usize, 2), typeahead.report());
     try std.testing.expect(typeahead.report() == null);
 }
