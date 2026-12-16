@@ -100,6 +100,7 @@ const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_theme_preview_runtime = @import("core/app/app_theme_preview_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
+const app_intercom_runtime = @import("core/app/app_intercom_runtime.zig");
 const app_control_runtime = @import("core/app/app_control_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
@@ -491,6 +492,7 @@ const App = struct {
     const AgentsAppRuntime = app_agents_runtime.Runtime(Self);
     const MonitorAppRuntime = app_monitor_runtime.Runtime(Self);
     const InstancesAppRuntime = app_instances_runtime.Runtime(Self);
+    const IntercomAppRuntime = app_intercom_runtime.Runtime(Self);
     const ControlAppRuntime = app_control_runtime.Runtime(Self);
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
     const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
@@ -872,6 +874,10 @@ const App = struct {
     /// monitor tool is not offered, the loop looks at no monitor, and no
     /// record or file of one is kept.
     monitor_enabled: bool = false,
+    /// Intercom discovery: whether `experimental.intercom` was on at
+    /// startup, and the records of the chats this process offers. Owned by
+    /// `app_intercom_runtime.zig`.
+    intercom: app_intercom_runtime.State = .{},
     /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
     monitor_menu: monitor_mod.menu.State = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
@@ -1534,6 +1540,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
         self.mcp.cancelReload();
+        // Before any session closes, so no Intercom record outlives its chat's writer lock
+        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
+        if (comptime host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // The exit's last words are a fact of its start, so all they depend
@@ -4638,6 +4647,7 @@ const App = struct {
             app_permission_runtime.monotonicMillis(),
         );
         InstancesAppRuntime.syncRecord(self);
+        if (comptime host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
             ControlAppRuntime.tick(self);
         }

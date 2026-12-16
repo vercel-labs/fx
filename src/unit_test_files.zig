@@ -364,6 +364,9 @@ test {
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
+    _ = @import("core/intercom/availability.zig");
+    _ = @import("core/intercom/contact.zig");
+    _ = @import("core/intercom/contacts.zig");
     _ = @import("core/live_steering/live_steering.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
