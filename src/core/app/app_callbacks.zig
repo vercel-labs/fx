@@ -731,6 +731,7 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
+                .open_line_preview = .live,
             };
         }
 
@@ -1327,6 +1328,7 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
@@ -1349,6 +1351,7 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
@@ -1643,11 +1646,11 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushThematicRule(app, agent);
         }
 
-        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, events);
-            assistant_presentation.freeEventSlice(alloc, events);
+            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, update);
+            update.deinit(alloc);
         }
 
         fn agentPushToolLifecycle(
@@ -1952,15 +1955,22 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
-                assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+            if (update.mode == .replace and update.events.len == 0 and !app.pacer.hasPendingText()) {
+                update.deinit(std.heap.c_allocator);
+                app.pacer.dropTail();
+                app.shell.discardStagedAssistantTail();
                 app.shell.clearAssistantTail(app.alloc);
                 return;
             }
-            const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
+            const id = app.shell.stageAssistantTailUpdate(
+                std.heap.c_allocator,
+                update.mode,
+                update.prefix_delta,
+                update.events,
+            );
             try app.pacer.setTail(app.alloc, id);
         }
 
@@ -2251,7 +2261,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }
@@ -2402,7 +2412,20 @@ const FakeShell = struct {
         return 0;
     }
 
+    fn stageAssistantTailUpdate(
+        _: *FakeShell,
+        alloc: std.mem.Allocator,
+        _: assistant_presentation.AssistantTailMode,
+        prefix_delta: []u8,
+        events: []assistant_presentation.Event,
+    ) u64 {
+        if (prefix_delta.len > 0) alloc.free(prefix_delta);
+        assistant_presentation.freeEventSlice(alloc, events);
+        return 0;
+    }
+
     pub fn clearAssistantTail(_: *FakeShell, _: std.mem.Allocator) void {}
+    pub fn discardStagedAssistantTail(_: *FakeShell) void {}
 
     pub fn replaceableEntryId(self: *FakeShell) ?u32 {
         _ = self;
@@ -3286,6 +3309,41 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
     try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
     try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
+}
+
+test "agent deps record a subagent's rejected and failed tool calls as its own" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    const rejected = deps.record_tool_call_rejected orelse return error.TestExpectedEqual;
+    const failed = deps.record_tool_call_failed orelse return error.TestExpectedEqual;
+    const trace: debug_trace.TraceContext = .{ .subagent_id = 3, .turn_id = 7, .step_id = 12 };
+    try rejected(deps.ctx, std.testing.allocator, .{
+        .id = "denied",
+        .name = "run_command",
+        .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, trace);
+    try failed(deps.ctx, std.testing.allocator, .{
+        .id = "missing",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    }, "{\"error\":{\"type\":\"old_string_not_found\"}}", null, null, trace);
+
+    var window: [2]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotToolCalls(&window));
+    var kept: [2]diagnostics.FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotFailedToolCalls(&kept));
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.rejected, window[0].outcome);
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.tool_failed, window[1].outcome);
+    for (window) |row| {
+        try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
+        try std.testing.expectEqual(@as(u64, 7), row.turn_id);
+        try std.testing.expectEqual(@as(u64, 12), row.step_id);
+    }
+    for (kept) |row| try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {

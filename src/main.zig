@@ -12177,7 +12177,7 @@ test "a hidden main agent's assistant tail lands in its own transcript while a c
     app.agent_on_screen = child;
 
     var events = [_]assistant_presentation.Event{.{ .text = @constCast("Streaming **bo") }};
-    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &events);
+    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, .{ .events = &events });
     try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
 
     try std.testing.expectEqual(@as(usize, 0), app.shell.assistant_tail.items.len);
@@ -12590,7 +12590,7 @@ test "the shown tail stays until the committed text replaces it in the same tick
     defer app.pacer.deinit(alloc);
 
     var shown = [_]assistant_presentation.Event{.{ .text = @constCast("Streaming bold") }};
-    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &shown);
+    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, .{ .events = &shown });
     try App.tickAgentInContext({}, &app, &app.main_agent);
     var now_ns: i128 = io_mod.nanoTimestamp();
     var ticks: usize = 0;
@@ -12611,7 +12611,7 @@ test "the shown tail stays until the committed text replaces it in the same tick
     try std.testing.expectEqual(@as(usize, 0), app.shell.notebook.transcript.items.len);
 
     var next = [_]assistant_presentation.Event{.{ .text = @constCast("Next line") }};
-    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &next);
+    try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, .{ .events = &next });
     try App.tickAgentInContext({}, &app, &app.main_agent);
     now_ns += assistant_pacer.reveal_frame_ns;
     try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());

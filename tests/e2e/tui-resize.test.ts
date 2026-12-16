@@ -48,7 +48,7 @@ import {
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -6938,5 +6938,757 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       held.dispose();
     },
     TIMEOUT * 3,
+  );
+});
+
+describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
+  function extractOrderedMarkers(text: string, prefix: string): number[] {
+    const re = new RegExp(`${prefix}(\\d{2})`, "g");
+    const found: number[] = [];
+    for (const m of text.matchAll(re)) found.push(Number(m[1]));
+    return found;
+  }
+
+  function expectExactlyOnceInOrder(text: string, prefix: string, count: number): void {
+    const found = extractOrderedMarkers(text, prefix);
+    const expected = Array.from({ length: count }, (_, i) => i + 1);
+    expect(found).toEqual(expected);
+  }
+
+  function extractBlockSegment(scrollback: string, startMarker: string, endMarker: string): string[] {
+    const lines = scrollback.split("\n").map((line) => line.trimEnd());
+    const startIdx = lines.findIndex((line) => line.includes(startMarker));
+    const endIdx = lines.findIndex((line, idx) => idx > startIdx && line.includes(endMarker));
+    expect(startIdx).toBeGreaterThanOrEqual(0);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    return lines.slice(startIdx, endIdx + 1);
+  }
+
+  function buildBlockRows(kind: "table" | "code", prefix: string, start: number, end: number): string[] {
+    const rows: string[] = [];
+    for (let i = start; i <= end; i++) {
+      const id = `${prefix}${String(i).padStart(2, "0")}`;
+      rows.push(kind === "table" ? `| ${id} | ${i} |\n` : `const ${id} = ${i};\n`);
+    }
+    return rows;
+  }
+
+  function createGate(): { wait: () => Promise<void>; release: () => void } {
+    let resolved = false;
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+    return {
+      wait: () => promise,
+      release: () => {
+        if (resolved) return;
+        resolved = true;
+        resolveFn();
+      },
+    };
+  }
+
+  function createHeldSseResponse(
+    gates: Array<{ release: () => void }>,
+    driver: (
+      send: (event: object) => void,
+      finish: () => void,
+      isClosed: () => boolean,
+    ) => Promise<void>,
+  ): Response {
+    const encoder = new TextEncoder();
+    let closed = false;
+    const stop = () => {
+      closed = true;
+      for (const gate of gates) gate.release();
+    };
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          const send = (event: object) => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+            } catch {
+              stop();
+            }
+          };
+          const finish = () => {
+            if (closed) return;
+            closed = true;
+            try {
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            } catch {
+              // Consumer cancelled or closed early.
+            }
+          };
+          void driver(send, finish, () => closed)
+            .catch(() => {
+              stop();
+            })
+            .finally(() => {
+              if (!closed) {
+                closed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed or cancelled.
+                }
+              }
+            });
+        },
+        cancel() {
+          stop();
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }
+
+  for (const size of [
+    { cols: 80, rows: 24 },
+    { cols: 155, rows: 79 },
+  ] as const) {
+    for (const kind of ["table", "code"] as const) {
+      for (const delivery of ["individual", "burst"] as const) {
+        test(
+          `95-row ${kind} (${delivery}) freezes at overflow, keeps input responsive, and matches single delivery at ${size.cols}x${size.rows}`,
+          async () => {
+            const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tall-block-${kind}-${delivery}-${size.cols}x${size.rows}-`)));
+            tempDirs.push(root);
+            const home = join(root, "home");
+            const workspace = join(root, "workspace");
+            const tracePath = join(root, "trace.log");
+            const stderrPath = join(root, "stderr.log");
+            mkdirSync(join(home, ".fx"), { recursive: true });
+            mkdirSync(workspace, { recursive: true });
+            writeFileSync(join(home, ".fx", "settings.json"), "{}");
+            writeFileSync(tracePath, "");
+            writeFileSync(stderrPath, "");
+
+            const prefix = kind === "table" ? "ETBL" : "ECOD";
+            const opener = kind === "table"
+              ? "Intro prose.\n\n| id | val |\n| --- | --- |\n"
+              : "Intro prose.\n\n```zig\n";
+            const closer = kind === "table" ? "\nBLOCK_DELIVERY_END\n" : "```\n\nBLOCK_DELIVERY_END\n";
+            const allRows = buildBlockRows(kind, prefix, 1, 95).join("");
+
+            const overflowGate = createGate();
+            const moreOverflowGate = createGate();
+            const closeGate = createGate();
+            const gates = [overflowGate, moreOverflowGate, closeGate];
+
+            const gateway = startDynamicFakeGateway((raw) => {
+              if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Tall block title");
+              if (raw.includes("SINGLE_DELIVERY_BASELINE")) {
+                return fakeGatewayFinalText(`${opener}${allRows}${closer}`);
+              }
+              return createHeldSseResponse(gates, async (send, finish, isClosed) => {
+                send({ type: "text-delta", id: "tall_1", delta: opener });
+                const initial = buildBlockRows(kind, prefix, 1, 4);
+                if (delivery === "individual") {
+                  for (const row of initial) send({ type: "text-delta", id: "tall_1", delta: row });
+                } else {
+                  send({ type: "text-delta", id: "tall_1", delta: initial.join("") });
+                }
+                await overflowGate.wait();
+                if (isClosed()) return;
+                const overflow1 = buildBlockRows(kind, prefix, 5, 75);
+                if (delivery === "individual") {
+                  for (const row of overflow1) send({ type: "text-delta", id: "tall_1", delta: row });
+                } else {
+                  send({ type: "text-delta", id: "tall_1", delta: overflow1.join("") });
+                }
+                await moreOverflowGate.wait();
+                if (isClosed()) return;
+                const overflow2 = buildBlockRows(kind, prefix, 76, 85);
+                if (delivery === "individual") {
+                  for (const row of overflow2) send({ type: "text-delta", id: "tall_1", delta: row });
+                } else {
+                  send({ type: "text-delta", id: "tall_1", delta: overflow2.join("") });
+                }
+                await closeGate.wait();
+                if (isClosed()) return;
+                const tail = buildBlockRows(kind, prefix, 86, 95);
+                if (delivery === "individual") {
+                  for (const row of tail) send({ type: "text-delta", id: "tall_1", delta: row });
+                } else {
+                  send({ type: "text-delta", id: "tall_1", delta: tail.join("") });
+                }
+                send({ type: "text-delta", id: "tall_1", delta: closer });
+                send({
+                  type: "finish",
+                  finishReason: { unified: "stop", raw: "stop" },
+                  usage: { inputTokens: { total: 4 }, outputTokens: { total: 95 } },
+                });
+                finish();
+              });
+            });
+            gateways.push(gateway);
+
+            const launchSession = async (label: string) => {
+              const subHome = join(root, `home-${label}`);
+              mkdirSync(join(subHome, ".fx"), { recursive: true });
+              writeFileSync(join(subHome, ".fx", "settings.json"), "{}");
+              const s = await createResizeSession({
+                cmd: shellQuote(FX_BIN),
+                cwd: workspace,
+                env: {
+                  HOME: subHome,
+                  AI_GATEWAY_API_KEY: "fake-tall-block-key",
+                  VERCEL_OIDC_TOKEN: undefined,
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_TEST_SKIP_ONBOARDING: "1",
+                  FX_AUTO_UPGRADE: "0",
+                  FX_MODEL: FAKE_GATEWAY_MODEL,
+                  FX_PERMISSION_MODE: "ask",
+                  FX_SOUND: "0",
+                  FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                  FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                  FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "transcript",
+                  NO_COLOR: "1",
+                },
+                width: size.cols,
+                height: size.rows,
+                stderrPath,
+              });
+              await s.waitForComposer(TIMEOUT);
+              return s;
+            };
+
+            let singleSession: TmuxSession | null = null;
+            try {
+              session = await launchSession("streamed");
+              const active = session;
+              await active.sendText("Stream the 95-row block.");
+
+              // Phase 1: initial fitting preview updates live.
+              await active.waitForText(`${prefix}04`, TIMEOUT);
+
+              // Phase 2: overflow freezes preview while keeping saved fitting preview visible.
+              overflowGate.release();
+              await waitForFileState(tracePath, (text) => text.includes("tail block preview paused"), TIMEOUT);
+              const pausedFirst = await active.capturePane();
+              expect(pausedFirst).toContain(`${prefix}01`);
+              expect(pausedFirst).toContain(`${prefix}04`);
+              expect(pausedFirst).not.toContain(`${prefix}75`);
+
+              // Send more overflow rows while paused and confirm the saved preview remains visible and frozen.
+              moreOverflowGate.release();
+              await active.sendLiteral("draft-ok");
+              await active.waitForText("draft-ok", TIMEOUT);
+              const pausedSecond = await active.capturePane();
+              expect(pausedSecond).toContain(`${prefix}01`);
+              expect(pausedSecond).toContain(`${prefix}04`);
+              expect(pausedSecond).not.toContain(`${prefix}85`);
+              await active.sendKeys("C-u");
+
+              // Phase 3: release closure and verify full scrollback matches a separate single delivery.
+              closeGate.release();
+              await active.waitForReplyAndTurnEnd("BLOCK_DELIVERY_END", TIMEOUT);
+              const streamedFull = await active.captureFullScrollback();
+              expectExactlyOnceInOrder(streamedFull, prefix, 95);
+              const streamedSegment = extractBlockSegment(streamedFull, "Intro prose.", "BLOCK_DELIVERY_END");
+
+              // Separate clean single delivery at the same terminal dimensions.
+              singleSession = await launchSession("single");
+              await singleSession.sendText("SINGLE_DELIVERY_BASELINE");
+              await singleSession.waitForReplyAndTurnEnd("BLOCK_DELIVERY_END", TIMEOUT);
+              const singleFull = await singleSession.captureFullScrollback();
+              expectExactlyOnceInOrder(singleFull, prefix, 95);
+              const singleSegment = extractBlockSegment(singleFull, "Intro prose.", "BLOCK_DELIVERY_END");
+
+              expect(streamedSegment).toEqual(singleSegment);
+              expect(readFileSync(stderrPath, "utf8")).toBe("");
+            } finally {
+              for (const gate of gates) gate.release();
+              if (singleSession) await singleSession.kill();
+            }
+          },
+          TIMEOUT * 3,
+        );
+      }
+    }
+  }
+
+  test(
+    "first-update overflow preserves prior text, resize keeps paused block paused, and Esc cancel commits received rows once",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-block-edges-")));
+      tempDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const tracePath = join(root, "trace.log");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(tracePath, "");
+      writeFileSync(stderrPath, "");
+
+      const firstTooTallCloseGate = createGate();
+      const t2OverflowGate = createGate();
+      const resizeMoreGate = createGate();
+      const resizeCloseGate = createGate();
+      const t3OverflowGate = createGate();
+      const t3CancelHold = createGate();
+      const allGates = [
+        firstTooTallCloseGate,
+        t2OverflowGate,
+        resizeMoreGate,
+        resizeCloseGate,
+        t3OverflowGate,
+        t3CancelHold,
+      ];
+
+      let turn = 0;
+      const gateway = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Edge cases title");
+        turn += 1;
+        if (turn === 1) {
+          return createHeldSseResponse([firstTooTallCloseGate], async (send, finish, isClosed) => {
+            send({ type: "text-delta", id: "t1", delta: "PRIOR_TEXT_KEPT\n\n" });
+            const huge = "| id | v |\n| --- | --- |\n" + buildBlockRows("table", "FOBL", 1, 30).join("");
+            send({ type: "text-delta", id: "t1", delta: huge });
+            await firstTooTallCloseGate.wait();
+            if (isClosed()) return;
+            send({ type: "text-delta", id: "t1", delta: "\nTURN1_DONE\n" });
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 4 }, outputTokens: { total: 30 } },
+            });
+            finish();
+          });
+        }
+        if (turn === 2) {
+          return createHeldSseResponse([t2OverflowGate, resizeMoreGate, resizeCloseGate], async (send, finish, isClosed) => {
+            send({
+              type: "text-delta",
+              id: "t2",
+              delta: "Resize turn.\n\n```zig\n" + buildBlockRows("code", "RCOB", 1, 5).join(""),
+            });
+            await t2OverflowGate.wait();
+            if (isClosed()) return;
+            send({
+              type: "text-delta",
+              id: "t2",
+              delta: buildBlockRows("code", "RCOB", 6, 30).join(""),
+            });
+            await resizeMoreGate.wait();
+            if (isClosed()) return;
+            send({
+              type: "text-delta",
+              id: "t2",
+              delta: buildBlockRows("code", "RCOB", 31, 45).join(""),
+            });
+            await resizeCloseGate.wait();
+            if (isClosed()) return;
+            send({ type: "text-delta", id: "t2", delta: "```\n\nTURN2_AFTER_RESIZE\n" });
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 4 }, outputTokens: { total: 45 } },
+            });
+            finish();
+          });
+        }
+        if (turn === 3) {
+          return createHeldSseResponse([t3OverflowGate, t3CancelHold], async (send, _finish, isClosed) => {
+            send({
+              type: "text-delta",
+              id: "t3",
+              delta: "Cancel turn.\n\n```zig\n" + buildBlockRows("code", "CCOD", 1, 5).join(""),
+            });
+            await t3OverflowGate.wait();
+            if (isClosed()) return;
+            send({
+              type: "text-delta",
+              id: "t3",
+              delta: buildBlockRows("code", "CCOD", 6, 35).join(""),
+            });
+            // Wait until cancelled or test teardown releases the hold.
+            await t3CancelHold.wait();
+          });
+        }
+        return fakeGatewayFinalText("TURN4_CLEAN");
+      });
+      gateways.push(gateway);
+
+      try {
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-tall-block-edge-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+            FX_SOUND: "0",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "transcript,resize",
+            NO_COLOR: "1",
+          },
+          width: 80,
+          height: 24,
+          stderrPath,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+
+        // Turn 1: first update already too tall preserves prior text.
+        await active.sendText("turn 1");
+        await active.waitForText("PRIOR_TEXT_KEPT", TIMEOUT);
+        await waitForFileState(
+          tracePath,
+          (text) => /tail block preview paused .*has_preview=false/.test(text),
+          TIMEOUT,
+        );
+        const t1Paused = await active.capturePane();
+        expect(t1Paused).toContain("PRIOR_TEXT_KEPT");
+        expect(t1Paused).not.toContain("FOBL01");
+        expect(t1Paused).not.toContain("FOBL30");
+        firstTooTallCloseGate.release();
+        await active.waitForReplyAndTurnEnd("TURN1_DONE", TIMEOUT);
+        expectExactlyOnceInOrder(await active.captureFullScrollback(), "FOBL", 30);
+
+        // Turn 2: paused code block stays paused across resize 80x24 -> 155x79.
+        const beforeT2 = readFileSync(tracePath, "utf8").length;
+        await active.sendText("turn 2");
+        await active.waitForText("RCOB05", TIMEOUT);
+        t2OverflowGate.release();
+        await waitForFileState(
+          tracePath,
+          (text) => text.slice(beforeT2).includes("tail block preview paused"),
+          TIMEOUT,
+        );
+        const t2BeforeResize = await active.capturePane();
+        expect(t2BeforeResize).toContain("RCOB05");
+        expect(t2BeforeResize).not.toContain("RCOB30");
+
+        await active.resizeWindow(155, 79, 0);
+        resizeMoreGate.release();
+        await active.waitForPane(
+          (text) => text.includes("RCOB05") && !text.includes("RCOB45"),
+          TIMEOUT,
+        );
+        resizeCloseGate.release();
+        await active.waitForReplyAndTurnEnd("TURN2_AFTER_RESIZE", TIMEOUT);
+        expectExactlyOnceInOrder(await active.captureFullScrollback(), "RCOB", 45);
+
+        // Turn 3: resize back to 80x24, cancel mid-paused block via Esc.
+        await active.resizeWindow(80, 24, 0);
+        const beforeT3 = readFileSync(tracePath, "utf8").length;
+        await active.sendText("turn 3");
+        await active.waitForText("CCOD05", TIMEOUT);
+        t3OverflowGate.release();
+        await waitForFileState(
+          tracePath,
+          (text) => text.slice(beforeT3).includes("tail block preview paused"),
+          TIMEOUT,
+        );
+        expect(await active.capturePane()).not.toContain("CCOD35");
+        await active.sendInterruptEscapePair(TIMEOUT);
+        await active.waitForText("Cancelled", TIMEOUT);
+        await active.waitForStableComposer(TIMEOUT);
+        t3CancelHold.release();
+        expectExactlyOnceInOrder(await active.captureFullScrollback(), "CCOD", 35);
+
+        // Turn 4: clean next turn, no stale updates.
+        await active.sendText("turn 4");
+        await active.waitForReplyAndTurnEnd("TURN4_CLEAN", TIMEOUT);
+        expectExactlyOnceInOrder(await active.captureFullScrollback(), "CCOD", 35);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        for (const gate of allGates) gate.release();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  for (const kind of ["code", "table"] as const) {
+    test(
+      `95-row ${kind} (individual) shrinks 155x79 -> 80x24 at row 80 without blanking and matches single delivery`,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tall-shrink-${kind}-`)));
+        tempDirs.push(root);
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const tracePath = join(root, "trace.log");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}");
+        writeFileSync(tracePath, "");
+        writeFileSync(stderrPath, "");
+
+        const prefix = kind === "table" ? "KTB" : "KCD";
+        const opener = kind === "table" ? "INTRO_LINE\n\n| id | val |\n| --- | --- |\n" : "INTRO_LINE\n\n```zig\n";
+        const closer = kind === "table" ? "\nAFTER_PROSE done.\n" : "```\n\nAFTER_PROSE done.\n";
+        const fullBlock = opener + buildBlockRows(kind, prefix, 1, 95).join("") + closer;
+
+        const rowGates = Array.from({ length: 97 }, () => createGate());
+        let reqCount = 0;
+        const gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Shrink title");
+          reqCount += 1;
+          if (reqCount === 2) return fakeGatewayFinalText(fullBlock);
+          return createHeldSseResponse(rowGates, async (send, finish, isClosed) => {
+            send({ type: "text-delta", id: "sh_1", delta: opener });
+            await rowGates[0]!.wait();
+            for (let i = 1; i <= 95; i++) {
+              if (isClosed()) return;
+              send({ type: "text-delta", id: "sh_1", delta: buildBlockRows(kind, prefix, i, i)[0] });
+              await rowGates[i]!.wait();
+            }
+            if (isClosed()) return;
+            send({ type: "text-delta", id: "sh_1", delta: closer });
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 4 }, outputTokens: { total: 95 } },
+            });
+            finish();
+          });
+        });
+        gateways.push(gateway);
+
+        const appliedCount = () => (readFileSync(tracePath, "utf8").match(/assistant tail applied/g) ?? []).length;
+
+        try {
+          // Run 1: streamed line-by-line starting at 155x79, shrinking to 80x24 while paused at row 80.
+          session = await createResizeSession({
+            cmd: shellQuote(FX_BIN),
+            cwd: workspace,
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-tall-shrink-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              FX_AUTO_UPGRADE: "0",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "transcript,resize,scroll",
+              NO_COLOR: "1",
+            },
+            width: 155,
+            height: 79,
+            stderrPath,
+          });
+          const active = session;
+          await active.waitForComposer(TIMEOUT);
+          await active.sendText("stream 95 rows");
+          await active.waitForText("INTRO_LINE", TIMEOUT);
+
+          // Deliver rows 1..80 individually, waiting for each tail update to apply.
+          for (let i = 1; i <= 80; i++) {
+            const before = appliedCount();
+            rowGates[i - 1]!.release();
+            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+          }
+
+          await waitForFileState(
+            tracePath,
+            (text) => /tail block preview paused .*has_preview=true/.test(text),
+            TIMEOUT,
+          );
+          const beforeShrinkLen = readFileSync(tracePath, "utf8").length;
+
+          await active.resizeWindow(80, 24, 0);
+          await waitForFileState(
+            tracePath,
+            (text) => text.slice(beforeShrinkLen).includes("settled_reset_committed"),
+            TIMEOUT,
+          );
+          const shrunkPane = await active.capturePane();
+          expect(shrunkPane).toContain(`${prefix}01`);
+          expect(shrunkPane).not.toContain(`${prefix}80`);
+
+          const shrunkIds = extractOrderedMarkers(shrunkPane, prefix);
+          expect(shrunkIds.length).toBeGreaterThan(0);
+          expect(shrunkIds).toEqual(Array.from({ length: shrunkIds.length }, (_, i) => i + 1));
+
+          // Deliver rows 81..94 individually while paused at 80x24: preview stays visible and frozen on every step.
+          for (let i = 81; i <= 94; i++) {
+            const before = appliedCount();
+            rowGates[i - 1]!.release();
+            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+            const stepPane = await active.capturePane();
+            expect(stepPane).toContain(`${prefix}01`);
+            expect(stepPane).not.toContain(`${prefix}${String(i).padStart(2, "0")}`);
+            expect(extractOrderedMarkers(stepPane, prefix)).toEqual(shrunkIds);
+          }
+
+          rowGates[94]!.release();
+          rowGates[95]!.release();
+          await active.waitForReplyAndTurnEnd("AFTER_PROSE", TIMEOUT);
+          const streamedScrollback = await active.captureFullScrollback();
+          expectExactlyOnceInOrder(streamedScrollback, prefix, 95);
+          const streamedSegment = extractBlockSegment(streamedScrollback, "INTRO_LINE", "AFTER_PROSE");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          await active.kill();
+          session = null;
+
+          // Run 2: separate single delivery at the final 80x24 size for exact comparison.
+          const refHome = join(root, "ref-home");
+          const refStderr = join(root, "ref-stderr.log");
+          mkdirSync(join(refHome, ".fx"), { recursive: true });
+          writeFileSync(join(refHome, ".fx", "settings.json"), "{}");
+          writeFileSync(refStderr, "");
+          session = await createResizeSession({
+            cmd: shellQuote(FX_BIN),
+            cwd: workspace,
+            env: {
+              HOME: refHome,
+              AI_GATEWAY_API_KEY: "fake-tall-shrink-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              FX_AUTO_UPGRADE: "0",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              NO_COLOR: "1",
+            },
+            width: 80,
+            height: 24,
+            stderrPath: refStderr,
+          });
+          await session.waitForComposer(TIMEOUT);
+          await session.sendText("single delivery");
+          await session.waitForReplyAndTurnEnd("AFTER_PROSE", TIMEOUT);
+          const refScrollback = await session.captureFullScrollback();
+          expectExactlyOnceInOrder(refScrollback, prefix, 95);
+          const refSegment = extractBlockSegment(refScrollback, "INTRO_LINE", "AFTER_PROSE");
+          expect(streamedSegment).toEqual(refSegment);
+          expect(reqCount).toBe(2);
+          expect(readFileSync(refStderr, "utf8")).toBe("");
+        } finally {
+          for (const gate of rowGates) gate.release();
+        }
+      },
+      TIMEOUT * 6,
+    );
+  }
+
+  test(
+    "repeated Esc Esc cancellation at row 60 while paused commits received rows once without crashing",
+    async () => {
+      const cases = [
+        { kind: "table" as const, width: 80, height: 24, rows: 60, runs: 3 },
+        { kind: "code" as const, width: 155, height: 79, rows: 80, runs: 2 },
+      ];
+      for (const cfg of cases) {
+        for (let run = 0; run < cfg.runs; run++) {
+          const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-esc-paused-${cfg.kind}-${run}-`)));
+          tempDirs.push(root);
+          const home = join(root, "home");
+          const workspace = join(root, "workspace");
+          const tracePath = join(root, "trace.log");
+          const stderrPath = join(root, "stderr.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), "{}");
+          writeFileSync(tracePath, "");
+          writeFileSync(stderrPath, "");
+
+          const prefix = cfg.kind === "table" ? "RTBL" : "RCOD";
+          const opener = cfg.kind === "table" ? "Intro prose.\n\n| id | val |\n| --- | --- |\n" : "Intro prose.\n\n```zig\n";
+          const rowGates = Array.from({ length: cfg.rows + 1 }, () => createGate());
+
+          const gateway = startDynamicFakeGateway((raw) => {
+            if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Cancel title");
+            return createHeldSseResponse(rowGates, async (send, _finish, isClosed) => {
+              send({ type: "text-delta", id: "esc_1", delta: opener });
+              await rowGates[0]!.wait();
+              for (let i = 1; i <= cfg.rows; i++) {
+                if (isClosed()) return;
+                send({ type: "text-delta", id: "esc_1", delta: buildBlockRows(cfg.kind, prefix, i, i)[0] });
+                await rowGates[i]!.wait();
+              }
+            });
+          });
+          gateways.push(gateway);
+
+          const appliedCount = () => (readFileSync(tracePath, "utf8").match(/assistant tail applied/g) ?? []).length;
+
+          try {
+            session = await createResizeSession({
+              cmd: shellQuote(FX_BIN),
+              cwd: workspace,
+              env: {
+                HOME: home,
+                AI_GATEWAY_API_KEY: "fake-esc-paused-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TEST_SKIP_ONBOARDING: "1",
+                FX_AUTO_UPGRADE: "0",
+                FX_MODEL: FAKE_GATEWAY_MODEL,
+                FX_PERMISSION_MODE: "ask",
+                FX_SOUND: "0",
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "transcript",
+                NO_COLOR: "1",
+              },
+              width: cfg.width,
+              height: cfg.height,
+              stderrPath,
+            });
+            const active = session;
+            await active.waitForComposer(TIMEOUT);
+            await active.sendText("Stream the block.");
+            await active.waitForText("Intro prose.", TIMEOUT);
+
+            for (let i = 1; i <= cfg.rows; i++) {
+              const before = appliedCount();
+              rowGates[i - 1]!.release();
+              await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+            }
+            await waitForFileState(
+              tracePath,
+              (text) => /tail block preview paused .*has_preview=true/.test(text),
+              TIMEOUT,
+            );
+
+            await active.sendInterruptEscapePair(TIMEOUT);
+            await active.waitForText("Cancelled", TIMEOUT);
+            await active.waitForStableComposer(TIMEOUT);
+            for (const gate of rowGates) gate.release();
+
+            expectExactlyOnceInOrder(await active.captureFullScrollback(), prefix, cfg.rows);
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            expect(active.isAlive()).toBe(true);
+            await active.kill();
+            session = null;
+          } finally {
+            for (const gate of rowGates) gate.release();
+          }
+        }
+      }
+    },
+    TIMEOUT * 8,
   );
 });
