@@ -6437,17 +6437,20 @@ fn appendTurnPiece(
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
-/// Every line the turn wrote, its prompt first, reaches the disk before its
-/// request leaves fx: a hard stop after the model has the prompt never loses
-/// it (`RULES.md` R3.4). Called after the last write before each send.
-fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
+/// Every line the turn wrote reaches the disk before the next thing fx
+/// cannot take back: its request leaving fx (`send`), so a hard stop after
+/// the model has the prompt never loses it (`RULES.md` R3.4), or its step's
+/// tools running (`tools`), so a machine crash after a tool's effect still
+/// finds the call saved as running and the model reads that it may have
+/// partly run (D28, D124). Called after the last write before each.
+fn syncBefore(deps: *const AgentRuntimeDeps, step_ctx: TraceContext, comptime what: enum { send, tools }) !void {
     const sync = deps.sync_session_log orelse return;
     const sync_started_ns = io_mod.nanoTimestamp();
     sync(deps.ctx) catch |err| {
-        debug_trace.eventf("session", "sync_before_send_failed", step_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("session", "sync_before_" ++ @tagName(what) ++ "_failed", step_ctx, "err={s}", .{@errorName(err)});
         return err;
     };
-    debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+    debug_trace.eventf("session", "synced_before_" ++ @tagName(what), step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
 /// Saves the turn's user message through `append_turn_piece` as the turn
@@ -13498,7 +13501,7 @@ fn processQueuedPromptLoop(
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
-            try syncBeforeSend(deps, step_ctx);
+            try syncBefore(deps, step_ctx, .send);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13526,7 +13529,7 @@ fn processQueuedPromptLoop(
                     // all, once its send's record is saved again and synced.
                     .go_on => {
                         try request_recovery.reopenAfterYield();
-                        try syncBeforeSend(deps, step_ctx);
+                        try syncBefore(deps, step_ctx, .send);
                     },
                     .cancelled => {
                         // The request never went out, so its token count
@@ -16175,6 +16178,7 @@ fn processQueuedPromptLoop(
                 provider_replay,
         );
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
+        if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
