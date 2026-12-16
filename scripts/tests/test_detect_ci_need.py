@@ -311,6 +311,11 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/core/session_manager/storage.zig",
         ), libfx=True, mcp=False, subagent=True)
 
+    def test_the_session_batch_cut_back_needs_the_libfx_and_subagent_checks(self) -> None:
+        self.commit_each((
+            "src/core/session_manager/session.zig",
+        ), libfx=True, mcp=False, subagent=True)
+
     def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
         runs = files_each_gated_job_runs()
         self.assertEqual(CHECK_OUTPUTS, set(runs))

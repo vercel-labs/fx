@@ -69,7 +69,9 @@
 # tests/tla/drivers/session/live.test.ts, and
 # tests/tla/drivers/session/accepted-input.test.ts, the full-disk cancel
 # driver in tests/tla/drivers/turn_cancel/, the session log's reserve in
-# src/core/session_manager/log.zig and storage.zig, the shared code in
+# src/core/session_manager/log.zig and storage.zig, the batch writes in
+# src/core/session_manager/session.zig that the accepted-input and turn
+# cancel models check, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
 # tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts,
@@ -254,6 +256,9 @@ while IFS= read -r -d '' path; do
     src/core/session_manager/log.zig | src/core/session_manager/storage.zig)
       require_libfx "$path: code libfx owns changed"
       require_subagent "$path: the session log's reserve for the cancel mark changed" ;;
+    src/core/session_manager/session.zig)
+      require_libfx "$path: code libfx owns changed"
+      require_subagent "$path: the batch writes the accepted-input and turn cancel models check changed" ;;
     src/core/hosts/* | src/core/session_manager/*)
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/tool_bridge/* | src/core/shared/net_connect.zig)
