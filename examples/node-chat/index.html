@@ -9,7 +9,7 @@
   <form>
     <label for="prompt">Prompt</label><br>
     <textarea id="prompt" name="prompt" rows="3" cols="30" required maxlength="2000">Explain closures in two sentences.</textarea><br>
-    <button disabled>Send</button>
+    <button id="send" disabled>Send</button> <button id="stop" type="button" disabled>Stop</button>
   </form>
   <p role="status" id="status"></p>
   <label for="reply">Reply</label><br>
@@ -20,28 +20,38 @@
   import { readReply } from '/read-reply.mjs'
 
   const form = document.querySelector('form')
-  const button = document.querySelector('button')
+  const send = document.querySelector('#send')
+  const stop = document.querySelector('#stop')
   const reply = document.querySelector('#reply')
   const status = document.querySelector('#status')
+  let request = null
   form.addEventListener('submit', async (event) => {
     event.preventDefault()
-    button.disabled = true
+    // Aborting the fetch closes the connection, which cancels the agent's turn on the server.
+    const controller = new AbortController()
+    request = controller
+    send.disabled = true
+    stop.disabled = false
     reply.value = ''
     status.textContent = 'Replying…'
     try {
       const response = await fetch('/api/chat', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ prompt: new FormData(form).get('prompt') }),
+        signal: controller.signal,
       })
       if (!response.ok) throw new Error(response.status === 429 ? 'Request limit reached. Try again later.' : await response.text())
       for await (const text of readReply(response)) reply.value += text
       status.textContent = 'Reply complete.'
     } catch (error) {
-      status.textContent = error.message
+      status.textContent = controller.signal.aborted ? 'Stopped.' : error.message
     } finally {
-      button.disabled = false
+      request = null
+      send.disabled = false
+      stop.disabled = true
     }
   })
-  button.disabled = false
+  stop.addEventListener('click', () => request?.abort())
+  send.disabled = false
 </script>
 </html>

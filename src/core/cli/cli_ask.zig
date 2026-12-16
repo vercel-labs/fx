@@ -107,6 +107,7 @@ const tool_args = @import("../tooling/tool_args.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
@@ -958,6 +959,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
+    tool_identities: tool_call_identities.SessionRecord = .{},
     mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
@@ -1118,6 +1120,7 @@ const AskContext = struct {
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (self.user_hooks) |*rt| rt.deinit();
+        self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -1477,8 +1480,7 @@ const AskContext = struct {
             .context_registry = self.deps.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
             .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
@@ -1488,12 +1490,10 @@ const AskContext = struct {
             .web_fetch_runtime = &self.web_fetch_runtime,
             .web_fetch_artifact_store = self.session.webFetchArtifactStore(),
             .web_fetch_artifact_error = self.session.webFetchArtifactError(),
-            .web_fetch_progress_ctx = @ptrCast(self),
-            .on_web_fetch_progress = onWebFetchProgress,
+            .web_fetch_progress = .{ .context = @ptrCast(self), .on_progress = onWebFetchProgress },
             .web_search_runtime_ready = false,
             .web_search_backend = if (provider_capabilities.fx_search) self.web_search_runtime.dispatchBackend() else null,
-            .web_search_progress_ctx = @ptrCast(self),
-            .on_web_search_progress = onWebSearchProgress,
+            .web_search_progress = .{ .context = @ptrCast(self), .on_progress = onWebSearchProgress },
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -3390,6 +3390,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
+        .push_turn_failure_notice = pushTurnFailureNotice,
         .turn_failure_told = &ctx.turn_failure_told,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
@@ -4107,6 +4108,18 @@ fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
 }
 
+/// The first lookup can start the server. Its identity is known only after it returns.
+fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
+    const session = ctx.v2 orelse return;
+    const h = ctx.mcp_host orelse return;
+    if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
+    var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer scratch.deinit();
+    const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
+    const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
+    try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
+}
+
 fn executeToolCallAuthorized(
     raw_ctx: *anyopaque,
     request: agent_runtime.ToolExecutionRequest,
@@ -4132,6 +4145,9 @@ fn executeToolCallAuthorized(
     ) catch |err| {
         captureToolExecutionError(ctx, request, err);
         return err;
+    };
+    rememberMcpTool(ctx, request.call) catch |err| {
+        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
     };
     captureToolExecutionResult(ctx, request, result);
     return result;
@@ -5246,6 +5262,19 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         .body = text,
     });
     try writeNoticeLine(ctx, text);
+}
+
+/// The text that ends a turn on an error. A terminal shows it as an error
+/// line, as the TUI does; text and `--json` output keep it a system notice.
+fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const presenter = ctx.presenter orelse return pushSystemNotice(raw_ctx, text);
+    recordNotice(ctx, "system", "neutral", text);
+    return presenter.pushNotice(.{
+        .topic = "",
+        .tone = .@"error",
+        .body = text,
+    });
 }
 
 fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
@@ -7070,8 +7099,7 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &ctx.web_fetch_runtime);
-    try std.testing.expect(tool_ctx.web_fetch_progress_ctx != null);
-    try std.testing.expect(tool_ctx.on_web_fetch_progress != null);
+    try std.testing.expect(tool_ctx.web_fetch_progress != null);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(std.testing.allocator);
         defer live.deinit(std.testing.allocator);
@@ -7513,7 +7541,7 @@ test "fx ask lines name an MCP tool by its server and name, never its alias" {
     const cases = [_]struct { call: ToolCall, line: []const u8 }{
         .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}" }, .line = "Using ünï to echo" },
         .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using ünï to echo" },
-        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Loading ünï echo tool" },
         // With no names, a guess from the alias.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
     };
@@ -14012,6 +14040,11 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
         .{ .working, .working },
         .{ .thinking, .thinking },
         .{ .running, .hidden },
+        // The step after a call begins as working before its model does
+        // anything: the row stays hidden, as the TUI keeps Running.
+        .{ .working, .hidden },
+        .{ .thinking, .thinking },
+        .{ .generating, .hidden },
         .{ .working, .working },
     };
     for (steps) |step| {

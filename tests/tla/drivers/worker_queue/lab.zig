@@ -5,8 +5,8 @@
 //!
 //! The lab plays the worker and one drain, as `drainEvents` does: a push
 //! appends the next event id, a take hands the list to the drain, and a
-//! handle takes the first `k` events of the batch and gives back the rest,
-//! or frees the list when nothing is left.
+//! handle takes the first `k` events of the batch, none too, and gives back
+//! the rest, or frees the list when nothing is left.
 const std = @import("std");
 const event_queue = @import("event_queue");
 
@@ -61,7 +61,7 @@ const Lab = struct {
                 return;
             };
             const waiting = taken.events.items[taken.start..];
-            if (op.k == 0 or op.k > waiting.len) {
+            if (op.k > waiting.len) {
                 result.@"error" = "handle count out of range";
                 return;
             }

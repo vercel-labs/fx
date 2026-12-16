@@ -376,6 +376,8 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// True only when steering ended this turn to run the next prompt.
+    turn_handed_off: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
     /// What the "Cancelled" line of turn `turn_id` asked, which its saved
     /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
     /// leave it unset, and the turn asks.
@@ -513,6 +515,7 @@ pub const AgentRuntimeDeps = struct {
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    skill_description_notices: enum { show, trace } = .show,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
