@@ -18,13 +18,16 @@ pub const session_files_dir_name = "session-files";
 pub const terminal_dir_name = "terminal";
 pub const prompt_history_file_name = "history.jsonl";
 pub const backups_dir_name = "backups";
+/// The input box's unsent text of sessions not yet saved, one folder per
+/// workspace (`src/core/session/draft_saver.zig`).
+pub const drafts_dir_name = "drafts";
 /// Workspace file index snapshots, one `<sha256>.idx` per listing.
 pub const file_index_dir_name = "file-index";
 /// Copies of model catalogs, one `<sha256>.json` per place and access.
 pub const model_catalog_dir_name = "model-catalog";
 pub const mcp_credentials_dir_name = "mcp-credentials";
 /// The names of each MCP server's tools from its last list, one `<sha256>.json` per launch config.
-pub const mcp_tool_names_dir_name = "mcp-tools";
+const mcp_tool_names_dir_name = "mcp-tools";
 pub const mcp_credentials_file_name = "credentials.json";
 
 const settings_file_name = "settings.json";
@@ -171,6 +174,10 @@ pub fn mcpCredentialsPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{ mcp_credentials_dir_name, mcp_credentials_file_name });
 }
 
+pub fn mcpToolNamesDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{mcp_tool_names_dir_name});
+}
+
 pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
 }
@@ -241,11 +248,6 @@ pub fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
 /// Workspace file index snapshots. Follows `FX_HOME` like every fx folder.
 pub fn fileIndexDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{file_index_dir_name});
-}
-
-/// Model catalog copies. Follows `FX_HOME` like every fx folder.
-pub fn modelCatalogDir(alloc: Allocator, home: []const u8) Allocator.Error![]u8 {
-    return rootPath(alloc, home, &.{model_catalog_dir_name});
 }
 
 pub fn logsDir(alloc: Allocator, home: []const u8) ![]u8 {

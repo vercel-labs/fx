@@ -5271,7 +5271,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: t
                 try writer.writeAll("[assistant]\n");
                 try writeTextBlock(writer, alloc, assistant);
             }
-            try writer.writeAll("[interrupted]\n");
+            try writer.writeAll(if (entry.steering_handoff) "[steering handoff]\n" else "[interrupted]\n");
             if (entry.tool_call) |tool_call| {
                 try writer.print("tool_call_id: {f}\n", .{text_utils.terminalSafe(tool_call.id)});
                 try writer.print("tool_name: {f}\n", .{text_utils.terminalSafe(tool_call.name)});
@@ -5386,6 +5386,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             } else {
                 try writer.writeAll("null");
             }
+            if (entry.steering_handoff) try writer.writeAll(",\"steering_handoff\":true");
             try writer.writeAll(",\"completed_tool_names\":[");
             for (entry.completed_tool_names, 0..) |name, i| {
                 if (i > 0) try writer.writeByte(',');

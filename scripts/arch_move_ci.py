@@ -35,6 +35,11 @@ WORKFLOWS = ".github/workflows/"
 SCRATCH_GIT_SECONDS = 120
 DETECTOR_SECONDS = 120
 
+# A new path goes into the detectors' case arms, which bash runs while the
+# move is planned, and onto zig's command line, so a moved file's path holds
+# no shell or glob syntax, and no segment that reads as an option. Then each
+# ` | <path>` the move adds to an arm is one literal pattern.
+SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 CASE_START = re.compile(r'^\s*case\s+"\$path"\s+in\s*$')
 FILTER_KEY = re.compile(r"^(\s*)(paths|paths-ignore):\s*(.*?)\s*$")
 # A flow list on one line, with an optional comment after it.
@@ -44,6 +49,10 @@ FLOW_ITEM = re.compile(r"""'[^']*'|"[^"]*"|[^,\s][^,]*""")
 
 class MoveError(Exception):
     """A move that a check refuses, before the tree changes."""
+
+
+def is_safe_path(path: str) -> bool:
+    return all(SAFE_SEGMENT.fullmatch(part) for part in path.split("/"))
 
 
 def keep_ci_jobs(olds: dict[str, str], now: Callable[[str], str], files: dict[str, str]) -> tuple[dict[str, str], int]:
@@ -114,7 +123,7 @@ def case_arms(text: str) -> list[CaseArm]:
     return arms
 
 
-def _arm_matches(arm: CaseArm, path: str) -> bool:
+def arm_matches(arm: CaseArm, path: str) -> bool:
     # A case pattern's `*` also matches `/`, as fnmatch's does.
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in arm.patterns)
 
@@ -191,12 +200,16 @@ class DetectorRunner:
         return frozenset(name for name, _, value in (line.partition("=") for line in lines) if value == "true")
 
 
-def _first_arms(text: str, path: str) -> tuple[int | None, ...]:
+def first_arms(text: str, path: str) -> tuple[int | None, ...]:
     """For each `case "$path" in` block, the arm, counted from 0 over all
     blocks, that takes `path` first, or None. Bash runs only that arm."""
-    arms = case_arms(text)
+    return first_arms_in(case_arms(text), path)
+
+
+def first_arms_in(arms: list[CaseArm], path: str) -> tuple[int | None, ...]:
+    """first_arms of a detector whose case arms are `arms`."""
     blocks = sorted({arm.block for arm in arms})
-    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and _arm_matches(arm, path)), None) for block in blocks)
+    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and arm_matches(arm, path)), None) for block in blocks)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -223,8 +236,8 @@ def _keep_detector(detector: str, old: str, new: str, files: dict[str, str], che
         old_arms, new_arms = case_arms(old), case_arms(new)
         if len(old_arms) != len(new_arms):
             raise MoveError(f"{detector}: the rewrite changed its case arms")
-        for first in _first_arms(old, old_path):
-            if first is not None and not _arm_matches(new_arms[first], new_path):
+        for first in first_arms(old, old_path):
+            if first is not None and not arm_matches(new_arms[first], new_path):
                 new = _add_to_arm(new, new_arms[first], new_path)
                 new_arms = case_arms(new)
                 added += 1
@@ -259,7 +272,7 @@ def _same_detector_arms(detector: str, old: str, new: str, files: dict[str, str]
 
         return f"{detector} takes {old_path} in `{shown(before, case_arms(old))}` but {new_path} in `{shown(after, case_arms(text))}`"
 
-    check = _DetectorCheck(before=lambda path: _first_arms(old, path), after=_first_arms, differ=differ)
+    check = _DetectorCheck(before=lambda path: first_arms(old, path), after=first_arms, differ=differ)
     return _keep_detector(detector, old, new, files, check)
 
 

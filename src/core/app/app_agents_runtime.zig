@@ -399,6 +399,8 @@ pub const TraceRow = struct {
     /// The host that started it, whose registry holds its work, or null
     /// before it is bound.
     host: ?*subagent_tool_host.Runtime,
+    /// The chat of the instance whose tree it is in (`agents.traceChatOf`).
+    chat: u64 = 0,
 };
 
 /// What an agent in `state` is doing for a state that stands for others,
@@ -654,9 +656,10 @@ test "a subagent's footer name says how its last turn ended once no turn is goin
 
 test "wait card: the note reason names the kind and never the item" {
     // Only the sources main cannot answer are noted; a plain agent question is
-    // not, because it is the subagent's own business (rule R3.8).
+    // not, because it is the subagent's own business (rule R3.8). A failed
+    // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
-    try std.testing.expectEqualStrings("Out of credits", questionNoteReason(.route_recovery, false).?);
+    try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -1142,13 +1145,15 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
         ascii_case.containsIgnoreCase(purpose, search);
 }
 
-/// The fixed reason a subagent's question prompt gives its parent, or null for
-/// a plain agent question, which main must not hear of. The reason names the
-/// kind only: never the question, a field value or a URL (`R4.8`).
+/// The fixed reason a subagent's question prompt gives its parent, or null
+/// when the prompt needs no note of its own: a plain agent question, which
+/// main must not hear of, and a failed request's picker, such as out of
+/// credits or a daily limit, whose wait already told main with its own reason
+/// (`noteChildWaiting`). The reason names the kind only: never the question, a
+/// field value or a URL (`R4.8`).
 pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question => null,
-        .route_recovery => "Out of credits",
+        .agent_question, .route_recovery => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -1629,6 +1634,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
+            if (viewSignInHoldsItem(app)) return;
             if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
@@ -1746,6 +1752,54 @@ pub fn Runtime(comptime App: type) type {
             return modelPickerHolds(app);
         }
 
+        /// Whether the view shows the sign-in it opened for a subagent's wait,
+        /// with the team choice that follows it: the card's Sign in, or the
+        /// subagent's expired login. It is the view's own prompt: nothing is
+        /// lent over it, a lent card goes back, and the card comes back once
+        /// it closes, so the person sees the sign-in's code
+        /// (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime). It
+        /// shows over a turn that runs on screen, such as main's while it
+        /// waits for that subagent (`signInPickerShowsDuringTurn`). A sign-in
+        /// main opens for itself is not one: a card covers it.
+        pub fn viewSignInHoldsItem(app: *const App) bool {
+            if (comptime !@hasField(App, "sign_in_target")) return false;
+            return app.sign_in_target != null and authPickerOpen(app);
+        }
+
+        /// The agent the open sign-in acts for: the subagent whose wait the
+        /// view opened it for, while it shows, or else `screen_agent`. Its
+        /// team choice and its completion are judged for that subagent's
+        /// work, as the sign-in's start was, and not for the turn on screen.
+        pub fn signInAgent(app: *App, screen_agent: *AppAgent) *AppAgent {
+            if (comptime !@hasField(App, "sign_in_target")) return screen_agent;
+            if (!viewSignInHoldsItem(app)) return screen_agent;
+            return app.sign_in_target.?;
+        }
+
+        fn authPickerOpen(app: *const App) bool {
+            if (comptime !@hasField(App, "auth")) return false;
+            if (comptime !@hasField(@TypeOf(app.auth), "picker_active")) return false;
+            return app.auth.picker_active;
+        }
+
+        /// Remembers the subagent a sign-in opens for, so the sign-in stands
+        /// where its wait's card would (`viewSignInHoldsItem`). A sign-in for
+        /// main, or an instance, remembers none.
+        pub fn noteSignInTarget(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            app.sign_in_target = if (subagent) agent else null;
+        }
+
+        /// Forgets the subagent once its sign-in has closed, so its card
+        /// comes back and a later sign-in main opens is main's own.
+        pub fn settleSignInTarget(app: *App) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            if (app.sign_in_target == null or authPickerOpen(app)) return;
+            app.sign_in_target = null;
+            debug_trace.eventf("host", "sign_in_target_cleared", .{}, "", .{});
+        }
+
         /// Whether a hook check holds a pick the person submitted in this view:
         /// for the view's own agent, or for a subagent whose items it shows.
         /// The pick stands where its picker stood, so it is the view's one
@@ -1832,6 +1886,7 @@ pub fn Runtime(comptime App: type) type {
             // The picker takes the footer, and the card comes back after it
             // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
+            if (viewSignInHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
             // So does a pick its hook check still holds.
             if (viewHookHoldsPick(app, borrower)) return false;
@@ -2399,6 +2454,13 @@ pub fn Runtime(comptime App: type) type {
                 most = moreUrgent(most, stateOf(app, child));
             }
             return busyAs(most) orelse .idle;
+        }
+
+        /// Whether instance `target`, null for the first, is working or waits
+        /// for the person, as the agent list says; false when it is idle or
+        /// its turn finished. Main loop only.
+        pub fn instanceBusy(app: *App, target: ?*ChildAgent) bool {
+            return busyAs(stateOf(app, target)) != null;
         }
 
         /// Whether a turn of any agent `busiest` reads began or went on since
@@ -3449,6 +3511,11 @@ pub fn Runtime(comptime App: type) type {
         /// back the draft it set aside (`tests/tla/subagent/ViewWaits.tla`
         /// ActionReachesOwner).
         fn letGoOfModelPickerFor(app: *App, agent: *AppAgent) void {
+            // The sign-in stays open for the next sign-in waiter; it is no
+            // longer this agent's.
+            if (comptime @hasField(App, "sign_in_target")) {
+                if (app.sign_in_target == agent) app.sign_in_target = null;
+            }
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target != agent) return;
             app.model_choice_target = null;
@@ -3855,6 +3922,7 @@ pub fn Runtime(comptime App: type) type {
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
                     .host = child.parent_host,
+                    .chat = agents.traceChatOf(agent, &app.main_agent),
                 });
             }
         }
@@ -5252,6 +5320,8 @@ pub fn Runtime(comptime App: type) type {
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
                         .mcp_tool = started.mcp_tool,
+                        .toolbox_entry = started.toolbox_entry,
+                        .mcp_server_hint = started.mcp_server_hint,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

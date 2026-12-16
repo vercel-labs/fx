@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_reader = @import("../core/shared/url_reader.zig");
 const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
@@ -115,15 +116,15 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-/// Takes ownership of `body` and returns the caller-owned copy with
-/// `credential` masked, as `redact_error_detail` masks it: the detail reaches
-/// the turn, its events, and the saved session, so a server that quotes the
-/// request's own key back must not put it there. With no credential, returns
-/// `body` itself.
+/// Takes ownership of `body`, wipes it, and returns the caller-owned copy
+/// that `redact_error_detail` makes, with `credential` masked when there is
+/// one: the detail reaches the turn, its events, and the saved session, so a
+/// server that quotes a key back must not put it there. A host-managed
+/// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    const secret = credential orelse return body;
     defer secret_wipe.zeroAndFree(alloc, body);
-    return redact_error_detail(alloc, body, &.{secret});
+    var slot: [1][]const u8 = undefined;
+    return redact_error_detail(alloc, body, secretList(&slot, credential));
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -139,11 +140,6 @@ pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelC
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
-    const raw = try alloc.dupe(u8, "refused secret-token");
-    const kept = try redactOwnedErrorBody(alloc, raw, null);
-    defer alloc.free(kept);
-    try std.testing.expectEqual(raw.ptr, kept.ptr);
-
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused secret-token\"}}");
     const masked = try redactOwnedErrorBody(alloc, echoed, "secret-token");
     defer alloc.free(masked);
@@ -162,6 +158,26 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     try std.testing.expectEqualStrings("", empty);
 }
 
+test "an owned error body with no credential still loses every known token shape, and stays bounded" {
+    // A host-managed request holds no credential, and its refusal can quote
+    // tokens JSON-escaped in any field.
+    const alloc = std.testing.allocator;
+    const quoting = "{\"detail\":\"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde\"}";
+    const masked = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, quoting), null);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings("{\"detail\":\"rejected [redacted] and [redacted]\"}", masked);
+
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused AIzaSyHostCustomLeak0123456789abcdefghij"), null);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("refused [redacted]", plain);
+
+    const huge = try alloc.alloc(u8, 1 << 20);
+    @memset(huge, 'x');
+    const bounded = try redactOwnedErrorBody(alloc, huge, null);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len < 128);
+}
+
 /// The longest provider error detail fx decodes and masks; a longer one
 /// becomes a fixed message.
 const max_error_detail_bytes: usize = 64 * 1024;
@@ -170,7 +186,7 @@ const max_error_detail_bytes: usize = 64 * 1024;
 const max_masked_secret_bytes: usize = 16 * 1024;
 
 /// Caller owns the bounded diagnostic, which holds none of `secrets` and no
-/// secret of a shape `text_utils.maskSecrets` knows. Each JSON string and key
+/// secret of a shape `text_utils.maskSecretsCutShort` knows. Each JSON string and key
 /// is masked after it is decoded, so later diagnostic decoding cannot restore
 /// an escaped secret, and the detail stays valid JSON; the parse reads the
 /// whole text and cuts none of it. `secrets` are masked with asterisks first,
@@ -229,15 +245,16 @@ fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *
 }
 
 /// `text` with each held secret, given by its `forms`, masked first, with
-/// asterisks of its length, then every secret `text_utils.maskSecrets`
-/// knows. `alloc` owns the result. The work is done in `scratch`, which is
-/// reset before this returns.
+/// asterisks of its length, then every secret `text_utils.maskSecretsCutShort`
+/// knows, whole or ended by a cut marker, after each URL with a key in a host
+/// (`url_reader.hideUrlsWithKeyHosts`). `alloc` owns the result. The work is
+/// done in `scratch`, which is reset before this returns.
 fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     defer _ = scratch.reset(.retain_capacity);
     const work = scratch.allocator();
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
-    return alloc.dupe(u8, try text_utils.maskSecrets(work, copy));
+    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, copy)));
 }
 
 /// Each held secret in both forms a server can quote one: as sent and
@@ -420,6 +437,26 @@ test "redact_error_detail masks every known token shape, in JSON strings and key
     const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("rejected [redacted] here", plain);
+}
+
+test "redact_error_detail masks a key that a cut marker ends, in JSON strings and in plain text" {
+    const alloc = std.testing.allocator;
+    const json_detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"rejected ghp_SplitValue123456... and sk-proj-abc\\u2026\"}}", &.{"credential-not-quoted"});
+    defer alloc.free(json_detail);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_detail, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("rejected [redacted]... and [redacted]\u{2026}", parsed.value.object.get("error").?.object.get("message").?.string);
+
+    const plain = try redact_error_detail(alloc, "rejected ghp_SplitValue123456... here", &.{"credential-not-quoted"});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("rejected [redacted]... here", plain);
+
+    // A URL whose host holds a key in a later label hides whole.
+    const host = try redact_error_detail(alloc, "{\"error\":{\"message\":\"no route to https://api.sk-proj-abc.../v1 or https://AKIAIOSFODNN7EXAMPLE.example.com/v1\"}}", &.{"credential-not-quoted"});
+    defer alloc.free(host);
+    try std.testing.expect(std.mem.find(u8, host, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, host, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.find(u8, host, "no route to [redacted URL] or [redacted URL]") != null);
 }
 
 test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {

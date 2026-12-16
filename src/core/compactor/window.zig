@@ -125,11 +125,19 @@ pub const Size = struct {
         return self.estimate(@max(most -| fixed, most / 4)) -| kept_used;
     }
 
-    /// The request has reached the automatic compaction point.
+    /// The request has reached the automatic compaction point: its
+    /// conversation, the part compaction can shrink, fills the set share of
+    /// the room the fixed part leaves, which is `compact_at_tokens`' share of
+    /// the usable input. Measuring the whole request against it would compact
+    /// at every turn once the instructions and tools fill most of the room
+    /// (FXC-1376). Without a measured fixed part, the whole request counts.
     pub fn due(self: Size) bool {
         const at = self.compact_at_tokens orelse return false;
         const request = self.request_tokens orelse return false;
-        return request >= at;
+        const usable = self.usable_tokens orelse return request >= at;
+        const fixed = self.fixed_tokens orelse return request >= at;
+        if (fixed >= usable) return request >= at;
+        return @as(u128, request -| fixed) * usable >= @as(u128, at) * (usable - fixed);
     }
 
     /// Compaction must free room: without it the request cannot be sent.
@@ -506,6 +514,40 @@ test "automatic compaction starts at the configured share of usable input" {
     try testing.expectEqual(@as(?usize, 697_600), compactAtTokens(capabilities, 100));
     try testing.expectEqual(@as(?usize, 87_200), compactAtTokens(capabilities, 1));
     try testing.expectEqual(@as(?usize, null), compactAtTokens(.{}, 80));
+}
+
+test "automatic compaction starts when the conversation fills the set share of the room the fixed part leaves" {
+    // 7,600 usable at 80%, 5,850 of it instructions and tools (FXC-1376): the
+    // conversation may grow to 1,400 tokens, 80% of the 1,750 left, before
+    // compaction starts, though the request passes 80% of the whole room at
+    // a conversation of 230. Compacting sooner cannot free room it needs.
+    const crowded: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .fixed_tokens = 5_850, .request_tokens = 6_186 };
+    try testing.expect(!crowded.due());
+    var full = crowded;
+    full.request_tokens = 5_850 + 1_400;
+    try testing.expect(full.due());
+    full.request_tokens = 5_850 + 1_399;
+    try testing.expect(!full.due());
+    // A request past the whole room is always due.
+    full.request_tokens = 7_601;
+    try testing.expect(full.due());
+    // On a large window the point moves only by the fixed part's share:
+    // 397,952 usable at 80%, 6,000 fixed, starts at 319,562, not 318,361.
+    const large: Size = .{ .compact_at_tokens = 318_361, .usable_tokens = 397_952, .fixed_tokens = 6_000, .request_tokens = 318_361 };
+    try testing.expect(!large.due());
+    var later = large;
+    later.request_tokens = 319_562;
+    try testing.expect(later.due());
+    later.request_tokens = 319_561;
+    try testing.expect(!later.due());
+    // Without a measured fixed part, or with one that fills the room, the
+    // whole request counts, as before.
+    const unmeasured: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .request_tokens = 6_080 };
+    try testing.expect(unmeasured.due());
+    const overfull: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .fixed_tokens = 7_600, .request_tokens = 6_080 };
+    try testing.expect(overfull.due());
+    const unknown: Size = .{ .compact_at_tokens = null, .usable_tokens = null, .request_tokens = 1_000_000 };
+    try testing.expect(!unknown.due());
 }
 
 test "the compacted text may use half the compaction point, less the fixed part and the kept turns" {
