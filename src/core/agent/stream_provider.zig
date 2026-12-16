@@ -1009,7 +1009,7 @@ pub const BuildRequestFn = *const fn (
 /// messages in one reply. Both projections belong to the turn arena.
 pub const TerminalReplay = struct {
     step: types.ProviderReplay,
-    reply: types.ProviderReplay,
+    reply: ?types.ProviderReplay = null,
     step_end: usize,
     reply_start: usize,
 };

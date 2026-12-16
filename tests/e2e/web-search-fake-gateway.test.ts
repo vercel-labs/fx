@@ -30,8 +30,8 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
-import { onlySessionId, savedText, sessionDir } from "./saved-sessions";
-import { spawnFx } from "./fx-spawn";
+import { logLines, onlySessionId, savedText, sessionDir } from "./saved-sessions";
+import { bunSpawnFx, spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 15_000;
 const SOURCE_URL = "https://ziglang.org/download/";
@@ -756,14 +756,14 @@ describe("web_search Gateway fixture", () => {
     );
   }
 
-  test("a final search keeps the opening text before the results on resume", async () => {
+  for (const answer of ["Compared.", ""]) test(`a final search keeps the opening text before the results on resume (answer: ${answer || "none"})`, async () => {
     const root = createIsolatedRoot(null);
     const gateway = startFakeGateway([
       sse([
         { type: "text-delta", id: "before", delta: "Checking. " },
         { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "release" }, providerExecuted: true },
         { type: "tool-result", toolCallId: "s", result: { results: [{ url: SOURCE_URL }] } },
-        { type: "text-delta", id: "after", delta: "Compared." },
+        ...(answer ? [{ type: "text-delta", id: "after", delta: answer }] : []),
         { type: "finish", finishReason: { unified: "stop" } },
       ]),
       outerText("Done."),
@@ -773,14 +773,14 @@ describe("web_search Gateway fixture", () => {
       const first = await runFx(["ask", "--auto", "--json", "Check the release."], options);
       expect(first.code).toBe(0);
       const saved = JSON.parse(first.stdout);
-      expect(saved.final_output).toBe("Checking. Compared.");
+      expect(saved.final_output.trimEnd()).toBe(`Checking. ${answer}`.trimEnd());
       const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "Recall."], options);
       expect(resumed.code).toBe(0);
       const { prompt } = JSON.parse(gateway.requests[1].body);
-      const steps = prompt.slice(-4);
-      expect(steps.map((m: any) => m.role)).toEqual(["assistant", "tool", "assistant", "user"]);
+      const steps = prompt.slice(prompt.findIndex((m: any) => m.role === "assistant"));
+      expect(steps.map((m: any) => m.role)).toEqual(["assistant", "tool", ...(answer ? ["assistant"] : []), "user"]);
       expect(steps[0].content.map((p: any) => p.text ?? p.toolCallId)).toEqual(["Checking. ", "s"]);
-      expect(steps[2].content.map((p: any) => p.text)).toEqual(["Compared."]);
+      if (answer) expect(steps[2].content.map((p: any) => p.text)).toEqual([answer]);
       expect(toolResultText(gateway.requests[1].body, "s")).toContain(SOURCE_URL);
     } finally {
       gateway.stop();
@@ -797,7 +797,7 @@ describe("web_search Gateway fixture", () => {
       new Response(stream.readable, { headers: { "content-type": "text/event-stream" } }),
       outerText("Continued."),
     ]);
-    const first = runFx(["ask", "--auto", "--json", "Search twice."], {
+    const first = runFx(["ask", "--auto", "--json", "Search three times."], {
       cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT * 2,
     });
     const send = (events: object[]) => writer.write(new TextEncoder().encode(
@@ -806,14 +806,19 @@ describe("web_search Gateway fixture", () => {
     try {
       await waitFor(() => gateway.requests.length === 1);
       await send([
+        { type: "text-delta", id: "start", delta: "Opening. " },
         { type: "tool-call", toolCallId: "done", toolName: "exa_search", input: { query: "one" }, providerExecuted: true },
         { type: "tool-result", toolCallId: "done", result: { results: [{ url: SOURCE_URL }] } },
-        { type: "tool-call", toolCallId: "pending", toolName: "exa_search", input: { query: "two" }, providerExecuted: true },
+        { type: "text-delta", id: "next", delta: "Following. " },
+        { type: "tool-call", toolCallId: "second", toolName: "exa_search", input: { query: "two" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "second", result: { results: [{ url: `${SOURCE_URL}two` }] } },
+        { type: "tool-call", toolCallId: "pending", toolName: "exa_search", input: { query: "three" }, providerExecuted: true },
         { type: "tool-result", toolCallId: "pending", preliminary: true, result: { results: [{ url: "https://example.org/preview" }] } },
       ]);
       const id = onlySessionId(root.home);
       // Copy the open log at the crash boundary. The original process can finish normally.
-      await waitFor(() => savedText(root.home, id).includes(SOURCE_URL));
+      await waitFor(() => logLines(root.home, id).filter((line) => line.type === "tool_running").length === 2 &&
+        savedText(root.home, id).includes(`${SOURCE_URL}two`));
       cpSync(sessionDir(root.home, id), sessionDir(restored.home, id), { recursive: true });
       await send([
         { type: "tool-result", toolCallId: "pending", result: { results: [] } },
@@ -827,11 +832,19 @@ describe("web_search Gateway fixture", () => {
       });
       expect(resumed.code).toBe(0);
       const { body } = gateway.requests[1];
-      const parts = JSON.parse(body).prompt.flatMap((m: any) => m.content);
+      const { prompt } = JSON.parse(body);
+      const start = prompt.findIndex((m: any) => m.role === "assistant");
+      expect(prompt.slice(start, start + 4).map((m: any) => [m.role, ...m.content.map((p: any) => p.toolCallId ?? p.text)])).toEqual([
+        ["assistant", "Opening. ", "done"], ["tool", "done"],
+        ["assistant", "Following. ", "second"], ["tool", "second"],
+      ]);
+      const parts = prompt.flatMap((m: any) => m.content);
       expect(parts.filter((p: any) => p.toolCallId).map((p: any) => [p.type, p.toolCallId])).toEqual([
         ["tool-call", "done"], ["tool-result", "done"],
+        ["tool-call", "second"], ["tool-result", "second"],
       ]);
       expect(toolResultText(body, "done")).toContain(SOURCE_URL);
+      expect(toolResultText(body, "second")).toContain(`${SOURCE_URL}two`);
       expect(body).not.toContain("https://example.org/preview");
     } finally {
       if (writer.desiredSize !== null) await writer.close().catch(() => {});
@@ -839,6 +852,47 @@ describe("web_search Gateway fixture", () => {
       await first;
       rmSync(root.root, { recursive: true, force: true });
       rmSync(restored.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("SIGINT preserves a completed search before the interrupted answer", async () => {
+    const root = createIsolatedRoot(null);
+    const stream = new TransformStream<Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const gateway = startFakeGateway([
+      new Response(stream.readable, { headers: { "content-type": "text/event-stream" } }),
+      outerText("Continued."),
+    ]);
+    const env = fakeGatewayEnv(root, gateway);
+    const proc = bunSpawnFx(["ask", "--auto", "--json", "Search."], {
+      cwd: root.workspace, env, stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      await waitFor(() => gateway.requests.length === 1);
+      const events = [
+        { type: "text-delta", id: "before", delta: "Checking. " },
+        { type: "tool-call", toolCallId: "one", toolName: "exa_search", providerExecuted: true, input: { query: "one" } },
+        { type: "tool-result", toolCallId: "one", result: { results: [{ url: SOURCE_URL }] } },
+      ];
+      await writer.write(new TextEncoder().encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")));
+      const id = onlySessionId(root.home);
+      await waitFor(() => logLines(root.home, id).some((line) => line.type === "tool_running"));
+      proc.kill("SIGINT");
+      expect(await proc.exited).toBe(130);
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", id, "Continue."], {
+        cwd: root.workspace, env, timeoutMs: TIMEOUT,
+      });
+      expect(resumed.code).toBe(0);
+      const { body } = gateway.requests[1];
+      expect(toolResultText(body, "one")).toContain(SOURCE_URL);
+      const parts = JSON.parse(body).prompt.flatMap((m: any) => m.content);
+      expect(parts.filter((p: any) => p.toolCallId === "one").map((p: any) => p.type)).toEqual(["tool-call", "tool-result"]);
+      expect(parts.filter((p: any) => p.text?.includes("Checking.")).map((p: any) => p.text)).toEqual(["Checking. "]);
+    } finally {
+      gateway.stop();
+      await writer.close().catch(() => {});
+      await proc.exited;
+      rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 3);
 

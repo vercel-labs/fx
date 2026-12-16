@@ -4301,23 +4301,15 @@ const GatewayReplayBuilder = struct {
         self.needed = true;
     }
 
-    // Plain replies need positions too when a search separates two text
-    // spans or the provider hands off directly to a local tool.
+    // Without positions a terminal reply puts all text after its searches,
+    // and a local tool joins the preceding batch of provider calls.
     fn hasProviderContinuation(self: *const GatewayReplayBuilder, calls: []const types.ToolCall) bool {
         if (calls.len == 0 or calls[0].provider_result == null) return false;
         for (calls[1..]) |call| if (call.provider_result == null) return true;
-        var saw_call = false;
         var saw_text = false;
-        var between = false;
         for (self.parts.items) |part| {
-            if (part.kind == .tool_call) {
-                if (between) return true;
-                saw_call = true;
-            } else if (part.kind == .text and part.length != 0) {
-                if (saw_call and saw_text) return true;
-                between = saw_call;
-                saw_text = true;
-            }
+            if (part.kind == .text and part.length != 0) saw_text = true;
+            if (part.kind == .tool_call and saw_text) return true;
         }
         return false;
     }

@@ -1099,7 +1099,10 @@ pub fn splitTerminalReplay(arena: std.mem.Allocator, replay: types.ProviderRepla
             end = span.offset + span.length;
         }
     }
-    if (split == 0 or step_end == content.len) return null;
+    if (split == 0) return null;
+    if (split == parts.len and step_end == content.len) {
+        return .{ .step = replay, .step_end = step_end, .reply_start = step_end };
+    }
     var reply_start: ?usize = null;
     for (parts[split..]) |*part| {
         const span = try replayTextSpan(part.*) orelse continue;

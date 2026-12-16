@@ -8731,9 +8731,8 @@ const ProviderEventContext = struct {
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     const visible = stream.provisional_statuses.visibleId(call) != null;
-    const save_search = stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null and
-        runtime_tool_presentation.isProviderSearchAlias(call.name);
-    if (!visible and !save_search) return;
+    const search = runtime_tool_presentation.isProviderSearchAlias(call.name);
+    if (!visible and !search) return;
     // A call the reply's admission refuses keeps its row for the reply's
     // end, which fails it, and stores nothing.
     const alone = [_]ToolCall{call};
@@ -8748,7 +8747,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     };
     // A crash can precede the reply's finish. The running record is only
     // a fallback: the finished step supersedes it by call ID (D28).
-    if (save_search) {
+    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
         var saved = call;
         saved.provider_result = prepared.model_output;
         const text = stream.raw_text.items;
@@ -8759,7 +8758,8 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
             debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
         }
     }
-    if (!visible) return;
+    // With no input-start event, finishExecutedCall opens the row itself.
+    if (!visible) runtime_assistant_stream.beforeToolRow(stream, !stream.saw_tool_start);
     _ = stream.provisional_statuses.finishExecutedCall(
         stream.hooks,
         stream.alloc,

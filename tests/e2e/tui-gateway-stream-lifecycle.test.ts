@@ -13206,6 +13206,37 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   }
 }, 60_000);
 
+test.skipIf(!tmuxAvailable())("a provider-run search without an input start appears between the two text segments", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-search-order-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const host = startGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "opening", delta: "Checking sources. " },
+    { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "Zig" }, providerExecuted: true },
+    { type: "tool-result", toolCallId: "s", result: { results: [{ url: "https://example.org" }] } },
+    { type: "text-delta", id: "answer", delta: "Found the release." },
+    { type: "finish", finishReason: { unified: "stop" } },
+  ]));
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 70, height: 26, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  await session.waitForStableComposer(TIMEOUT);
+  await session.sendText("Look up the release.");
+  await session.waitForReplyAndTurnEnd("Found the release.", TIMEOUT);
+  for (const width of [70, 48, 110]) {
+    if (width !== 70) await session.resizeWindow(width, 26);
+    const screen = (await session.capturePaneGrid()).join("\n");
+    expect(screen).toMatch(/Checking sources\.[\s\S]*Searched[\s\S]*Found the release\./);
+  }
+}, 60_000);
+
 // AI Gateway runs its own searches, so one reply streams the searches, their
 // results, and then the whole answer. Rows after a live search row stay out
 // of terminal history, so each search row must end when its result streams
