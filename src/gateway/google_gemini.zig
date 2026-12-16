@@ -2549,3 +2549,37 @@ test "a Gemini Fast Talker failure falls back once: no resend, no sign-in change
     try std.testing.expectEqual(@as(usize, 5), harness.server.received().len);
     try harness.expectNoGatewayRequest();
 }
+
+test "a Gemini Fast Talker timeout, a broken stream, and a cancel each end the attempt once" {
+    const alloc = std.testing.allocator;
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{
+        .silent,
+        .{ .events = talker_replies.created ++ "event: step.start\ndata: {not json}\n\n" },
+        .silent,
+    });
+    defer harness.stop();
+    const key = apiKeySignIn("gemini-key-1");
+
+    harness.attempts.timeout_ms = 300;
+    try harness.ask(1, "{}", key);
+    var timed_out = harness.report(1);
+    defer timed_out.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .timeout }, timed_out.outcome);
+
+    harness.attempts.timeout_ms = talker_module.attempt_timeout_ms;
+    try harness.ask(2, "{}", key);
+    var broken = harness.report(2);
+    defer broken.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, broken.outcome);
+
+    try harness.ask(3, "{}", key);
+    _ = harness.server.waitFor(3);
+    harness.attempts.cancel(3);
+    var cancelled = harness.report(3);
+    defer cancelled.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome.cancelled, cancelled.outcome);
+    try std.testing.expectEqual(null, cancelled.event(0));
+    // One request each: nothing was sent again.
+    try std.testing.expectEqual(@as(usize, 3), harness.server.received().len);
+    try harness.expectNoGatewayRequest();
+}
