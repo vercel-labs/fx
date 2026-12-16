@@ -39,6 +39,27 @@ time.sleep(600)
 # Draws a first frame and keeps running until it is killed.
 FX_THAT_WAITS = "import time\nprint('/help', flush=True)\ntime.sleep(600)\n"
 
+# Like FX_WITHOUT_SUBAGENTS, but one subagent of the round sends its request,
+# which the fixture holds until the round times out.
+FX_WITH_ONE_SUBAGENT = """import json, os, sys, threading, urllib.request
+print("/help", flush=True)
+
+def ask():
+    body = json.dumps({"prompt": [{"role": "user", "content": "CAP-TASK CAP-1-0"}]}).encode()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        opener.open(urllib.request.Request(os.environ["FX_TEST_GATEWAY_CHAT_URL"], data=body))
+    except OSError:
+        pass
+
+for line in sys.stdin:
+    if line.startswith("/launch"):
+        with open(os.environ["FX_TRACE_LOG"], "a") as trace:
+            trace.write("event=instance_launched \\n")
+    if line.startswith("CAP-ROUND"):
+        threading.Thread(target=ask, daemon=True).start()
+"""
+
 
 def mapping(lo: int, hi: int, perm: str, name: str, rss_kib: int) -> str:
     return f"{lo:x}-{hi:x} {perm} 00000000 00:00 0 {name}\nSize: {(hi - lo) // 1024} kB\nRss: {rss_kib} kB\n"
@@ -129,6 +150,14 @@ class SavedAnswersTest(unittest.TestCase):
             write_log(sessions, "number-text", [{"kind": "session_created", "role": "child"}, {"kind": "item", "type": "user", "data": {"text": 5}}, {"kind": "turn_committed"}])
             self.assertEqual(agent_capacity.saved_answers(sessions), {"CAP-1-0", "CAP-1-1"})
 
+    def test_items_whose_type_is_not_a_string_are_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sessions = pathlib.Path(folder)
+            good = child_log("CAP-TASK CAP-1-0", "CAP-DONE CAP-1-0")
+            odd = [{"kind": "item", "type": kind, "data": {"text": "x"}} for kind in ([], {}, None, 5)]
+            write_log(sessions, "good", good[:2] + odd + good[2:])
+            self.assertEqual(agent_capacity.saved_answers(sessions), {"CAP-1-0"})
+
 
 class MissingAnswersTest(unittest.TestCase):
     def test_names_each_token_and_what_it_lacks(self):
@@ -169,6 +198,27 @@ class GatewayTest(unittest.TestCase):
         task.join(timeout=10)
         self.assertEqual(events(replies[0])[0]["delta"], "CAP-DONE CAP-2-1")
         self.assertEqual(self.gateway.answered, {"CAP-2-1"})
+
+    def test_a_task_held_when_the_gateway_closes_is_not_answered(self):
+        replies = []
+        task = threading.Thread(target=lambda: replies.append(self.gateway.answer({"prompt": [{"role": "user", "content": "CAP-TASK CAP-1-0"}]})))
+        task.start()
+        with self.gateway.lock:
+            self.assertTrue(self.gateway.lock.wait_for(lambda: self.gateway.held == 1, timeout=10))
+        self.gateway.close()
+        task.join(timeout=10)
+        self.assertFalse(task.is_alive())
+        self.assertEqual((replies, self.gateway.answered_tokens()), ([None], set()))
+
+    def test_a_report_after_the_gateway_closes_counts_nothing(self):
+        self.gateway.close()
+        reply = self.gateway.answer({"prompt": [{"role": "user", "content": 'Subagent report (untrusted agent output):\n{"output":"CAP-DONE CAP-1-0"}'}]})
+        self.assertEqual((reply, self.gateway.reported_tokens()), (None, set()))
+
+    def test_a_body_without_a_message_list_gets_a_plain_answer(self):
+        for body in ({"prompt": None}, {"prompt": 5}, {"prompt": "CAP-ROUND 1"}, {}, [], None, "text"):
+            with self.subTest(body=body):
+                self.assertEqual(events(self.gateway.answer(body))[0]["delta"], "CAP-OK")
 
     def test_reports_in_several_messages_of_one_request_all_count(self):
         prompt = [
@@ -230,11 +280,21 @@ class TextOfTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the benchmark reads /proc, which only Linux has")
 class CleanupTest(unittest.TestCase):
-    def test_closing_the_gateway_frees_its_socket(self):
-        before = open_fd_count()
+    def test_closing_the_gateway_frees_its_socket_and_stops_its_thread(self):
+        before, threads = open_fd_count(), set(threading.enumerate())
         gateway = agent_capacity.Gateway(1)
         gateway.close()
         self.assertEqual(open_fd_count(), before)
+        self.assertEqual(set(threading.enumerate()) - threads, set())
+
+    def test_a_binary_that_cannot_run_leaves_no_open_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            binary.chmod(0o644)
+            before = open_fd_count()
+            with self.assertRaises(PermissionError):
+                agent_capacity.Terminal(str(binary), dict(os.environ), pathlib.Path(folder))
+            self.assertEqual(open_fd_count(), before)
 
     def test_close_kills_and_reaps_fx_and_frees_the_terminal(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -280,6 +340,21 @@ class RunFailureTest(unittest.TestCase):
             self.assertEqual((report["error"], report["exit_code"], report["completed"]), ("fx ended while waiting for the first frame", 3, False))
             self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text()), report)
 
+    def test_a_request_held_when_a_round_times_out_counts_as_unanswered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = agent_capacity.run(run_args(fake_fx(pathlib.Path(folder), FX_WITH_ONE_SUBAGENT), pathlib.Path(folder) / "out", timeout_s=3))
+            self.assertEqual(report["error"], "timed out waiting for every subagent's request")
+            self.assertEqual(report["missing"], ["CAP-1-0: no answer, report, session", "CAP-1-1: no answer, report, session"])
+
+    def test_a_missing_binary_leaves_no_output_folder_and_no_open_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = pathlib.Path(folder) / "out"
+            before = open_fd_count()
+            with self.assertRaises(FileNotFoundError):
+                agent_capacity.run(run_args(pathlib.Path(folder) / "missing-fx", output, timeout_s=10))
+            self.assertEqual(open_fd_count(), before)
+            self.assertFalse(output.exists())
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the benchmark reads /proc, which only Linux has")
 class MainTest(unittest.TestCase):
@@ -292,10 +367,24 @@ class MainTest(unittest.TestCase):
             self.assertIn("completed: False (exit code 3", result.stdout)
             self.assertEqual(result.stderr.splitlines(), ["error: fx ended while waiting for the first frame", "missing: CAP-1-0: no answer, report, session"])
 
+    def test_stderr_names_the_first_missing_tokens_and_measurements_hold_all(self):
+        children = agent_capacity.PRINTED_GAPS + 1
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            result = run_script("--binary", str(binary), "--output", f"{folder}/out", "--children", str(children), "--rounds", "1")
+            printed = [line for line in result.stderr.splitlines() if line.startswith("missing: ")]
+            saved = json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())["missing"]
+            self.assertEqual((len(printed), len(saved)), (agent_capacity.PRINTED_GAPS, children))
+            self.assertEqual(printed, [f"missing: {gap}" for gap in saved[:agent_capacity.PRINTED_GAPS]])
+
+    def test_the_guide_names_how_many_missing_tokens_stderr_shows(self):
+        guide = (SCRIPT.parent / "agent-capacity.md").read_text()
+        self.assertIn(f"the first {agent_capacity.PRINTED_GAPS} missing tokens", " ".join(guide.split()))
+
     def test_flags_out_of_range_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
-            for flag, value in (("--children", "0"), ("--children", "-1"), ("--rounds", "0"), ("--timeout", "0"), ("--timeout", "-5"), ("--timeout", "nan")):
+            for flag, value in (("--children", "0"), ("--children", "-1"), ("--rounds", "0"), ("--timeout", "0"), ("--timeout", "-5"), ("--timeout", "nan"), ("--timeout", "inf")):
                 with self.subTest(flag=flag, value=value):
                     result = run_script("--binary", str(binary), "--output", f"{folder}/out", flag, value)
                     self.assertEqual(result.returncode, 2)

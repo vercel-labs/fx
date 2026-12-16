@@ -23,14 +23,14 @@ CONSTANT Trace
 VARIABLES app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open, gen,
           borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
           swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart,
-          heldText, out, i
+          heldText, lateText, searchLeaked, textStep, out, i
 
 CR == INSTANCE ClipboardRead WITH Variant <- "fixed", MaxPastes <- 6, MaxGen <- 2
 
 model == <<app, loop, job, alive, cancel, result, req, mode, gone, screen, mainOpen, open, gen,
            borrowed, handoff, key, pastes, started, settled, wrong, misdropped, clobbered, lost,
            swapped, textForPaste, waited, keyField, keyed, keyKind, openedDuring, leaked, heldStart,
-           heldText, out>>
+           heldText, lateText, searchLeaked, textStep, out>>
 
 Step(e) ==
     CASE e.name = "Press" -> CR!Press(e.key)
@@ -40,6 +40,7 @@ Step(e) ==
       [] e.name = "ChildExits" -> CR!ChildExits(e.result)
       [] e.name = "TimeOut" -> CR!TimeOut
       [] e.name = "CancelKill" -> CR!CancelKill
+      [] e.name = "TextStart" -> CR!TextStart
       [] e.name = "Collect" -> CR!Collect /\ out' = e.seen
       [] e.name = "Exit" -> CR!Exit
       [] e.name = "Stalled" ->
@@ -62,8 +63,7 @@ Safe ==
     /\ CR!TypeOK /\ CR!LoopNeverWaits /\ CR!OneChild /\ CR!ChildOnlyWhileReading
     /\ CR!ImageToRequester /\ CR!DropOnlyWhenClosed /\ CR!NothingIntoClosed
     /\ CR!PickerComposerUntouched /\ CR!KeyFieldUntouched /\ CR!NoWriteAfterKeyFieldOpened
-    /\ CR!NoTextReadUnderKeyEntry
-    /\ CR!NoSwapDuringHandoff
-    /\ CR!PasteStaysImageOnly
+    /\ CR!NoTextReadUnderKeyEntry /\ CR!NoTextReadAfterSecretEntryOpened
+    /\ CR!NoSwapDuringHandoff /\ CR!SearchTextStaysInSearch /\ CR!PasteStaysImageOnly
     /\ CR!ShutdownNeverWaitsForDeadline /\ CR!EveryReadSettles /\ CR!NoReadAfterExit
 =============================================================================
