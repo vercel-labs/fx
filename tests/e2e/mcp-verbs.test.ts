@@ -179,7 +179,8 @@ describe("fx mcp", () => {
           off: { command: "never-run", enabled: false },
           sse: { type: "sse", url: "https://old.example/sse" },
           keyed: { type: "http", url: "https://k.example/mcp", bearer_token_env: "MISSING_TOKEN" },
-          run: { command: "never-run" },
+          run: { command: process.execPath },
+          gone: { command: "never-run" },
         },
       },
       { mcpServers: { docs: { command: "never-run" } } },
@@ -195,6 +196,7 @@ describe("fx mcp", () => {
         "sse    ~/.fx/mcp.json  sse        not supported",
         "keyed  ~/.fx/mcp.json  http       needs $MISSING_TOKEN",
         "run    ~/.fx/mcp.json  stdio      idle · starts on demand",
+        "gone   ~/.fx/mcp.json  stdio      idle · command not found",
         "docs   .mcp.json       stdio      waiting for approval",
         "",
       ].join("\n"),
@@ -208,12 +210,13 @@ describe("fx mcp", () => {
       ["sse", "not_supported"],
       ["keyed", "missing_env"],
       ["run", "idle"],
+      ["gone", "idle"],
       ["docs", "waiting_for_approval"],
     ]);
     // `list` never connects, so it knows no tool list, and neither server holds a login.
     expect(servers[0]).toMatchObject({ transport: "http", status: "idle", login: null, tools: null });
     expect(servers[4]).toMatchObject({ transport: "stdio", status: "idle", login: null, tools: null });
-    expect(servers[5]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
+    expect(servers[6]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
 
     // A server whose ${VAR} isn't set is skipped, and list says why.
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { docs: { command: "x", args: ["${FX_VERBS_UNSET}"] } } }));
