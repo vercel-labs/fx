@@ -460,7 +460,12 @@ function storyEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }
 
 async function finishVisibleBatch(session: TmuxSession, batch: ReturnType<typeof createHeldSseStream>, count: number) {
   try {
-    await session.waitForPane((pane) => treeRows(paneLines(pane)).length === count, TIMEOUT);
+    await session.waitForPane((pane) => {
+      const lines = paneLines(pane);
+      // Subagent reports can add a second group below the batch.
+      const header = lines.find((line) => line.startsWith("● "));
+      return header !== undefined && treeRows(group(lines, header)).length === count;
+    }, TIMEOUT);
     batch.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
   } finally {
     batch.close();
@@ -3372,24 +3377,27 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "subagent calls do not repeat",
+  "subagent waits keep their visible rows and share one row on resume",
   async () => {
-    const { pane } = await runStory(SUBAGENTS, {
+    const finalText = "Both subagents finished.";
+    const { root, gateway, session, pane } = await runStory(SUBAGENTS, {
+      showBatch: { step: 2, rows: 4 },
       prompt: "review the createWindow change with two subagents",
-      finalText: "Both subagents finished.",
+      finalText,
       childReply: (task) => task.includes("Review") ? "No bugs found." : "24 tests passed.",
     });
-    const lines = paneLines(pane);
-    // The two waits share one row; the status keeps its own.
-    const rows = treeRows(group(lines, "● Started subagents"));
-    expect(rows).toHaveLength(4);
-    // Each row names the action and the subagent, with no message; Ctrl+O
-    // shows the message.
-    expect(rows[0]).toBe("├ Started reviewer");
-    expect(rows[1]).toBe("├ Started tester");
-    expect(lines.join("\n")).not.toContain("Review the createWindow change");
-    expect(rows.filter((row) => row.includes("Waited for"))).toHaveLength(1);
-    expect(rows[3]).toContain("Checked");
+    const wait = expect.stringMatching(/^├ Waited for /);
+    const starts = ["├ Started reviewer", "├ Started tester"];
+    const status = expect.stringMatching(/^└ Checked /);
+    const rows = (lines: string[]) => treeRows(group(lines, "● Started subagents"));
+    expect(rows(paneLines(pane))).toEqual([...starts, wait, wait, status]);
+    expect(pane).not.toContain("Review the createWindow change");
+
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    const saved = await resumeStory(root, gateway, finalText, undefined, { ready: /└ Checked / });
+    expect(rows(saved.lines)).toEqual([...starts, wait, status]);
+    expect(saved.lines.join("\n")).not.toContain("Review the createWindow change");
   },
   TIMEOUT * 2,
 );
