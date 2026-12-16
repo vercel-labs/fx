@@ -215,6 +215,23 @@ pub fn classifyCredentialFailure(
     };
 }
 
+/// Why a sign-in or an API key check could not finish, such as "DNS lookup
+/// failed", for a failure that is not the account's, its saved login's, or a
+/// changed authority's. Null when fx has no fixed words for `err`, so a name
+/// fx cannot explain never reaches the person.
+pub fn signInFailureReason(source: credentials.Source, err: anyerror) ?[]const u8 {
+    if (classifyCredentialFailure(source, err).reason != .temporary_unavailable) return null;
+    return types.knownErrorText(@errorName(err));
+}
+
+test "a sign-in failure names a network reason and nothing for a denial or an unknown error" {
+    try std.testing.expectEqualStrings("DNS lookup failed", signInFailureReason(.fx_login, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("connection refused", signInFailureReason(.stored_key, error.ConnectionRefused).?);
+    // A denied sign-in is the account's answer, not a missing permission.
+    try std.testing.expect(signInFailureReason(.fx_login, error.AccessDenied) == null);
+    try std.testing.expect(signInFailureReason(.fx_login, error.OAuthRequestFailed) == null);
+}
+
 pub const FailureReason = enum {
     credential_refresh_failed,
     http_unauthorized,
@@ -917,7 +934,9 @@ pub const ApiKeySaveResult = union(enum) {
     empty,
     saved: SavedApiKey,
     gateway_refused,
-    gateway_unavailable,
+    /// The error that kept the key check from an answer, as
+    /// `api_key_validator.Result.unavailable` gives it.
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -968,7 +987,7 @@ pub const SavedApiKey = struct {
 /// adopt, keeping `selected_credential` single-threaded.
 pub const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
-    gateway_unavailable,
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -1005,7 +1024,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             switch (deps.validator.validate(alloc, key)) {
                 .accepted => {},
                 .refused => return .gateway_refused,
-                .unavailable => return .gateway_unavailable,
+                .unavailable => |cause| return .{ .gateway_unavailable = cause },
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
                 debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
@@ -4445,7 +4464,7 @@ pub const Runtime = struct {
         const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
+            .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
             .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
@@ -8197,7 +8216,7 @@ test "api key stage zeroes its allocation on every exit path" {
         const alloc = fixed.allocator();
         var runtime: Runtime = .{};
         defer runtime.deinit(alloc);
-        var fixture: ApiKeySaveFixture = .{ .validation = .unavailable };
+        var fixture: ApiKeySaveFixture = .{ .validation = .{ .unavailable = error.NameServerFailure } };
         try enterTestApiKey(&runtime, alloc, sentinel);
 
         var outcome = performApiKeySave(alloc, runtime.api_key_input.items, .{
@@ -8209,7 +8228,7 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result = apiKeySaveResultForTest(outcome);
-        try std.testing.expect(result == .gateway_unavailable);
+        try std.testing.expectEqual(ApiKeySaveResult{ .gateway_unavailable = error.NameServerFailure }, result);
         try std.testing.expectEqual(@as(usize, 0), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
@@ -9282,7 +9301,7 @@ fn apiKeySaveResultForTest(outcome: ApiKeySaveOutcome) ApiKeySaveResult {
     return switch (outcome) {
         .loaded => .{ .saved = .{ .changed = true } },
         .gateway_refused => .gateway_refused,
-        .gateway_unavailable => .gateway_unavailable,
+        .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
         .store_unsupported_for_keychain => .store_unsupported_for_keychain,
         .store_failed => .store_failed,
         .reload_failed => .reload_failed,

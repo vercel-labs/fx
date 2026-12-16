@@ -970,7 +970,8 @@ while :; do sleep 1; done
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       const tracePath = join(root, "trace.log");
-      const releasePath = join(root, "grep-release");
+      const grepReleasePath = join(root, "grep-release");
+      const startReleasePath = join(root, "authoritative-start-release");
       const pattern = "LATE_START_NEEDLE";
       const callId = "late_start_grep";
       const input = { pattern, head_limit: 5 };
@@ -978,9 +979,8 @@ while :; do sleep 1; done
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
 
-      // The call's streamed row comes after the first text. Its start waits
-      // until the screen has taken the many small pieces of text after it,
-      // which takes about two seconds, so the cancel comes between the two.
+      // The call's provisional row renders while its authoritative start stays
+      // held in the worker queue until after the cancel.
       gateway = startFakeGateway([
         fakeGatewaySse([
           { type: "text-delta", id: "lead", delta: "Searching the workspace.\n\n" },
@@ -988,7 +988,6 @@ while :; do sleep 1; done
           { type: "tool-input-delta", id: callId, delta: JSON.stringify(input) },
           { type: "tool-input-end", id: callId },
           { type: "tool-call", toolCallId: callId, toolName: "grep_files", input },
-          ...Array.from({ length: 600 }, () => ({ type: "text-delta", id: "tail", delta: "go on. " })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
       ]);
@@ -1008,8 +1007,10 @@ while :; do sleep 1; done
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity,worker`,
           FX_TRACE_LOG: tracePath,
-          // The search holds its result until this file exists.
-          FX_TEST_GREP_RELEASE: releasePath,
+          // The search holds its result and the UI holds authoritative_started
+          // until their release files exist.
+          FX_TEST_GREP_RELEASE: grepReleasePath,
+          FX_TEST_AUTHORITATIVE_START_RELEASE: startReleasePath,
         },
       });
       await session.waitForComposer(TIMEOUT);
@@ -1017,12 +1018,10 @@ while :; do sleep 1; done
       await session.sendText("Search for the needle.");
       await waitForTrace(tracePath, "lifecycle_reduced kind=provisional turn_id=1", TIMEOUT);
       await waitForTrace(tracePath, `event=execution_start turn_id=1 step_id=1 call_id=${callId}`, TIMEOUT);
+      await waitForTrace(tracePath, "retained detached worker events reason=test_authoritative_start_held", TIMEOUT);
       expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
 
       await session.sendKeys("C-c");
-      // The long text can push the row above the pane. The turn's line names
-      // the call too, and can show before the call's own row, so the wait
-      // names both rows.
       const scrollback = () => session!.captureFullScrollback();
       const cancelDeadline = Date.now() + TIMEOUT;
       const cancelledRows = ["What can fx do differently?", `● Cancelled ${pattern}`];
@@ -1034,13 +1033,24 @@ while :; do sleep 1; done
       }
       const shownRows = rowsNaming(cancelled, pattern);
       expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
-      writeFileSync(releasePath, "");
-      // The call's start reaches the transcript after the cancel.
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+
+      // Release the running search first, then release the held authoritative start
+      // so it reaches the transcript after the cancel.
+      writeFileSync(grepReleasePath, "");
+      await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+      writeFileSync(startReleasePath, "");
       await waitForTrace(tracePath, "lifecycle_reduced kind=authoritative_started turn_id=1", TIMEOUT);
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
       await expectRowsUnchanged(session, pattern, shownRows, scrollback);
       expect(await scrollback()).not.toContain("● grep_files");
-      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const finalTrace = readTrace(tracePath);
+      expect(finalTrace).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const heldTraceLines = finalTrace
+        .split("\n")
+        .filter((line) => line.includes("retained detached worker events reason=test_authoritative_start_held"));
+      expect(heldTraceLines.length).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
