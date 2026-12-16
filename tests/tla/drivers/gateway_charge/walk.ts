@@ -47,7 +47,7 @@ const Mutations: Array<{ name: string; file: string; from: string; to: string }>
   { name: "drop-id", file: "gateway/gateway_charge.zig", from: `.absent, .malformed => if (has_generation_id) .pending else .unavailable,`, to: `.absent, .malformed => if (has_generation_id and false) .pending else .unavailable,` },
   { name: "trust-conflict", file: "gateway/gateway_charge.zig", from: `    if (metadata_conflicts) return .unavailable;\n`, to: `    _ = metadata_conflicts;\n` },
   { name: "last-finish", file: "gateway/client.zig", from: `            traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);\n            break;`, to: `            traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);\n            continue;` },
-  { name: "drop-on-stop", file: "gateway/client.zig", from: "    out.* = .init(completion.usage, completion.price, completion.generation_id);\n", to: "    _ = out;\n" },
+  { name: "drop-on-stop", file: "gateway/client.zig", from: "    out.* = completion.receipt();\n", to: "    _ = out;\n" },
   { name: "no-dedupe", file: "core/session_usage/session_usage.zig", from: "if (request_id) |id| if (self.findOpen(source.provider, id)) |open| {", to: "if (request_id) |id| if (if (id.len == 0) self.findOpen(source.provider, id) else null) |open| {" },
 ];
 

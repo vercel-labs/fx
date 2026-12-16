@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { tapeHoldsText } from "./tape-writes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
@@ -21,6 +22,29 @@ const { bunSpawnFx } = await import("./fx-spawn");
 
 const HEAD = "HISTORY_HEAD_29b7";
 const TAIL = "HISTORY_TAIL_16d3";
+function heldReadFileCall(id: string, path: string) {
+  const stream = createHeldSseStream();
+  stream.sendRaw(sseData({
+    type: "tool-call",
+    toolCallId: id,
+    toolName: "read_file",
+    input: { path },
+  }));
+  return {
+    response: stream.response,
+    finish() {
+      stream.sendRaw(sseData({
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+      }) + sseData("[DONE]"));
+      stream.close();
+    },
+    close() {
+      stream.close();
+    },
+  };
+}
+
 // A fact entry, which the compacted conversation keeps whatever the turn
 // numbers.
 const HANDOFF = `Facts:\nF1: INTERNAL_HANDOFF_4e12: preserve ${HEAD} and ${TAIL}; follow the latest user request.`;
@@ -372,6 +396,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   const handoff = "Facts:\nF1: FOLDED_HANDOFF_51aa: the user asked to read three files.";
   let phase: "seed" | "turn" | "next" | "reopen" = "seed";
   let turnSteps = 0;
+  const thirdRead = heldReadFileCall("read_c", "c.txt");
   const bodies: { phase: typeof phase; summary: boolean; body: string }[] = [];
   const gateway = startDynamicFakeGateway((raw) => {
     const request = JSON.parse(raw);
@@ -399,7 +424,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
         message: "This model's maximum context length is 128000 tokens. The request exceeds the context window.",
       } }, { status: 400 })] : []),
       () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
-      () => fakeGatewayToolCall("read_c", "read_file", { path: "c.txt" }),
+      () => thirdRead.response,
     ];
     return steps[turnSteps - 1]?.() ?? fakeGatewayFinalText(DONE);
   }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: FOLDED_AUTO_CONTEXT_WINDOW, max_tokens: 8192 }] });
@@ -440,14 +465,19 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
     await live.waitForPane((pane) => finished(pane, "SEED_DONE") && /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane), 20_000);
     phase = "turn";
     await live.sendText(PROMPT);
+    await live.waitForText("└ Pending read c.txt", 30_000);
+    thirdRead.finish();
     const liveRows = turnRows(await live.waitForPane((pane) => finished(pane, DONE) && /Explored \d files/.test(pane), 30_000));
     expect(bodies.some((entry) => entry.phase === "turn" && entry.summary)).toBe(true);
-    // Live, the compaction's row splits the reads in two. fx saves no such
-    // row, so after reopen the reads are one row.
+    // Live, the compaction's row splits the reads in two, and once c.txt's
+    // pending row paints both post-compaction reads stay on their own rows.
+    // fx saves no compaction row, so after reopen all three reads share one.
     const liveAt = (row: string) => liveRows.indexOf(row);
+    const livePostCompactionReads = "● Read files\n├ Read b.txt\n└ Read c.txt";
     expect(liveAt("● Read a.txt L1-1000")).toBeGreaterThanOrEqual(0);
     expect(liveAt("✓ Context compacted (")).toBeGreaterThan(liveAt("● Read a.txt L1-1000"));
-    expect(liveAt("● Read b.txt, c.txt")).toBeGreaterThan(liveAt("✓ Context compacted ("));
+    expect(liveAt(livePostCompactionReads)).toBeGreaterThan(liveAt("✓ Context compacted ("));
+    expect(liveRows).not.toContain("Pending read");
     expect(liveRows).toContain("Explored 3 files");
     phase = "next";
     await live.sendText("Next live turn.");
@@ -493,6 +523,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
       if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
       console.error(`folded read evidence retained: ${root}; phase=${phase}`);
     }
+    thirdRead.close();
     await terminal?.kill();
     gateway.stop();
     if (passed) rmSync(root, { recursive: true, force: true });
@@ -1396,6 +1427,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
   let steps = 0;
   let releaseSecondRead = () => {};
   const secondReadReleased = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
+  const thirdRead = heldReadFileCall("read_c", "c.txt");
   const turnSteps: Array<() => Response | Promise<Response>> = [
     () => fakeGatewayToolCall("read_a", "read_file", { path: "a.txt" }),
     ...(middle === "overflow" ? [() => Response.json({ error: {
@@ -1415,7 +1447,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
         return fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" });
       }
       : () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
-    () => fakeGatewayToolCall("read_c", "read_file", { path: "c.txt" }),
+    () => thirdRead.response,
     () => fakeGatewayFinalText(NOTICE_DONE),
   ];
   const gateway = startDynamicFakeGateway((raw) => {
@@ -1481,7 +1513,10 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
       releaseSecondRead();
     }
+    await live.waitForText("└ Pending read c.txt", 15_000);
+    thirdRead.finish();
     const livePane = await live.waitForPane(noticeTurnDone, 20_000);
+    expect(livePane).not.toContain("Pending read");
     const liveRows = noticeTurnRows(livePane.split("\n"));
     await live.sendKeys("C-o");
     await live.waitForText("esc close · pgup/pgdn scroll", 5000);
@@ -1505,6 +1540,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
       if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
       console.error(`notice rows evidence retained: ${root}; steps=${steps}`);
     }
+    thirdRead.close();
     await terminal?.kill();
     gateway.stop();
     if (passed) rmSync(root, { recursive: true, force: true });
@@ -1519,11 +1555,18 @@ function expectFullTranscriptOrder(rows: string[], marks: string[]) {
 }
 
 describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle of a turn", () => {
+  // Live, once c.txt's pending row reaches the screen both post-notice reads
+  // keep their own stable rows instead of folding into one line.
+  const postNoticeReadRows = [
+    "● Read files",
+    "├ Read b.txt",
+    "└ Read c.txt",
+  ];
   const compactedRows = [
     `┃ ${NOTICE_PROMPT}`,
     "● Read a.txt",
     "✓ Context compacted (Ns)",
-    "● Read b.txt, c.txt",
+    ...postNoticeReadRows,
     `  ${NOTICE_DONE}`,
   ];
 
@@ -1548,7 +1591,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
       `! ${NOTICE_REJECTION}`,
-      "● Read b.txt, c.txt",
+      ...postNoticeReadRows,
       `  ${NOTICE_DONE}`,
     ]);
     expect(livePane).not.toContain("system:");
@@ -1564,7 +1607,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
       `» Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
-      "● Read b.txt, c.txt",
+      ...postNoticeReadRows,
       `  ${NOTICE_DONE}`,
     ]);
     expectFullTranscriptOrder(fullRows, ["● Read a.txt", "Next turn will use reasoning effort high", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
@@ -1577,7 +1620,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
       `  ${NOTICE_EMPTY_REPLY}`,
-      "● Read b.txt, c.txt",
+      ...postNoticeReadRows,
       `  ${NOTICE_DONE}`,
     ]);
     expectFullTranscriptOrder(fullRows, ["● Read a.txt", "The model stopped without a reply", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);

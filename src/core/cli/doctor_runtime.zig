@@ -545,7 +545,7 @@ fn appendConfiguredAuthCheck(
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type none", .{definition.id});
             try appendCheckOwned(checks, alloc, .auth, .ok, detail);
         },
-        .bearer => |env| {
+        .bearer, .bearer_file => |env| {
             if (try auth.missingHelpFor(alloc, .cli, definition)) |help| {
                 errdefer alloc.free(help);
                 const fix = try connectionAuthFix(alloc, definition);
@@ -608,7 +608,7 @@ fn resolveCommandProgram(alloc: Allocator, program: []const u8) !?[]u8 {
 
 fn executableFile(path: []const u8) bool {
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{}) catch return false;
     if (stat.kind != .file) return false;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{ .execute = true }) catch return false;
     return true;
@@ -2080,6 +2080,23 @@ fn checkEveryMcpIssue(alloc: Allocator) !void {
 
 test "the MCP issue checks that run out of memory at any allocation leak nothing, for a mod or not" {
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryMcpIssue, .{});
+}
+
+test "an auth command whose name, or its link's target, is longer than the file system takes is no executable file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const long_name: [300]u8 = @splat('x');
+    try tmp.dir.symLink(std.testing.io, &long_name, "long-link", .{ .is_directory = false });
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const long_path = try std.Io.Dir.path.join(alloc, &.{ dir, &long_name });
+    defer alloc.free(long_path);
+    const link_path = try std.Io.Dir.path.join(alloc, &.{ dir, "long-link" });
+    defer alloc.free(link_path);
+
+    try std.testing.expect(!executableFile(long_path));
+    try std.testing.expect(!executableFile(link_path));
 }
 
 test "doctor reports command auth program resolution without running it" {
