@@ -400,6 +400,7 @@ test {
     _ = @import("core/mcp_host/login_words.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/menu.zig");
+    _ = @import("core/mcp_host/menu_selection.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/mcp_host/owner.zig");
     _ = @import("core/mcp_host/owner_client.zig");
@@ -554,6 +555,7 @@ test {
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/bounded_process.zig");
     _ = @import("core/shared/cert_der_check.zig");
+    _ = @import("core/shared/chat_totals.zig");
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/cold_blob.zig");
@@ -663,6 +665,7 @@ test {
     _ = @import("core/subagent/usage_ledger.zig");
     _ = @import("core/talker/reply.zig");
     _ = @import("core/talker/request.zig");
+    _ = @import("core/talker/route.zig");
     _ = @import("core/talker/talker.zig");
     _ = @import("core/task_snapshot/task_snapshot.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
@@ -786,6 +789,7 @@ test {
     _ = @import("gateway/request_deadlines.zig");
     _ = @import("gateway/responses_permission_reviewer.zig");
     _ = @import("gateway/responses_protocol.zig");
+    _ = @import("gateway/responses_test_server.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/tool_call_ids.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");

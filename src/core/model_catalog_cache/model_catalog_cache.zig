@@ -51,22 +51,18 @@ const StoredFile = struct {
     models: []const StoredEntry,
 };
 
-/// The file that holds the copy of the catalog read from `scope` with
-/// `access`: `<fx folder>/model-catalog/<sha256>.json`, where the fx folder is
-/// `$FX_HOME` when set and `<home>/.fx` otherwise. The digest covers the scope
-/// and the access, so a copy is never read for another place, team, account,
-/// or kind of access. The caller owns the path.
-pub fn filePath(
-    alloc: Allocator,
-    home: []const u8,
-    scope: []const u8,
-    access: model_catalog.AccessMetadata,
-) Allocator.Error![]u8 {
-    const dir = try profile_paths.modelCatalogDir(alloc, home);
-    defer alloc.free(dir);
-    const digest = scopeDigest(scope, access);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return alloc.print("{s}/{s}.json", .{ dir, &hex });
+const file_extension = ".json";
+
+/// The name of a copy file inside `<fx folder>/model-catalog/`.
+pub const FileName = [Sha256.digest_length * 2 + file_extension.len]u8;
+
+/// The name of the file that holds the copy of the catalog read from `scope`
+/// with `access`: `<sha256>.json`. The digest covers the scope and the access,
+/// so a copy is never read for another place, team, credential, or kind of
+/// access.
+pub fn fileName(scope: []const u8, access: model_catalog.AccessMetadata) FileName {
+    const hex = std.fmt.bytesToHex(scopeDigest(scope, access), .lower);
+    return (hex ++ file_extension.*);
 }
 
 fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.digest_length]u8 {
@@ -202,12 +198,21 @@ fn dupeOptional(alloc: Allocator, value: ?[]const u8) Allocator.Error!?[]u8 {
     return try alloc.dupe(u8, text);
 }
 
-/// The copy at the absolute `path`, or null when there is none. A file that
-/// is not a private regular file of this user's, or that is too large or not
-/// a copy, is refused. The caller owns the entries.
-pub fn read(alloc: Allocator, path: []const u8) !?std.ArrayList(Entry) {
+/// The copy named `name` in `<fx folder>/model-catalog/` under `home`, where
+/// the fx folder is `$FX_HOME` when set and `<home>/.fx` otherwise, or null
+/// when there is none. It follows no symlink below `home`, and never waits on
+/// a FIFO or other special file. A file that is not a private regular file of
+/// this user's in a private folder, or that is too large or not a copy, is
+/// refused. The caller owns the entries.
+pub fn read(alloc: Allocator, home: []const u8, name: []const u8) !?std.ArrayList(Entry) {
     const io = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+    var home_dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io, profile_paths.rootParent(home), .{}) };
+    defer home_dir.close();
+    var fx_dir = (try io_mod.openRealDirIfPresent(&home_dir, profile_paths.rootName())) orelse return null;
+    defer fx_dir.close();
+    var copies = (try io_mod.openVerifiedPrivateDirIfPresent(&fx_dir, profile_paths.model_catalog_dir_name)) orelse return null;
+    defer copies.close();
+    var file = io_mod.openExistingReadOnlyRegularFile(copies.dir, name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -229,32 +234,34 @@ pub fn encodeAlloc(alloc: Allocator, entries: []const Entry) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Replaces the copy at the absolute `path` with `entries`, atomically, in a
-/// private folder.
-pub fn write(alloc: Allocator, path: []const u8, entries: []const Entry) !void {
+/// Replaces the copy named `name` under `home`, as `read` finds it, with
+/// `entries`.
+pub fn write(alloc: Allocator, home: []const u8, name: []const u8, entries: []const Entry) !void {
     const bytes = try encodeAlloc(alloc, entries);
     defer alloc.free(bytes);
-    try writeBytes(alloc, path, bytes);
+    try writeBytes(alloc, home, name, bytes);
 }
 
-/// Replaces the copy at the absolute `path` with `bytes` that `encodeAlloc`
-/// returned. It renames a synced file into place, so a crash leaves the old
-/// copy or the new one, never part of one (`RULES.md` R3.4).
-pub fn writeBytes(alloc: Allocator, path: []const u8, bytes: []const u8) !void {
-    const io = io_mod.getIo();
-    const dir_path = std.Io.Dir.path.dirname(path) orelse return error.NotStorable;
-    try io_mod.makeDirRecursive(dir_path);
+/// Replaces the copy named `name` under `home` with `bytes` that
+/// `encodeAlloc` returned. The fx folder and its copy folder are made
+/// private, and neither is followed through a symlink. It renames a synced
+/// file into place, so a crash leaves the old copy or the new one, never part
+/// of one (`RULES.md` R3.4).
+pub fn writeBytes(alloc: Allocator, home: []const u8, name: []const u8, bytes: []const u8) !void {
     // `.iterate` matters on Linux: without it the descriptor is O_PATH and
-    // the directory fsync inside durableReplaceVerified fails with EBADF.
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
-    defer dir.close(io);
-    try dir.setPermissions(io, .fromMode(0o700));
-    var verified: io_mod.VerifiedDir = .{ .dir = dir };
-    try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), bytes);
+    // the fsync of a folder this creates fails with EBADF.
+    var home_dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) };
+    defer home_dir.close();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
+    defer fx_dir.close();
+    var copies = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.model_catalog_dir_name);
+    defer copies.close();
+    try io_mod.durableReplaceVerified(alloc, &copies, name, bytes);
 }
 
 const testing = std.testing;
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 fn testEntry(alloc: Allocator, id: []const u8) !Entry {
     const owned_id = try alloc.dupe(u8, id);
@@ -371,48 +378,137 @@ test "a catalog copy decode frees everything when an allocation fails" {
 }
 
 test "each place, team, and kind of access gets its own copy file" {
-    const alloc = testing.allocator;
     const authenticated: model_catalog.AccessMetadata = .{ .level = .authenticated, .source = .fx_login, .public_only_reason = null, .private_models_may_be_hidden = false };
     const public: model_catalog.AccessMetadata = .{ .level = .public_only, .source = null, .public_only_reason = .no_credential, .private_models_may_be_hidden = true };
-    const a = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", authenticated);
-    defer alloc.free(a);
-    const same = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", authenticated);
-    defer alloc.free(same);
-    const other_team = try filePath(alloc, "/home/u", "https://gateway/a\nteam_2", authenticated);
-    defer alloc.free(other_team);
-    const other_access = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", public);
-    defer alloc.free(other_access);
-    try testing.expectEqualStrings(a, same);
-    try testing.expect(!std.mem.eql(u8, a, other_team));
-    try testing.expect(!std.mem.eql(u8, a, other_access));
-    try testing.expect(std.mem.startsWith(u8, a, "/home/u/.fx/model-catalog/"));
-    try testing.expect(std.mem.endsWith(u8, a, ".json"));
+    const a = fileName("https://gateway/a\nteam_1", authenticated);
+    const same = fileName("https://gateway/a\nteam_1", authenticated);
+    const other_team = fileName("https://gateway/a\nteam_2", authenticated);
+    const other_access = fileName("https://gateway/a\nteam_1", public);
+    try testing.expectEqualStrings(&a, &same);
+    try testing.expect(!std.mem.eql(u8, &a, &other_team));
+    try testing.expect(!std.mem.eql(u8, &a, &other_access));
+    try testing.expect(std.mem.endsWith(u8, &a, ".json"));
 }
+
+/// A home folder in the test's temp folder, with no fx folder yet.
+const TestHome = struct {
+    tmp: testing.TmpDir,
+    path: []u8,
+
+    const copy_name = "copy.json";
+
+    fn init(alloc: Allocator) !TestHome {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        return .{ .tmp = tmp, .path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".") };
+    }
+
+    fn deinit(self: *TestHome, alloc: Allocator) void {
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn writeCopy(self: *const TestHome, alloc: Allocator) !void {
+        var entries = try fullCatalog(alloc);
+        defer model_catalog.freeModelCatalog(alloc, &entries);
+        try write(alloc, self.path, copy_name, entries.items);
+    }
+
+    fn mode(self: *const TestHome, sub_path: []const u8) !u32 {
+        const stat = try self.tmp.dir.statFile(io_mod.getIo(), sub_path, .{ .follow_symlinks = false });
+        return stat.permissions.toMode() & 0o777;
+    }
+};
 
 test "a written catalog copy is private and reads back, and a copy others can read is refused" {
     const alloc = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const path = try std.Io.Dir.path.join(alloc, &.{ root, "model-catalog", "copy.json" });
-    defer alloc.free(path);
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
 
-    try testing.expect((try read(alloc, path)) == null);
+    try testing.expect((try read(alloc, home.path, TestHome.copy_name)) == null);
     var entries = try fullCatalog(alloc);
     defer model_catalog.freeModelCatalog(alloc, &entries);
-    try write(alloc, path, entries.items);
-    var again = (try read(alloc, path)).?;
+    try write(alloc, home.path, TestHome.copy_name, entries.items);
+    var again = (try read(alloc, home.path, TestHome.copy_name)).?;
     defer model_catalog.freeModelCatalog(alloc, &again);
     try expectSameCatalog(entries.items, again.items);
 
+    // The write made a fresh fx folder too, and only its owner may read it.
+    try testing.expectEqual(@as(u32, 0o700), try home.mode(".fx"));
+    try testing.expectEqual(@as(u32, 0o700), try home.mode(".fx/model-catalog"));
+    try testing.expectEqual(@as(u32, 0o600), try home.mode(".fx/model-catalog/copy.json"));
+
     const io = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
-    const mode = (try file.stat(io)).permissions.toMode();
-    try testing.expectEqual(@as(u32, 0), mode & 0o077);
+    var file = try home.tmp.dir.openFile(io, ".fx/model-catalog/copy.json", .{});
     try file.setPermissions(io, .fromMode(0o644));
     file.close(io);
-    try testing.expectError(error.InvalidCopy, read(alloc, path));
+    try testing.expectError(error.InvalidCopy, read(alloc, home.path, TestHome.copy_name));
+}
+
+test "a FIFO at a catalog copy's name is refused at once, never waited on" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    try home.writeCopy(alloc);
+    const io = io_mod.getIo();
+    try home.tmp.dir.deleteFile(io, ".fx/model-catalog/copy.json");
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ home.path, ".fx", "model-catalog", TestHome.copy_name });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    const copy = read(alloc, home.path, TestHome.copy_name);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (copy) |entries| {
+        if (entries) |list| {
+            var owned = list;
+            model_catalog.freeModelCatalog(alloc, &owned);
+        }
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "a catalog copy is never read through a symlinked copy folder or fx folder" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    // A private folder elsewhere that holds a valid copy.
+    try home.writeCopy(alloc);
+    const io = io_mod.getIo();
+    try home.tmp.dir.rename(".fx", home.tmp.dir, "elsewhere", io);
+    try home.tmp.dir.createDir(io, ".fx", .fromMode(0o700));
+
+    home.tmp.dir.symLink(io, "../elsewhere/model-catalog", ".fx/model-catalog", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectError(error.DurablePathUnsafe, read(alloc, home.path, TestHome.copy_name));
+
+    try home.tmp.dir.deleteFile(io, ".fx/model-catalog");
+    try home.tmp.dir.deleteDir(io, ".fx");
+    try home.tmp.dir.symLink(io, "elsewhere", ".fx", .{ .is_directory = true });
+    try testing.expectError(error.DurablePathUnsafe, read(alloc, home.path, TestHome.copy_name));
+    // Nor is one written through it.
+    try testing.expectError(error.DurablePathUnsafe, home.writeCopy(alloc));
+}
+
+test "a catalog copy with a second link, or larger than a copy can be, is refused" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    try home.writeCopy(alloc);
+    const io = io_mod.getIo();
+    try home.tmp.dir.hardLink(".fx/model-catalog/copy.json", home.tmp.dir, ".fx/model-catalog/linked.json", io, .{});
+    try testing.expectError(error.InvalidCopy, read(alloc, home.path, TestHome.copy_name));
+
+    try home.tmp.dir.deleteFile(io, ".fx/model-catalog/linked.json");
+    var file = try home.tmp.dir.openFile(io, ".fx/model-catalog/copy.json", .{ .mode = .read_write });
+    try file.setLength(io, max_file_bytes + 1);
+    file.close(io);
+    try testing.expectError(error.InvalidCopy, read(alloc, home.path, TestHome.copy_name));
 }
 
 const fuzz_buffer_bytes = 4096;
