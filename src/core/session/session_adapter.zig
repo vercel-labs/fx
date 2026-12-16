@@ -5991,7 +5991,7 @@ pub const Session = struct {
                     .compacted_summary => return,
                 };
                 // Another agent's message is no prompt to fork before (D103,
-                // D123).
+                // D124).
                 if (user.author.framedBySender()) return;
                 const prompt = try sink.alloc.dupe(u8, user.text);
                 errdefer sink.alloc.free(prompt);
@@ -9604,7 +9604,7 @@ const StoppedTurnScan = struct {
     found: Session.InterruptedRequest = .{ .record = null, .saved_ms = 0 },
     record_seen: bool = false,
     has_prompt: bool = false,
-    /// A linked session's message opened the turn (D123).
+    /// A linked session's message opened the turn (D124).
     peer_opened: bool = false,
     marked_closed: bool = false,
     yield_scan: YieldScan = .{},
@@ -9719,7 +9719,7 @@ const StoppedTurnScan = struct {
         if (!scan.has_prompt) return null;
         // Reading a linked session's message back never starts work: its
         // turn stays stopped, and the person goes on from it with a message
-        // (D123, `tests/tla/intercom/attribution/IntercomAttribution.tla`
+        // (D124, `tests/tla/intercom/attribution/IntercomAttribution.tla`
         // ReplayStartsNoPeerWork).
         if (scan.peer_opened) {
             debug_trace.logf("session", "event=sessions_v2_stopped_turn_not_resumed session={s} turn={d} reason=peer_opened", .{ id, stopped.turn });
@@ -9869,7 +9869,7 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
 
 /// Who an `author` item names. Anything other than a readable `user`,
 /// `parent`, or `peer` is read as a subagent's, so no item a reader cannot
-/// read ever counts as the user's words. A release from before D123 reads
+/// read ever counts as the user's words. A release from before D124 reads
 /// `peer` that way too.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
@@ -19975,7 +19975,7 @@ test "fork points list every turn's prompt, an interrupted one included (D58)" {
     try testing.expect(points[0].turn < points[1].turn and points[1].turn < points[2].turn);
 }
 
-test "fork points leave out turns a subagent's report or message, or a linked session's message, opened, also after a resume (D103, D123)" {
+test "fork points leave out turns a subagent's report or message, or a linked session's message, opened, also after a resume (D103, D124)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();

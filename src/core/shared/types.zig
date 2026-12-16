@@ -2640,7 +2640,7 @@ pub const MessageAuthor = enum {
     child,
     /// The agent of another session that Intercom links to this one. fx
     /// frames its explicit text as `agent_frame.peerMessage` writes it, with
-    /// no words of either person (D123).
+    /// no words of either person (D124).
     peer,
 
     /// Whether the sender framed the text as another agent's message, so no
