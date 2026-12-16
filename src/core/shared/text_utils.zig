@@ -3019,14 +3019,6 @@ pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, va
     return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
 }
 
-/// `maskSecretsCutShort` in memory that the caller owns and frees with
-/// `alloc`, which need not be an arena.
-pub fn maskSecretsCutShortOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    return alloc.dupe(u8, try maskSecretsCutShort(arena_state.allocator(), text));
-}
-
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
 /// has already masked. It is kept apart so the collecting entry point shares
 /// it. Returns `masked` when nothing is masked; otherwise the result is
@@ -3544,9 +3536,13 @@ pub fn hostHoldsKey(host: []const u8) bool {
 fn hostLabelHoldsKey(label: []const u8) bool {
     for (aws_key_prefixes) |prefix| {
         if (!std.ascii.startsWithIgnoreCase(label, prefix)) continue;
-        var end: usize = 0;
-        while (end < label.len and std.ascii.isAlphanumeric(label[end])) end += 1;
-        if (end == aws_access_key_bytes or std.mem.startsWith(u8, label[end..], "...")) return true;
+        const end = alphanumericEnd(label, 0);
+        if (end == aws_access_key_bytes or startsCutMarker(label[end..])) return true;
+    }
+    for (github_token_prefixes) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(label, prefix)) continue;
+        const end = alphanumericEnd(label, prefix.len);
+        if (end >= github_token_bytes or startsCutMarker(label[end..])) return true;
     }
     for (inline_token_shapes) |shape| {
         if (shape.body == .dotted_random or !std.ascii.startsWithIgnoreCase(label, shape.prefix)) continue;
@@ -3564,11 +3560,23 @@ fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
     while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
     // A body that holds dots takes the marker into its run, with the labels
     // after it; one that does not stops right before it.
-    if (std.mem.find(u8, text[start + shape.prefix.len .. end], "...") != null or std.mem.startsWith(u8, text[end..], "...")) return end;
+    if (std.mem.find(u8, text[start + shape.prefix.len .. end], "...") != null or startsCutMarker(text[end..])) return end;
     var key_end = end;
     while (key_end > start + shape.prefix.len and text[key_end - 1] == '.') key_end -= 1;
     if (key_end - start < shape.min_bytes) return null;
     if (shape.body == .dotted_random and longestPiece(text[start + shape.prefix.len .. key_end], '.') < shape.min_piece_bytes) return null;
+    return end;
+}
+
+/// Whether `text` starts with a cut marker: `...` or `…`.
+fn startsCutMarker(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "...") or std.mem.startsWith(u8, text, "\u{2026}");
+}
+
+/// Where the run of letters and digits from `from` in `text` ends.
+fn alphanumericEnd(text: []const u8, from: usize) usize {
+    var end = from;
+    while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
     return end;
 }
 
@@ -3619,6 +3627,9 @@ fn hasSecretToken(text: []const u8) bool {
 const TokenBody = enum {
     /// Any `isTokenChar` bytes.
     any,
+    /// `isTokenChar` bytes but `.`: keys that never hold a dot, so a dot ends
+    /// one, and a host name such as `sk-docs.example.com` holds none.
+    undotted,
     /// Letters, digits, `_`, and `-`, at least one of them an uppercase letter
     /// or a digit, as in a random key: a snake_case name such as
     /// `vca_register_device_driver` holds neither.
@@ -3642,12 +3653,12 @@ const TokenShape = struct {
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
 /// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
-    .{ .prefix = "sk-", .min_bytes = 16 },
-    .{ .prefix = "sk_live_", .min_bytes = 16 },
-    .{ .prefix = "pk_live_", .min_bytes = 16 },
-    .{ .prefix = "github_pat_", .min_bytes = 16 },
-    .{ .prefix = "xoxb-", .min_bytes = 16 },
-    .{ .prefix = "xoxp-", .min_bytes = 16 },
+    .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "pk_live_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "github_pat_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "xoxb-", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "xoxp-", .body = .undotted, .min_bytes = 16 },
     // AI Gateway API keys and Vercel access tokens: the start and 56 letters
     // and digits, which some scanners let hold `_` and `-` too. `vck_`, `AIza`,
     // and `xai-` start the keys of fx's own providers, AI Gateway, Google, and
@@ -3668,7 +3679,7 @@ const inline_token_shapes = [_]TokenShape{
     // Python's `1//name` stays unmasked, and hold no dot, so `1//0.5` does.
     .{ .prefix = "1//0", .body = .random, .min_bytes = 30 },
     // xAI API keys.
-    .{ .prefix = "xai-", .min_bytes = 16 },
+    .{ .prefix = "xai-", .body = .undotted, .min_bytes = 16 },
 };
 
 /// The end of the token of `shape` that starts at `start` with its prefix, or
@@ -3684,7 +3695,7 @@ fn tokenEnd(text: []const u8, start: usize, shape: TokenShape) ?usize {
     if (total < shape.min_bytes) return null;
     const body = text[body_start..end];
     const kept = switch (shape.body) {
-        .any => true,
+        .any, .undotted => true,
         .random => looksRandom(body),
         .dotted_random => looksRandom(body) and longestPiece(body, '.') >= shape.min_piece_bytes,
     };
@@ -3694,6 +3705,7 @@ fn tokenEnd(text: []const u8, start: usize, shape: TokenShape) ?usize {
 fn isTokenBodyChar(body: TokenBody, c: u8) bool {
     return switch (body) {
         .any => isTokenChar(c),
+        .undotted => isTokenChar(c) and c != '.',
         .random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-',
         .dotted_random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.',
     };
@@ -3771,8 +3783,11 @@ fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
     return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact };
 }
 
+/// How many bytes a GitHub token takes at least, its prefix included.
+const github_token_bytes = 40;
+
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
-    if (start + 40 > text.len) return null;
+    if (start + github_token_bytes > text.len) return null;
     var found = false;
     for (github_token_prefixes) |prefix| {
         if (std.mem.startsWith(u8, text[start..], prefix)) {
@@ -5854,6 +5869,21 @@ fn expectCutShortIntoWithin(arena: std.mem.Allocator, text: []const u8) !void {
     try std.testing.expect(std.mem.endsWith(u8, masked, maskSecretsCutShortTailInto(buf.len, &buf, text, 0)));
 }
 
+test "a key that never holds a dot ends at one, so a host name that starts like a key is no key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "https://sk-docs.example.com/v1", "see xoxb-docs.example.com and xai-status.example.org", "github_pat_x.example.com" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+    // The key before the dot is still masked; the text after it is not part
+    // of a key of these shapes.
+    try std.testing.expectEqualStrings("key [redacted].more", try maskSecrets(arena, "key sk-abcdefghijklmnopqrstuv.more"));
+    // `Bearer` tokens hold dots, as a JWT does, and stay masked whole.
+    const bearer = try maskSecrets(arena, "sent Bearer eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl now");
+    for ([_][]const u8{ "eyJhbGciOi", "eyJzdWIiOiIx", "c2lnbmF0dXJl" }) |piece| try std.testing.expect(std.mem.find(u8, bearer, piece) == null);
+}
+
 test "hostHoldsKey finds a key in any label of a host, in any case, and leaves names that only start like one" {
     for ([_][]const u8{
         "ya29.a0AfBfakeAccessToken0123456789.example.com",
@@ -5871,6 +5901,11 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
         "api.aizasyd...:443",
         "ya29.a0AfBfake....example.com",
         "api.YA29.c.abc...example.com:443",
+        "api.ghp_SplitValue123456...",
+        "api.ghp_SplitValue123456\u{2026}",
+        "api.sk-proj-abc\u{2026}",
+        "api.ghp_" ++ repeat("A", 36) ++ ".example.com",
+        "api.vck_FakeKey0123456789abcdef.example.com",
     }) |host| try std.testing.expect(hostHoldsKey(host));
     for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "sk-docs.example.com", "akamai.example.com", "a.example.com...", "" }) |host| {
         try std.testing.expect(!hostHoldsKey(host));

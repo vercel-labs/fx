@@ -4116,6 +4116,8 @@ describe("fx ask web_fetch URLs", () => {
     { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
     // A Google access token's body holds dots, so it runs across labels.
     { id: "host_google", toolName: "web_fetch", input: { url: "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x" } },
+    // A host name that only starts like a key still shows.
+    { id: "host_benign", toolName: "web_fetch", input: { url: "https://sk-docs.example.com/v1" } },
   ];
 
   function denyAllFetchRoot() {
@@ -4151,6 +4153,10 @@ describe("fx ask web_fetch URLs", () => {
         const records = JSON.parse(result.stdout).tool_calls;
         for (const call of cutShortCalls) {
           const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          if (call.id === "host_benign") {
+            expect(record?.arguments, call.id).toEqual({ url: "https://sk-docs.example.com/v1" });
+            continue;
+          }
           expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted");
         }
         continue;

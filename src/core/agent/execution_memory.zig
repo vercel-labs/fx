@@ -149,10 +149,11 @@ pub fn dupeCompletedPersistedToolCalls(
 }
 
 /// Display-only projection: masks secret-shaped spans, whole or ended by a
-/// cut marker, and returns an owned copy. Persisted history must use
-/// verbatim copies instead.
+/// cut marker, and each URL whose host holds a key
+/// (`url_reader.hideUrlsWithKeyHosts`), and returns an owned copy. Persisted
+/// history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    return text_utils.maskSecretsCutShortOwned(alloc, text);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 fn dupeCommittedFilePresentation(
@@ -892,7 +893,7 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = try text_utils.maskSecretsCutShortOwned(alloc, text);
+    const masked = try url_reader.maskForDisplayOwned(alloc, text);
     defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
@@ -1168,6 +1169,23 @@ test "display masking and masked arguments hide a key that a cut marker ends" {
     defer alloc.free(arguments);
     try std.testing.expect(std.mem.find(u8, arguments, "SplitValue") == null);
     try std.testing.expect(std.mem.find(u8, arguments, "sk-proj") == null);
+}
+
+test "display masking hides a URL whose host holds a key that a dot starts, and shows a host that only starts like one" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "Opening Fixture to https://api.sk-proj-abc\u{2026}/v1: done",
+        "Opening Fixture to https://api.ghp_SplitValue123456.../v1: done",
+        "Opening Fixture to https://AKIAIOSFODNN7EXAMPLE.example.com/v1: done",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        // A URL runs to whitespace, so its `:` goes with it.
+        try std.testing.expectEqualStrings("Opening Fixture to [redacted URL] done", shown);
+    }
+    const benign = try maskTextForDisplay(alloc, "Fetching https://sk-docs.example.com/v1");
+    defer alloc.free(benign);
+    try std.testing.expectEqualStrings("Fetching https://sk-docs.example.com/v1", benign);
 }
 
 test "display masking preserves benign secret-like words" {

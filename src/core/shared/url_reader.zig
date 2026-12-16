@@ -298,10 +298,7 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         const shown = try displayAlloc(arena, span);
         // A URL whose host holds a key reads as it shows, since the text
         // rules miss a key that a `.` starts or ends.
-        const host_hidden = switch (read(span)) {
-            .url => |url| text_utils.hostHoldsKey(url.host_and_port),
-            .unreadable => false,
-        };
+        const host_hidden = urlHostHoldsKey(span);
         if (!host_hidden and !std.mem.eql(u8, shown, span)) continue;
         // A URL that is the value of a sensitive assignment, such as
         // `API_KEY=https://...`, is masked with it, as `maskSecrets` masks
@@ -316,6 +313,60 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
     if (!kept_any) return text_utils.maskSecretsCutShort(arena, text);
     try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..]));
     return out.items;
+}
+
+/// `text` with each http or https URL whose host holds a key
+/// (`text_utils.hostHoldsKey`) shown as `[redacted URL]`, as `writeDisplay`
+/// shows it, and the rest as it is. The text rules miss a key that a `.`
+/// starts, so a mask of free text runs this first. A URL runs to whitespace,
+/// a quote, `<`, `>` or a backtick. The result lives in `arena`, or is `text`
+/// itself.
+pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const start = nextUrlStart(text, index) orelse break;
+        const end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
+        index = end;
+        if (!urlHostHoldsKey(text[start..end])) continue;
+        try out.appendSlice(arena, text[copied..start]);
+        try out.appendSlice(arena, unreadable_text);
+        copied = end;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// `text_utils.maskSecretsCutShort` over `text` after `hideUrlsWithKeyHosts`,
+/// for text that a display shows, in memory that the caller owns and frees
+/// with `alloc`, which need not be an arena.
+pub fn maskForDisplayOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text)));
+}
+
+/// Whether the host of the URL `span` holds a key, read from the URL, or,
+/// when it does not read, from its text (`roughHost`).
+fn urlHostHoldsKey(span: []const u8) bool {
+    return text_utils.hostHoldsKey(switch (read(span)) {
+        .url => |url| url.host_and_port,
+        .unreadable => roughHost(span),
+    });
+}
+
+/// The host and port of a URL that does not read, as near as its text
+/// gives them: after its `://` and the last `@` before the first `/`, `?`,
+/// or `#`, up to that byte. Such a URL shows as `[redacted URL]`, but in free
+/// text the text rules mask it, and they miss a key that a `.` starts, so its
+/// host is still asked for one.
+fn roughHost(span: []const u8) []const u8 {
+    const after_scheme = if (std.mem.find(u8, span, "://")) |at| span[at + "://".len ..] else span;
+    const authority = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
+    return if (std.mem.findScalarLast(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
 }
 
 /// The bytes that end a URL in free text.
@@ -1486,6 +1537,12 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
         .{ .url = "https://api.akiaiosfod...:443/v1", .secret = "iosfod" },
         .{ .url = "https://api.AIzaSyDfake.../x", .secret = "SyDfake" },
         .{ .url = "https://YA29.a0AfBfake....example.com/v1", .secret = "a0AfBfake" },
+        // A host with `_` or a `…` does not read, and its key still hides.
+        .{ .url = "https://api.ghp_SplitValue123456.../v1", .secret = "SplitValue" },
+        .{ .url = "https://api.ghp_SplitValue123456\u{2026}/v1", .secret = "SplitValue" },
+        .{ .url = "https://api.sk-proj-abc\u{2026}/v1", .secret = "sk-proj" },
+        .{ .url = "https://api.ghp_" ++ text_utils.repeat("A", 36) ++ ".example.com/v1", .secret = "AAAAAAAA" },
+        .{ .url = "https://user@api.vck_FakeKey0123456789abcdef.example.com/v1", .secret = "FakeKey" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(unreadable_text, shown);
