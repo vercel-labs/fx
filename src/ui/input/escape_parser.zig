@@ -63,6 +63,14 @@ const shift_modifier: u16 = 0x01;
 const alt_modifier: u16 = 0x02;
 const ctrl_modifier: u16 = 0x04;
 const super_modifier: u16 = 0x08;
+const caps_lock_modifier: u16 = 0x40;
+const num_lock_modifier: u16 = 0x80;
+
+// Kitty terminals add Caps Lock and Num Lock to keys that send no text, such
+// as Delete. They are lock states, not modifiers.
+fn keyModifiers(modifier_param: u16) u16 {
+    return (modifier_param -| 1) & ~(caps_lock_modifier | num_lock_modifier);
+}
 
 fn composerMove(kind: input_action.MoveKind, modifiers: u16) InputEscapeAction {
     return .{ .composer_shortcut = .{ .move = .{
@@ -729,7 +737,7 @@ pub fn consumeKeyReport(
 
             if (byte == '~') {
                 const keycode = param2.*;
-                const modifiers = if (param.* > 0) param.* - 1 else 0;
+                const modifiers = keyModifiers(param.*);
                 chord.* = shortcut_rules.fromTildeCode(keycode, modifiers, hasMetaPrefix(stage.*));
                 resetMouseEscapeDecode(stage, param, param2, mouse);
                 if (keycode == 3) return forwardDeleteKeyAction(modifiers);
