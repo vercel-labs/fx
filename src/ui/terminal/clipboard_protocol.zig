@@ -15,8 +15,8 @@
 //! the keys typed after it too; nothing lands inside a reply. The theme
 //! monitor holds a reply start through a stall of up to
 //! `packet_idle_timeout_ms`, then drops it with its rest (`holdsReplyStart`):
-//! a start that can only be a clipboard reply, and, while a request is open,
-//! any start of two bytes or more. A stall right after a reply's ESC, or after
+//! a start that no key shares, and, while a request is open, any start of two
+//! bytes or more. A stall right after a reply's ESC, or after
 //! `ESC [`, which start the Escape and arrow keys, is handled like any other
 //! partial terminal reply: after the monitor's short timeout those bytes reach
 //! fx as keys.
@@ -24,6 +24,7 @@
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const secret = @import("../../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -97,25 +98,32 @@ pub fn classifyReplyStart(candidate: []const u8) ReplyStart {
     } };
 }
 
-/// Whether a candidate that `classifyReplyStart` holds as pending can only be
-/// a clipboard reply: `ESC ] 55` or `ESC [ ? 55` and on. A shorter start may
-/// still be a key, such as Escape or Alt+], or another reply, such as OSC 52
-/// or the primary device attributes, so the theme monitor treats it like any
-/// other partial reply.
+/// Whether `candidate` can only be a clipboard reply. The theme monitor drops
+/// a certain start when the next byte breaks the match. It reads any other
+/// start as keys or as another reply.
+///
+/// A packet is certain from `ESC ] 55`. A mode report is certain only from
+/// its `$`, because a cursor position report can match it up to there:
+/// `ESC [ ? 55 ; 1 R` on row 55 shares its first five bytes, and
+/// `ESC [ ? 5522 ; 1 R` on row 5522 shares all of them.
 pub fn replyStartIsCertain(candidate: []const u8) bool {
     if (candidate.len >= 4 and std.mem.startsWith(u8, packet_prefix, candidate[0..4])) return true;
-    return candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5]);
+    return candidate.len == mode_report_prefix.len + 2 and
+        std.mem.startsWith(u8, candidate, mode_report_prefix) and
+        candidate[candidate.len - 1] == '$';
 }
 
 /// Whether the theme monitor holds a partial clipboard reply through a stall
 /// of up to `packet_idle_timeout_ms`, then drops it, instead of typing it
-/// after its short timeout. A certain start is always held. While a request
-/// is open, `ESC ]`, `ESC [ ?`, and longer starts are held too, so Alt+]
-/// pressed then is lost. A lone ESC and `ESC [`, which start the Escape and
-/// arrow keys, are never held.
+/// after its short timeout. A certain start is always held. So is
+/// `ESC [ ? 55` and on: it may be a cursor position report, but no key
+/// starts with it. While a request is open, `ESC ]`, `ESC [ ?`, and longer
+/// starts are held too, so Alt+] pressed then is lost. A lone ESC and
+/// `ESC [`, which start the Escape and arrow keys, are never held.
 pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     if (classifyReplyStart(candidate) != .pending) return false;
     if (replyStartIsCertain(candidate)) return true;
+    if (candidate.len >= 5 and std.mem.startsWith(u8, mode_report_prefix, candidate[0..5])) return true;
     return request_open and candidate.len >= 2 and !std.mem.eql(u8, candidate, "\x1b[");
 }
 
@@ -179,12 +187,12 @@ pub fn writePasteReadRequest(
     if (password.len > 0) {
         try writer.writeAll(":pw=");
         const chunk_cap = 3 * 32;
-        var b64_buf: [std.base64.standard.Encoder.calcSize(chunk_cap)]u8 = undefined;
+        var b64_buf: [std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(chunk_cap)]u8 = undefined;
         defer std.crypto.secureZero(u8, &b64_buf);
         var raw_offset: usize = 0;
         while (raw_offset < password.len) {
             const chunk_len = @min(chunk_cap, password.len - raw_offset);
-            const encoded = std.base64.standard.Encoder.encode(
+            const encoded = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(
                 &b64_buf,
                 password[raw_offset .. raw_offset + chunk_len],
             );
@@ -364,7 +372,37 @@ const InputOwner = enum {
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla`, mutation
     /// `resync_timeout`).
     resync,
+    /// The start of a control sequence timed out, such as a mode report or
+    /// a cursor position report that the theme monitor held. Its parameter
+    /// and intermediate bytes are dropped up to and with its final byte, so
+    /// the keys typed after it get through
+    /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` KeysKept).
+    sequence_resync,
 };
+
+/// How the rest of a reply start that the theme monitor dropped ends.
+pub const DroppedStart = enum {
+    /// `ESC ]`: a packet, whose rest ends at its terminator.
+    packet,
+    /// `ESC [`: a control sequence, whose rest ends at its final byte.
+    control_sequence,
+};
+
+pub fn droppedStartKind(candidate: []const u8) DroppedStart {
+    if (candidate.len >= 2 and candidate[1] == '[') return .control_sequence;
+    return .packet;
+}
+
+/// A control sequence's intermediate (0x20 to 0x2F) and parameter (0x30 to
+/// 0x3F) bytes, then its final byte (ECMA-48 5.4).
+const sequence_inner_first: u8 = 0x20;
+const sequence_inner_last: u8 = 0x3f;
+const sequence_final_first: u8 = 0x40;
+const sequence_final_last: u8 = 0x7e;
+
+/// A terminal reply's control sequence is far shorter, so a longer run of
+/// parameter bytes is keys.
+const max_sequence_resync_bytes: usize = 64;
 
 const Packet = struct {
     kind: []const u8,
@@ -496,7 +534,7 @@ pub const Reader = struct {
     }
 
     /// Whether the reader takes input bytes before anything else: a packet has
-    /// started and not ended, or the late rest of a timed-out packet may still
+    /// started and not ended, or the late rest of a timed-out reply may still
     /// come. No byte of a reply after its first few reaches the composer
     /// (`tests/tla/clipboard_protocol/ClipboardRead.tla` NoReplyInComposer).
     pub fn ownsInput(self: *const Reader) bool {
@@ -504,13 +542,15 @@ pub const Reader = struct {
     }
 
     /// The theme monitor dropped the start of a reply that stalled for
-    /// `packet_idle_timeout_ms` (`replyStartIsCertain`). Its rest may still
-    /// come, so it is dropped like the rest of a stalled packet, and the open
-    /// request ends (`tests/tla/clipboard_protocol/ClipboardRead.tla`
-    /// StartTimeout).
-    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64) void {
+    /// `packet_idle_timeout_ms` (`holdsReplyStart`). Its rest may still
+    /// come, so it is dropped by the grammar of `start`, and the open request
+    /// ends (`tests/tla/clipboard_protocol/ClipboardRead.tla` StartTimeout).
+    pub fn dropReplyStart(self: *Reader, alloc: Allocator, now_ms: i64, start: DroppedStart) void {
         if (self.owner != .none) return;
-        self.owner = .resync;
+        self.owner = switch (start) {
+            .packet => .resync,
+            .control_sequence => .sequence_resync,
+        };
         self.resync_dropped_bytes = 0;
         self.failCurrent(alloc, .timed_out, now_ms);
     }
@@ -540,11 +580,31 @@ pub const Reader = struct {
                 return true;
             },
             .resync => return self.feedResyncByte(byte),
+            .sequence_resync => return self.feedSequenceResyncByte(byte),
         }
+    }
+
+    /// Whether `poll` acts at `now_ms`. While a packet is open, only its own
+    /// deadline counts.
+    pub fn due(self: *const Reader, now_ms: i64) bool {
+        switch (self.owner) {
+            .none, .resync, .sequence_resync => {},
+            .packet => return now_ms >= self.owner_deadline_ms,
+        }
+        const busy_due = switch (self.busy_listing) {
+            .none => false,
+            .tentative, .confirmed => |deadline_ms| now_ms >= deadline_ms,
+        };
+        if (busy_due) return true;
+        return switch (self.phase) {
+            .idle => false,
+            .awaiting_mode, .awaiting_reply, .receiving, .listing, .discarding => |deadline_ms| now_ms >= deadline_ms,
+        };
     }
 
     /// Applies the deadlines.
     pub fn poll(self: *Reader, alloc: Allocator, now_ms: i64) void {
+        if (!self.due(now_ms)) return;
         switch (self.owner) {
             .none => {},
             .packet => {
@@ -563,7 +623,7 @@ pub const Reader = struct {
                 self.failCurrent(alloc, .timed_out, now_ms);
                 return;
             },
-            .resync => {},
+            .resync, .sequence_resync => {},
         }
         switch (self.busy_listing) {
             .none => {},
@@ -590,6 +650,7 @@ pub const Reader = struct {
                 self.failRequest(alloc, .timed_out, now_ms);
             },
             .listing => |deadline_ms| if (now_ms >= deadline_ms) {
+                self.settleConfirmedBusy(alloc);
                 if (self.listing_has_pw or self.listing_saw_mime_list) {
                     self.failListing(alloc, .timed_out, now_ms);
                 } else {
@@ -676,8 +737,29 @@ pub const Reader = struct {
         return true;
     }
 
+    /// Drops a byte of a timed-out control sequence's late rest, by its
+    /// grammar. Any other byte ends the resync and stays ordinary input.
+    fn feedSequenceResyncByte(self: *Reader, byte: u8) bool {
+        switch (byte) {
+            sequence_inner_first...sequence_inner_last => {
+                self.resync_dropped_bytes += 1;
+                if (self.resync_dropped_bytes == max_sequence_resync_bytes) self.endResync("sequence_size");
+                return true;
+            },
+            sequence_final_first...sequence_final_last => {
+                self.resync_dropped_bytes += 1;
+                self.endResync("final_byte");
+                return true;
+            },
+            else => {
+                self.endResync("other_byte");
+                return false;
+            },
+        }
+    }
+
     fn endResync(self: *Reader, reason: []const u8) void {
-        std.debug.assert(self.owner == .resync);
+        std.debug.assert(self.owner == .resync or self.owner == .sequence_resync);
         debug_trace.logf(
             "clipboard",
             "clipboard resync ended dropped_bytes={d} reason={s}",
@@ -842,8 +924,43 @@ pub const Reader = struct {
         self.phase = .{ .listing = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
     }
 
+    /// An `OK` during an open listing starts another listing or is a stray.
+    /// Its password decides first, then whether the open listing has its MIME
+    /// list, then whether the `OK` starts a listing (`pw` or `loc`).
+    fn applyListingOk(self: *Reader, alloc: Allocator, packet: Packet, now_ms: i64) void {
+        if (self.listing_has_pw) {
+            // An OK while a passworded listing is open starts another listing,
+            // unless it repeats this listing's password. A repeat fails this
+            // listing once; any other OK is busy and leaves this listing intact.
+            const repeats_listing = if (packet.pw) |pw_b64| self.listingMatchesPassword(pw_b64) else false;
+            if (repeats_listing) {
+                self.failListing(alloc, .malformed, now_ms);
+            } else {
+                self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
+            }
+            return;
+        }
+        if (!self.listing_saw_mime_list) {
+            // Nothing confirms the open listing, so its OK was a stray. The new
+            // listing starts from idle and is not dropped with the stray (RULES R3.8).
+            debug_trace.logf("clipboard", "clipboard packet dropped status=OK reason=no_request", .{});
+            self.phase = .idle;
+            self.startListingFromIdle(alloc, packet, now_ms);
+            return;
+        }
+        if (isExplicitListingStart(packet)) {
+            self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
+            return;
+        }
+        self.failListing(alloc, .malformed, now_ms);
+    }
+
     fn applyListingPacket(self: *Reader, alloc: Allocator, packet: Packet, continues: bool, now_ms: i64) void {
         const status = packet.status;
+        if (std.mem.eql(u8, status, "OK")) {
+            self.applyListingOk(alloc, packet, now_ms);
+            return;
+        }
         if (packet.pw) |pw_b64| {
             if (!self.listingMatchesPassword(pw_b64)) {
                 if (continues) {
@@ -853,22 +970,6 @@ pub const Reader = struct {
                 }
                 return;
             }
-        }
-
-        if (std.mem.eql(u8, status, "OK")) {
-            if (isExplicitListingStart(packet)) {
-                self.busy_listing = .{ .confirmed = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
-                return;
-            }
-            if (!self.listing_has_pw and !self.listing_saw_mime_list) {
-                debug_trace.logf("clipboard", "clipboard packet dropped status=OK reason=no_request", .{});
-                self.resetListingState(alloc);
-                self.phase = .idle;
-                self.startListingFromIdle(alloc, packet, now_ms);
-                return;
-            }
-            self.failListing(alloc, .malformed, now_ms);
-            return;
         }
 
         if (std.mem.eql(u8, status, "DATA")) {
@@ -941,7 +1042,7 @@ pub const Reader = struct {
     }
 
     fn appendListingMimeData(self: *Reader, alloc: Allocator, payload: []const u8, now_ms: i64) void {
-        const decoder = std.base64.standard.Decoder;
+        const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failListing(alloc, .malformed, now_ms);
         if (size > max_paste_mime_list_bytes - self.listing_mimes.items.len) {
             return self.failListing(alloc, .malformed, now_ms);
@@ -958,10 +1059,17 @@ pub const Reader = struct {
     }
 
     fn appendData(self: *Reader, alloc: Allocator, payload: []const u8, now_ms: i64) void {
-        const decoder = std.base64.standard.Decoder;
+        const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failRequest(alloc, .malformed, now_ms);
         if (size > self.max_payload_bytes - self.payload.items.len) return self.failRequest(alloc, .too_large, now_ms);
-        self.payload.ensureUnusedCapacity(alloc, size) catch {
+        // Copied text may be a key (`RULES.md` R4.8), so its buffer grows
+        // through `secret.Wiping`: each block the growth gives back is wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        const grow_alloc = switch (self.request_kind) {
+            .text => wiping.allocator(),
+            .image => alloc,
+        };
+        self.payload.ensureUnusedCapacity(grow_alloc, size) catch {
             debug_trace.logf(
                 "clipboard",
                 "clipboard payload buffer unavailable bytes={d} kind={s} reason=out_of_memory",
@@ -1057,12 +1165,12 @@ pub const Reader = struct {
 
     fn finishPasteEvent(self: *Reader, alloc: Allocator, outcome: PasteEventOutcome) void {
         if (self.paste_event_outcome) |*existing| {
-            // Keep the first real listing when a busy notice already landed
-            // first, and always surface the second listing as `.busy` (RULES R3.8).
-            if (existing.* == .busy and outcome == .paste_event) {
+            // A real outcome replaces a busy notice that landed first, and the
+            // busy notice is queued behind it, so both paste events settle.
+            if (existing.* == .busy and outcome != .busy) {
                 existing.* = outcome;
                 self.queued_busy_paste_event = true;
-                debug_trace.logf("clipboard", "paste event queued as busy reason=outcome_pending", .{});
+                debug_trace.logf("clipboard", "busy notice queued reason=outcome_pending", .{});
                 return;
             }
             var dropped = outcome;
@@ -1093,6 +1201,15 @@ pub const Reader = struct {
         self.phase = .{ .discarding = io_mod.addMillis(now_ms, transfer_idle_timeout_ms) };
     }
 
+    /// A confirmed busy notice ends when the open listing ends, and it settles
+    /// as `.busy`. The listing's own outcome then takes the slot, so it shows
+    /// first and the busy notice follows (`finishPasteEvent`, RULES R3.8).
+    fn settleConfirmedBusy(self: *Reader, alloc: Allocator) void {
+        const confirmed = self.busy_listing == .confirmed;
+        self.busy_listing = .none;
+        if (confirmed) self.finishPasteEvent(alloc, .busy);
+    }
+
     fn failCurrent(self: *Reader, alloc: Allocator, err: RequestError, now_ms: i64) void {
         switch (self.phase) {
             .idle, .discarding => {},
@@ -1106,7 +1223,7 @@ pub const Reader = struct {
                 self.failRequest(alloc, err, now_ms);
             },
             .listing => {
-                self.busy_listing = .none;
+                self.settleConfirmedBusy(alloc);
                 if (self.listing_has_pw or self.listing_saw_mime_list) {
                     const paste_err: PasteEventOutcome = switch (err) {
                         .timed_out => .timed_out,
@@ -1145,7 +1262,7 @@ fn parsePasteLocation(loc: ?[]const u8) ?PasteLocation {
 }
 
 fn decodeBoundedBase64(out: []u8, encoded: []const u8) ?usize {
-    const decoder = std.base64.standard.Decoder;
+    const decoder = @import("../../core/shared/base64_decode.zig").standard;
     const size = decoder.calcSizeForSlice(encoded) catch return null;
     if (size > out.len) return null;
     decoder.decode(out[0..size], encoded) catch return null;
@@ -1244,7 +1361,7 @@ fn deliverPacket(reader: *Reader, body: []const u8, terminator: []const u8, now_
 
 fn deliverData(reader: *Reader, chunk: []const u8, now_ms: i64) !void {
     var encoded: [256]u8 = undefined;
-    const payload = std.base64.standard.Encoder.encode(&encoded, chunk);
+    const payload = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, chunk);
     var body: [320]u8 = undefined;
     const text = try std.mem.print(&body, "type=read:status=DATA:mime={s};{s}", .{ png_mime_base64, payload });
     deliverPacket(reader, text, "\x1b\\", now_ms);
@@ -1254,6 +1371,31 @@ fn expectOutcome(reader: *Reader, expected: std.meta.Tag(Outcome)) !void {
     var outcome = reader.takeOutcome() orelse return error.TestExpectedOutcome;
     defer outcome.deinit(testing.allocator);
     try testing.expectEqual(expected, std.meta.activeTag(outcome));
+}
+
+test "an open clipboard packet is due at its idle deadline" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try testing.expect(!reader.due(std.math.maxInt(i64)));
+    reader.beginPacket(alloc, 10);
+    const deadline = 10 + packet_idle_timeout_ms;
+    try testing.expect(!reader.due(deadline - 1));
+    reader.poll(alloc, deadline - 1);
+    try testing.expectEqual(InputOwner.packet, reader.owner);
+    try testing.expect(reader.due(deadline));
+    reader.poll(alloc, deadline);
+    try testing.expectEqual(InputOwner.resync, reader.owner);
+}
+
+test "while a clipboard packet is open, only its own deadline is due" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 1024, .text);
+    reader.beginPacket(alloc, reply_timeout_ms - 500);
+    try testing.expect(!reader.due(reply_timeout_ms));
+    try testing.expect(reader.due(reply_timeout_ms + 500));
 }
 
 test "classifyReplyStart recognizes packets and mode reports one byte at a time" {
@@ -1281,12 +1423,24 @@ test "classifyReplyStart leaves other terminal input alone" {
 }
 
 test "only a reply start that no key or other reply shares is certain" {
-    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?55", "\x1b[?5522;2$" }) |start| {
+    for ([_][]const u8{ "\x1b]55", "\x1b]5522", "\x1b[?5522;2$" }) |start| {
         try testing.expect(replyStartIsCertain(start));
     }
     for ([_][]const u8{ "\x1b", "\x1b]", "\x1b]5", "\x1b[", "\x1b[?", "\x1b[?5" }) |start| {
         try testing.expect(!replyStartIsCertain(start));
     }
+    // A cursor position report for row 55, 552, or 5522 starts with these.
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(!replyStartIsCertain(start));
+    }
+}
+
+test "a reply start that a cursor position report shares is still held through a stall" {
+    for ([_][]const u8{ "\x1b[?55", "\x1b[?552", "\x1b[?5522", "\x1b[?5522;", "\x1b[?5522;2" }) |start| {
+        try testing.expect(holdsReplyStart(start, false));
+        try testing.expect(holdsReplyStart(start, true));
+    }
+    try testing.expect(!holdsReplyStart("\x1b[?5", false));
 }
 
 test "a clipboard reply start is held while a request is open, unless a key starts it" {
@@ -1520,7 +1674,7 @@ test "a dropped reply start ends the request and drops the rest of its packet" {
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
     reader.noteModeReport(testing.allocator, .supported, 1);
-    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, 1 + packet_idle_timeout_ms, .packet);
     try expectOutcome(&reader, .timed_out);
 
     const now = 2 + packet_idle_timeout_ms;
@@ -1539,10 +1693,39 @@ test "a dropped mode report start drops the rest of the report" {
     var reader: Reader = .{};
     defer reader.deinit(testing.allocator);
     try reader.begin(0, 1024);
-    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms);
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
     try expectOutcome(&reader, .timed_out);
     for ("22;2$y") |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
-    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 2));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped cursor report start drops the report's rest and gives the next keys back" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    for ([_][]const u8{ ";1R", "2;1;1R", ";2R" }) |rest| {
+        reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, droppedStartKind("\x1b[?55"));
+        for (rest) |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, packet_idle_timeout_ms + 1));
+        try testing.expect(!reader.ownsInput());
+    }
+
+    // With no rest at all, a key that cannot be part of one is read as typed.
+    reader.dropReplyStart(testing.allocator, packet_idle_timeout_ms, .control_sequence);
+    try testing.expect(!reader.feedOwnedByte(testing.allocator, '\r', packet_idle_timeout_ms + 1));
+    try testing.expect(!reader.ownsInput());
+}
+
+test "a dropped reply start's rest is read by the grammar its first bytes start" {
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]"));
+    try testing.expectEqual(DroppedStart.packet, droppedStartKind("\x1b]55"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?"));
+    try testing.expectEqual(DroppedStart.control_sequence, droppedStartKind("\x1b[?5522;2$"));
+}
+
+test "a dropped control sequence start stops at its size limit" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    reader.dropReplyStart(testing.allocator, 0, .control_sequence);
+    for (0..max_sequence_resync_bytes) |_| try testing.expect(reader.feedOwnedByte(testing.allocator, '1', 1));
     try testing.expect(!reader.ownsInput());
 }
 
@@ -1600,7 +1783,7 @@ test "reader reports allocation failure without leaking" {
     try testing.expect(reader.feedOwnedByte(alloc, 0x07, 2));
 
     var encoded: [64]u8 = undefined;
-    const payload = std.base64.standard.Encoder.encode(&encoded, test_png);
+    const payload = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, test_png);
     reader.beginPacket(alloc, 3);
     for ("type=read:status=DATA:mime=" ++ png_mime_base64 ++ ";") |byte| try testing.expect(reader.feedOwnedByte(alloc, byte, 3));
     for (payload) |byte| try testing.expect(reader.feedOwnedByte(alloc, byte, 3));
@@ -1628,11 +1811,19 @@ test "the clipboard reader stays bounded and gives one outcome per request on fu
     });
 }
 
+test "every saved input of the terminal_clipboard_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_clipboard_reply, terminal_clipboard_reply_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzReaderOnTerminalInput` reads. A saved input past it
+/// reads as empty.
+const terminal_clipboard_reply_buffer_bytes = 2048;
+
 /// The bytes that reach fx while one request is open. A NUL stands for a
 /// pause longer than every deadline, and Ctrl+V asks again when no request
 /// is pending, as the input loop does.
 fn fuzzReaderOnTerminalInput(_: void, smith: *std.testing.Smith) !void {
-    var input: [2048]u8 = undefined;
+    var input: [terminal_clipboard_reply_buffer_bytes]u8 = undefined;
     const len: usize = smith.slice(&input);
     const max_image_bytes = 64;
     var drive: FuzzDrive = .{ .max_image_bytes = max_image_bytes };
@@ -1650,16 +1841,16 @@ fn fuzzReaderOnTerminalInput(_: void, smith: *std.testing.Smith) !void {
         }
         try drive.settle();
     }
-    // A long silence ends every request. A packet that timed out leaves a
-    // resync, which the next key that cannot be packet text ends.
+    // A long silence ends every request. A reply that timed out leaves a
+    // resync, which the next key that cannot be reply text ends.
     for (0..3) |_| {
         drive.pause();
         drive.now_ms += reply_timeout_ms + 1;
         try drive.settle();
     }
     if (drive.reader.ownsInput()) {
-        try testing.expectEqual(InputOwner.resync, drive.reader.owner);
-        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, ' ', drive.now_ms));
+        try testing.expect(drive.reader.owner == .resync or drive.reader.owner == .sequence_resync);
+        try testing.expect(!drive.reader.feedOwnedByte(testing.allocator, '\r', drive.now_ms));
     }
     try testing.expect(!drive.reader.ownsInput());
     try testing.expect(!drive.reader.pending());
@@ -1730,7 +1921,8 @@ const FuzzDrive = struct {
     /// start, and the reader then drops its rest; it types any other start.
     fn pause(self: *FuzzDrive) void {
         if (self.candidate_len > 0 and self.candidate_held) {
-            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms);
+            const start = droppedStartKind(self.candidate[0..self.candidate_len]);
+            self.reader.dropReplyStart(testing.allocator, self.now_ms + packet_idle_timeout_ms, start);
         }
         self.candidate_len = 0;
     }
@@ -1785,8 +1977,8 @@ const FuzzDrive = struct {
 };
 
 fn encodeBase64Alloc(alloc: Allocator, bytes: []const u8) ![]u8 {
-    const out = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(out, bytes);
+    const out = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(out, bytes);
     return out;
 }
 
@@ -2078,6 +2270,37 @@ test "reader reports busy paste event without disturbing an open Ctrl+V request"
     }
 }
 
+test "a chunked text reply gives back no block that still holds the copied key" {
+    const key = "sk-OSC5522-CHUNKED-4697";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = key };
+    const alloc = scan.allocator();
+    var reader: Reader = .{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 64 * 1024, .text);
+    reader.beginPacket(alloc, 0);
+    for ("type=read:status=OK\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 0);
+
+    const filler: [3 * 1024]u8 = @splat('x');
+    const chunks = [_][]const u8{ key, &filler, &filler, &filler };
+    for (chunks, 1..) |chunk, now_ms| {
+        const payload = try encodeBase64Alloc(testing.allocator, chunk);
+        defer testing.allocator.free(payload);
+        const body = try testing.allocator.print("type=read:status=DATA:mime={s};{s}", .{ text_mime_base64, payload });
+        defer testing.allocator.free(body);
+        reader.beginPacket(alloc, @intCast(now_ms));
+        for (body) |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+        for ("\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, @intCast(now_ms));
+    }
+    reader.beginPacket(alloc, 10);
+    for ("type=read:status=DONE\x1b\\") |byte| _ = reader.feedOwnedByte(alloc, byte, 10);
+
+    var outcome = reader.takeTextOutcome().?;
+    try testing.expect(std.mem.startsWith(u8, outcome.text.items, key));
+    try testing.expectEqual(key.len + 3 * filler.len, outcome.text.items.len);
+    outcome.deinit(alloc);
+    try scan.expectWiped();
+}
+
 test "reader assembles chunked text replies, skips non-matching mimes, enforces cap, and handles EPERM" {
     // Chunked text/plain;charset=utf-8 reply with extra text/html skipped.
     {
@@ -2293,6 +2516,154 @@ test "reader beginPasteImage skips mode query and reads png or denial" {
         reader.cancel();
         try testing.expect(!reader.pending());
     }
+}
+
+test "reader reports a listing that overlaps an open one as busy and keeps the open one" {
+    // Another password, and no password, while listing 1 is open.
+    const overlapping_oks = [_][]const u8{
+        "type=read:status=OK:pw=c2VjcmV0NDU2",
+        "type=read:status=OK",
+    };
+    for (overlapping_oks) |overlap_ok| {
+        var reader: Reader = .{};
+        defer reader.deinit(testing.allocator);
+
+        deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+        try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+        deliverPacket(&reader, overlap_ok, "\x1b\\", 2);
+        try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+        deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+        try expectPasteEventOutcome(&reader, .busy);
+        try testing.expect(reader.takePasteEventOutcome() == null);
+        try testing.expect(reader.pending());
+
+        deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 5);
+        var first = reader.takePasteEventOutcome().?;
+        defer first.deinit(testing.allocator);
+        try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(first));
+        try testing.expectEqualStrings("secret123", first.paste_event.password.items);
+        try testing.expect(!reader.pending());
+    }
+}
+
+test "reader fails the open listing once on a duplicate OK with its password" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 2);
+    try expectPasteEventOutcome(&reader, .malformed);
+    try testing.expect(reader.pending());
+
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(!reader.pending());
+}
+
+test "reader drops a stray bare OK and reads the password listing that follows it" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK", "\x1b\\", 0);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 1);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+
+    var outcome = reader.takePasteEventOutcome().?;
+    defer outcome.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(outcome));
+    try testing.expectEqualStrings("secret123", outcome.paste_event.password.items);
+    try testing.expect(!reader.pending());
+}
+
+test "reader drops a stray bare OK and reads the location listing that follows it, not as busy" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK", "\x1b\\", 0);
+    deliverPacket(&reader, "type=read:status=OK:loc=primary", "\x1b\\", 1);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+
+    var outcome = reader.takePasteEventOutcome().?;
+    defer outcome.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(outcome));
+    try testing.expectEqual(PasteLocation.primary, outcome.paste_event.location);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(!reader.pending());
+}
+
+test "reader reports a password listing that overlaps a passwordless one as busy and keeps it" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:loc=primary", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 3);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 4);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    try testing.expect(reader.pending());
+
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 5);
+    var first = reader.takePasteEventOutcome().?;
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(PasteEventOutcome.paste_event, std.meta.activeTag(first));
+    try testing.expectEqual(PasteLocation.primary, first.paste_event.location);
+    try testing.expectEqualStrings("", first.paste_event.password.items);
+    try testing.expect(!reader.pending());
+}
+
+test "reader settles a busy paste event when its open listing times out" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    reader.poll(testing.allocator, 1 + transfer_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 2 + transfer_idle_timeout_ms);
+    try testing.expect(!reader.pending());
+}
+
+test "reader keeps a listing's own timeout when a busy notice landed first" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 3);
+    reader.poll(testing.allocator, 1 + transfer_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
+    deliverPacket(&reader, "type=read:status=DONE", "\x1b\\", 2 + transfer_idle_timeout_ms);
+    try testing.expect(!reader.pending());
+}
+
+test "a stalled packet in an open listing settles the busy paste event it held" {
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0MTIz", "\x1b\\", 0);
+    try deliverMimeData(&reader, "Lg==", "text/plain", "", "\x1b\\", 1);
+    deliverPacket(&reader, "type=read:status=OK:pw=c2VjcmV0NDU2", "\x1b\\", 2);
+    reader.beginPacket(testing.allocator, 3);
+    for ("type=read:status=DA") |byte| try testing.expect(reader.feedOwnedByte(testing.allocator, byte, 3));
+    reader.poll(testing.allocator, 3 + packet_idle_timeout_ms);
+
+    try expectPasteEventOutcome(&reader, .timed_out);
+    try expectPasteEventOutcome(&reader, .busy);
+    try testing.expect(reader.takePasteEventOutcome() == null);
 }
 
 test "reader queues busy outcome when two paste-event listings arrive back to back" {

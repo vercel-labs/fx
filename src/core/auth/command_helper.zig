@@ -10,6 +10,8 @@ const io_mod = @import("../shared/io.zig");
 const bounded_process = @import("../shared/bounded_process.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
@@ -39,7 +41,9 @@ pub const DecodeError = error{ OutOfMemory, NotJson, NotAnObject, MissingToken, 
 
 /// Decodes one helper output. The caller owns the result and calls `deinit`.
 pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) DecodeError!Output {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    // The parse's arena holds the token and headers, so every block it gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{
         .duplicate_field_behavior = .@"error",
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -159,7 +163,12 @@ pub fn run(
     cancel_flag: ?*const std.atomic.Value(bool),
     timeout_ms: u32,
 ) std.mem.Allocator.Error!Result {
-    const outcome = bounded_process.run(alloc, io_mod.getIo(), .{
+    // The read buffers hold the helper's output as they grow, and on a time
+    // limit or an output cap they are freed unread, so every block they give
+    // back is wiped. They come straight from `alloc`, so `finishRun` frees
+    // the output through it.
+    var wiping: secret.Wiping = .init(alloc);
+    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
         .cwd = cwd,
         .stdout_limit = max_output_bytes,
@@ -181,7 +190,8 @@ fn finishRun(
     result: std.process.RunError!std.process.RunResult,
 ) std.mem.Allocator.Error!Result {
     const process = result catch |err| return runError(alloc, timeout_ms, err);
-    defer alloc.free(process.stderr);
+    // A helper can echo its token in a diagnostic, so stderr is wiped too.
+    defer secret.zeroAndFree(alloc, process.stderr);
     defer secret.zeroAndFree(alloc, process.stdout);
     return switch (process.term) {
         .exited => |status| if (status == 0)
@@ -201,16 +211,11 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
     return .{ .ok = output };
 }
 
+/// The message names only the status: the helper's stderr can echo its token,
+/// which has no shape a mask can know, so none of it is shown or traced.
 fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8) std.mem.Allocator.Error!Result {
-    debug_trace.logf("command_helper", "helper exited status={d}", .{status});
-    const line = firstLine(stderr);
-    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
-    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}", .{ status, text_utils.terminalSafe(line) });
-}
-
-fn firstLine(stderr: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, stderr, '\n') orelse stderr.len;
-    return std.mem.trim(u8, stderr[0..end], " \t\r");
+    debug_trace.logf("command_helper", "helper exited status={d} stderr_bytes={d}", .{ status, stderr.len });
+    return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
 }
 
 /// `std.process.run` returns spawn and pipe-read errors in one set, and some
@@ -353,6 +358,22 @@ test "decode refuses a token over max_token_bytes" {
     try expectRefused(tokenJson(&json, max_token_bytes + 1), error.BadToken);
 }
 
+test "decoding or refusing a helper's output gives back no block that still holds its token" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var output = try decode(alloc, "{\"token\":\"SECRET_MARK_token\",\"headers\":{\"X-Team\":\"SECRET_MARK_header\"}}");
+        output.deinit(alloc);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expectError(error.BadExpiry, decode(scan.allocator(), "{\"token\":\"SECRET_MARK_token\",\"expires_at\":-1}"));
+        try scan.expectWiped();
+    }
+}
+
 test "run returns the token a helper prints" {
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "printf '%s' '{\"token\":\"tok-123\"}'" }, null, null, test_timeout_ms);
     defer result.deinit(std.testing.allocator);
@@ -362,11 +383,24 @@ test "run returns the token a helper prints" {
     }
 }
 
-test "run reports a non-zero exit with the helper's first stderr line" {
+test "run reports a non-zero exit with the helper's status" {
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "printf 'no session\\n' >&2; exit 3" }, null, null, test_timeout_ms);
     defer result.deinit(std.testing.allocator);
     const message = try expectFailure(&result, .exited);
-    try std.testing.expect(std.mem.find(u8, message, "status 3: no session") != null);
+    try std.testing.expectEqualStrings("the helper exited with status 3", message);
+}
+
+test "run names only the exit status of a failed helper, never a token its stderr echoes" {
+    // A custom connection's token has no shape a mask can know, so no byte of
+    // the helper's stderr reaches the message.
+    for ([_][]const u8{ "fxsentinel-d7-cmderr-001", "vck_fxsentinel0d7cmderr0002" }) |token| {
+        const script = try std.testing.allocator.print("printf 'auth failed for Bearer {s}\\n' >&2; exit 1", .{token});
+        defer std.testing.allocator.free(script);
+        var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", script }, null, null, test_timeout_ms);
+        defer result.deinit(std.testing.allocator);
+        const message = try expectFailure(&result, .exited);
+        try std.testing.expectEqualStrings("the helper exited with status 1", message);
+    }
 }
 
 test "run keeps escape sequences out of a failure message" {
@@ -403,6 +437,59 @@ test "run refuses a helper that prints no token" {
     _ = try expectFailure(&result, .unreadable_output);
 }
 
+test "running a helper gives back no block that still holds its output" {
+    // ReleaseScan moves every block that grows or shrinks, so the read
+    // buffers show in every build mode. A buffer freed unread, on a time
+    // limit or an allocation failure, shows only in ReleaseFast and
+    // ReleaseSmall, since safe modes overwrite every freed block.
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // A token over 1 KiB, so the read buffer grows while the helper prints it.
+    const long_token = "printf '{\"token\":\"SECRET_MARK'; head -c 2048 /dev/zero | tr '\\0' a; printf '\"}'";
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var result = try run(alloc, &.{ "/bin/sh", "-c", long_token }, null, null, test_timeout_ms);
+            defer result.deinit(alloc);
+            switch (result) {
+                .ok => |output| try std.testing.expectEqual("SECRET_MARK".len + 2048, output.token.len),
+                .failed => return error.TestUnexpectedResult,
+            }
+        }
+        try scan.expectWiped();
+    }
+    const Refusal = struct { script: []const u8, timeout_ms: u32, failure: Failure };
+    for ([_]Refusal{
+        .{ .script = "printf SECRET_MARK; head -c 20000 /dev/zero", .timeout_ms = test_timeout_ms, .failure = .output_too_large },
+        .{ .script = "printf SECRET_MARK; exec sleep 5", .timeout_ms = 200, .failure = .timed_out },
+        // The failure message leaves stderr out; its read buffer still goes back wiped.
+        .{ .script = "printf 'no session\\nSECRET_MARK\\n' >&2; exit 3", .timeout_ms = test_timeout_ms, .failure = .exited },
+    }) |refusal| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var result = try run(alloc, &.{ "/bin/sh", "-c", refusal.script }, null, null, refusal.timeout_ms);
+            defer result.deinit(alloc);
+            _ = try expectFailure(&result, refusal.failure);
+        }
+        try scan.expectWiped();
+    }
+    // Each allocation that can fail, failed in turn.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        if (run(alloc, &.{ "/bin/sh", "-c", long_token }, null, null, test_timeout_ms)) |finished| {
+            var result = finished;
+            result.deinit(alloc);
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(@as(usize, 0), scan.holding);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
 test "cancel stops a running helper" {
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
@@ -416,9 +503,10 @@ test "cancel stops a running helper" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "exec sleep 5" }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(std.testing.allocator);
     _ = try expectFailure(&result, .cancelled);
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
@@ -462,8 +550,9 @@ test "cancel stops what a running helper started" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel, .tmp = &tmp };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` and `tmp` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(alloc);
     _ = try expectFailure(&result, .cancelled);
     try expectBackgroundChildGone(alloc, &tmp);
@@ -474,29 +563,52 @@ test "cancel stops what a running helper started" {
 fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid.part' && mv '{s}/bg.pid.part' '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
+    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid'.$$.part && mv '{s}/bg.pid'.$$.part '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A
-/// child that was killed but that no parent has reaped yet counts as gone.
+/// child that was killed but that no parent has reaped yet, or that its
+/// parent is reaping now, counts as gone (`process_tree.linuxStateHasExited`).
 fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
     defer alloc.free(text);
-    const pid_text = std.mem.trim(u8, text, " \n");
-    _ = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
+    // A pid that does not name one process fails here: `ps -p 0` lists nothing, so the check would pass, and pid 1 never goes.
+    const pid = try testing_pid.parse(text);
+    // `ps` gets the number, not the file's text: procps cannot parse `0123` and lists nothing, as for a pid that is gone.
+    var pid_buf: [16]u8 = undefined;
+    const pid_text = try std.mem.print(&pid_buf, "{d}", .{pid});
     const deadline_ms = io_mod.milliTimestamp() + 2_000;
     while (true) {
         const ps = try std.process.run(alloc, io, .{ .argv = &.{ "ps", "-o", "stat=", "-p", pid_text } });
         defer alloc.free(ps.stdout);
         defer alloc.free(ps.stderr);
         const stat = std.mem.trim(u8, ps.stdout, " \n");
-        if (stat.len == 0 or stat[0] == 'Z') return;
+        if (stat.len == 0 or process_tree.linuxStateHasExited(stat[0])) return;
         if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
         // A killed process gives no signal to a process that is not its
         // parent, so this polls `ps` until it is gone.
         io_mod.sleep(20 * std.time.ns_per_ms);
     }
+}
+
+test "the background child check refuses a pid file that names no one process" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "1\n", "0\n", "-1\n", "\n" }) |text| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bg.pid", .data = text });
+        try std.testing.expectError(error.NotOneProcess, expectBackgroundChildGone(std.testing.allocator, &tmp));
+    }
+}
+
+test "the background child check asks ps about the pid it read, so leading zeros do not make a live process look gone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // This test's own process stays alive for the whole check.
+    var buf: [32]u8 = undefined;
+    const text = try std.mem.print(&buf, "000{d}\n", .{std.c.getpid()});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bg.pid", .data = text });
+    try std.testing.expectError(error.TestUnexpectedResult, expectBackgroundChildGone(std.testing.allocator, &tmp));
 }
 
 test "command helper output decodes or is refused on fuzzed bytes" {
@@ -513,9 +625,17 @@ test "command helper output decodes or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the command_auth_output fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_auth_output, command_auth_output_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const command_auth_output_buffer_bytes = 4096;
+
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [command_auth_output_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var output = decode(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,

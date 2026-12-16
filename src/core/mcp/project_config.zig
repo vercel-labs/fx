@@ -5,6 +5,7 @@
 //! moved into `McpRuntime`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
@@ -40,6 +41,9 @@ pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
     reject: []const u8,
     approve_all,
+    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
+    /// approved or rejected by itself, which keeps that choice.
+    revoke_all,
     reset,
 };
 
@@ -83,6 +87,16 @@ pub const WorkspaceDiagnosticCause = enum {
 /// The keys fx reads but doesn't act on.
 pub const IgnoredKey = enum { required, restart_limit };
 
+/// Why fx won't read a whole config file.
+pub const FileProblem = enum {
+    /// A directory, device, FIFO, socket, symbolic link, or hard link.
+    not_regular_file,
+    /// More than 1 MiB.
+    too_large,
+    /// Any other open or read error, such as no permission.
+    unreadable,
+};
+
 pub const WorkspaceEnvironmentField = enum {
     command,
     argument,
@@ -102,6 +116,7 @@ pub const EntryProblem = enum {
     url_insecure,
     url_credentials,
     url_fragment,
+    url_space_or_control,
     url_no_host,
     /// A scheme that is neither https nor http.
     url_scheme,
@@ -147,6 +162,7 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
         error.InsecureEndpoint => .url_insecure,
         error.EndpointHasCredentials => .url_credentials,
         error.EndpointHasFragment => .url_fragment,
+        error.EndpointHasSpaceOrControl => .url_space_or_control,
         error.EndpointNoHost => .url_no_host,
         error.EndpointScheme => .url_scheme,
         error.InvalidEndpoint => null,
@@ -190,6 +206,8 @@ pub const WorkspaceDiagnostic = struct {
     ignored_key: ?IgnoredKey = null,
     /// The key, for `.misspelled_key`.
     misspelled: ?MisspelledKey = null,
+    /// Why fx won't read the whole file, for `.invalid_entry` with no server.
+    file_problem: ?FileProblem = null,
     cause: WorkspaceDiagnosticCause,
 
     pub fn deinit(self: *WorkspaceDiagnostic, alloc: Allocator) void {
@@ -224,7 +242,8 @@ pub fn renderWorkspaceDiagnostic(
             @tagName(value)
         else
             "value";
-        return alloc.print(
+        return fmt_rt.allocPrint(
+            alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
                 file,
@@ -235,7 +254,8 @@ pub fn renderWorkspaceDiagnostic(
             },
         );
     }
-    if (diagnostic.cause == .ignored_key) return alloc.print(
+    if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
         .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
@@ -243,9 +263,15 @@ pub fn renderWorkspaceDiagnostic(
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return alloc.print("{s}: {s}.", .{ file, words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
     }
-    if (diagnostic.cause == .mod_clash) return alloc.print(
+    if (diagnostic.server_name == null) if (wholeFileWords(diagnostic)) |why| return fmt_rt.allocPrint(
+        alloc,
+        "{s} was skipped: {s}, so fx loads none of its servers.",
+        .{ file, why },
+    );
+    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
+        alloc,
         "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
         .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
     );
@@ -254,10 +280,26 @@ pub fn renderWorkspaceDiagnostic(
         "the file has both \"mcp\" and \"mcpServers\", and fx reads only \"mcp\"; merge them into one"
     else
         @tagName(diagnostic.cause);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' was skipped: {s}.",
         .{ file, encoded_server.bytes, why },
     );
+}
+
+/// Why fx skips a whole file, for a note that names no server.
+fn wholeFileWords(diagnostic: WorkspaceDiagnostic) ?[]const u8 {
+    return switch (diagnostic.cause) {
+        .invalid_json => "it isn't valid JSON",
+        .root_must_be_object => "it isn't a JSON object",
+        .servers_must_be_object => if (diagnostic.profile) "its \"mcp\" isn't a JSON object" else "its \"mcpServers\" isn't a JSON object",
+        .invalid_entry => switch (diagnostic.file_problem orelse .unreadable) {
+            .not_regular_file => "it is a directory, device, FIFO, socket, or link, not a plain file",
+            .too_large => "it is larger than 1 MiB",
+            .unreadable => "fx can't read it",
+        },
+        else => null,
+    };
 }
 
 /// Why fx skips an entry, in words that end a sentence such as "skipped: ..."
@@ -273,6 +315,7 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
         .url_fragment => "its \"url\" has a #fragment; remove it",
+        .url_space_or_control => "its \"url\" has a space or control character in it; remove it, or write a space as %20",
         .url_no_host => "its \"url\" has no host name",
         .url_scheme => "its \"url\" must start with https:// (or http:// for localhost)",
         .other => "fx can't read it",
@@ -306,7 +349,7 @@ fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Alloca
     if (diagnostic.mod_name) |mod_name| {
         var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
         defer encoded_mod.deinit(alloc);
-        return alloc.print("{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
+        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
     }
     return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
 }
@@ -389,11 +432,13 @@ pub fn misspelledWords(alloc: Allocator, misspelled: MisspelledKey) Allocator.Er
     var encoded = try text_utils.encodeTerminalSafe(alloc, misspelled.key(), max_misspelled_key_words_bytes);
     defer encoded.deinit(alloc);
     const real = misspelled.real();
-    if (misspelled.cut or encoded.truncated) return alloc.print(
+    if (misspelled.cut or encoded.truncated) return fmt_rt.allocPrint(
+        alloc,
         "the key that starts with \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete that key",
         .{ encoded.bytes, real, real },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "the key \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete \"{s}\"",
         .{ encoded.bytes, real, real, encoded.bytes },
     );
@@ -1186,7 +1231,7 @@ pub fn applyAction(
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all => {
+        .approve_all, .revoke_all => {
             try appendNamesExcept(alloc, &approved, current.approved, null);
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
@@ -1196,6 +1241,7 @@ pub fn applyAction(
     const authority_reduced = switch (action) {
         .approve, .approve_all => false,
         .reject => |name| current.enable_all or containsName(current.approved, name),
+        .revoke_all => current.enable_all,
         .reset => current.enable_all or current.approved.len > 0,
     };
     const approved_slice = try approved.toOwnedSlice(alloc);
@@ -1205,7 +1251,7 @@ pub fn applyAction(
         .choices = .{
             .enable_all = switch (action) {
                 .approve_all => true,
-                .reset => false,
+                .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
@@ -1296,6 +1342,9 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         .{ .url = "http://example.com/mcp", .problem = .url_insecure },
         .{ .url = "https://u:p@x.example/mcp", .problem = .url_credentials },
         .{ .url = "https://x.example/mcp#part", .problem = .url_fragment },
+        // JSON escapes, so the entry's URL holds a CR and an LF, and no space; the next one holds a space only.
+        .{ .url = "http://[::1]:4321/mcp\\r\\nX-Injected:1", .problem = .url_space_or_control },
+        .{ .url = "https://x.example/my mcp", .problem = .url_space_or_control },
         .{ .url = "https:///mcp", .problem = .url_no_host },
         .{ .url = "ftp://x.example/mcp", .problem = .url_scheme },
         .{ .url = "https://", .problem = .url },
@@ -2659,6 +2708,23 @@ test "a profile server defaults to shared" {
     try std.testing.expect(!result.configs.items[1].shared);
 }
 
+test "a note about a whole MCP config file names the file and why, not a server" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { diagnostic: WorkspaceDiagnostic, want: []const u8 }{
+        .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .not_regular_file }, .want = ".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .too_large }, .want = ".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .unreadable }, .want = ".mcp.json was skipped: fx can't read it, so fx loads none of its servers." },
+    };
+    for (cases) |case| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, case.diagnostic);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.want, rendered);
+    }
+}
+
 test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name the mod" {
     const alloc = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
@@ -2690,4 +2756,23 @@ test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name t
     const rendered = try renderWorkspaceDiagnostic(alloc, diag);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
+}
+
+test "revoke_all takes back approve_all and keeps each server's own choice" {
+    const alloc = std.testing.allocator;
+    var approved = [_][]u8{@constCast("docs")};
+    var rejected = [_][]u8{@constCast("other")};
+    const current: ProjectMcpChoices = .{ .enable_all = true, .approved = &approved, .rejected = &rejected };
+    var transition = try applyAction(alloc, current, .revoke_all);
+    defer transition.choices.deinit(alloc);
+    try std.testing.expect(!transition.choices.enable_all);
+    try std.testing.expect(transition.authority_reduced);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
+    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
+    try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
+
+    var unchanged = try applyAction(alloc, .{}, .revoke_all);
+    defer unchanged.choices.deinit(alloc);
+    try std.testing.expect(!unchanged.authority_reduced);
 }

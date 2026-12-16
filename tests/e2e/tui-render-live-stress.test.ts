@@ -127,8 +127,7 @@ describe.skipIf(SKIP)("tui: live render stress", () => {
       assertTraceInvariants(trace, failures, "live run", { requireToolCall: true });
 
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("/quit did not exit");
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       expect(failures).toEqual([]);

@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
@@ -166,20 +167,39 @@ function toolResultText(
   return output.value;
 }
 
-/** The most a tool result gives the model when the workspace sets no `max_tool_result_bytes`. */
-const DEFAULT_RESULT_CAP_BYTES = 64 * 1024;
+/** The most an unsized MCP tool result gives the model when the workspace sets no smaller `max_tool_result_bytes`. */
+const DEFAULT_RESULT_CAP_BYTES = 16 * 1024;
 
 /**
- * What the model gets for an MCP result over the cap (`src/core/mcp/tool_result.zig`
- * `serialize_capped`): the longest start of the result's text that fits, then the cut marker.
+ * What the model gets for an unsaved (`--no-save`) MCP result over the cap
+ * (`src/core/session/result_store.zig` `prepareUnsavedPreview`): the exact same
+ * head+tail preview of the deduplicated envelope as a saved v2 session, without
+ * a handle.
  */
-function cutModelEnvelope(text: string, originalBytes: number): string {
-  const marker = `\n... [mcp tool result truncated for fixture/${TOOL_NAME}: original ${originalBytes} bytes; cap is ${DEFAULT_RESULT_CAP_BYTES} bytes]\n`;
-  const envelope = (keptBytes: number) =>
-    `{"server":"fixture","tool":"${TOOL_NAME}","result":{"content":[{"type":"text","text":${JSON.stringify(text.slice(0, keptBytes) + marker)}}],"truncated":true,"original_bytes":${originalBytes},"cap_bytes":${DEFAULT_RESULT_CAP_BYTES}}}`;
-  let keptBytes = DEFAULT_RESULT_CAP_BYTES;
-  while (Buffer.byteLength(envelope(keptBytes)) > DEFAULT_RESULT_CAP_BYTES) keptBytes -= 1;
-  return envelope(keptBytes);
+function cutModelEnvelope(envelope: string): string {
+  const storedBytes = Buffer.byteLength(envelope);
+  const digits = String(storedBytes).length;
+  const savedHandleBytes = "result-".length + 64 + ".txt".length;
+  const savedWrapperBytes =
+    '<tool_result_preview handle="'.length +
+    savedHandleBytes +
+    '" stored_bytes="'.length +
+    digits +
+    '">\n'.length +
+    "\n</tool_result_preview>\n<tool_result_handle>".length +
+    savedHandleBytes +
+    "</tool_result_handle>\nFull result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.".length;
+  const budget = DEFAULT_RESULT_CAP_BYTES - savedWrapperBytes;
+  const markerMaxBytes = "\n... [omitted ".length + digits + " of ".length + digits + " bytes] ...\n".length;
+  const avail = budget - markerMaxBytes;
+  const headEnd = avail - Math.floor(avail / 2);
+  const tailStart = storedBytes - (avail - headEnd);
+  const omitted = tailStart - headEnd;
+  const preview =
+    envelope.slice(0, headEnd) +
+    `\n... [omitted ${omitted} of ${storedBytes} bytes] ...\n` +
+    envelope.slice(tailStart);
+  return `<tool_result_preview stored_bytes="${storedBytes}">\n${preview}\n</tool_result_preview>\nFull result was not saved (--no-save); no handle is available.`;
 }
 
 function preserveHttpFailure(
@@ -314,7 +334,7 @@ describe("modern MCP Streamable HTTP", () => {
 
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("status     ready, 1 tool");
+    expect(result.stdout).toContain("status     ready · 1 tool");
     expect(result.stdout).toContain("version    2025-11-25");
     expect(result.stdout).toContain("echo  MongoDB managed compatibility fixture");
     expect(fixture.requests.map((entry) => entry.message.method)).toEqual([
@@ -347,7 +367,7 @@ describe("modern MCP Streamable HTTP", () => {
 
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("status     ready, 1 tool");
+    expect(result.stdout).toContain("status     ready · 1 tool");
     expect(result.stdout).toContain("version    2025-03-26");
     expect(fixture.requests.map((entry) => entry.message.method)).toEqual([
       "server/discover",
@@ -389,6 +409,40 @@ describe("modern MCP Streamable HTTP", () => {
       "server/discover",
       "initialize",
     ]);
+  }, 25_000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+  ])("an SSL_CERT_FILE that %s is the reason an HTTPS server is down", async (_what, makeFile) => {
+    let connections = 0;
+    const listener = createServer((socket) => { connections += 1; socket.destroy(); });
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = (listener.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/mcp`;
+    const root = createRoot("bad-ssl-cert-file", { url });
+    // `fx mcp show` waits out the startup time of a server that is retrying.
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { fixture: { type: "http", url, startup_timeout_ms: 1_000 } },
+    }));
+    try {
+      const result = await runFx(["mcp", "show", "fixture"], {
+        cwd: root.workspace,
+        env: {
+          HOME: root.home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          SSL_CERT_FILE: makeFile(root.root),
+        },
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain("error      SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(connections).toBe(0);
+    } finally {
+      listener.close();
+    }
   }, 25_000);
 
   test("top-level mcp add persists HTTP and a later ask calls it", async () => {
@@ -975,6 +1029,30 @@ describe("modern MCP Streamable HTTP", () => {
     assertModernWire(fixture);
   }, 30_000);
 
+  test("fresh fx ask keeps a text copy that carries annotations or _meta as the server sent it", async () => {
+    fixture = startModernMcpHttpFixture("structured_duplicate_annotated");
+    const root = createRoot("structured-duplicate-annotated", fixture, 5_000, true);
+    gateway = startToolGateway("Structured annotated complete.");
+
+    const result = await runFx(
+      ["ask", "--json", "--auto", "--no-save", "Call the duplicate fixture."],
+      {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+        timeoutMs: 20_000,
+      },
+    );
+
+    preserveHttpFailure("structured-duplicate-annotated", root, result, fixture, gateway);
+    expect(JSON.parse(result.stdout).output).toContain("Structured annotated complete.");
+    const sent = structuredDuplicateResult("structured_duplicate_annotated", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
+    // `structuredContent` holds none of an item's `annotations` or `_meta`, so neither item is a copy.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
+      JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } }),
+    );
+    assertModernWire(fixture);
+  }, 30_000);
+
   test("fresh fx ask gives the model an error result whole when its text repeats its structured content", async () => {
     fixture = startModernMcpHttpFixture("structured_duplicate_error");
     const root = createRoot("structured-duplicate-error", fixture, 5_000, true);
@@ -1016,14 +1094,73 @@ describe("modern MCP Streamable HTTP", () => {
     preserveHttpFailure("structured-duplicate-large", root, result, fixture, gateway);
     expect(JSON.parse(result.stdout).output).toContain("Structured large complete.");
     const sent = structuredDuplicateResult("structured_duplicate_large", `${MODERN_HTTP_TOOL_RESULT}:hello`)!;
-    const whole = JSON.stringify({ server: "fixture", tool: TOOL_NAME, result: { ...sent, isError: false } });
-    // A result over the cap keeps only the start of its text, and its structuredContent goes, so the
-    // text copy stays: the model gets the first part of the data, not just the cut marker.
-    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(
-      cutModelEnvelope(sent.content[0]!.text, Buffer.byteLength(whole)),
-    );
+    const deduped = JSON.stringify({
+      server: "fixture",
+      tool: TOOL_NAME,
+      result: { content: [], structuredContent: sent.structuredContent, isError: false },
+    });
+    // Both saved and --no-save deduplicate the duplicate text copy and cut the same
+    // full structured envelope head+tail to 16 KiB with identical preview bytes.
+    expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toBe(cutModelEnvelope(deduped));
     assertModernWire(fixture);
   }, 30_000);
+
+  test("fresh fx ask --no-save matches saved HTTP structured MCP views byte-for-byte", async () => {
+    const stripPreview = (text: string) => {
+      const startTagEnd = text.indexOf('">\n');
+      const endTag = text.lastIndexOf("\n</tool_result_preview>\n");
+      expect(startTagEnd).toBeGreaterThan(0);
+      expect(endTag).toBeGreaterThan(startTagEnd);
+      return text.slice(startTagEnd + 3, endTag);
+    };
+
+    for (const c of [
+      { mode: "structured_only_40k" as const, expectCut: true, mustContain: ["HTTP_STRUCT_HEAD", "HTTP_STRUCT_TAIL"] },
+      { mode: "structured_summary_40k" as const, expectCut: true, mustContain: ["Summary: HTTP structured payload attached.", "HTTP_SUM_HEAD", "HTTP_SUM_TAIL"] },
+      { mode: "structured_only_small" as const, expectCut: false, mustContain: ['"structuredContent":{"echo":"'] },
+    ]) {
+      fixture = startModernMcpHttpFixture(c.mode);
+      const savedRoot = createRoot(`http-parity-saved-${c.mode}`, fixture, 5_000, true);
+      gateway = startToolGateway("HTTP saved ok.");
+      const savedRes = await runFx(["ask", "--json", "--auto", "Call the HTTP structured fixture."], {
+        cwd: savedRoot.workspace,
+        env: fixtureEnv(savedRoot, gateway),
+        timeoutMs: 20_000,
+      });
+      expect(savedRes.code).toBe(0);
+      const savedOut = toolResultText(gateway.requests[2]!.body, "call_mcp");
+      gateway.stop();
+
+      const unsavedRoot = createRoot(`http-parity-unsaved-${c.mode}`, fixture, 5_000, true);
+      gateway = startToolGateway("HTTP unsaved ok.");
+      const unsavedRes = await runFx(["ask", "--json", "--auto", "--no-save", "Call the HTTP structured fixture."], {
+        cwd: unsavedRoot.workspace,
+        env: fixtureEnv(unsavedRoot, gateway),
+        timeoutMs: 20_000,
+      });
+      expect(unsavedRes.code).toBe(0);
+      const unsavedOut = toolResultText(gateway.requests[2]!.body, "call_mcp");
+      gateway.stop();
+      fixture.stop();
+      fixture = null;
+      gateway = null;
+
+      expect(Buffer.byteLength(savedOut)).toBeLessThanOrEqual(16 * 1024);
+      expect(Buffer.byteLength(unsavedOut)).toBeLessThanOrEqual(16 * 1024);
+      for (const needle of c.mustContain) {
+        expect(savedOut).toContain(needle);
+        expect(unsavedOut).toContain(needle);
+      }
+      if (!c.expectCut) {
+        expect(unsavedOut).toBe(savedOut);
+      } else {
+        expect(savedOut).toContain("<tool_result_preview handle=");
+        expect(unsavedOut).toContain("<tool_result_preview stored_bytes=");
+        expect(unsavedOut).not.toContain("<tool_result_handle>");
+        expect(stripPreview(unsavedOut)).toBe(stripPreview(savedOut));
+      }
+    }
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())(
     "the TUI resumes a modern HTTP operation after validated form elicitation",

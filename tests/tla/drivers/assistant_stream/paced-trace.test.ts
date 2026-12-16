@@ -2,30 +2,151 @@
 // along StreamTail.tla / StreamTailTrace.tla.
 //
 // Runs the built fx in tmux (FX_PERMISSION_MODE=ask, FX_SOUND=0) against a fake
-// gateway across three streaming fixtures, polls the tmux pane every 5 ms on
-// fixture (a) to measure peak newly revealed words per frame, parses
-// FX_TRACE_LOG (FX_TRACE_SCOPES=pacer), and checks each trace with TLC.
+// gateway across four streaming fixtures, checks on fx's own terminal tape
+// (FX_RECORD) that complete paragraphs appear in one paint frame without
+// intermediate timed word steps, parses FX_TRACE_LOG (FX_TRACE_SCOPES=pacer),
+// and checks each trace with TLC against TraceNextFrameShowsAll and
+// TraceNoLossAtFinish. A paint fx wrote in two writes counts as one frame
+// (FXC-3825).
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifacts, binary, targetHelpers } from "../lib/context";
+import { artifacts, binary, targetHelpers, targetModule } from "../lib/context";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
+import { observedScreen } from "./screen";
+
+const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 const TIMEOUT_MS = 30_000;
-const PANE_POLL_MS = 5;
+
+// FXC-4133: the driver's screen reader took ESC and one byte as an escape,
+// so the B of ESC ( B stayed on the row as a cell.
+test("the screen reader leaves no byte of ESC 7 or ESC ( B on a row", () => {
+  const row = observedScreen("w1 \x1b7w2\x1b(B w3\x1b$(B", { headingKey: "none" }, 1).rows[0]!;
+  expect({ text: row.text, cells: row.cells.map((cell) => cell.text) }).toEqual({ text: "w1 w2 w3", cells: ["w1", "w2", "w3"] });
+});
+// The pane is read only to observe stream milestones and turn end; the tape counts the frames.
+const PANE_POLL_MS = 20;
+// Kept for the pure newWordsPerFrame unit tests below.
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
-// pacer.zig: reveal_drain_window_ns = 100 ms, reveal_frame_ns = 16 ms -> ceil(100 / 16) = 7.
-const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
+// The words fixture (a) sends.
+const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
+const FIXTURE_A_BURST_WORDS = /\bpa\d{2}\b/g;
+const FIXTURE_C_WORDS = /\bpc\d{2}\b/g;
+const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
 
 type PacerEvent =
   | { type: "slot_queued"; backlog: number }
-  | { type: "reveal"; k: number; backlog: number; rate: number; window: number; finish: number; finishing: number }
+  | { type: "reveal"; k: number; backlog: number; finishing: number }
   | { type: "finish_deferred"; backlog: number }
   | { type: "finish_fired"; pending: number; slots: number };
 
 function words(prefix: string, start: number, count: number): string {
   return Array.from({ length: count }, (_, i) => `${prefix}${String(start + i).padStart(2, "0")}`).join(" ");
+}
+
+// An SGR, a cursor move, or any other control sequence, an OSC, or any other
+// escape: ESC, bytes 0x20 to 0x2F, and a final byte 0x30 to 0x7E (ECMA-35),
+// such as the cursor probe's ESC 7 and ESC 8, the reset's ESC c, and the
+// exit's ESC >.
+const CONTROL_SEQUENCE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g;
+
+type TapeFrame = { payload: Uint8Array };
+
+// fx brackets each paint in a synchronized update (`terminal_diff.zig`).
+const SYNC_BEGIN = "\x1b[?2026h";
+const SYNC_END = "\x1b[?2026l";
+
+/// The paints in fx's tape frames. A write the terminal took only in part
+/// leaves the rest of its paint to a later write, so the bytes from a
+/// synchronized update's begin to its end are one paint, however many frames
+/// they span and wherever a write cut them, its markers included. Outside
+/// such a bracket, each frame is a paint, and so is the text before a begin
+/// marker. A frame that ends inside an escape ends after it, as a terminal
+/// reads the escape whole.
+function paintsOf(frames: TapeFrame[]): Uint8Array[] {
+  const stream = Buffer.concat(frames.map((frame) => frame.payload));
+  let offset = 0;
+  const frameEnds = frames.map((frame) => (offset += frame.payload.length));
+  const escapes = [...stream.toString("latin1").matchAll(CONTROL_SEQUENCE)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
+  // Frame ends come in order, so the escape that holds one is never before
+  // the escape that held the last.
+  let nextEscape = 0;
+  const afterEscape = (cut: number) => {
+    while (nextEscape < escapes.length && escapes[nextEscape].end <= cut) nextEscape += 1;
+    const escape = escapes[nextEscape];
+    return escape !== undefined && escape.start < cut ? escape.end : cut;
+  };
+  const cuts: number[] = [];
+  let open = false;
+  let at = 0;
+  let nextFrame = 0;
+  for (;;) {
+    const marker = open ? SYNC_END : SYNC_BEGIN;
+    const found = stream.indexOf(marker, at, "latin1");
+    const limit = found < 0 ? stream.length : open ? found + marker.length : found;
+    for (; nextFrame < frameEnds.length && frameEnds[nextFrame] <= limit; nextFrame += 1) {
+      if (!open) cuts.push(afterEscape(frameEnds[nextFrame]));
+    }
+    if (found < 0) break;
+    at = found + marker.length;
+    cuts.push(open ? at : found);
+    open = !open;
+  }
+  const paints: Uint8Array[] = [];
+  let start = 0;
+  for (const cut of [...new Set(cuts)].sort((a, b) => a - b)) {
+    if (cut > start) paints.push(stream.subarray(start, cut));
+    start = cut;
+  }
+  if (start < stream.length) paints.push(stream.subarray(start));
+  return paints;
+}
+
+/// The words matching `pattern` that each paint on fx's tape (`paintsOf`)
+/// shows for the first time, one count for each paint that shows any, and
+/// every word it saw. Control sequences read as spaces, so a cursor move
+/// between two words keeps them apart; a word drawn again, as a repaint does,
+/// counts once.
+function newWordsPerFrame(frames: TapeFrame[], pattern: RegExp): { deltas: number[]; seen: Set<string> } {
+  const seen = new Set<string>();
+  const deltas: number[] = [];
+  const decoder = new TextDecoder();
+  for (const paint of paintsOf(frames)) {
+    const text = decoder.decode(paint).replace(CONTROL_SEQUENCE, " ");
+    let added = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (!seen.has(match[0])) {
+        seen.add(match[0]);
+        added += 1;
+      }
+    }
+    if (added > 0) deltas.push(added);
+  }
+  return { deltas, seen };
+}
+
+/// The words matching `pattern` that fx wrote outside a synchronized update.
+/// There each write is a paint of its own (`paintsOf`), so a paint that a
+/// write cut counts as two, and a burst too large for one frame can pass. fx
+/// writes all its words there with `FX_SYNC_UPDATES=0` or `TERM=dumb`
+/// (`shell_runtime.zig` `syncUpdatesEnabledForValues`). An update with no end
+/// yet is the paint fx was writing when the tape was read.
+function wordsOutsideSyncUpdates(frames: TapeFrame[], pattern: RegExp): string[] {
+  const stream = Buffer.concat(frames.map((frame) => frame.payload));
+  const decoder = new TextDecoder();
+  const outside: string[] = [];
+  let at = 0;
+  for (;;) {
+    const begin = stream.indexOf(SYNC_BEGIN, at, "latin1");
+    outside.push(decoder.decode(stream.subarray(at, begin < 0 ? stream.length : begin)).replace(CONTROL_SEQUENCE, " "));
+    if (begin < 0) break;
+    const end = stream.indexOf(SYNC_END, begin + SYNC_BEGIN.length, "latin1");
+    if (end < 0) break;
+    at = end + SYNC_END.length;
+  }
+  return [...outside.join(" ").matchAll(pattern)].map((match) => match[0]);
 }
 
 function parsePacerTrace(raw: string): PacerEvent[] {
@@ -37,16 +158,13 @@ function parsePacerTrace(raw: string): PacerEvent[] {
       out.push({ type: "slot_queued", backlog: Number(slotQueued[1]) });
       continue;
     }
-    const reveal = /\breveal k=(\d+) backlog=(\d+) rate_steps=(\d+) window_steps=(\d+) finish_steps=(\d+) finishing=(\d+)/.exec(line);
+    const reveal = /\breveal k=(\d+) backlog=(\d+).*?\bfinishing=(\d+)/.exec(line);
     if (reveal) {
       out.push({
         type: "reveal",
         k: Number(reveal[1]),
         backlog: Number(reveal[2]),
-        rate: Number(reveal[3]),
-        window: Number(reveal[4]),
-        finish: Number(reveal[5]),
-        finishing: Number(reveal[6]),
+        finishing: Number(reveal[3]),
       });
       continue;
     }
@@ -69,7 +187,7 @@ function toTlaSeq(events: PacerEvent[]): string {
       case "slot_queued":
         return `[type |-> "slot_queued", backlog |-> ${ev.backlog}]`;
       case "reveal":
-        return `[type |-> "reveal", k |-> ${ev.k}, backlog |-> ${ev.backlog}, rate |-> ${ev.rate}, window |-> ${ev.window}, finish |-> ${ev.finish}, finishing |-> ${ev.finishing}]`;
+        return `[type |-> "reveal", k |-> ${ev.k}, backlog |-> ${ev.backlog}, finishing |-> ${ev.finishing}]`;
       case "finish_deferred":
         return `[type |-> "finish_deferred", backlog |-> ${ev.backlog}]`;
       case "finish_fired":
@@ -102,14 +220,13 @@ async function checkTraceWithTlc(name: string, events: PacerEvent[]) {
         "SPECIFICATION TraceSpec",
         "CONSTANTS",
         "    MaxLen = 1",
-        '    Variant = "design_paced"',
+        '    Variant = "design_next_frame"',
         "    ScreenRows = 3",
         "    ScrollLag = 0",
         "    ChunkMax = 1",
-        `    W = ${PACER_WINDOW_FRAMES}`,
+        "    W = 1",
         "INVARIANTS",
-        "    RevealInBounds",
-        "    TraceBoundedStall",
+        "    TraceNextFrameShowsAll",
         "    TraceNoLossAtFinish",
         "    NotAllMatched",
         "",
@@ -170,13 +287,14 @@ async function runFixtureInTui(
   name: string,
   prompt: string,
   responseFactory: () => Response,
-  options: { pollWords?: RegExp; expectedEndText: string },
+  options: { frameWords?: RegExp; expectedEndText: string },
 ) {
   const { startFakeGateway, FAKE_GATEWAY_MODEL, TmuxSession, turnSettled, hasEmptyComposer } = await targetHelpers();
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-paced-${name}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log");
+  const tapePath = join(root, "session.fxtape");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
@@ -186,8 +304,6 @@ async function runFixtureInTui(
 
   const gateway = startFakeGateway([() => responseFactory()]);
   let session: InstanceType<typeof TmuxSession> | null = null;
-  const wordDeltas: number[] = [];
-  let maxNewWordsPerFrame = 0;
 
   try {
     session = await TmuxSession.create({
@@ -209,6 +325,10 @@ async function runFixtureInTui(
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "pacer",
+        FX_RECORD: tapePath,
+        // The words per paint need fx's synchronized updates
+        // (`wordsOutsideSyncUpdates`), whatever the shell holds.
+        FX_SYNC_UPDATES: "1",
         NO_COLOR: "1",
       },
       width: 140,
@@ -220,24 +340,10 @@ async function runFixtureInTui(
     await session.sendLiteral(prompt);
     session.sendKeysImmediate(["Enter"]);
 
-    const seenWords = new Set<string>();
     const deadline = Date.now() + TIMEOUT_MS;
     let settledSince: number | null = null;
     while (Date.now() < deadline) {
       const pane = await session.capturePane();
-      if (options.pollWords) {
-        let added = 0;
-        for (const match of pane.matchAll(options.pollWords)) {
-          if (!seenWords.has(match[0])) {
-            seenWords.add(match[0]);
-            added += 1;
-          }
-        }
-        if (added > 0) {
-          wordDeltas.push(added);
-          if (added > maxNewWordsPerFrame) maxNewWordsPerFrame = added;
-        }
-      }
       const done = pane.includes(options.expectedEndText) && turnSettled(pane) && hasEmptyComposer(pane);
       if (done) {
         settledSince ??= Date.now();
@@ -252,6 +358,16 @@ async function runFixtureInTui(
       throw new Error(`fixture ${name} timed out waiting for ${options.expectedEndText}.\nPane:\n${lastPane}`);
     }
 
+    // fx is still running, so the last frame on the tape can be half written.
+    const frames: TapeFrame[] = await readWholeStdoutFrames(tapePath, TIMEOUT_MS);
+    const unbracketed = options.frameWords ? wordsOutsideSyncUpdates(frames, options.frameWords) : [];
+    if (unbracketed.length > 0) {
+      throw new Error(
+        `fixture ${name}: fx wrote ${unbracketed.length} words outside a synchronized update (${unbracketed.slice(0, 5).join(" ")}), so a paint that a write cut would count as two`,
+      );
+    }
+    const { deltas: wordDeltas, seen: wordsSeen } = options.frameWords ? newWordsPerFrame(frames, options.frameWords) : { deltas: [], seen: new Set<string>() };
+    const maxNewWordsPerFrame = Math.max(0, ...wordDeltas);
     const traceRaw = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
     const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
     const events = parsePacerTrace(traceRaw);
@@ -261,11 +377,12 @@ async function runFixtureInTui(
       binary,
       maxNewWordsPerFrame,
       wordDeltas,
+      wordsSeen: [...wordsSeen],
       eventCount: events.length,
       events,
       stderr,
     });
-    return { events, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, fullScreen };
+    return { events, frames, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, wordsSeen, fullScreen };
   } finally {
     await session?.kill();
     gateway.stop();
@@ -273,32 +390,88 @@ async function runFixtureInTui(
   }
 }
 
-describe("paced TUI trace against StreamTailTrace", () => {
-  test("fixture (a): 24-word burst then single words reveals smoothly and passes TLC", async () => {
+// FXC-3978: with no synchronized updates, as with FX_SYNC_UPDATES=0, the
+// counts read each write as a paint and could not fail.
+describe("wordsOutsideSyncUpdates", () => {
+  const frame = (text: string): TapeFrame => ({ payload: Buffer.from(text, "utf8") });
+  const update = (text: string): string => `${SYNC_BEGIN}\x1b[?25l${text}${SYNC_END}\x1b[?25h`;
+
+  test("a 13-word paint with no synchronized update, cut in two, passes the counts and is refused here", () => {
+    const burst = `${words("pa", 1, 13)}\x1b[1;1H`;
+    const cut = burst.indexOf("pa08");
+    const frames = [frame(burst.slice(0, cut)), frame(burst.slice(cut))];
+    expect(newWordsPerFrame(frames, FIXTURE_A_WORDS).deltas).toEqual([7, 6]);
+    expect(wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS)).toHaveLength(13);
+  });
+
+  test("words between two updates are found wherever a write cut the markers", () => {
+    const stream = `${update("pa01 pa02")}pa03\x1b[2K${update("pa04")}`;
+    for (let cut = 1; cut < stream.length; cut += 1) {
+      const frames = [frame(stream.slice(0, cut)), frame(stream.slice(cut))];
+      expect({ cut, outside: wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS) }).toEqual({ cut, outside: ["pa03"] });
+    }
+  });
+
+  test("words inside updates, and in an update with no end yet, are not outside one", () => {
+    const frames = [frame(update("pa01")), frame(`${SYNC_BEGIN}pa02 pa03`)];
+    expect(wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS)).toEqual([]);
+    expect(wordsOutsideSyncUpdates([], FIXTURE_A_WORDS)).toEqual([]);
+  });
+});
+
+describe("StreamTailTrace checker self-check", () => {
+  test("rejects deliberate word-pacing delay where k < backlog", async () => {
+    const delayed: PacerEvent[] = [
+      { type: "slot_queued", backlog: 4 },
+      { type: "reveal", k: 2, backlog: 4, finishing: 0 },
+      { type: "reveal", k: 2, backlog: 2, finishing: 0 },
+      { type: "finish_fired", pending: 0, slots: 0 },
+    ];
+    const tlc = await checkTraceWithTlc("selfcheck-delayed", delayed);
+    expect(tlc.violated).toBe("TraceNextFrameShowsAll");
+  }, 60_000);
+
+  test("rejects finish fired while bytes or slots remain pending", async () => {
+    const lossy: PacerEvent[] = [
+      { type: "slot_queued", backlog: 1 },
+      { type: "finish_fired", pending: 5, slots: 1 },
+    ];
+    const tlc = await checkTraceWithTlc("selfcheck-loss", lossy);
+    expect(tlc.violated).toBe("TraceNoLossAtFinish");
+  }, 60_000);
+});
+
+describe("next-frame TUI trace against StreamTailTrace", () => {
+  test("fixture (a): 24-word complete paragraph appears in one paint frame without intermediate word steps and passes TLC", async () => {
     const burst = words("pa", 1, 24);
     const run = await runFixtureInTui(
       "burst24",
       "1111",
       () =>
         sseResponse(async (send, finish) => {
-          send(`${burst} `);
+          send(`${burst}\n\n`);
           await Bun.sleep(220);
           for (let i = 1; i <= 4; i++) {
-            send(`ps0${i} `);
+            send(`ps0${i}\n`);
             await Bun.sleep(30);
           }
           finish();
         }),
-      { pollWords: /\b(?:pa\d{2}|ps\d{2})\b/g, expectedEndText: "ps04" },
+      { frameWords: FIXTURE_A_WORDS, expectedEndText: "ps04" },
     );
 
-    console.log(`[fixture a] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
+    const burstPaint = newWordsPerFrame(run.frames, FIXTURE_A_BURST_WORDS);
+    const reveals = run.events.filter((e) => e.type === "reveal");
+    console.log(
+      `[fixture a] binary=${binary} burstDeltas=${JSON.stringify(burstPaint.deltas)} allDeltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`,
+    );
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pa01");
     expect(run.fullScreen).toContain("ps04");
-    expect(run.maxNewWordsPerFrame).toBeLessThanOrEqual(MAX_NEW_WORDS_PER_FRAME_A);
-
-    const reveals = run.events.filter((e) => e.type === "reveal");
+    expect(run.wordsSeen.size).toBe(28);
+    // All 24 words of the complete paragraph appear together in one paint frame.
+    expect(burstPaint.seen.size).toBe(24);
+    expect(burstPaint.deltas).toEqual([24]);
     expect(reveals.length).toBeGreaterThan(0);
 
     const tlc = await checkTraceWithTlc("burst24", run.events);
@@ -320,7 +493,7 @@ describe("paced TUI trace against StreamTailTrace", () => {
           await Bun.sleep(40);
           send("const gamma = alpha + beta;\n```\n\n");
           await Bun.sleep(220);
-          send(closeProse);
+          send(`${closeProse}\n\n`);
           finish();
         }),
       { expectedEndText: "pb24" },
@@ -340,31 +513,193 @@ describe("paced TUI trace against StreamTailTrace", () => {
     expect(tlc.violated).toBe("NotAllMatched");
   }, 60_000);
 
-  test("fixture (c): 60-word paragraph before finish exercises finish deadline and passes TLC", async () => {
+  test("fixture (c): 60-word paragraph before finish shows in one paint frame without post-finish animation and passes TLC", async () => {
     const para60 = words("pc", 1, 60);
     const run = await runFixtureInTui(
       "finish60",
       "3333",
       () =>
         sseResponse(async (send, finish) => {
-          send(para60);
+          send(`${para60}\n\n`);
           finish();
         }),
-      { expectedEndText: "pc60" },
+      { frameWords: FIXTURE_C_WORDS, expectedEndText: "pc60" },
     );
 
-    console.log(`[fixture c] binary=${binary} events=${run.events.length}`);
+    console.log(`[fixture c] binary=${binary} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pc01");
     expect(run.fullScreen).toContain("pc60");
+    expect(run.wordsSeen.size).toBe(60);
+    expect(run.wordDeltas).toEqual([60]);
 
     const reveals = run.events.filter((e) => e.type === "reveal");
     expect(reveals.length).toBeGreaterThan(0);
-    expect(run.events.some((e) => e.type === "finish_deferred")).toBe(true);
-    expect(run.events.some((e) => e.type === "finish_fired")).toBe(true);
 
     const tlc = await checkTraceWithTlc("finish60", run.events);
     console.log(`[fixture c TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
     expect(tlc.violated).toBe("NotAllMatched");
   }, 60_000);
+
+  test("fixture (d): complete paragraph after a rule shows together in one paint frame and passes TLC", async () => {
+    const before = words("pd", 1, 12);
+    const after = words("pe", 1, 12);
+    const run = await runFixtureInTui(
+      "rule",
+      "4444",
+      () =>
+        sseResponse(async (send, finish) => {
+          send(`${before}\n\n`);
+          await Bun.sleep(400);
+          send(`---\n\n${after}\n\n`);
+          await Bun.sleep(400);
+          finish();
+        }),
+      { frameWords: FIXTURE_D_WORDS, expectedEndText: "pe12" },
+    );
+
+    console.log(`[fixture d] binary=${binary} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
+    expect(run.stderr).toBe("");
+    expect(run.fullScreen).toContain("pd12");
+    expect(run.fullScreen).toContain("pe12");
+    expect(run.wordsSeen.size).toBe(12);
+    expect(run.wordDeltas).toEqual([12]);
+
+    const tlc = await checkTraceWithTlc("rule", run.events);
+    console.log(`[fixture d TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
+    expect(tlc.violated).toBe("NotAllMatched");
+  }, 60_000);
+});
+
+describe("newWordsPerFrame", () => {
+  const frame = (text: string): TapeFrame => ({ payload: Buffer.from(text, "utf8") });
+  // As fx writes a paint (`terminal_diff.zig`): the cursor shows again after
+  // the end marker.
+  const paint = (text: string): string => `${SYNC_BEGIN}\x1b[?25l${text}\x1b[1;1H${SYNC_END}\x1b[?25h`;
+  // Any word, so a piece of an escape that reads as text counts too.
+  const ANY_WORD = /\b\w+\b/g;
+  const burst = paint(words("pa", 1, 13));
+  const next = paint("pa14 pa15");
+
+  test("empty and blank frames show no words", () => {
+    const { deltas, seen } = newWordsPerFrame([frame(""), frame("   \r\n"), frame(paint("")), frame("\x1b[2J\x1b[H")], FIXTURE_A_WORDS);
+    expect(deltas).toEqual([]);
+    expect(seen.size).toBe(0);
+  });
+
+  // The escapes below `@` and above `_`, and one with an intermediate byte.
+  const OTHER_ESCAPES = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B"];
+
+  test("a CSI, an OSC, or any other escape between two words keeps them apart", () => {
+    for (const between of ["\x1b[1C", "\x1b[38;5;1m", "\x1b]8;;https://x.example\x1b\\", "\x1b]0;title\x07", "\x1bM", ...OTHER_ESCAPES]) {
+      for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+        const { deltas, seen } = newWordsPerFrame([frame(`pa01${between}pa02`)], pattern);
+        expect({ between, pattern: pattern.source, deltas, seen: [...seen] }).toEqual({ between, pattern: pattern.source, deltas: [2], seen: ["pa01", "pa02"] });
+      }
+    }
+  });
+
+  test("a write cut inside an escape outside a paint leaves the escape whole", () => {
+    // FXC-3978: ESC 7 was no escape to the counter, so the `7` began the
+    // next paint and hid the word after it.
+    for (const escape of OTHER_ESCAPES) {
+      for (let cut = 1; cut < escape.length; cut += 1) {
+        const frames = [frame(`pa01 ${escape.slice(0, cut)}`), frame(`${escape.slice(cut)}pa02`)];
+        for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+          const { deltas, seen } = newWordsPerFrame(frames, pattern);
+          expect({ escape, cut, pattern: pattern.source, deltas, seen: [...seen] }).toEqual({ escape, cut, pattern: pattern.source, deltas: [1, 1], seen: ["pa01", "pa02"] });
+        }
+      }
+    }
+  });
+
+  test("a repaint counts each word once", () => {
+    const frames = [frame(paint("pa01 pa02")), frame(paint("\x1b[2Jpa01 pa02 pa03")), frame(paint("pa01 pa02 pa03"))];
+    expect(newWordsPerFrame(frames, FIXTURE_A_WORDS).deltas).toEqual([2, 1]);
+  });
+
+  test("13 new words in one frame pass fixture (a)'s limit of 12, and 12 do not", () => {
+    for (const count of [12, 13]) {
+      const { deltas } = newWordsPerFrame([frame(paint(words("pa", 1, count)))], FIXTURE_A_WORDS);
+      expect(deltas).toEqual([count]);
+      expect(Math.max(...deltas) > MAX_NEW_WORDS_PER_FRAME_A).toBe(count === 13);
+    }
+  });
+
+  test("a word the tape never shows is missing from the words seen", () => {
+    const { seen } = newWordsPerFrame([frame(paint("pa01 pa03")), frame(paint("ps01"))], FIXTURE_A_WORDS);
+    expect([...seen].sort()).toEqual(["pa01", "pa03", "ps01"]);
+  });
+
+  test("a paint fx wrote in two writes counts as one frame, wherever the cut fell", () => {
+    // FXC-3825: a write the terminal took only in part leaves the rest of the
+    // paint to a later write, and 13 new words read as 7 and 6.
+    const cuts = { between_words: burst.indexOf("pa08"), mid_word: burst.indexOf("pa08") + 2, in_begin: burst.indexOf(SYNC_BEGIN) + 3, in_end: burst.indexOf(SYNC_END) + 3 };
+    for (const [where, cut] of Object.entries(cuts)) {
+      for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+        const frames = [frame(burst.slice(0, cut)), frame(burst.slice(cut)), frame(next)];
+        expect({ where, pattern: pattern.source, deltas: newWordsPerFrame(frames, pattern).deltas }).toEqual({ where, pattern: pattern.source, deltas: [13, 2] });
+      }
+    }
+    // One write that ends a paint and starts the next keeps them apart.
+    const joined = burst + next;
+    const frames = [frame(joined.slice(0, burst.indexOf("pa08"))), frame(joined.slice(burst.indexOf("pa08")))];
+    expect(newWordsPerFrame(frames, FIXTURE_A_WORDS).deltas).toEqual([13, 2]);
+  });
+
+  test("a write cut inside a paint's end marker leaves the paint whole", () => {
+    // FXC-4004: the paint ended at the marker's first byte, so the rest of
+    // the marker, `2026l`, began a paint of its own and read as a word.
+    const end = burst.indexOf(SYNC_END) + SYNC_END.length;
+    for (let cut = burst.indexOf(SYNC_END) + 1; cut < end; cut += 1) {
+      const frames = [frame(burst.slice(0, cut)), frame(burst.slice(cut)), frame(next)];
+      const paints = paintsOf(frames).map((bytes) => Buffer.from(bytes).toString("latin1"));
+      expect({ cut, first: paints[0], deltas: newWordsPerFrame(frames, ANY_WORD).deltas }).toEqual({ cut, first: burst.slice(0, end), deltas: [13, 2] });
+    }
+  });
+
+  test("one write cut anywhere in two paints counts them as 13 and 2", () => {
+    // Also inside the cursor's escape after an end marker, which a terminal
+    // reads whole.
+    const joined = burst + next;
+    const wrong: string[] = [];
+    for (let cut = 1; cut < joined.length; cut += 1) {
+      for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+        const { deltas } = newWordsPerFrame([frame(joined.slice(0, cut)), frame(joined.slice(cut))], pattern);
+        if (deltas.join() !== "13,2") wrong.push(`${cut} ${pattern.source} [${deltas}]`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  test("words before a begin marker are a paint of their own", () => {
+    const text = `pa01 ${paint("pa02")}`;
+    expect(newWordsPerFrame([frame(text)], FIXTURE_A_WORDS).deltas).toEqual([1, 1]);
+    // Also when a write cut the begin marker.
+    const cut = text.indexOf(SYNC_BEGIN) + 3;
+    expect(newWordsPerFrame([frame(text.slice(0, cut)), frame(text.slice(cut))], FIXTURE_A_WORDS).deltas).toEqual([1, 1]);
+  });
+
+  test("no frames, an unclosed begin marker, and an end marker with no begin", () => {
+    expect(paintsOf([])).toEqual([]);
+    expect(newWordsPerFrame([], ANY_WORD).deltas).toEqual([]);
+    // A begin marker that never ends keeps the rest of the tape in its paint.
+    expect(newWordsPerFrame([frame(`${SYNC_BEGIN}pa01 `), frame("pa02")], FIXTURE_A_WORDS).deltas).toEqual([2]);
+    // An end marker with no begin ends nothing: each frame is a paint.
+    expect(newWordsPerFrame([frame(`pa01${SYNC_END}`), frame("pa02")], FIXTURE_A_WORDS).deltas).toEqual([1, 1]);
+  });
+
+  test("a character a write cut in two stays whole in its paint", () => {
+    const bytes = Buffer.from(paint("pa01 \u00e9 pa02"), "utf8");
+    const cut = bytes.indexOf(Buffer.from("\u00e9", "utf8")) + 1;
+    const frames = [{ payload: bytes.subarray(0, cut) }, { payload: bytes.subarray(cut) }];
+    // The cursor's escape after the end marker is a paint of its own.
+    const paints = paintsOf(frames).map((paintBytes) => new TextDecoder().decode(paintBytes));
+    expect(paints).toEqual([paint("pa01 \u00e9 pa02").slice(0, -"\x1b[?25h".length), "\x1b[?25h"]);
+    expect(newWordsPerFrame(frames, ANY_WORD).deltas).toEqual([2]);
+  });
+
+  test("writes outside a synchronized update count as frames of their own", () => {
+    expect(newWordsPerFrame([frame("pa01 pa02"), frame("pa03")], FIXTURE_A_WORDS).deltas).toEqual([2, 1]);
+  });
 });

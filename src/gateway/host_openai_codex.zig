@@ -7,11 +7,11 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const openai_codex = @import("openai_codex.zig");
 const openai_codex_models = @import("openai_codex_models.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +27,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .build_request_fn = buildRequest,
         .project_replay_fn = responses_protocol.selectReplayParts,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     };
 }
 
@@ -57,7 +58,8 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    // The host sent the account's token, which the answer can quote.
+    defer secret.zeroAndFree(alloc, body);
     return openai_codex_models.catalogFromBody(alloc, body);
 }
 
@@ -96,18 +98,12 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0..count], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
+    defer reader.deinit();
     const result = openai_codex.completeFromStream(alloc, request, &reader.interface, null) catch |err| switch (err) {
         error.ReadFailed => return host_stream.readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -175,6 +171,100 @@ test "host Codex stream returns the error body of a rejected request" {
     try std.testing.expectEqual(@as(usize, 1), fake.closed);
 }
 
+test "host Codex stream masks the token a refusal quotes, plain and JSON-escaped" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } };
+    for ([_][]const u8{
+        "{\"detail\":\"token SECRET_MARK was refused\"}",
+        "{\"detail\":\"token \\u0053ECRET_MARK was refused\"}",
+    }) |body| {
+        var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = body }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(alloc, fake.request(lease));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        const detail = result.failed.detail.?;
+        // The host shows the detail as the recovery diagnostic, which decodes JSON escapes.
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "SECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "u0053ECRET_MARK") == null);
+            try std.testing.expect(std.mem.find(u8, text, "was refused") != null);
+        }
+    }
+}
+
+test "host Codex stream shows no token a refusal quotes, the sent one or another of a known shape" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    const sent = "eyJ.fxsentinel-d7-hostcodex-001.sig";
+    const other = "vck_fxsentinel0d7hostcodex0002";
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = sent, .source = .chatgpt_subscription, .account_id = "acct_codex_test" } };
+    var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = "{\"error\":\"rejected Bearer " ++ sent ++ " and " ++ other ++ "\"}" }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var result = try provider(&context).stream(alloc, fake.request(lease));
+    defer result.deinit(alloc);
+    const detail = result.failed.detail.?;
+    const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, detail, sent) == null);
+    try std.testing.expect(std.mem.find(u8, detail, other) == null);
+    try std.testing.expect(std.mem.find(u8, detail, "rejected Bearer " ++ @import("../core/shared/text_utils.zig").repeat("*", sent.len) ++ " and [redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, shown, sent) == null);
+    try std.testing.expect(std.mem.find(u8, shown, other) == null);
+}
+
+test "host Codex stream with host-managed access shows no token of a known shape a refusal quotes" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"detail\":\"rejected vck_HostCodexLeak0123456789 and 1//0gHostCodexRefresh0123456789abcde\"}",
+        "{\"detail\":\"rejected \\u0076ck_HostCodexLeak0123456789 and 1\\/\\/0gHostCodexRefresh0123456789abcde\"}",
+    }) |body| {
+        var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = body }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        const detail = result.failed.detail.?;
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "HostCodexLeak") == null);
+            try std.testing.expect(std.mem.find(u8, text, "HostCodexRefresh") == null);
+            try std.testing.expect(std.mem.find(u8, text, "rejected [redacted] and [redacted]") != null);
+        }
+    }
+}
+
+test "host Codex stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token: the token's own header sites are not
+    // what this checks, and only wipes keep an unnamed secret out of freed blocks.
+    const leases = [_]stream_provider.CredentialLease{
+        .host_managed,
+        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+    };
+    for (leases) |lease| {
+        for (FakeTransport.quoting_refusals) |refusal| {
+            var fake = FakeTransport{ .responses = &.{refusal} };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport() };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(lease));
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+            // The detail keeps the body's own text; every other block went back wiped.
+            try scan.expectWiped();
+        }
+    }
+}
+
 test "host Codex stream refuses a Gateway credential without sending" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
@@ -212,6 +302,27 @@ test "host Codex catalog sends the pinned client version through the host" {
     try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/models?client_version=" ++ versions.codex_client_version, fake.urls[0]);
     try std.testing.expectEqualStrings("[{\"name\":\"originator\",\"value\":\"fx\"}]", fake.headers[0]);
     try std.testing.expectEqualStrings("gpt-6.1-sol", catalog.items[0].id);
+}
+
+test "FXC-4107: host Codex catalog gives back wiped every block of an answer that quotes a secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The answer outgrows the 16 KiB read, and quotes the secret in a field
+    // the catalog does not keep.
+    const padding: [40_000]u8 = @splat('x');
+    const models = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"models\":[" ++
+        "{\"slug\":\"gpt-6.1-sol\",\"visibility\":\"list\",\"supported_in_api\":true,\"priority\":1,\"supported_reasoning_levels\":[{\"effort\":\"low\"}],\"additional_speed_tiers\":[],\"input_modalities\":[\"text\"],\"context_window\":272000}," ++
+        "{\"slug\":\"gpt-5.6-luna\",\"visibility\":\"list\",\"supported_in_api\":true,\"priority\":2,\"supported_reasoning_levels\":[{\"effort\":\"low\"}],\"additional_speed_tiers\":[],\"input_modalities\":[\"text\"],\"context_window\":272000}]}";
+    var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = models }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try modelCatalogProvider(&context).fetch_fn(&context, scan.allocator(), .{
+        .access = .host_managed,
+        .endpoint = "",
+        .view = .picker,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try scan.expectWiped();
 }
 
 test "host Codex catalog refuses access the host does not manage" {

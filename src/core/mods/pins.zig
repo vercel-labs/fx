@@ -337,8 +337,15 @@ fn acquireSharedWithDeadline(
             file.close(io);
             return .busy;
         }
-        // A blocking flock has no deadline, so the wait polls; a sleep cut short only tries again sooner.
-        io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch {};
+        // A blocking flock has no deadline, so the wait polls. A cancel of the task ends the wait at once, as a busy
+        // pin, and stays requested, so each later pin of the same task stops at its first poll too.
+        io.sleep(.fromMilliseconds(lock_poll_interval_ms), .awake) catch |err| switch (err) {
+            error.Canceled => {
+                io.recancel();
+                file.close(io);
+                return .busy;
+            },
+        };
     }
 }
 
@@ -479,6 +486,71 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     };
     ex1.unlock(std.testing.io);
     ex1.close(std.testing.io);
+}
+
+test "a cancel of the task ends a pin's wait for a busy pin at once, and the wait of each later pin" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "mods/.store/a-0000000000000001");
+    try tmp.dir.createDirPath(io, "mods/.store/b-0000000000000001");
+    const root = try tmp.dir.realPathFileAlloc(io, "mods", alloc);
+    defer alloc.free(root);
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.symLink(io, ".store/a-0000000000000001", "a", .{ .is_directory = true });
+    try root_dir.symLink(io, ".store/b-0000000000000001", "b", .{ .is_directory = true });
+    var pins_dir = try openOrCreatePrivatePinsDir(root_dir, io);
+    defer pins_dir.close(io);
+    // Another process holds both pins, as its cleanup would.
+    var held: [2]std.Io.File = undefined;
+    for ([_][]const u8{ "a-0000000000000001", "b-0000000000000001" }, &held) |name, *file| {
+        file.* = switch (try tryAcquireExclusive(io, pins_dir, name)) {
+            .acquired => |f| f,
+            .busy => return error.TestUnexpectedResult,
+        };
+    }
+    defer for (held) |file| {
+        file.unlock(io);
+        file.close(io);
+    };
+
+    // Pins both, as a mod load does, and stops at the first error.
+    const Reader = struct {
+        started: std.atomic.Value(u32) = .init(0),
+        pinned: std.atomic.Value(u32) = .init(0),
+
+        fn onStep(ctx: ?*anyopaque, s: Step) void {
+            if (s != .resolved) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.started.store(1, .release);
+            std.testing.io.futexWake(u32, &self.started.raw, 1);
+        }
+
+        fn run(self: *@This(), a: std.mem.Allocator, r: []const u8) void {
+            for ([_][]const u8{ "a", "b" }) |name| {
+                const res = pin(a, r, name, .{ .io = std.testing.io, .ctx = self, .lock_deadline_ms = 3_000, .step = onStep }) catch return;
+                switch (res) {
+                    .pinned => |p| {
+                        var held_pin = p;
+                        held_pin.release(a, std.testing.io);
+                        _ = self.pinned.fetchAdd(1, .acq_rel);
+                    },
+                    .busy, .not_installed, .bad_link => {},
+                }
+            }
+        }
+    };
+    var reader: Reader = .{};
+    var future = try io.concurrent(Reader.run, .{ &reader, alloc, root });
+    while (reader.started.load(.acquire) == 0) try io.futexWait(u32, &reader.started.raw, 0);
+    const begun = std.Io.Timestamp.now(io, .awake);
+    future.cancel(io);
+    const waited_ns = std.Io.Timestamp.now(io, .awake).nanoseconds - begun.nanoseconds;
+    // Each pin would have waited out its 3 s deadline.
+    try std.testing.expect(waited_ns < std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u32, 0), reader.pinned.load(.acquire));
 }
 
 test "pin retries when cleanup removes resolved folder before lock (ModUse no-check race)" {

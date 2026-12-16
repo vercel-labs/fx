@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -17,10 +18,10 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const image_attachments = @import("../images/image_attachments.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
-const command_contract = @import("../execution/command_contract.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -123,7 +124,7 @@ fn isResumeTurn(turn: HistoryTurn) bool {
 
 /// A resume that ran nothing before fx resumed the request again: the later
 /// resume dropped it, so every later request drops it too.
-fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
+pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     if (index + 1 >= history.len) return false;
     return switch (history[index]) {
         .interrupted => |entry| ranNothing(entry) and isResumeTurn(history[index]) and isResumeTurn(history[index + 1]),
@@ -131,11 +132,10 @@ fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     };
 }
 
-/// Whether fx later resumed the request this interrupted turn left
-/// unfinished. Such a turn reads as the resume request read it: with no
-/// abort note, since the request went on.
-fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
+/// A handoff or a later resume continues the task without an abort note.
+fn continuesInterruptedTurn(history: []const HistoryTurn, index: usize) bool {
     if (history[index] != .interrupted) return false;
+    if (history[index].interrupted.steering_handoff) return true;
     var next = index + 1;
     while (next < history.len and isSupersededResume(history, next)) next += 1;
     return next < history.len and isResumeTurn(history[next]);
@@ -616,7 +616,7 @@ pub fn repair_legacy_zero_image_ids(
     alloc: Allocator,
     history: []HistoryTurn,
 ) (Allocator.Error || error{ImageIdOverflow})!bool {
-    var repairs: std.ArrayList(LegacyImageRepair) = .empty;
+    var repairs: collections.List(LegacyImageRepair) = .empty;
     defer repairs.deinit(alloc);
     for (history, 0..) |*turn, turn_index| {
         var placeholders = LegacyImagePlaceholderIterator{
@@ -636,7 +636,7 @@ pub fn repair_legacy_zero_image_ids(
 
     try assign_legacy_image_ids(history, repairs.items);
 
-    var text_repairs: std.ArrayList(LegacyTurnTextRepair) = .empty;
+    var text_repairs: collections.List(LegacyTurnTextRepair) = .empty;
     defer text_repairs.deinit(alloc);
     errdefer for (text_repairs.items) |repair| alloc.free(repair.text);
     for (history, 0..) |_, turn_index| {
@@ -1584,6 +1584,16 @@ pub const SessionRuntime = struct {
         warmer.destroy();
     }
 
+    /// `closeCacheWarmer` for an agent's close on the input loop: warming
+    /// stops at once, and its task is never waited for there
+    /// (`cache_warmer.Warmer.leave`).
+    pub fn leaveCacheWarmer(self: *SessionRuntime) void {
+        if (comptime host_target.is_wasm) return;
+        const warmer = self.cache_warmer orelse return;
+        self.cache_warmer = null;
+        warmer.leave();
+    }
+
     fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (self.cache_warmer) |warmer| warmer.disarm(why);
@@ -1614,6 +1624,30 @@ pub const SessionRuntime = struct {
             0
         else
             self.agent.history.items.len;
+        try self.claimSavedServedModelNotices(alloc, history);
+    }
+
+    /// Marks the served-model notices that the restored turns' model calls
+    /// already showed, so a resumed session does not show them again in any
+    /// host (`config/served_model.zig`).
+    fn claimSavedServedModelNotices(self: *SessionRuntime, alloc: Allocator, history: []const HistoryTurn) !void {
+        for (history) |turn| switch (turn) {
+            .assistant => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .interrupted => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .compacted_summary => {},
+        };
+    }
+
+    fn claimServedModelNotices(self: *SessionRuntime, alloc: Allocator, execution: core_types.ExecutionMemory, saved: ?core_types.ExecutionMemory) !void {
+        for (execution.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+        if (saved) |whole| for (whole.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+    }
+
+    fn claimServedModelNotice(self: *SessionRuntime, alloc: Allocator, call: core_types.ModelCallRecord) !void {
+        const served = call.served_model orelse return;
+        const text = try served_model.notice(alloc, call.model, served);
+        defer alloc.free(text);
+        _ = try self.claimContextNotice(alloc, text);
     }
 
     pub fn restoreWithPermissionState(
@@ -1778,6 +1812,14 @@ pub const SessionRuntime = struct {
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
+    /// Puts back a turn `takeNewestTurn` took, once turns may have been added
+    /// or the history replaced since, as a compaction replaces it: the
+    /// history may need to grow. On failure the caller still owns the turn.
+    pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
+        try self.agent.history.append(alloc, taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
+    }
+
     pub fn historyLen(self: *const SessionRuntime) usize {
         return self.agent.history.items.len;
     }
@@ -1853,6 +1895,9 @@ pub const SessionRuntime = struct {
         core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
             self.disarmCacheWarming("history_compacted");
+            // This compaction did what a pending `/compact` asked for, as in
+            // `commitCompactedHistory`, so the next turn does not compact again.
+            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1871,7 +1916,7 @@ pub const SessionRuntime = struct {
         self.disarmCacheWarming("history_compacted");
         // This compaction did what a pending `/compact` asked for, so the
         // next turn does not compact again.
-        self.agent.compaction_requested = false;
+        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -1916,18 +1961,22 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    pub fn lastAssistantReply(self: *const SessionRuntime) ?[]const u8 {
+    /// Returns up to `buffer.len` nonempty replies, newest first. The slice uses
+    /// buffer; its text borrows from history until that history changes.
+    pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
+        var count: usize = 0;
         var i = self.agent.history.items.len;
-        while (i > 0) {
+        while (i > 0 and count < buffer.len) {
             i -= 1;
             switch (self.agent.history.items[i]) {
-                .assistant => |entry| {
-                    if (entry.assistant.len > 0) return entry.assistant;
+                .assistant => |entry| if (entry.assistant.len > 0) {
+                    buffer[count] = entry.assistant;
+                    count += 1;
                 },
                 else => {},
             }
         }
-        return null;
+        return buffer[0..count];
     }
 
     pub fn lastSummary(self: *const SessionRuntime) ?[]const u8 {
@@ -2261,6 +2310,27 @@ fn appendActiveContextHistoryChatMessagesWithTrailingProjection(
     }
 }
 
+test "each turn projects the update it saved on its own message, after a provider block too (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const low = core_types.ReasoningEffort.literal("low");
+    const block = "fx-compactor-v1\n{\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2,\"reasoning_anchor\":\"high\"}}";
+    const history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast(block), .removed_turn_count = 2, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("new") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low, .effort_update = low } } },
+    };
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena, &messages, &history);
+    try std.testing.expectEqual(core_types.ChatRole.assistant, messages.items[0].role);
+    try std.testing.expect(messages.items[0].effort_update == null);
+    try std.testing.expectEqualStrings("kept", messages.items[1].content.?);
+    try std.testing.expect(messages.items[1].effort_update == null);
+    try std.testing.expectEqualStrings("new", messages.items[3].content.?);
+    try std.testing.expect(messages.items[3].effort_update.?.eql(low));
+}
+
 test "active context projects checkpoint before retained raw tail" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2334,6 +2404,91 @@ test "the turns a provider block kept send another model's reasoning as text, th
     try std.testing.expect(messages.items[2].provider_replay != null);
     try std.testing.expect(messages.items[4].provider_replay == null);
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", messages.items[6].provider_replay.?.source.model);
+}
+
+test "the turns a provider block kept send the block model's reasoning from another provider as text, the last one too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elsewhere: core_types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"x\"}]" };
+    const named = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = elsewhere } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = elsewhere } },
+    };
+    // A block whose provider fx cannot name goes as fx's text and keeps
+    // nothing, so the turns after it keep their own reasoning.
+    const unnamed = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        named[1],
+        named[2],
+    };
+    const Projection = enum { whole, steering };
+    // A closed history goes in one range from its start. A steering
+    // continuation sends the newest turn in its own range, which starts
+    // after the block, so the block's kept turns are counted from before it.
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for ([_][]const HistoryTurn{ &named, &unnamed }, [_]bool{ false, true }) |history, keeps| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, history, 0),
+            }
+            try std.testing.expectEqual(keeps, messages.items[0].provider_replay == null);
+            for ([_][]const u8{ "a", "b" }) |reply| {
+                const sent = for (messages.items) |item| {
+                    if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, reply)) break item;
+                } else return error.TestExpectedReply;
+                try std.testing.expectEqual(keeps, sent.provider_replay != null);
+            }
+        }
+    }
+}
+
+test "the kept turns an open loaded past its cut note send another model's reasoning as text, and the turns after them keep theirs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude: core_types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"c\"}]" };
+    const block_summary = "fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":3}}";
+    const cut_note: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("Older turns of this conversation were not loaded."), .removed_turn_count = 0, .compaction_count = 0 } };
+    const kept: HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("a"), .provider_replay = claude } };
+    const after: HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("after") }, .assistant = @constCast("c"), .provider_replay = claude } };
+    // GPT's block kept three of Claude's turns. An open that cut among them
+    // loaded the newest one, counts it on the block, and puts its note
+    // between them (`session_adapter.restoreFrom`).
+    const loaded_one: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast(block_summary), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1 } };
+    // A cut after the block's line loaded none of them.
+    const loaded_none: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast(block_summary), .removed_turn_count = 1, .compaction_count = 1 } };
+    const Case = struct { history: []const HistoryTurn, reply: []const u8, keeps: bool };
+    const cases = [_]Case{
+        .{ .history = &.{ loaded_one, cut_note, kept }, .reply = "a", .keeps = false },
+        .{ .history = &.{ loaded_one, cut_note, kept, after }, .reply = "a", .keeps = false },
+        .{ .history = &.{ loaded_one, cut_note, kept, after }, .reply = "c", .keeps = true },
+        .{ .history = &.{ loaded_none, cut_note, after }, .reply = "c", .keeps = true },
+    };
+    const Projection = enum { whole, steering };
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for (cases) |case| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, case.history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, case.history, 0),
+            }
+            const sent = for (messages.items) |item| {
+                if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, case.reply)) break item;
+            } else return error.TestExpectedReply;
+            try std.testing.expectEqual(case.keeps, sent.provider_replay != null);
+        }
+    }
 }
 
 test "active context rejects corrupt retained-tail accounting" {
@@ -2411,6 +2566,12 @@ fn appendHistoryMessagesImpl(
                     .images = entry.user.images,
                 });
                 try appendExecutionMemoryMessages(alloc, messages, entry.execution);
+                if (entry.steering_handoff) {
+                    if (entry.assistant) |text| {
+                        if (text.len > 0) try messages.append(alloc, message.Message.assistantBorrowed(text, &.{}));
+                    }
+                    continue;
+                }
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
                     var owns_assistant_content = assistant_content != null;
@@ -2528,6 +2689,30 @@ fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result
     return result.tool_name;
 }
 
+/// The tool message a saved result of a step whose calls are `calls` gives
+/// the model when a turn is rebuilt. It borrows `result`; `scratch` holds
+/// only what deciding the user's answer needed.
+fn savedResultChatMessage(
+    scratch: Allocator,
+    calls: []const core_types.ToolCall,
+    result: core_types.PersistedToolResult,
+) Allocator.Error!core_types.ChatMessage {
+    const ran_tool = try savedRanToolName(scratch, calls, result);
+    const memory = toolResultMemory(result);
+    return .{
+        .role = .tool,
+        .content = result.output,
+        .tool_call_id = result.tool_call_id,
+        .tool_name = result.tool_name,
+        .tool_result_status = result.status,
+        .tool_result_memory = memory,
+        // A turn resumed from its checkpoint keeps each result's time.
+        .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
+        .user_answer = try core_types.isUserAnswer(scratch, ran_tool, result.status, result.output),
+        .user_answer_source = try core_types.userAnswerSource(scratch, ran_tool, result.status, result.output, memory),
+    };
+}
+
 pub fn appendExecutionMemoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2560,20 +2745,7 @@ pub fn appendExecutionMemoryChatMessages(
             .standalone_response = step.tool_calls.len == 0,
         });
         for (step.tool_results) |result| {
-            const ran_tool = try savedRanToolName(scratch_state.allocator(), step.tool_calls, result);
-            const memory = toolResultMemory(result);
-            try messages.append(alloc, .{
-                .role = .tool,
-                .content = result.output,
-                .tool_call_id = result.tool_call_id,
-                .tool_name = result.tool_name,
-                .tool_result_status = result.status,
-                .tool_result_memory = memory,
-                // A turn resumed from its checkpoint keeps each result's time.
-                .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
-                .user_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output),
-                .stored_user_answer = core_types.isStoredUserAnswer(ran_tool, result.status, memory),
-            });
+            try messages.append(alloc, try savedResultChatMessage(scratch_state.allocator(), step.tool_calls, result));
         }
         for (step.tool_results) |result| {
             for (result.permission_feedback) |feedback| {
@@ -2706,19 +2878,26 @@ test "a rebuilt turn marks stored answers by the call that ran, as the live turn
         saved("cancelled", "ask_user_question", .success, cancelled, null, cancelled.len, false),
         saved("stored-read", "read_file", .success, preview, "answers-4", large_bytes, true),
     };
-    const stored_answer = [_]bool{ true, true, false, false, false, false, false };
+    const expected_kind = [_]?std.meta.Tag(core_types.UserAnswerSource){
+        .stored, .stored, null, .text, .text, null, null,
+    };
     var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
     var messages: std.ArrayList(core_types.ChatMessage) = .empty;
     defer messages.deinit(alloc);
 
     try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = steps[0..] });
 
-    try std.testing.expectEqual(@as(usize, 1 + stored_answer.len), messages.items.len);
-    for (messages.items[1..], results, stored_answer) |rebuilt, result, expected| {
-        try std.testing.expectEqual(expected, rebuilt.stored_user_answer);
-        if (expected) {
-            try std.testing.expectEqualStrings(result.output_handle.?, rebuilt.tool_result_memory.?.output_handle.?);
-        }
+    try std.testing.expectEqual(@as(usize, 1 + expected_kind.len), messages.items.len);
+    for (messages.items[1..], results, expected_kind) |rebuilt, result, expected| {
+        const actual: ?std.meta.Tag(core_types.UserAnswerSource) = if (rebuilt.user_answer_source) |src| std.meta.activeTag(src) else null;
+        try std.testing.expectEqual(expected, actual);
+        if (rebuilt.user_answer_source) |src| switch (src) {
+            .stored => |stored| {
+                try std.testing.expectEqualStrings(result.output_handle.?, stored.handle);
+                try std.testing.expectEqual(result.stored_output_bytes, stored.bytes);
+            },
+            .text => |text| try std.testing.expectEqualStrings(result.output, text),
+        };
     }
 }
 
@@ -2872,6 +3051,8 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
         .opened_record = result.opened_record,
+        .display_output = result.display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 
@@ -2903,9 +3084,9 @@ fn appendHistoryRangeChatMessages(
     for (history[start..end], start..) |turn, index| {
         const strip_for = if (turn == .compacted_summary) null else if (kept) |*after| after.next() else null;
         const first_message = messages.items.len;
-        defer if (strip_for) |model| keepOnlyReplayOf(messages.items[first_message..], model);
+        defer if (strip_for) |writer| keepOnlyReplayOf(messages.items[first_message..], writer);
         if (isSupersededResume(history, index)) continue;
-        const interrupted_projection: InterruptedChatProjection = if (isResumedLater(history, index))
+        const interrupted_projection: InterruptedChatProjection = if (continuesInterruptedTurn(history, index))
             .steering_continuation
         else
             trailing_projection;
@@ -2914,16 +3095,35 @@ fn appendHistoryRangeChatMessages(
         else
             null;
         switch (turn) {
-            .compacted_summary => |entry| kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary),
+            .compacted_summary => |entry| {
+                const block_kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary);
+                // A note beside the summary, as an open that cut a cycle
+                // adds, leaves the block's kept turns after it.
+                kept = if (compactor.replacesPriorContext(entry.summary)) block_kept else try keptBefore(scratch.allocator(), history, index + 1);
+            },
             .assistant => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.assistant.len > 0 or entry.provider_replay != null) {
                     try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant, .provider_replay = entry.provider_replay });
                 }
             },
             .interrupted => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
@@ -2978,24 +3178,29 @@ pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguag
     };
 }
 
-/// The whole turns a provider block kept right after it, and the model that
-/// wrote the block: their reasoning from any other model goes as text.
+/// The whole turns a provider block kept right after it, and the provider
+/// and model that wrote the block: their reasoning from any other provider
+/// or model goes as text.
 const KeptAfterBlock = struct {
-    model: []const u8,
+    writer: model_provider.ProviderSelection,
     left: usize,
 
-    /// The block's model for the next raw turn while it is a kept one.
-    fn next(self: *KeptAfterBlock) ?[]const u8 {
+    /// The block's writer for the next raw turn while it is a kept one.
+    fn next(self: *KeptAfterBlock) ?model_provider.ProviderSelection {
         if (self.left == 0) return null;
         self.left -= 1;
-        return self.model;
+        return self.writer;
     }
 };
 
 /// What the newest provider block before `start` still keeps from `start` on.
+/// A note beside it, as an open that cut among its kept turns adds, is no
+/// kept turn, and only the kept turns the open loaded follow it: the block's
+/// entry counts them (`session_adapter.restoreFrom`).
 fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?KeptAfterBlock {
     var index = start;
     var raw: usize = 0;
+    var cut = false;
     while (index > 0) {
         index -= 1;
         const entry = switch (history[index]) {
@@ -3005,21 +3210,42 @@ fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?Ke
                 continue;
             },
         };
+        if (!compactor.replacesPriorContext(entry.summary)) {
+            cut = true;
+            continue;
+        }
         const block = (try compactor.providerBlock(arena, entry.summary)) orelse return null;
-        return .{ .model = block.model, .left = block.kept_turns -| raw };
+        // A block whose provider fx cannot name went as text, so it keeps nothing.
+        const provider = model_provider.parse(block.provider) orelse return null;
+        const kept_turns = if (cut) @min(block.kept_turns, entry.kept_turns) else block.kept_turns;
+        return .{ .writer = .{ .provider = provider, .model = block.model }, .left = kept_turns -| raw };
     }
     return null;
 }
 
-/// Sends `projected`'s reasoning from any model but `model` as text: it
-/// followed what a block of `model` replaced, and only `model` reads that
-/// block (ProviderCompaction.tla KeptAfterBlock). The replay is borrowed, so
-/// nothing is freed.
-fn keepOnlyReplayOf(projected: []core_types.ChatMessage, model: []const u8) void {
+/// Sends `projected`'s reasoning from any provider and model but `writer`
+/// as text: it followed what a block of `writer` replaced, and only `writer`
+/// reads that block (ProviderCompaction.tla KeptAfterBlock, whose model
+/// stands for the provider and model). The replay is borrowed, so nothing is
+/// freed.
+fn keepOnlyReplayOf(projected: []core_types.ChatMessage, writer: model_provider.ProviderSelection) void {
     for (projected) |*sent| {
         const replay = sent.provider_replay orelse continue;
-        if (!std.mem.eql(u8, replay.source.model, model)) sent.provider_replay = null;
+        if (!replay.matches(writer)) sent.provider_replay = null;
     }
+}
+
+test "only the provider and model that wrote a kept block keep their reasoning after it" {
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "shared/model" };
+    var messages = [_]core_types.ChatMessage{
+        .{ .role = .assistant, .content = "same writer", .provider_replay = .{ .source = writer, .parts_json = "[]" } },
+        .{ .role = .assistant, .content = "same model elsewhere", .provider_replay = .{ .source = .{ .provider = .codex, .model = "shared/model" }, .parts_json = "[]" } },
+        .{ .role = .assistant, .content = "other model", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "other/model" }, .parts_json = "[]" } },
+    };
+    keepOnlyReplayOf(&messages, writer);
+    try std.testing.expect(messages[0].provider_replay != null);
+    try std.testing.expect(messages[1].provider_replay == null);
+    try std.testing.expect(messages[2].provider_replay == null);
 }
 
 /// Appends a checkpoint as a request sends it. A provider's compaction block
@@ -3048,7 +3274,7 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
             .replay_fallback = text,
             .context_origin = .handoff,
         });
-        return .{ .model = model, .left = block.kept_turns };
+        return .{ .writer = .{ .provider = provider, .model = model }, .left = block.kept_turns };
     }
     try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
     return null;
@@ -3797,6 +4023,54 @@ test "no-output interrupted history projects synthetic assistant before marker" 
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "user interrupted") == null);
 }
 
+test "a steering handoff preserves partial text but only a real cancel closes the task" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("redirect") }, .assistant = @constCast("partial"), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("stop") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "redirect", "partial", "stop", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
+}
+
+// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
+// an empty assistant text, and the session's messages gained an empty
+// assistant message that the model's request never had.
+test "a steering handoff with an empty partial reply adds no assistant message" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .assistant = @constCast(""), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("next") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "next", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
+}
+
 test "steering continuation omits only the trailing interrupted closure" {
     const alloc = std.testing.allocator;
     const history = [_]HistoryTurn{
@@ -4200,6 +4474,38 @@ test "SessionRuntime deduplicates context notices until facts change or the sess
     try std.testing.expect(try runtime.claimContextNotice(alloc, "observed=20 effective=10"));
 }
 
+test "SessionRuntime.restore marks the served-model notices its saved model calls showed" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    var answered = [_]core_types.ModelCallRecord{.{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" }};
+    var interrupted = [_]core_types.ModelCallRecord{.{ .at_ms = 2, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "qwen3" }};
+    var cut_out = [_]core_types.ModelCallRecord{.{ .at_ms = 3, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "mistral" }};
+    const history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("first") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = &answered },
+            .saved_execution = .{ .model_calls = &cut_out },
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("second") },
+            .execution = .{ .model_calls = &interrupted },
+        } },
+    };
+    try runtime.restore(alloc, ConversationLanguage.default(), &history);
+
+    for ([_][]const u8{ "llama3", "qwen3", "mistral" }) |served| {
+        const shown = try served_model.notice(alloc, "gpt-4o", served);
+        defer alloc.free(shown);
+        try std.testing.expect(!try runtime.claimContextNotice(alloc, shown));
+    }
+    const other = try served_model.notice(alloc, "gpt-4o", "phi4");
+    defer alloc.free(other);
+    try std.testing.expect(try runtime.claimContextNotice(alloc, other));
+}
+
 test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -4213,7 +4519,10 @@ test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable
 
     try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expectEqualStrings("three", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expectEqualStrings("three", replies[0]);
 }
 
 test "SessionRuntime appends every canonical history turn without compaction" {
@@ -4278,7 +4587,8 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqual(@as(usize, 5), runtime.historyLen());
     try std.testing.expectEqualStrings("one", runtime.agent.history.items[0].assistant.user.text);
     try std.testing.expectEqualStrings("five", runtime.agent.history.items[4].assistant.user.text);
-    try std.testing.expectEqualStrings("reply five", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqualStrings("reply five", runtime.copyReplies(&buffer)[0]);
 
     const context = try runtime.snapshotContextHistory(alloc);
     defer freeHistoryTurnSlice(alloc, context);
@@ -4286,6 +4596,30 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("one", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("three", context[2].assistant.user.text);
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
+}
+
+test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
+    runtime.agent.requestCompaction("fixture/model");
+    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("second exact prompt") },
+        .assistant = @constCast("second exact reply"),
+    } });
+    try std.testing.expect(runtime.agent.requested_compaction != null);
+
+    // The checkpoint does what the pending `/compact` asked for, as
+    // `commitCompactedHistory` does, so the next turn does not compact again.
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
+        .removed_turn_count = 2,
+        .compaction_count = 1,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
+    try std.testing.expect(runtime.agent.requested_compaction == null);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {
@@ -5116,12 +5450,40 @@ test "SessionRuntime.languageSnapshot reads restored language through mutex path
     try std.testing.expectEqual(ConversationLanguage.literal("und-Grek"), runtime.languageSnapshot());
 }
 
-test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored slices" {
+test "SessionRuntime.copyReplies borrows the latest three nonempty replies" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 0 };
     defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
 
-    try std.testing.expect(runtime.lastAssistantReply() == null);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("summary"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } });
+    try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+    try runtime.appendAssistantHistoryTurn(alloc, "fourth", "four");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 3), replies.len);
+    for (replies, [_][]const u8{ "four", "three", "two" }, [_]usize{ 5, 3, 1 }) |reply, expected, index| {
+        try std.testing.expectEqualStrings(expected, reply);
+        try std.testing.expect(reply.ptr == runtime.agent.history.items[index].assistant.assistant.ptr);
+    }
+}
+
+test "SessionRuntime.copyReplies and lastSummary return borrowed stored slices" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 0 };
+    defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
     try std.testing.expect(runtime.lastSummary() == null);
 
     try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
@@ -5138,7 +5500,7 @@ test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored s
     try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
     try runtime.appendAssistantHistoryTurn(alloc, "execution only", "");
 
-    const reply = runtime.lastAssistantReply().?;
+    const reply = runtime.copyReplies(&buffer)[0];
     const summary = runtime.lastSummary().?;
     try std.testing.expectEqualStrings("two", reply);
     try std.testing.expectEqualStrings("second summary", summary);
@@ -5388,4 +5750,26 @@ test "the newest turn can be taken out and given back" {
     const first = runtime.takeNewestTurn().?;
     freeHistoryTurn(alloc, first.turn);
     try std.testing.expect(runtime.takeNewestTurn() == null);
+}
+
+test "a taken turn goes back after a compaction replaced the history with no room left" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "stopped", "two");
+    runtime.unversioned_history_len = 2;
+    const taken = runtime.takeNewestTurn().?;
+
+    // A compaction during the continued turn: its history holds exactly the summary.
+    const compacted = try alloc.alloc(HistoryTurn, 1);
+    compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
+    runtime.commitCompactedHistory(alloc, compacted);
+    try std.testing.expectEqual(runtime.agent.history.items.len, runtime.agent.history.capacity);
+
+    try runtime.restoreTakenTurn(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
+    try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
 }

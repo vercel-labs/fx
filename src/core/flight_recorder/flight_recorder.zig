@@ -98,6 +98,32 @@ fn readFileBytes(gpa: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []co
     return segment.readFileBounded(gpa, dir, io, name, segment.max_file_bytes);
 }
 
+/// Owns a test's recorder: stops it once and frees it once, at the test's
+/// own stop or, when a step fails first, at the end of the test, so its
+/// thread never outlives the test (RULES R3.9).
+const RecorderOwner = struct {
+    rec: *Recorder,
+    writer_stopped: bool = false,
+    freed: bool = false,
+
+    /// Stops the writer and keeps the recorder, so its stats can still be read.
+    fn stopWriter(self: *RecorderOwner) void {
+        if (self.writer_stopped) return;
+        self.writer_stopped = true;
+        self.rec.inner.stop();
+    }
+
+    /// Stops the writer if it still runs, then frees the recorder, as
+    /// `Recorder.stop` does.
+    fn stop(self: *RecorderOwner) void {
+        if (self.freed) return;
+        self.stopWriter();
+        self.freed = true;
+        const gpa = self.rec.inner.gpa;
+        gpa.destroy(self.rec);
+    }
+};
+
 test "emit then stop reads frames in order and splits 3x max_payload_bytes" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -108,6 +134,8 @@ test "emit then stop reads frames in order and splits 3x max_payload_bytes" {
         .instance = 0x1234,
         .segment_bytes = 512 * 1024,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
 
     rec.emit(1, 10, "alpha");
     rec.emit(2, 10, "beta");
@@ -118,7 +146,7 @@ test "emit then stop reads frames in order and splits 3x max_payload_bytes" {
     for (big, 0..) |*b, i| b.* = @truncate(i);
     rec.emit(3, 10, big);
 
-    rec.stop();
+    rec_owner.stop();
 
     var seg_names: std.ArrayList([]u8) = .empty;
     defer {
@@ -303,6 +331,8 @@ test "no next segment ready counts dropped in mapped header without waiting" {
         .segment_bytes = 4096,
         .fail_prealloc_for_test = true,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     while (rec.inner.current.load(.acquire) == null) {
         try std.Thread.yield();
     }
@@ -310,7 +340,7 @@ test "no next segment ready counts dropped in mapped header without waiting" {
     for (0..200) |_| {
         rec.emit(1, 1, "payload-data-that-fills-a-small-segment");
     }
-    rec.stop();
+    rec_owner.stop();
 
     var seg_count: usize = 0;
     var open_count: usize = 0;
@@ -376,6 +406,8 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
         .on_gap_written_for_test = Probe.onGap,
         .test_ctx = &probe,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     while (rec.inner.current.load(.acquire) == null) {
         try std.Thread.yield();
     }
@@ -390,7 +422,7 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
             }
         }
     }
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(probe.checked);
     try testing.expect(probe.names_segment_zero);
@@ -582,11 +614,13 @@ test "a failed sync is counted once and later emits still land" {
         .segment_bytes = 64 * 1024,
         .fault_once_for_test = .sync,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     rec.emit(1, 1, "after-failed-sync");
     rec.emit(1, 1, "after-failed-sync");
     const stats = rec.stats();
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), stats.sync_failures);
     try testing.expectEqual(@as(u64, 0), stats.evict_failures);
@@ -607,11 +641,13 @@ test "a failed eviction is counted once and later emits still land" {
         .segment_bytes = 64 * 1024,
         .fault_once_for_test = .evict,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     rec.emit(1, 1, "after-failed-evict");
     rec.emit(1, 1, "after-failed-evict");
     const stats = rec.stats();
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), stats.evict_failures);
     try testing.expectEqual(@as(u64, 0), stats.sync_failures);
@@ -633,6 +669,8 @@ test "a failed seal is counted once, the segment seals later, and no event is lo
         .max_session_bytes = 64 * 1024 * 1024,
         .fault_once_for_test = .seal,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..seal_test_events) |i| {
         rec.emit(1, 1, "0123456789abcdef0123456789abcdef");
@@ -643,7 +681,7 @@ test "a failed seal is counted once, the segment seals later, and no event is lo
         try tickAndWait(rec);
     }
     const stats = rec.stats();
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), stats.seal_failures);
     try testing.expectEqual(@as(u64, 0), stats.sync_failures);
@@ -666,12 +704,14 @@ test "a failed preallocation is counted and the events it cannot hold are counte
         .segment_bytes = 4096,
         .fail_prealloc_for_test = true,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..prealloc_test_events) |_| {
         rec.emit(1, 1, "0123456789abcdef0123456789abcdef");
     }
     const stats = rec.stats();
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(stats.prealloc_failures >= 1);
     try testing.expectEqual(@as(u64, 0), stats.sync_failures);
@@ -699,12 +739,14 @@ test "failed seals do not grow the folder past max_session_bytes" {
         .sync_interval_ms = 5000,
         .fail_seal_for_test = true,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..cap_test_events) |i| {
         rec.emit(1, 1, "0123456789abcdef0123456789abcdef");
         if (i % seal_test_tick_every == 0) try tickAndWait(rec);
     }
-    rec.stop();
+    rec_owner.stop();
 
     const totals = try totalSegments(tmp.dir);
     try testing.expect(totals.open_files <= cap_test_max_segments + 2);
@@ -745,9 +787,11 @@ test "eviction after drops keeps the dropped count in the summary" {
         .segment_bytes = switch_pause_segment_bytes,
         .fail_prealloc_for_test = true,
     });
+    var first_owner: RecorderOwner = .{ .rec = first };
+    defer first_owner.stop();
     while (first.inner.current.load(.acquire) == null) try std.Thread.yield();
     for (0..60) |_| first.emit(1, 1, payload);
-    first.stop();
+    first_owner.stop();
 
     // Instance B: the cap of three segments makes eviction remove A's segment 0, which holds the drops.
     const second = try Recorder.start(testing.allocator, .{
@@ -758,11 +802,13 @@ test "eviction after drops keeps the dropped count in the summary" {
         .max_session_bytes = 3 * switch_pause_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var second_owner: RecorderOwner = .{ .rec = second };
+    defer second_owner.stop();
     while (second.inner.next.load(.acquire) == null) try std.Thread.yield();
     try waitForTicks(second, 1);
     for (0..50) |_| second.emit(1, 2, payload);
     try tickAndWait(second);
-    second.stop();
+    second_owner.stop();
 
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
     defer summary.deinit(testing.allocator);
@@ -786,6 +832,8 @@ test "a crash between the eviction summary and the unlink does not count a segme
         .sync_interval_ms = 5000,
         .fault_once_for_test = .unlink,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..200) |i| {
         if (i % 10 == 0) try tickAndWait(rec);
@@ -794,7 +842,7 @@ test "a crash between the eviction summary and the unlink does not count a segme
     try tickAndWait(rec);
     try tickAndWait(rec);
     const failures = rec.stats().evict_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), failures);
     try testing.expectEqual(@as(u64, 200), try accountedEvents(tmp.dir));
@@ -825,10 +873,12 @@ test "a burst of wakes syncs the current segment at most once per sync interval"
         .on_sync_for_test = SyncCounter.onSync,
         .test_ctx = &syncs,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..sync_burst_wakes) |_| try tickAndWait(rec);
     const sync_count = syncs.count.load(.monotonic);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), sync_count);
 }
@@ -862,11 +912,13 @@ test "a sealed segment the reader cannot parse is evicted and counted as unreada
         .max_session_bytes = 3 * switch_pause_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
     try waitForTicks(rec, 1);
     for (0..50) |_| rec.emit(1, 2, payload);
     try tickAndWait(rec);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(!fileExists(tmp.dir, corrupt_name));
 
@@ -898,7 +950,9 @@ test "a session cap below three segments is refused at start" {
         .segment_bytes = 4096,
         .max_session_bytes = 3 * 4096,
     });
-    rec.stop();
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
+    rec_owner.stop();
 }
 
 const switch_pause_segment_bytes: usize = 4096;
@@ -952,27 +1006,26 @@ test "a switch paused before its next store still lets the recorder prepare the 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
-    // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
-    try waitForTicks(rec, 1);
+    // The recorder stops once, and the worker is let go and joined once,
+    // on every way out of these blocks.
+    const stats = blk: {
+        defer rec.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
+        try waitForTicks(rec, 1);
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            try tickAndWait(rec);
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    errdefer {
-        pause.released.store(true, .release);
-        worker.join();
-        rec.stop();
-    }
-    try waitForFlag(&pause.paused);
-    try tickAndWait(rec);
-
-    const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
-    const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
-    try testing.expect(next != current);
-
-    pause.released.store(true, .release);
-    worker.join();
-    const stats = rec.stats();
-    rec.stop();
+            const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
+            const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
+            try testing.expect(next != current);
+        }
+        break :blk rec.stats();
+    };
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(@as(u64, switch_pause_events), totals.frames + totals.dropped + stats.startup_dropped);
@@ -992,23 +1045,28 @@ test "stopping while a switch is paused before its next store keeps the current 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+    defer testing.allocator.destroy(rec);
+    // The recorder is stopped once, by the stopper thread or here, and each
+    // thread is let go and joined once, on every way out of these blocks.
+    {
+        var stopper: ?std.Thread = null;
+        defer if (stopper) |thread| thread.join() else rec.inner.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            for (0..switch_pause_main_events) |_| {
+                rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            }
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    try waitForFlag(&pause.paused);
-    for (0..switch_pause_main_events) |_| {
-        rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            // The stop takes `next` out, then waits for the paused switch to finish with its segment.
+            stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
+            while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
+        }
     }
-
-    // The stop takes `next` out, then waits for the paused switch to finish with its segment.
-    const stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
-    while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
-    pause.released.store(true, .release);
-    worker.join();
-    stopper.join();
-
     const stats = rec.stats();
-    testing.allocator.destroy(rec);
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(
@@ -1054,6 +1112,11 @@ test "a seal scan never seals the segment a switch made current between its two 
         .on_seal_scan_for_test = ScanPause.holdArmedScan,
         .test_ctx = &pause,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
+    // Runs before the stop: a scan the test still holds goes on, so the stop
+    // does not wait for it for ever.
+    defer pause.released.store(true, .release);
     while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
     try waitForTicks(rec, 1);
 
@@ -1073,7 +1136,7 @@ test "a seal scan never seals the segment a switch made current between its two 
     const current_open_name = segment.openFileName(&open_name_buf, instance, 1);
     if (!fileExists(tmp.dir, current_open_name)) {
         // Stop before any emit: the segment is already sealed and unmapped, so writing to it would crash.
-        rec.stop();
+        rec_owner.stop();
         return error.CurrentSegmentSealed;
     }
 
@@ -1081,7 +1144,7 @@ test "a seal scan never seals the segment a switch made current between its two 
         rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
     }
     const stats = rec.stats();
-    rec.stop();
+    rec_owner.stop();
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(
@@ -1142,11 +1205,13 @@ test "a full segment keeps its offset within one frame of capacity and its commi
         .segment_bytes = switch_pause_segment_bytes,
         .fail_prealloc_for_test = true,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     while (rec.inner.current.load(.acquire) == null) try std.Thread.yield();
     const seg = rec.inner.current.load(.acquire).?;
     for (0..frames_that_fit + drops) |_| rec.emit(1, 1, payload);
     const offset = format.unpackCursor(seg.cursorPtr().load(.acquire)).offset;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(offset <= switch_pause_segment_bytes + frame_bytes);
 
@@ -1195,6 +1260,8 @@ test "a session of 45 segments keeps recording at the three-segment minimum cap"
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..events) |i| {
         if (i % 10 == 0) try tickAndWait(rec);
@@ -1202,7 +1269,7 @@ test "a session of 45 segments keeps recording at the three-segment minimum cap"
     }
     try tickAndWait(rec);
     const over_cap = rec.inner.over_cap.load(.acquire);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(!over_cap);
     const totals = try totalSegments(tmp.dir);
@@ -1229,9 +1296,18 @@ test "stop while producers still emit before segment 0 keeps every event counted
         }
     };
     var threads: [2]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
-    rec.inner.stop();
-    for (threads) |t| t.join();
+    {
+        // The recorder stops once while the producers still emit, and each
+        // started producer is joined once after it, on every way out of this
+        // block.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        defer rec.inner.stop();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(2 * per_thread, rec.stats().startup_dropped);
 }
@@ -1247,14 +1323,16 @@ test "a failed seal at stop is counted, and its events stay readable in the open
         .segment_bytes = 64 * 1024,
         .fault_once_for_test = .seal,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     rec.emit(1, 1, "stop-time-seal");
     rec.emit(1, 1, "stop-time-seal");
 
     // Stop the writer directly so the stats are read after the stop-time seal and before the recorder is freed.
-    rec.inner.stop();
+    rec_owner.stopWriter();
     const stats = rec.stats();
-    testing.allocator.destroy(rec);
+    rec_owner.stop();
 
     try testing.expectEqual(@as(u64, 1), stats.seal_failures);
     try testing.expectEqual(@as(u64, 0), stats.sync_failures);
@@ -1301,10 +1379,12 @@ test "200 instances that each left one sealed segment are evicted in batches, an
         .max_session_bytes = 3 * 4096,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     try tickAndWait(rec);
     const over_cap = rec.inner.over_cap.load(.acquire);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(!over_cap);
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
@@ -1340,6 +1420,8 @@ test "an unreadable summary is replaced by a fresh one that counts it, and evict
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     for (0..events) |i| {
         if (i % 10 == 0) try tickAndWait(rec);
@@ -1347,7 +1429,7 @@ test "an unreadable summary is replaced by a fresh one that counts it, and evict
     }
     try tickAndWait(rec);
     const over_cap = rec.inner.over_cap.load(.acquire);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(!over_cap);
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
@@ -1371,6 +1453,8 @@ test "a failed eviction pass fails closed until a later pass finds the folder un
         .sync_interval_ms = 5000,
         .fault_once_for_test = .evict,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     const failed_closed = rec.inner.over_cap.load(.acquire);
     const failures = rec.stats().evict_failures;
@@ -1378,7 +1462,7 @@ test "a failed eviction pass fails closed until a later pass finds the folder un
     try tickAndWait(rec);
     const cleared = !rec.inner.over_cap.load(.acquire);
     for (0..30) |_| rec.emit(1, 1, payload);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failed_closed);
     try testing.expectEqual(@as(u64, 1), failures);
@@ -1399,6 +1483,8 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     // A directory with a file in it where the summary goes: the next pass cannot read it, and cannot replace it, since
     // an empty directory is removed and replaced. The file is removed later, so the directory can be removed too.
@@ -1412,7 +1498,7 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
     try tickAndWait(rec);
     const cleared = !rec.inner.over_cap.load(.acquire);
     for (0..30) |_| rec.emit(1, 1, payload);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failed_closed);
     try testing.expect(failures >= 1);
@@ -1431,6 +1517,8 @@ test "an empty directory at gaps.json stays while a directory blocks its tempora
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     // An empty directory where the summary goes, and a directory at its temporary name, so every write fails.
     try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
@@ -1442,7 +1530,7 @@ test "an empty directory at gaps.json stays while a directory blocks its tempora
 
     try tmp.dir.deleteDir(testing.io, gaps.file_name ++ ".tmp");
     try tickAndWait(rec);
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(kept_dir);
     try testing.expect(still_over_cap);
@@ -1465,6 +1553,8 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     var file = try tmp.dir.openFile(testing.io, gaps.file_name, .{});
     const size_before = (try file.stat(testing.io)).size;
@@ -1473,13 +1563,13 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, gaps.file_name);
     if (!refused) {
-        rec.stop();
+        rec_owner.stop();
         return error.SkipZigTest;
     }
     try tickAndWait(rec);
     const failed_closed = rec.inner.over_cap.load(.acquire);
     const failures = rec.stats().evict_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failed_closed);
     try testing.expect(failures >= 1);
@@ -1521,8 +1611,10 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     try testing.expectEqual(WorkerOutcome.ok, try fifo_start_state.wait(testing.io, 5000));
 
     const rec = fifo_started.?;
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
-    rec.stop();
+    rec_owner.stop();
 
     var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
     defer summary.deinit(testing.allocator);
@@ -1759,11 +1851,13 @@ test "a directory or symlink named like a watermarked segment is never removed, 
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     try waitForTicks(rec, 1);
     try tickAndWait(rec);
     const over_cap = rec.inner.over_cap.load(.acquire);
     const failures = rec.stats().evict_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(!over_cap);
     try testing.expectEqual(@as(u64, 0), failures);
@@ -1828,6 +1922,8 @@ test "a FIFO planted at a sealed name is kept, the seal is counted as failed, an
         .max_session_bytes = 64 * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     const payload = "0123456789abcdef0123456789abcdef";
     try waitForTicks(rec, 1);
     for (0..seal_test_events) |i| {
@@ -1839,7 +1935,7 @@ test "a FIFO planted at a sealed name is kept, the seal is counted as failed, an
         try tickAndWait(rec);
     }
     const failures = rec.stats().seal_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failures >= 1);
     try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000007301-00000000.seg", .{ .follow_symlinks = false })).kind);
@@ -1863,6 +1959,8 @@ test "a directory planted at a sealed name is kept, the seal is counted as faile
         .max_session_bytes = 64 * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     const payload = "0123456789abcdef0123456789abcdef";
     try waitForTicks(rec, 1);
     for (0..seal_test_events) |i| {
@@ -1874,7 +1972,7 @@ test "a directory planted at a sealed name is kept, the seal is counted as faile
         try tickAndWait(rec);
     }
     const failures = rec.stats().seal_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failures >= 1);
     try testing.expectEqual(std.Io.File.Kind.directory, (try tmp.dir.statFile(testing.io, "0000000000007303-00000000.seg", .{ .follow_symlinks = false })).kind);
@@ -1902,6 +2000,8 @@ test "a link planted at a sealed name is kept, the seal is counted as failed, an
         .max_session_bytes = 64 * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var rec_owner: RecorderOwner = .{ .rec = rec };
+    defer rec_owner.stop();
     const payload = "0123456789abcdef0123456789abcdef";
     try waitForTicks(rec, 1);
     for (0..seal_test_events) |i| {
@@ -1913,7 +2013,7 @@ test "a link planted at a sealed name is kept, the seal is counted as failed, an
         try tickAndWait(rec);
     }
     const failures = rec.stats().seal_failures;
-    rec.stop();
+    rec_owner.stop();
 
     try testing.expect(failures >= 1);
     try testing.expectEqual(std.Io.File.Kind.sym_link, (try folder.statFile(testing.io, "0000000000007302-00000000.seg", .{ .follow_symlinks = false })).kind);
@@ -1938,10 +2038,12 @@ test "stale .open files of dead instances do not wedge the cap" {
             .sync_interval_ms = 5000,
             .fail_seal_for_test = true,
         });
+        var dead_owner: RecorderOwner = .{ .rec = dead };
+        defer dead_owner.stop();
         try waitForTicks(dead, 1);
         dead.emit(1, 1, payload);
         dead.emit(1, 1, payload);
-        dead.stop();
+        dead_owner.stop();
     }
 
     const frames_per_segment = (cap_test_segment_bytes - format.segment_header_bytes) / format.frameBytes(payload.len);
@@ -1954,6 +2056,8 @@ test "stale .open files of dead instances do not wedge the cap" {
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     });
+    var live_owner: RecorderOwner = .{ .rec = live };
+    defer live_owner.stop();
     try waitForTicks(live, 1);
     for (0..events) |i| {
         if (i % 10 == 0) try tickAndWait(live);
@@ -1961,7 +2065,7 @@ test "stale .open files of dead instances do not wedge the cap" {
     }
     try tickAndWait(live);
     const over_cap = live.inner.over_cap.load(.acquire);
-    live.stop();
+    live_owner.stop();
 
     try testing.expect(!over_cap);
     try testing.expectEqual(@as(u64, 6 + events), try accountedEvents(tmp.dir));

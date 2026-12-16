@@ -86,11 +86,13 @@ Step(rec) ==
             \/ rec.data.kind = "deletes" /\ Deletes(rec.data.file)
       [] OTHER -> FALSE
 
-TraceInit == Init /\ i = 0 /\ bad = Viol
+\* The traces are of fx commands, not of a running terminal app, so the reload's variables keep their values.
+TraceInit == Init /\ RInit /\ i = 0 /\ bad = Viol
 
 TraceNext ==
     /\ i < Len(ObsTrace)
     /\ Step(ObsTrace[i + 1])
+    /\ UNCHANGED rvars
     /\ i' = i + 1
     /\ bad' = bad \cup Viol'
 

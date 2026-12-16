@@ -22,10 +22,12 @@
 (* stays ignored.                                                          *)
 (*                                                                         *)
 (* Another part of fx may install its own handler for a signal at any     *)
-(* time and later put back what it found. The model assumes that fx puts  *)
-(* a signal's default back only while no run is in flight: the terminal   *)
-(* UI, which gives its handlers back when the terminal hangs up, stops    *)
-(* the runs first (`closeOnHangup` in `src/core/app/app_lifecycle.zig`).  *)
+(* time and later put back what it found. It puts a signal's default back *)
+(* only after its stop: the terminal UI gives its handlers back when the  *)
+(* window hangs up while no turn runs, after the close's own stop         *)
+(* (`closeOnHangup` in `src/core/app/app_lifecycle.zig`, `stopEvery`),    *)
+(* which closes the door, so no run starts from then on, kills the listed *)
+(* groups, and waits until no run is in flight (HangupStop).              *)
 (* A process that leaves the group (setsid) and SIGKILL to fx are out of  *)
 (* scope.                                                                  *)
 (*                                                                         *)
@@ -46,12 +48,16 @@
 (* KeepIgnored:       the forwarder never takes an ignored signal         *)
 (* RestoreOwn:        the last run to leave puts a default back only      *)
 (*                    while the forwarder still holds the signal          *)
+(* UseHangupDoor:     the hang-up's stop closes the door; otherwise a run *)
+(*                    can start after it, before the default comes back   *)
+(*                    (the idle hang-up of #4464)                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Runs, Sigs,
           UseForwarder, UseStopAll, UseQuietForwarder, UseListCheck,
-          UseLeaveCheck, UseKillFirst, UseWait, KeepIgnored, RestoreOwn
+          UseLeaveCheck, UseKillFirst, UseWait, KeepIgnored, RestoreOwn,
+          UseHangupDoor
 
 VARIABLES fx,        \* "running" or "ended"
           endedBy,   \* the signal fx ended by, "exit", or "none"
@@ -70,10 +76,12 @@ VARIABLES fx,        \* "running" or "ended"
           sent,      \* the signals that arrived, each at most once
           fs,        \* another part of fx: "none", "installed", "restored"
           fh,        \* the handler it installed
-          fsaved     \* what it found and puts back
+          fsaved,    \* what it found and puts back
+          hung       \* the window's hang-up while no turn runs: "none", or
+                     \* "stopped" once its stop ran
 
 vars == <<fx, endedBy, start, disp, mine, rs, group, listed, inflight,
-          pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+          pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 Handlers == {"dfl", "ign", "fx"}
 RunStates == {"idle", "in", "spawned", "listed", "running", "exited",
@@ -98,6 +106,7 @@ TypeOK ==
     /\ fs \in [Sigs -> {"none", "installed", "restored"}]
     /\ fh \in [Sigs -> {"none", "fx", "ign"}]
     /\ fsaved \in [Sigs -> {"none", "dfl", "ign", "fx", "fwd"}]
+    /\ hung \in {"none", "stopped"}
 
 Init ==
     /\ fx = "running"
@@ -118,6 +127,7 @@ Init ==
     /\ fs = [s \in Sigs |-> "none"]
     /\ fh = [s \in Sigs |-> "none"]
     /\ fsaved = [s \in Sigs |-> "none"]
+    /\ hung = "none"
 
 Running == fx = "running"
 Stopped == pending /= "none" \/ stopping
@@ -137,15 +147,15 @@ Enter(r) ==
     /\ rs[r] = "idle"
     /\ IF Stopped
        THEN /\ rs' = [rs EXCEPT ![r] = "done"]
-            /\ UNCHANGED <<disp, mine, inflight>>
+            /\ UNCHANGED <<disp, mine, inflight, hung>>
        ELSE /\ rs' = [rs EXCEPT ![r] = "in"]
             /\ inflight' = inflight + 1
             /\ IF UseForwarder /\ inflight = 0
                THEN /\ disp' = [s \in Sigs |-> IF Takes(s) THEN "fwd" ELSE disp[s]]
                     /\ mine' = [s \in Sigs |-> Takes(s)]
-               ELSE UNCHANGED <<disp, mine>>
+               ELSE UNCHANGED <<disp, mine, hung>>
     /\ UNCHANGED <<fx, endedBy, start, group, listed, pending, hcheck, owner,
-                   osig, stopping, sent, fs, fh, fsaved>>
+                   osig, stopping, sent, fs, fh, fsaved, hung>>
 
 Spawn(r) ==
     /\ Running
@@ -153,7 +163,7 @@ Spawn(r) ==
     /\ rs' = [rs EXCEPT ![r] = "spawned"]
     /\ group' = [group EXCEPT ![r] = "alive"]
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, listed, inflight, pending,
-                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* The spawn fails: there is no child, and the run goes on to leave.
 SpawnFails(r) ==
@@ -161,7 +171,7 @@ SpawnFails(r) ==
     /\ rs[r] = "in"
     /\ rs' = [rs EXCEPT ![r] = "exited"]
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, group, listed, inflight,
-                   pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+                   pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 List(r) ==
     /\ Running
@@ -169,7 +179,7 @@ List(r) ==
     /\ rs' = [rs EXCEPT ![r] = "listed"]
     /\ listed' = [listed EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, group, inflight, pending,
-                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* Right after it lists its child, a run kills the group itself when a stop
 \* has begun: a kill that came between the spawn and the list missed it.
@@ -181,7 +191,7 @@ ListCheck(r) ==
                 THEN [group EXCEPT ![r] = "dead"]
                 ELSE group
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, listed, inflight, pending,
-                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+                   hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* The child exits, the time limit comes, or the run is cancelled: the run
 \* stops waiting. What the child started can still live in its group.
@@ -190,7 +200,7 @@ Finish(r) ==
     /\ rs[r] = "running"
     /\ rs' = [rs EXCEPT ![r] = "exited"]
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, group, listed, inflight,
-                   pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved>>
+                   pending, hcheck, owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* The run kills what is left in its group (`kill(-pid)`) and takes the
 \* group off the list. With UseKillFirst it does so before it leaves.
@@ -205,7 +215,7 @@ Kill(r) ==
     /\ group' = IF group[r] = "alive" THEN [group EXCEPT ![r] = "dead"] ELSE group
     /\ listed' = [listed EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, inflight, pending, hcheck,
-                   owner, osig, stopping, sent, fs, fh, fsaved>>
+                   owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* The run leaves. The last one out puts each signal the forwarder took
 \* back to its default (with RestoreOwn, only while the forwarder still
@@ -220,9 +230,9 @@ Leave(r) ==
                           IF mine[s] /\ (disp[s] = "fwd" \/ ~RestoreOwn)
                           THEN "dfl" ELSE disp[s]]
             /\ mine' = [s \in Sigs |-> FALSE]
-       ELSE UNCHANGED <<disp, mine>>
+       ELSE UNCHANGED <<disp, mine, hung>>
     /\ UNCHANGED <<fx, endedBy, start, group, listed, pending, hcheck, owner,
-                   osig, stopping, sent, fs, fh, fsaved>>
+                   osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* Then, with no run left in flight, it ends fx by the signal the forwarder
 \* recorded.
@@ -233,9 +243,9 @@ LeaveCheck(r) ==
     /\ IF UseLeaveCheck /\ inflight = 0 /\ pending /= "none"
        THEN /\ fx' = "ended"
             /\ endedBy' = pending
-       ELSE UNCHANGED <<fx, endedBy>>
+       ELSE UNCHANGED <<fx, endedBy, hung>>
     /\ UNCHANGED <<start, disp, mine, group, listed, inflight, pending, hcheck,
-                   owner, osig, stopping, sent, fs, fh, fsaved>>
+                   owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* ---- the signals ----
 
@@ -249,21 +259,21 @@ Send(s) ==
     /\ CASE disp[s] = "dfl" ->
               /\ fx' = "ended"
               /\ endedBy' = s
-              /\ UNCHANGED <<group, pending, hcheck, owner, osig>>
+              /\ UNCHANGED <<group, pending, hcheck, owner, osig, hung>>
          [] disp[s] = "ign" ->
-              UNCHANGED <<fx, endedBy, group, pending, hcheck, owner, osig>>
+              UNCHANGED <<fx, endedBy, group, pending, hcheck, owner, osig, hung>>
          [] disp[s] = "fwd" ->
               /\ pending' = IF pending = "none" THEN s ELSE pending
               /\ group' = KillListed
               /\ hcheck' = [hcheck EXCEPT ![s] = TRUE]
-              /\ UNCHANGED <<fx, endedBy, owner, osig>>
+              /\ UNCHANGED <<fx, endedBy, owner, osig, hung>>
          [] disp[s] = "fx" ->
               /\ IF owner = "idle"
                  THEN /\ owner' = "stopping"
                       /\ osig' = s
-                 ELSE UNCHANGED <<owner, osig>>
-              /\ UNCHANGED <<fx, endedBy, group, pending, hcheck>>
-    /\ UNCHANGED <<start, disp, mine, rs, listed, inflight, stopping, fs, fh, fsaved>>
+                 ELSE UNCHANGED <<owner, osig, hung>>
+              /\ UNCHANGED <<fx, endedBy, group, pending, hcheck, hung>>
+    /\ UNCHANGED <<start, disp, mine, rs, listed, inflight, stopping, fs, fh, fsaved, hung>>
 
 \* The forwarder's last step. With UseQuietForwarder it ends fx only when no
 \* run is in flight; otherwise the last run to leave does.
@@ -274,9 +284,9 @@ ForwarderCheck(s) ==
     /\ IF inflight = 0 \/ ~UseQuietForwarder
        THEN /\ fx' = "ended"
             /\ endedBy' = pending
-       ELSE UNCHANGED <<fx, endedBy>>
+       ELSE UNCHANGED <<fx, endedBy, hung>>
     /\ UNCHANGED <<start, disp, mine, rs, group, listed, inflight, pending,
-                   owner, osig, stopping, sent, fs, fh, fsaved>>
+                   owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* fx's normal exit starts the same stop path as a handler of its own.
 Exit ==
@@ -285,7 +295,7 @@ Exit ==
     /\ owner' = "stopping"
     /\ osig' = "exit"
     /\ UNCHANGED <<fx, endedBy, start, disp, mine, rs, group, listed, inflight,
-                   pending, hcheck, stopping, sent, fs, fh, fsaved>>
+                   pending, hcheck, stopping, sent, fs, fh, fsaved, hung>>
 
 \* `stopAll`: no run starts any more, and every listed group is killed.
 \* Without UseStopAll, fx ends at once.
@@ -296,12 +306,12 @@ OwnerStop ==
        THEN /\ stopping' = TRUE
             /\ group' = KillListed
             /\ owner' = "waiting"
-            /\ UNCHANGED <<fx, endedBy>>
+            /\ UNCHANGED <<fx, endedBy, hung>>
        ELSE /\ fx' = "ended"
             /\ endedBy' = osig
-            /\ UNCHANGED <<stopping, group, owner>>
+            /\ UNCHANGED <<stopping, group, owner, hung>>
     /\ UNCHANGED <<start, disp, mine, rs, listed, inflight, pending, hcheck,
-                   osig, sent, fs, fh, fsaved>>
+                   osig, sent, fs, fh, fsaved, hung>>
 
 \* Then it waits until no run is in flight, kills the listed groups once
 \* more, and ends fx. Without UseWait it does not wait.
@@ -313,7 +323,7 @@ OwnerEnd ==
     /\ fx' = "ended"
     /\ endedBy' = osig
     /\ UNCHANGED <<start, disp, mine, rs, listed, inflight, pending, hcheck,
-                   owner, osig, stopping, sent, fs, fh, fsaved>>
+                   owner, osig, stopping, sent, fs, fh, fsaved, hung>>
 
 \* ---- another part of fx ----
 
@@ -326,17 +336,30 @@ ForeignInstall(s, h) ==
     /\ fsaved' = [fsaved EXCEPT ![s] = disp[s]]
     /\ disp' = [disp EXCEPT ![s] = h]
     /\ UNCHANGED <<fx, endedBy, start, mine, rs, group, listed, inflight,
-                   pending, hcheck, owner, osig, stopping, sent>>
+                   pending, hcheck, owner, osig, stopping, sent, hung>>
 
-\* It puts back what it found: a default only while no run is in flight.
+\* The window hangs up while no turn runs, and the close's own stop runs,
+\* once: it closes the door (with UseHangupDoor), kills every listed group,
+\* and waits until no run is in flight (`process_group.stopEvery`).
+HangupStop ==
+    /\ Running
+    /\ hung = "none"
+    /\ inflight = 0
+    /\ hung' = "stopped"
+    /\ stopping' = (stopping \/ UseHangupDoor)
+    /\ group' = KillListed
+    /\ UNCHANGED <<fx, endedBy, start, disp, mine, rs, listed, inflight,
+                   pending, hcheck, owner, osig, sent, fs, fh, fsaved>>
+
+\* It puts back what it found: a default only after the hang-up's stop.
 ForeignRestore(s) ==
     /\ Running
     /\ fs[s] = "installed"
-    /\ fsaved[s] /= "dfl" \/ inflight = 0
+    /\ fsaved[s] /= "dfl" \/ hung = "stopped"
     /\ fs' = [fs EXCEPT ![s] = "restored"]
     /\ disp' = [disp EXCEPT ![s] = fsaved[s]]
     /\ UNCHANGED <<fx, endedBy, start, mine, rs, group, listed, inflight,
-                   pending, hcheck, owner, osig, stopping, sent, fh, fsaved>>
+                   pending, hcheck, owner, osig, stopping, sent, fh, fsaved, hung>>
 
 RunStep(r) ==
     \/ Spawn(r) \/ SpawnFails(r) \/ List(r) \/ ListCheck(r) \/ Finish(r)
@@ -346,7 +369,7 @@ Next ==
     \/ \E r \in Runs : Enter(r) \/ RunStep(r)
     \/ \E s \in Sigs : Send(s) \/ ForwarderCheck(s) \/ ForeignRestore(s)
     \/ \E s \in Sigs, h \in {"fx", "ign"} : ForeignInstall(s, h)
-    \/ Exit \/ OwnerStop \/ OwnerEnd
+    \/ Exit \/ OwnerStop \/ OwnerEnd \/ HangupStop
 
 Spec ==
     /\ Init

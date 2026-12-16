@@ -174,6 +174,9 @@ pub const State = struct {
         const count = self.filteredModelCount(query);
         if (count == 0) return false;
         const clamped = @min(self.selected_model, count - 1);
+        // The move starts from the rows the terminal draws, which differ
+        // from the window a taller one left.
+        self.keepSelectionVisible(count, visible_model_rows);
         const next = if (delta > 0)
             @min(clamped +| 1, count - 1)
         else
@@ -314,6 +317,19 @@ test "a refresh keeps the selected model by name" {
     state.replace(try testSnapshot(&.{ "anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-5" }), 6, "op");
     try std.testing.expectEqual(@as(usize, 1), state.selected_model);
     try std.testing.expect(!state.detail);
+}
+
+test "a usage table move starts from the rows a short terminal draws" {
+    var state: State = .{};
+    defer state.close();
+    state.open(try testSnapshot(&.{ "a", "b", "c", "d", "e", "f" }), 1);
+
+    // On the fifth model with six rows, the window starts at 0; three rows
+    // draw it from the third. Up stays inside the drawn rows.
+    state.selected_model = 4;
+    try std.testing.expect(state.moveModel(-1, 3, ""));
+    try std.testing.expectEqual(@as(usize, 3), state.selected_model);
+    try std.testing.expectEqual(@as(usize, 2), state.model_window_start);
 }
 
 test "Tab changes the listed period only from the table" {

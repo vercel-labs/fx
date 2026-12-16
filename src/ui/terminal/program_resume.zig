@@ -30,7 +30,7 @@ const delete_codepoint: u21 = 0x7f;
 const first_c1_control: u21 = 0x80;
 const last_c1_control: u21 = 0x9f;
 
-const base64 = std.base64.standard.Encoder;
+const base64 = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const token_entry_prefix = token_env_name ++ "=";
 

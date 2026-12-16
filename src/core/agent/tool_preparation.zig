@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -16,6 +17,7 @@ const ToolCall = types.ToolCall;
 /// preparation result takes ownership of `model_output` on success.
 pub const CallbackTerminal = struct {
     model_output: []u8,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .success,
 };
 
@@ -67,10 +69,12 @@ pub const TerminalKind = enum {
 pub const Terminal = struct {
     kind: TerminalKind,
     model_output: ?[]u8 = null,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .failure,
 
     pub fn deinit(self: *Terminal, alloc: Allocator) void {
         if (self.model_output) |output| alloc.free(output);
+        if (self.display_output) |output| alloc.free(output);
         self.* = undefined;
     }
 };
@@ -269,7 +273,10 @@ fn classifyWithCallback(
     call: ToolCall,
 ) anyerror!?CallbackTerminal {
     const terminal = try classifier(classifiers.ctx, alloc, call) orelse return null;
-    errdefer alloc.free(terminal.model_output);
+    errdefer {
+        alloc.free(terminal.model_output);
+        if (terminal.display_output) |display| alloc.free(display);
+    }
     try checkCancellation(cancel_flag);
     return terminal;
 }
@@ -278,6 +285,7 @@ fn terminalFromCallback(kind: TerminalKind, terminal: CallbackTerminal) Terminal
     return .{
         .kind = kind,
         .model_output = terminal.model_output,
+        .display_output = terminal.display_output,
         .status = terminal.status,
     };
 }
@@ -379,7 +387,9 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
+    return true;
 }
 
 /// Reprojects a prepared registered ordinary candidate immediately before its

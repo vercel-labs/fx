@@ -1,11 +1,13 @@
 const std = @import("std");
-const display_width = @import("display_width.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
+const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
-const max_recovery_diagnostic_bytes: usize = 600;
+const max_recovery_diagnostic_bytes = types.provider_failure_detail_max_bytes;
 
 pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (detail.len == 0) return null;
@@ -74,6 +76,9 @@ pub fn formatHttpErrorMessage(alloc: Allocator, status: std.http.Status, detail:
 pub const HttpErrorNotice = struct {
     body: []u8,
     codes: []u8,
+    /// The Token Pass cause a 403's JSON error message names, read from the
+    /// provider's reply, never from a notice's text.
+    denied: ?token_pass.DeniedCause = null,
 
     pub fn deinit(self: HttpErrorNotice, alloc: Allocator) void {
         alloc.free(self.body);
@@ -97,10 +102,12 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     const body_source = message orelse (if (error_object == null and detail.len > 0) detail else title);
     var body = try sanitizeExternalText(alloc, body_source, max_published_error_bytes);
     errdefer alloc.free(body);
+    var denied: ?token_pass.DeniedCause = null;
     if (status_code == 403) {
         if (message) |text| {
             if (token_pass.deniedCause(text)) |cause| {
-                const with_rows = try alloc.print("{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
+                denied = cause;
+                const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
                 alloc.free(body);
                 body = with_rows;
             }
@@ -109,14 +116,14 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
 
     var codes_out: std.Io.Writer.Allocating = .init(alloc);
     errdefer codes_out.deinit();
-    try codes_out.writer.print("HTTP {d}", .{status_code});
-    if (code) |text| try codes_out.writer.print(" · {s}", .{text});
-    if (provider) |text| try codes_out.writer.print(" · Provider: {s}", .{text});
+    try fmt_rt.print(&codes_out.writer, "HTTP {d}", .{status_code});
+    if (code) |text| try fmt_rt.print(&codes_out.writer, " · {s}", .{text});
+    if (provider) |text| try fmt_rt.print(&codes_out.writer, " · Provider: {s}", .{text});
     const codes_raw = try codes_out.toOwnedSlice();
     defer alloc.free(codes_raw);
     const codes = try sanitizeExternalText(alloc, codes_raw, max_published_error_bytes);
 
-    return .{ .body = body, .codes = codes };
+    return .{ .body = body, .codes = codes, .denied = denied };
 }
 
 fn errorObjectOf(root: std.json.Value) ?std.json.ObjectMap {
@@ -148,8 +155,9 @@ pub fn formatHttpRecoveryDiagnostic(alloc: Allocator, status: std.http.Status, d
 }
 
 /// The codes an error body uses when the account is out of credits or quota:
-/// OpenAI's used-up quota and the AI Gateway's credits requirement.
-const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required" };
+/// OpenAI's used-up quota, the AI Gateway's credits requirement, and the AI
+/// Gateway's HTTP 402 for a team whose credit balance is not positive.
+const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required", "insufficient_funds" };
 
 /// Whether an HTTP error body says the account is out of credits or quota,
 /// read from the `error.code` or `error.type` its message shows.
@@ -171,6 +179,9 @@ test "namesOutOfCredits reads the credits and quota codes only" {
         \\{"error":{"code":"credit_card_required","message":"Buy credits to use AI Gateway."}}
     ));
     try std.testing.expect(namesOutOfCredits(alloc,
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.","type":"insufficient_funds"}}
+    ));
+    try std.testing.expect(namesOutOfCredits(alloc,
         \\{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}
     ));
     try std.testing.expect(!namesOutOfCredits(alloc,
@@ -178,6 +189,408 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     ));
     try std.testing.expect(!namesOutOfCredits(alloc, "credit_card_required"));
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
+}
+
+/// What an error body's message says when it gives no reason: nothing, or
+/// only the words of HTTP 400 itself.
+const no_cause_messages = [_][]const u8{ "", "Bad Request" };
+/// The AI SDK names its error before the provider's message.
+const sdk_error_prefix = "AI_APICallError:";
+
+/// Whether an HTTP error body gives no reason for the refusal: a JSON body
+/// whose `error.message` is missing or says only what the status does, or a
+/// plain text body that says no more. Some providers refuse a request past
+/// their context window this way.
+pub fn namesNoCause(alloc: Allocator, detail: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return saysOnlyTheStatus(detail);
+    defer parsed.deinit();
+    const root = objectValue(parsed.value) orelse return false;
+    const error_object = objectValue(root.get("error") orelse return false) orelse return false;
+    return saysOnlyTheStatus(stringField(error_object, "message") orelse "");
+}
+
+/// Whether `message` says nothing more than HTTP 400 itself, once the AI
+/// SDK's name for its error is off.
+fn saysOnlyTheStatus(message: []const u8) bool {
+    var text = std.mem.trim(u8, message, " \t\r\n");
+    if (std.mem.startsWith(u8, text, sdk_error_prefix)) text = std.mem.trim(u8, text[sdk_error_prefix.len..], " \t\r\n");
+    for (no_cause_messages) |bare| {
+        if (std.ascii.eqlIgnoreCase(text, bare)) return true;
+    }
+    return false;
+}
+
+test "namesNoCause reads only a refusal that gives no reason" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"Bad Request","type":"AI_APICallError","param":{"statusCode":400}},"providerMetadata":{"gateway":{}}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"AI_APICallError: Bad Request"}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"type":"invalid_request_error"}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"  "}}
+    ));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":{"message":"refused for the test"}}
+    ));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":{"message":"Bad Request: invalid tool schema"}}
+    ));
+    // A provider that answers in plain text, or with no body at all.
+    try std.testing.expect(namesNoCause(alloc, "Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, " bad request\n"));
+    try std.testing.expect(namesNoCause(alloc, "AI_APICallError: Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, ""));
+    try std.testing.expect(!namesNoCause(alloc, "Bad Request: prompt has an unsupported part"));
+    try std.testing.expect(!namesNoCause(alloc, "<html><body>400 Bad Request</body></html>"));
+    // Valid JSON that is no error body names nothing either way.
+    try std.testing.expect(!namesNoCause(alloc, "\"Bad Request\""));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":"Bad Request"}
+    ));
+}
+
+/// What the AI Gateway says when it sent a GPT-6 request on to a fallback
+/// provider that takes no effort update messages: the model's own provider
+/// failed, and the fallback refused the updates.
+const effort_update_refusal_type = "AI_UnsupportedFunctionalityError";
+const effort_update_refusal_message = "Configuration updates are only supported by GPT-6 and later models";
+const effort_update_refusal_functionality = "Message-level reasoningEffortUpdate";
+
+/// Whether an HTTP 400 body is that refusal: its `error.type` names the
+/// unsupported functionality, and its message or `param.functionality` names
+/// the effort update.
+pub fn refusesEffortUpdates(alloc: Allocator, detail: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer parsed.deinit();
+    const root = objectValue(parsed.value) orelse return false;
+    const error_object = objectValue(root.get("error") orelse return false) orelse return false;
+    const kind = stringField(error_object, "type") orelse return false;
+    if (!std.mem.eql(u8, kind, effort_update_refusal_type)) return false;
+    if (stringField(error_object, "message")) |message| {
+        if (std.mem.eql(u8, message, effort_update_refusal_message)) return true;
+    }
+    const param = objectValue(error_object.get("param") orelse return false) orelse return false;
+    const functionality = stringField(param, "functionality") orelse return false;
+    return std.mem.eql(u8, functionality, effort_update_refusal_functionality);
+}
+
+test "refusesEffortUpdates reads only the fallback's refusal of effort updates" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}},"providerMetadata":{"gateway":{"routing":{"fallbacksAvailable":["bedrock"]}}}}
+    ));
+    try std.testing.expect(refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Updates are not supported here.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+    ));
+    // Another unsupported feature, another type, or no JSON is no refusal.
+    try std.testing.expect(!refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Image input is not supported","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}
+    ));
+    try std.testing.expect(!refusesEffortUpdates(alloc,
+        \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"invalid_request_error"}}
+    ));
+    try std.testing.expect(!refusesEffortUpdates(alloc, "Configuration updates are only supported by GPT-6 and later models"));
+    try std.testing.expect(!refusesEffortUpdates(alloc, ""));
+}
+
+/// The most bytes of an input that `fuzzRefusesEffortUpdates` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const effort_update_refusal_buffer_bytes = 4095;
+
+fn fuzzRefusesEffortUpdates(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [effort_update_refusal_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..effort_update_refusal_buffer_bytes]))];
+    if (!refusesEffortUpdates(alloc, detail)) return;
+    // Only a whole JSON body is a refusal: the same body with bytes after
+    // it, or without its last one, is none.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!refusesEffortUpdates(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    try std.testing.expect(!refusesEffortUpdates(alloc, body[0 .. body.len - 1]));
+}
+
+test "an effort update refusal is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzRefusesEffortUpdates, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Updates are not supported here.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}
+            ,
+            \\{"error":{"message":"Image input is not supported","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}
+            ,
+            \\{"error":{"type":"AI_UnsupportedFunctionalityError","param":"Message-level reasoningEffortUpdate"}}
+            ,
+            \\{"error":"AI_UnsupportedFunctionalityError"}
+            ,
+            \\[{"error":{"type":"AI_UnsupportedFunctionalityError"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").effort_update_refusal.*),
+    });
+}
+
+test "every saved input of the effort_update_refusal fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").effort_update_refusal, effort_update_refusal_buffer_bytes);
+}
+
+/// The bytes `appendSafeToken` writes, and the `name=` and space around them.
+fn isSchemaDiagnosticByte(byte: u8) bool {
+    return switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.', '[', ']', '=', ' ' => true,
+        else => false,
+    };
+}
+
+/// The most bytes of an input that `fuzzFormatSchemaDiagnostic` reads. A saved input past it
+/// reads as empty.
+const schema_diagnostic_buffer_bytes = 4096;
+
+fn fuzzFormatSchemaDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [schema_diagnostic_buffer_bytes]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const diagnostic = (try formatSchemaDiagnostic(alloc, detail)) orelse return;
+    defer alloc.free(diagnostic);
+    // Only a whole JSON body names a schema problem, and every name in it
+    // went through the safe token writer.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    try std.testing.expect(diagnostic.len > 0);
+    for (diagnostic) |byte| try std.testing.expect(isSchemaDiagnosticByte(byte));
+}
+
+test "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzFormatSchemaDiagnostic, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Invalid input: expected string, received number","param":["messages",0,"content"]}}
+            ,
+            \\{"error":{"message":"bad","param":[{"path":["tools",3,{"param":"name"}]}],"expected":"array","received":"object"}}
+            ,
+            \\{"error":{"param":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":{"path":"deep"}}}}}}}}}}}}}}}}}}}
+            ,
+            \\{"error":{"param":["\u001b[31m",1e400,-0,null,true]}}
+            ,
+            \\{"error":{"message":"expected `` received '"}}
+            ,
+            \\{"error":"expected string"}
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").schema_diagnostic.*),
+    });
+}
+
+test "every saved input of the schema_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").schema_diagnostic, schema_diagnostic_buffer_bytes);
+}
+
+/// The statuses the HTTP error seeds run at, besides the 403 every input runs as: 401, the other status
+/// titled "API access denied", and other client and server errors.
+const http_error_seed_statuses = [_]u10{ 400, 401, 402, 429, 500, 503 };
+
+/// Each of `bodies` as the HTTP error fuzz targets read it, a slice and then the status, once at each of
+/// `statuses`.
+fn httpErrorSeeds(comptime bodies: anytype, comptime statuses: []const u10) [bodies.len * statuses.len][]const u8 {
+    return comptime seeds: {
+        var out: [bodies.len * statuses.len][]const u8 = undefined;
+        for (0..bodies.len) |b| {
+            for (statuses, 0..) |status, i| {
+                out[b * statuses.len + i] = @import("fuzz_seed").encode(&.{ .{ .bytes = bodies[b] }, .{ .int = status } });
+            }
+        }
+        break :seeds out;
+    };
+}
+
+/// The most bytes of an input that `fuzzFormatHttpErrorNotice` reads. A saved input past it
+/// reads as empty.
+const http_error_notice_buffer_bytes = 4096;
+
+fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [http_error_notice_buffer_bytes]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
+    // Every input also runs as a 403, the only status that adds Token Pass rows.
+    for ([_]std.http.Status{ status, .forbidden }) |each| {
+        const notice = try formatHttpErrorNotice(alloc, each, detail);
+        defer notice.deinit(alloc);
+        // The provider's text is bounded and draws as it is; only the Token
+        // Pass rows fx writes after it start a new line.
+        const first_line = notice.body[0 .. std.mem.findScalar(u8, notice.body, '\n') orelse notice.body.len];
+        try std.testing.expect(first_line.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(first_line));
+        if (each != .forbidden) try std.testing.expectEqual(notice.body.len, first_line.len);
+        try std.testing.expect(notice.codes.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(notice.codes));
+        try std.testing.expect(std.mem.startsWith(u8, notice.codes, "HTTP "));
+    }
+}
+
+test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies" {
+    const seeds = httpErrorSeeds(.{
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        ,
+        \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
+        ,
+        \\{"error":{"code":"insufficient_quota","message":"\u001b]52;c;aGk=\u0007 sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"}}
+        ,
+        \\{"error":{"message":"No provider available. Provider: openai"}}
+        ,
+        \\{"error":[1,2,3]}
+        ,
+        "plain text \x1b[2J from a proxy",
+        "",
+        "\xff\x00{",
+    }, &http_error_seed_statuses);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFormatHttpErrorNotice, &seeds);
+    try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{ .corpus = &(seeds ++ @import("fuzz_corpus").http_error_notice.*) });
+}
+
+test "every saved input of the http_error_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").http_error_notice, http_error_notice_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzNamesOutOfCredits` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const out_of_credits_buffer_bytes = 4095;
+
+fn fuzzNamesOutOfCredits(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [out_of_credits_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..out_of_credits_buffer_bytes]))];
+    if (!namesOutOfCredits(alloc, detail)) return;
+    // Only a whole JSON body names the code: the same body with bytes after
+    // it, or without its last one, is none.
+    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!namesOutOfCredits(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    try std.testing.expect(!namesOutOfCredits(alloc, body[0 .. body.len - 1]));
+}
+
+test "an out-of-credits code is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzNamesOutOfCredits, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"code":"credit_card_required","message":"Buy credits to use AI Gateway."}}
+            ,
+            \\{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}
+            ,
+            \\{"error":{"code":7,"type":"insufficient_quota"}}
+            ,
+            \\{"error":{"code":"invalid_api_key"}}
+            ,
+            \\{"error":"credit_card_required"}
+            ,
+            \\[{"error":{"code":"credit_card_required"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").out_of_credits.*),
+    });
+}
+
+test "every saved input of the out_of_credits fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").out_of_credits, out_of_credits_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzNamesNoCause` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const no_cause_buffer_bytes = 4095;
+
+fn fuzzNamesNoCause(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [no_cause_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..no_cause_buffer_bytes]))];
+    if (!namesNoCause(alloc, detail)) return;
+    // A body that gives no reason is a whole JSON error body or text with no
+    // more than the status's words, so one more byte after it, or one fewer
+    // at its end, gives a reason or is no body fx reads.
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!namesNoCause(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    if (body.len > 0) try std.testing.expect(!namesNoCause(alloc, body[0 .. body.len - 1]));
+}
+
+test "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzNamesNoCause, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Bad Request","type":"AI_APICallError"}}
+            ,
+            \\{"error":{"message":"AI_APICallError: Bad Request"}}
+            ,
+            \\{"error":{"message":"refused for the test"}}
+            ,
+            \\{"error":{"message":7}}
+            ,
+            \\{"error":"Bad Request"}
+            ,
+            \\[{"error":{"message":"Bad Request"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").no_cause.*),
+    });
+}
+
+test "every saved input of the no_cause fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").no_cause, no_cause_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzFormatHttpDiagnostic` reads. A saved input past it
+/// reads as empty.
+const http_diagnostic_buffer_bytes = 4096;
+
+fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [http_diagnostic_buffer_bytes]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(&buffer))];
+    const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
+    for ([_]std.http.Status{ status, .forbidden }) |each| {
+        const title = httpErrorTitle(@backingInt(each));
+        const message = try formatHttpErrorMessage(alloc, each, detail);
+        defer alloc.free(message);
+        try std.testing.expect(message.len <= max_published_error_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(message));
+        try std.testing.expect(std.mem.startsWith(u8, message, title) or std.mem.startsWith(u8, message, "HTTP "));
+
+        const recovery = try formatHttpRecoveryDiagnostic(alloc, each, detail);
+        defer alloc.free(recovery);
+        try std.testing.expect(recovery.len <= max_recovery_diagnostic_bytes);
+        try std.testing.expect(text_utils.isTerminalSafe(recovery));
+        try std.testing.expect(std.mem.startsWith(u8, recovery, "HTTP "));
+    }
+}
+
+test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies" {
+    const seeds = httpErrorSeeds(.{
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        ,
+        \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
+        ,
+        \\{"error":{"param":{"name":"AI_APICallError","message":"\u009b31m upstream failed"}}}
+        ,
+        \\{"error":{"message":"api key sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 rejected"}}
+        ,
+        \\{"error":null}
+        ,
+        "<html>\x1b[2J 502 Bad Gateway</html>",
+        "",
+        "\xff\x00{",
+    }, &http_error_seed_statuses);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFormatHttpDiagnostic, &seeds);
+    try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{ .corpus = &(seeds ++ @import("fuzz_corpus").http_diagnostic.*) });
+}
+
+test "every saved input of the http_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").http_diagnostic, http_diagnostic_buffer_bytes);
 }
 
 fn formatHttpDiagnostic(
@@ -287,41 +700,27 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     try std.testing.expectEqualStrings("Restricted.", notice.body);
 }
 
-pub fn formatMarkedLine(alloc: Allocator, marker_prefix: []const u8, message: []const u8, cols: u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-
-    const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_width = display_width.visibleWidth(marker_prefix);
-    const continuation_width = @max(prefix_width, 1);
-    const continuation_indent = try alloc.alloc(u8, continuation_width);
-    defer alloc.free(continuation_indent);
-    @memset(continuation_indent, ' ');
-
-    var remaining = message;
-    var first = true;
-    while (remaining.len > 0) {
-        const prefix = if (first) marker_prefix else continuation_indent;
-        const available = if (safe_cols > display_width.visibleWidth(prefix))
-            safe_cols - display_width.visibleWidth(prefix)
-        else
-            1;
-        var chunk = wrapCut(remaining, available);
-        if (chunk.len == 0) {
-            const rune = display_width.decodeNextRune(remaining, 0);
-            chunk = remaining[0..@max(rune.len, 1)];
-        }
-
-        if (!first) try out.append(alloc, '\n');
-        try out.appendSlice(alloc, prefix);
-        try out.appendSlice(alloc, chunk);
-
-        remaining = trimBreakWhitespace(remaining[chunk.len..]);
-        first = false;
+test "an HTTP error text leaves out a link that its cut would split" {
+    const alloc = std.testing.allocator;
+    const link = "https://example.com/" ++ text_utils.repeat("a", 60);
+    // Every word is the link, so a cut that splits a word splits a link.
+    const body = "{\"error\":{\"message\":\"" ++ text_utils.repeat(link ++ " ", 20) ++ "\"}}";
+    const recovery = try formatHttpRecoveryDiagnostic(alloc, .bad_request, body);
+    defer alloc.free(recovery);
+    const message = try formatHttpErrorMessage(alloc, .bad_request, body);
+    defer alloc.free(message);
+    const notice = try formatHttpErrorNotice(alloc, .bad_request, body);
+    defer notice.deinit(alloc);
+    const Case = struct { text: []const u8, limit: usize };
+    for ([_]Case{
+        .{ .text = recovery, .limit = max_recovery_diagnostic_bytes },
+        .{ .text = message, .limit = max_published_error_bytes },
+        .{ .text = notice.body, .limit = max_published_error_bytes },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expect(case.text.len <= case.limit);
+        try std.testing.expect(std.mem.endsWith(u8, case.text, link ++ "..."));
     }
-
-    if (message.len == 0) try out.appendSlice(alloc, marker_prefix);
-    return try out.toOwnedSlice(alloc);
 }
 
 fn formatFallbackBounded(
@@ -337,11 +736,18 @@ fn formatFallbackBounded(
 }
 
 fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, raw);
-    defer if (masked.ptr != raw.ptr) alloc.free(masked);
-
-    const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
-    return encoded.bytes;
+    // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
+    // which `maskSecrets` finds only whole. A later cut that drops the `...`
+    // would leave a start that no mask finds, so both forms go here (R4.8).
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try url_reader.maskForDisplay(arena, raw);
+    // Each cut keeps a link whole or leaves it out. The first one bounds the
+    // text to encode, and the second one bounds the escapes the encoding adds.
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
+    return alloc.dupe(u8, text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), encoded.bytes));
 }
 
 fn objectValue(value: std.json.Value) ?std.json.ObjectMap {
@@ -477,23 +883,6 @@ fn providerFromGatewayMessage(message: ?[]const u8) ?[]const u8 {
     return provider_text[0..end];
 }
 
-fn wrapCut(text: []const u8, max_width: usize) []const u8 {
-    const prefix = display_width.prefixByWidth(text, max_width);
-    if (prefix.len == text.len) return prefix;
-
-    var last_space: ?usize = null;
-    var index: usize = 0;
-    while (index < prefix.len) {
-        const rune = display_width.decodeNextRune(prefix, index);
-        if (prefix[index] == ' ' or prefix[index] == '\t') last_space = index;
-        index += @max(rune.len, 1);
-    }
-    if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
-    }
-    return prefix;
-}
-
 fn trimBreakWhitespace(text: []const u8) []const u8 {
     var index: usize = 0;
     while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
@@ -572,6 +961,21 @@ test "formatHttpErrorMessage masks structured and fallback secrets" {
     try std.testing.expect(std.mem.find(u8, fallback, secret) == null);
 }
 
+test "formatHttpErrorMessage masks a standalone AI Gateway key and Google token that an error quotes" {
+    const alloc = std.testing.allocator;
+    const structured = try formatHttpErrorMessage(
+        alloc,
+        .unauthorized,
+        "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"key vck_Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0 is not valid\"}}",
+    );
+    defer alloc.free(structured);
+    try std.testing.expectEqualStrings("API access denied · HTTP 401 · invalid_api_key: key [redacted] is not valid", structured);
+
+    const fallback = try formatHttpErrorMessage(alloc, .unauthorized, "token ya29.a0AfB_fakeAccessToken0123456789abcdef expired");
+    defer alloc.free(fallback);
+    try std.testing.expectEqualStrings("HTTP 401: token [redacted] expired", fallback);
+}
+
 test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows after it" {
     const alloc = std.testing.allocator;
     const detail =
@@ -584,6 +988,26 @@ test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows 
     try std.testing.expect(std.mem.find(u8, notice.body, "\n├ \x1b]8;;") != null);
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
     try std.testing.expectEqualStrings("HTTP 403 · no_providers_available", notice.codes);
+    try std.testing.expectEqual(token_pass.DeniedCause.no_active_pass, notice.denied.?);
+}
+
+test "formatHttpErrorNotice names a Token Pass cause only for a 403's JSON message" {
+    const alloc = std.testing.allocator;
+    const message =
+        \\{"error":{"message":"This model requires an active Vercel Token Pass.","type":"no_providers_available"}}
+    ;
+    for ([_]struct { status: std.http.Status, detail: []const u8 }{
+        // Another status with the same message.
+        .{ .status = .bad_request, .detail = message },
+        // Plain text that is not the provider's JSON error.
+        .{ .status = .forbidden, .detail = "This model requires an active Vercel Token Pass." },
+        // A 403 whose message names no Token Pass cause.
+        .{ .status = .forbidden, .detail = "{\"error\":{\"message\":\"Forbidden.\"}}" },
+    }) |case| {
+        const notice = try formatHttpErrorNotice(alloc, case.status, case.detail);
+        defer notice.deinit(alloc);
+        try std.testing.expectEqual(@as(?token_pass.DeniedCause, null), notice.denied);
+    }
 }
 
 test "formatHttpErrorNotice reads a message and name that only the param holds" {
@@ -608,6 +1032,19 @@ test "formatHttpErrorNotice keeps Token Pass rows for a param-only denial" {
 
     try std.testing.expect(std.mem.startsWith(u8, notice.body, "This model requires an active Vercel Token Pass."));
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
+}
+
+test "formatHttpErrorNotice masks a secret the provider cut short" {
+    const alloc = std.testing.allocator;
+    const detail =
+        \\{"error":{"message":"Key ghp_SplitSecret123456... was rejected."}}
+    ;
+    const notice = try formatHttpErrorNotice(alloc, .unauthorized, detail);
+    defer notice.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, notice.body, "ghp_Split") == null);
+    try std.testing.expect(std.mem.find(u8, notice.body, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, notice.body, "was rejected."));
 }
 
 test "formatHttpErrorNotice names a quota code and no provider" {
@@ -737,15 +1174,4 @@ test "formatSchemaDiagnostic ignores restricted provider body without schema pat
     ;
     const diagnostic = try formatSchemaDiagnostic(std.testing.allocator, detail);
     try std.testing.expect(diagnostic == null);
-}
-
-test "formatMarkedLine indents wrapped continuation under message text" {
-    const message = "API access denied · HTTP 403 · Provider: wafer · demo account is restricted from provider wafer";
-    const line = try formatMarkedLine(std.testing.allocator, "▲ ", message, 72);
-    defer std.testing.allocator.free(line);
-
-    try std.testing.expectEqualStrings(
-        "▲ API access denied · HTTP 403 · Provider: wafer · demo account is\n  restricted from provider wafer",
-        line,
-    );
 }

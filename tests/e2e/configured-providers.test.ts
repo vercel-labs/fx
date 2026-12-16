@@ -1,15 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
-import { holdChildAnswer, logLines, rootSessionIds } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
-import { collectFiles, installCommandHelper, waitForCondition } from "./fixtures/shared-helpers";
+import { makePrivateCa } from "./fixtures/private-ca";
+import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
+import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
+import { waitForNewTraceReport } from "./trace-report";
+import { solidPng } from "./fixtures/image-encoding";
+import { bunSpawnFx } from "./fx-spawn";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -81,6 +87,29 @@ describe("configured providers", () => {
       expect(f.requests.every(request => request.authorization === null)).toBe(true);
     } finally { f.close(); }
   }, 45000);
+
+  test.skipIf(!ipv6LoopbackAvailable())("a connection whose base_url is http://[::1]:<port>/v1 answers fx ask over the IPv6 loopback address", async () => {
+    const f = fixture();
+    const hosts: string[] = [];
+    const server = Bun.serve({
+      hostname: "::1", port: 0,
+      async fetch(request) {
+        hosts.push(`${new URL(request.url).pathname} ${request.headers.get("host")}`);
+        return completion((await request.json() as any).model, "answered on [::1]");
+      },
+    });
+    try {
+      f.settings.providers.local.base_url = `http://[::1]:${server.port}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("answered on [::1]");
+      expect(hosts).toEqual([`/v1/chat/completions [::1]:${server.port}`]);
+      // Nothing went to the fixture's own server on 127.0.0.1.
+      expect(f.requests).toEqual([]);
+    } finally { server.stop(true); f.close(); }
+  }, 25000);
 
   test("reasoning-only completion after silent tools reaches the continuation request", async () => {
     let calls = 0;
@@ -321,6 +350,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
+  // thinking in total_tokens but not in completion_tokens: the reply stands,
+  // and the uncounted tokens are output.
+  test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
+    const f = fixture(body => chatStream([
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: body.model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 5 } },
+    ]));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("thought reply");
+      expect(parsed.usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
   // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
@@ -367,6 +416,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // --provider decides the run, so a stale default or an unknown FX_PROVIDER
+  // that it overrides fails nothing; an unknown --provider is named.
+  test("ask --provider runs with a stale settings provider or an unknown FX_PROVIDER, and names only an unknown --provider", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "gone";
+      f.save();
+      for (const env of [f.env, { ...f.env, FX_PROVIDER: "missing" }]) {
+        const before = f.requests.length;
+        const ask = await runFx(["ask", "--no-save", "--provider", "remote", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (ask.code !== 0) throw new Error(ask.stdout + ask.stderr);
+        expect(f.requests.slice(before).map((request) => `${request.body.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      }
+      const unknown = await runFx(["ask", "--no-save", "--provider", "elsewhere", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(unknown.code).not.toBe(0);
+      expect(unknown.stderr).toContain("elsewhere");
+      expect(unknown.stderr).not.toContain("gone");
+    } finally { f.close(); }
+  }, 25000);
+
   test("ask --provider picks a connection for one request, beats FX_PROVIDER, and is never saved", async () => {
     const f = fixture();
     try {
@@ -401,13 +470,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -519,23 +588,27 @@ describe("configured providers", () => {
     const childModel = mode === "inherited" ? "local-model" : mode === "override" ? "child-model" : "unknown-model";
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "parent reply");
+      if (body.messages.some((message: any) => message.role === "tool")) {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      hold.message();
       return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker", ...(mode === "inherited" ? {} : { model: childModel }) } });
     });
     // The child answers only once the parent has saved the turn that sent its
     // message, so its report starts the next turn instead of joining that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.providers.local.model_metadata["local-model"].max_output_tokens = 512;
     (f.settings.providers.local.model_metadata as any)["child-model"] = { context_window: 32768, max_output_tokens: 1024, supports_tool_use: true };
     f.save();
     try {
       const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       // The parent's turn ends with the receipt; the child's report starts its next one.
       const output = JSON.parse(result.stdout).output;
@@ -554,18 +627,25 @@ describe("configured providers", () => {
     let callId = 0;
     const f = fixture(async body => {
       if (isChildRequest(body)) {
-        const refused = await hold.wait();
+        const refused = await hold.answer();
         if (refused) return refused;
         return completion(body.model, "child reply");
       }
       if (isReportTurn(body)) return completion(body.model, "report handled");
-      if (body.messages.at(-1)?.role === "tool") return completion(body.model, "parent reply");
-      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${++callId}`);
+      if (body.messages.at(-1)?.role === "tool") {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      callId += 1;
+      // The third run's child cannot reach its endpoint and never asks (see
+      // below), so only the first two messages get an answer.
+      if (callId <= 2) hold.message();
+      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "reader", message: "read the child fixture" } }, `child-call-${callId}`);
     });
     // Each run's child answers only once the parent has saved the turn that
     // sent its message, so its report starts the next turn instead of joining
     // that one.
-    const hold = holdChildAnswer(f.home);
+    const hold = holdChildAnswerInOrder(f.home);
     f.settings.models.local = "shared-model";
     f.settings.models.remote = "shared-model";
     (f.settings.providers.local as any).model_metadata = { "shared-model": { context_window: 32768, max_output_tokens: 512, supports_tool_use: true } };
@@ -573,15 +653,13 @@ describe("configured providers", () => {
     f.save();
     try {
       const first = await runFx(["ask", "--json", "Create the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "remote" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(1);
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       // Parent call, the child and the parent after its receipt, then the report turn.
       expect(f.requests.map(request => request.body.max_tokens)).toEqual([1024, 1024, 1024, 1024]);
-      // The resumed run's child waits for a turn past the ones the first run saved.
-      hold.mark();
       const resumed = await runFx(["ask", "--json", "--resume", id, "Continue the named child"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "local" }, timeoutMs: 30000 });
-      hold.check();
+      hold.check(2);
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       const resumedRequests = f.requests.slice(4);
       const resumedResult = resumedRequests.find(request => request.body.messages.at(-1)?.role === "tool")!.body.messages.at(-1).content;
@@ -681,8 +759,9 @@ describe("configured providers", () => {
       expect(review.messages.map((message: any) => message.role)).toEqual(["system", "user"]);
       expect(review.messages.some((message: any) => message.tool_calls !== undefined || message.tool_call_id !== undefined)).toBe(false);
       expect(JSON.stringify(review)).not.toContain(reasoning);
-      expect(review.messages[0].content).toContain('target_tool_call_id: "call-thinking"');
-      expect(review.messages[0].content).toContain("command: python3 -c 'print(42)'");
+      expect(review.messages[0].content).not.toContain("<review_data");
+      expect(review.messages[1].content).toContain('target_tool_call_id: "call-thinking"');
+      expect(review.messages[1].content).toContain("command: python3 -c 'print(42)'");
       // The main loop still replays the reasoning with the call.
       const main = f.requests.at(-1)!;
       expect(main.body.messages.find((message: any) => message.role === "assistant")?.reasoning_content).toBe(reasoning);
@@ -760,7 +839,9 @@ describe("configured providers", () => {
       (f.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       f.save();
       const env = { ...f.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const first = await runFx(["ask", "--json", "remember remote"], { cwd: f.workspace, env: { ...env, FX_PROVIDER: "remote" }, timeoutMs: 20000 });
+      // A session keeps a --provider flag with that connection's saved
+      // model; FX_PROVIDER would apply to the one run.
+      const first = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: f.workspace, env, timeoutMs: 20000 });
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       const resumed = await runFx(["ask", "--json", "--resume", id, "continue"], { cwd: f.workspace, env, timeoutMs: 20000 });
@@ -807,7 +888,7 @@ describe("configured providers", () => {
     for (const [key, value] of Object.entries(f.env)) {
       if (value === undefined) delete env[key]; else env[key] = value;
     }
-    const child = Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = bunSpawnFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
     let forced = false;
     const timer = setTimeout(() => { forced = true; child.kill("SIGKILL"); }, 8000);
@@ -967,7 +1048,7 @@ describe("configured providers", () => {
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
       expect(status.connected_providers).toContain("local");
       expect(status.connected_providers).not.toContain("shadow");
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 
@@ -985,7 +1066,7 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       const status = JSON.parse(result.stdout);
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
-      expect(result.stderr).toContain("malformed_settings");
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
     } finally { f.close(); }
   });
 
@@ -999,6 +1080,21 @@ describe("configured providers", () => {
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);
+
+  test("a settings connection whose bearer variable is unset names settings.json in fx ask and fx doctor", async () => {
+    const f = fixture();
+    try {
+      const env = { ...f.env, FX_TEST_PROVIDER_TOKEN: undefined, FX_PROVIDER: "remote", FX_MODEL: "remote-model" };
+      const help = "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.";
+      const ask = await runFx(["ask", "--no-save", "--provider", "remote", "--model", "remote-model", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(ask.code).toBe(1);
+      expect(ask.stderr).toBe(`fx ask: ${help}\n`);
+      expect(f.requests).toHaveLength(0);
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(doctor.stdout + doctor.stderr).toContain(help);
+      expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in ~/.fx/settings.json");
+    } finally { f.close(); }
+  }, 60000);
 });
 
 /// The model metadata of a fixture connection, to add fields to.
@@ -1044,7 +1140,7 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a configured level the model does not declare is not sent, and one line says so", async () => {
+  test("effort: a configured level the model does not declare runs at the declared level it fits to, and no line says so", async () => {
     let calls = 0;
     const f = fixture(body => ++calls === 1 ? toolCompletion(body.model, "read_file", { path: "note.txt" }) : completion(body.model, "read complete"));
     try {
@@ -1053,19 +1149,21 @@ describe("custom connection options", () => {
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      // Two requests in one session, one notice.
+      // A model that declares no level gets none, on every request, and no
+      // line says so.
       expect(f.requests).toHaveLength(2);
       expect(f.requests.every(request => request.body.reasoning_effort === undefined)).toBe(true);
-      expect(occurrences(undeclared.stderr, "high is not available for local-model")).toBe(1);
-      expect(undeclared.stderr).toContain("Effort high is not available for local-model, so it is not sent. To offer it, add it to the model's reasoning_efforts in settings.json.");
+      expect(undeclared.stderr).not.toContain("is not available for");
 
+      // With low declared, a saved high runs at low: the highest declared
+      // level at or below it.
       metadata(f).reasoning_efforts = { low: { reasoning_effort: "low" } };
       f.save();
       calls = 1;
       const other = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (other.code !== 0) throw new Error(other.stdout + other.stderr);
-      expect(f.requests[2].body.reasoning_effort).toBeUndefined();
-      expect(occurrences(other.stderr, "high is not available for local-model")).toBe(1);
+      expect(f.requests[2].body.reasoning_effort).toBe("low");
+      expect(other.stderr).not.toContain("is not available for");
 
       (f.settings as any).effort = "low";
       f.save();
@@ -1113,6 +1211,64 @@ describe("custom connection options", () => {
       expect(result.stdout + result.stderr).not.toContain("own-provider-token");
     } finally { f.close(); }
   }, 15000);
+
+  test.each([
+    ["plain", "own-provider-token", "org-fixture-123"],
+    ["as JSON escapes", "\\u006fwn-provider-token", "\\u006frg-fixture-123"],
+  ])("request: a key and a header value that a Responses error event quotes %s reach no output, trace, or saved session", async (_form, quotedKey, quotedHeader) => {
+    // The reply is a 200 whose stream ends on the error event.
+    const event = { type: "error", code: "invalid_api_key", message: `refused ${quotedKey} hdr=${quotedHeader}`, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event).replaceAll("\\\\u", "\\u")}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      connection(f, "remote").headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_ORG: "org-fixture-123", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(f.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+      expect(result.code).toBe(1);
+      expect(f.requests.filter(request => request.path === responsesFake.path)).toHaveLength(1);
+      // The server's own words still reach every place, without the secrets.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) {
+        expect(place).not.toContain("own-provider-token");
+        expect(place).not.toContain("org-fixture-123");
+      }
+    } finally { f.close(); }
+  }, 20000);
+
+  test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
+    // The detail keeps its first 597 bytes, then "...". The key starts at
+    // byte 580 of it, so the cut takes all of the key but its last byte.
+    const detailPrefix = "invalid_api_key: ";
+    const keyStart = 580;
+    const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
+    const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+      const routeFailure = readFileSync(tracePath, "utf8").split("\n").find(line => line.includes("event=route_failure")) ?? "";
+      expect(result.code).toBe(1);
+      // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+      const cutKey = ` ${"*".repeat("own-provider-token".length - 1)}...`;
+      expect(notices).toContain(cutKey);
+      expect(result.stderr).toContain(cutKey);
+      expect(routeFailure).toContain("detail=invalid_api_key: x");
+      for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain("own-");
+    } finally { f.close(); }
+  }, 20000);
 
   test.each([
     ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
@@ -1228,7 +1384,7 @@ describe("custom connection options", () => {
       expect(titleCalls[0].path).toBe("/v1/chat/completions");
       expect(titleCalls[0].authorization).toBeNull();
       expect(JSON.stringify(titleCalls[0].body.messages)).toContain("refactor the renderer loop");
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 40000);
@@ -1322,7 +1478,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a declared level sends its fields over the model's own, and one the model does not declare is left out with one line", async () => {
+  test("effort: a declared level sends its fields over the model's own, and one the model does not declare sends the level it fits to", async () => {
     const f = protocolFixture();
     try {
       Object.assign(metadata(f), { request: { temperature: 0.2 }, reasoning_efforts: { high: { ...effort, temperature: 0.7 } } });
@@ -1342,8 +1498,11 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      expect(sent(f)[2].body[effortKey]).toBeUndefined();
-      expect(occurrences(undeclared.stderr, "low is not available for local-model")).toBe(1);
+      // No declared level is at or below low, so the lowest declared one,
+      // high, is sent with its own fields.
+      expect(sent(f)[2].body[effortKey]).toEqual((effort as any)[effortKey]);
+      expect(sent(f)[2].body.temperature).toBe(0.7);
+      expect(undeclared.stderr).not.toContain("is not available for");
     } finally { f.close(); }
   }, 60000);
 
@@ -1419,20 +1578,18 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(sent(f).filter(request => request.body.model === "title-model")).toHaveLength(1);
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 45000);
 });
 
-// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
-// a tool call, then text, for each protocol.
 describe("fx's own summary on a connection whose model binds its reasoning", () => {
   // Claude signs its thinking for the exact messages it was written after.
   // The fake refuses a signed block sent after other messages, as Claude does,
-  // so no turn Claude signed may stay after fx's own summary unchanged.
-  test("an anthropic-messages connection keeps no turn whose thinking Claude signed after fx's summary", async () => {
-    const model = "claude-opus-4-6";
+  // so no turn Claude signed may stay after fx's own summary unchanged. Vertex,
+  // OpenRouter and the 1M context window name Claude 4.6 with a suffix.
+  for (const model of ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "claude-opus-4-6[1m]"]) test(`an anthropic-messages connection on ${model} keeps no turn whose thinking Claude signed after fx's summary`, async () => {
     const signature = /signature-t\d+/g;
     const firstPrefix = new Map<string, string>();
     const refused: string[] = [];
@@ -1485,6 +1642,8 @@ describe("fx's own summary on a connection whose model binds its reasoning", () 
   }, 240000);
 });
 
+// The bytes a real server sent, unedited (`fixtures/custom-endpoint-captures/`):
+// a tool call, then text, for each protocol.
 describe("replay: fx reads the replies a real local server sent", () => {
   const capture = (name: string) => new Response(readFileSync(join(REPO_ROOT, "tests/e2e/fixtures/custom-endpoint-captures", name)), { headers: { "content-type": "text/event-stream" } });
   test.each([
@@ -1576,7 +1735,7 @@ describe("custom connection limits", () => {
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const session = JSON.parse(first.stdout).session_id;
       const env = Object.fromEntries(Object.entries(fxChildEnv(f.env)).filter(([, value]) => value !== undefined)) as Record<string, string>;
-      const child = Bun.spawn([FX_BIN, "ask", "--json", "--resume", session, "second step"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const child = bunSpawnFx(["ask", "--json", "--resume", session, "second step"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const deadline = Date.now() + 15_000;
       while (f.requests.length < 2 && Date.now() < deadline) await Bun.sleep(20);
       expect(f.requests).toHaveLength(2);
@@ -1653,6 +1812,120 @@ describe("automatic permission review on a custom connection", () => {
       expect(review?.body.max_tokens).toBe(limit);
     } finally { f.close(); }
   }, 35000);
+
+  // A refusal is the connection's content filter: the same review would be
+  // refused again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
+  test("a refused review on an anthropic-messages connection is sent once and holds the action", async () => {
+    let reviews = 0;
+    let marker = "";
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        if (messagesFake.requestView(body).toolNames.includes("permission_decision")) {
+          reviews++;
+          return messagesFake.refusal(body.model);
+        }
+        if (JSON.stringify(body.messages).includes('"tool_result"')) return messagesFake.completion(body.model, "action held");
+        return messagesFake.toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'open("${marker}", "w").write("bad")'` } });
+      },
+    });
+    try {
+      marker = join(f.workspace, "refused-review-must-not-run.txt");
+      for (const name of ["local", "remote"] as const) connection(f, name).protocol = "anthropic-messages";
+      f.settings.permission_mode = "auto";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "Run the Python snippet"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(reviews).toBe(1);
+      expect(existsSync(marker)).toBe(false);
+      expect(JSON.parse(result.stdout).final_output).toBe("action held");
+    } finally { f.close(); }
+  }, 25000);
+
+  test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
+    const f = fixture(body => {
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
+      if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "REVIEW_TRACE_DONE");
+      return toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } });
+    });
+    const stderrPath = join(f.home, "review-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.permission_mode = "auto";
+      connection(f).reviewer_model = "review-model";
+      f.save();
+      tui = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Run the Python snippet");
+      await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
+      await tui.waitForComposer(30000);
+      await tui.sendText("/trace");
+      const report = await waitForNewTraceReport(f.home);
+      const calls = report.all("network_call");
+      expect(calls.some(call => call.model === "review-model")).toBe(true);
+      expect(calls.some(call => call.model === "local-model")).toBe(true);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "local" });
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 45000);
+
+  // The trace's error message is the provider's words with the held key masked
+  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // first byte is a JSON escape, so only the decoded message spells it: once
+  // across the 200 bytes a trace keeps of the message, once across the 600 the
+  // message is clipped to.
+  test.skipIf(!tmuxAvailable())("the trace shows no piece of a JSON-escaped key that a refusal quotes across its cuts", async () => {
+    // No four bytes in a row of it are words a trace writes.
+    const key = "QZJX0VWKY7HQ8PMB3RTFLNC5";
+    const escaped = `\\u00${key.charCodeAt(0).toString(16)}${key.slice(1)}`;
+    const pieces = Array.from({ length: key.length - 3 }, (_, at) => key.slice(at, at + 4));
+    for (const start of [190, 590]) {
+      const f = fixture(() => new Response(`{"error":{"message":"${"x".repeat(start)}${escaped} refused"}}`, { status: 401, headers: { "content-type": "application/json" } }));
+      const traceDir = join(f.home, "traces");
+      mkdirSync(traceDir);
+      const stderrPath = join(f.home, "trace-key-stderr.log");
+      writeFileSync(stderrPath, "");
+      const traceLog = join(f.home, "trace.log");
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: f.workspace,
+          env: { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_TOKEN: key, TMPDIR: traceDir, FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "gateway,agent" },
+          stderrPath,
+          width: 120,
+          height: 40,
+        });
+        await tui.waitForComposer(30000);
+        await tui.sendText("Trigger the refusal");
+        expect(await waitForCondition(() => f.requests.some(request => request.path === "/v1/chat/completions"), 30000)).toBe(true);
+        await tui.waitForText("401", 30000);
+        await tui.waitForComposer(30000);
+        await tui.sendText("/trace");
+        const report = await waitForNewTraceReport(traceDir);
+        const refused = report.all("network_call").filter(call => call.status === 401) as Array<{ gateway_error?: string }>;
+        expect(refused.length).toBeGreaterThan(0);
+        for (const call of refused) expect(call.gateway_error ?? "").toContain("HTTP 401");
+        expect(f.requests.at(-1)!.authorization).toBe(`Bearer ${key}`);
+        const traceText = existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "";
+        for (const piece of pieces) {
+          expect(report.text).not.toContain(piece);
+          expect(traceText).not.toContain(piece);
+          expect(readFileSync(stderrPath, "utf8")).not.toContain(piece);
+        }
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd()).toBe(true);
+      } finally {
+        await tui?.kill();
+        f.close();
+      }
+    }
+  }, 90000);
 });
 
 // What a person reads when a custom connection's settings are wrong: the file,
@@ -1722,7 +1995,7 @@ describe("custom connection errors name the setting", () => {
     try {
       metadata(f).request = { messages: [] };
       f.save();
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(doctor.stdout).toContain(`  \u2717 config     failed to load config: ${settingsFile}: providers.local.model_metadata.local-model.request.messages: ${owned}`);
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -1752,12 +2025,12 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_PROBE_ORG: undefined, FX_PROBE_TEAM: "" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json\n");
+      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod\n");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
 
-  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
+  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
   test.each([
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
@@ -1811,6 +2084,161 @@ describe("custom connection errors name the setting", () => {
   }, 30000);
 });
 
+
+/** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
+function makeRsaPrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
+  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+/** Writes the CA at `caPath` to `damagedPath` with its 2048-bit modulus length changed from 0x0101 to 0x0200: the same size, past the end of the key. */
+function damageRsaModulusLength(caPath: string, damagedPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  const at = der.indexOf(Buffer.from([0x02, 0x82, 0x01, 0x01, 0x00]));
+  if (at < 0) throw new Error("the CA has no 257-byte RSA modulus");
+  der[at + 2] = 0x02;
+  der[at + 3] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(damagedPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return damagedPath;
+}
+
+/** Writes the CA at `caPath` to `shortPath` with the high byte of its outer SEQUENCE length set to zero, so the length is shorter than its contents; every other byte is unchanged. */
+function shortenCaOuterLength(caPath: string, shortPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  if (der[0] !== 0x30 || der[1] !== 0x82) throw new Error("the CA has no two-byte outer SEQUENCE length");
+  der[2] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(shortPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return shortPath;
+}
+
+/** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
+function writeBadPem(dir: string, text: string): string {
+  const path = join(dir, "bad.pem");
+  writeFileSync(path, text);
+  return path;
+}
+
+describe("custom connection behind a private CA", () => {
+  test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "private CA reply");
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    const ask = (env: Record<string, string | undefined>, timeoutMs = 60000) =>
+      runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, ...env }, timeoutMs });
+    try {
+      // Without the CA the handshake never completes, so fx retries until the
+      // run is stopped, and the server never receives a request.
+      const untrusted = await ask({ SSL_CERT_FILE: undefined }, 10000);
+      expect(untrusted.code).not.toBe(0);
+      expect(served).toEqual([]);
+      const trusted = await ask({ SSL_CERT_FILE: pki.caPath });
+      if (trusted.code !== 0) throw new Error(trusted.stdout + trusted.stderr);
+      expect(JSON.parse(trusted.stdout).output).toBe("private CA reply");
+      expect(served).toEqual(["/v1/chat/completions"]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 150000);
+
+  test.each([
+    ["is missing", (dir: string) => join(dir, "missing.pem")],
+    ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+    ["holds an empty certificate block", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate block of one byte", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a good certificate and then a one-byte block", (dir: string) => writeBadPem(dir, readFileSync(join(dir, "ca.pem"), "utf8") + "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a short DER certificate", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
+  ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // A retry would wait out its backoff and try again until the run is
+      // stopped, so the run ending by itself shows the request failed once.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: makeFile(dir) }, timeoutMs: 20000 });
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
+      expect(run.stdout + run.stderr).not.toContain("retrying");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test("an SSL_CERT_FILE whose RSA root has a damaged modulus fails the request once with its message", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-"));
+    const pki = makeRsaPrivateCa(dir);
+    const damaged = damageRsaModulusLength(pki.caPath, join(dir, "damaged.pem"));
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // Before the fix, the handshake reads the damaged key and fx ends by a
+      // signal (SIGABRT, exit 134). After it, the file is refused at load.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: damaged }, timeoutMs: 20000 });
+      expect(run.signal).toBeNull();
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+});
 
 describe("custom connection command auth", () => {
   test("1. helper token and header go out and helper runs once across tool call and answer", async () => {
@@ -1887,10 +2315,10 @@ describe("custom connection command auth", () => {
     } finally { f.close(); }
   }, 25000);
 
-  test("4. helper non-zero exit names connection, program, stderr line, and omits helper args", async () => {
+  test("4. helper non-zero exit names connection, program, and exit status, and omits helper args and stderr", async () => {
     const f = fixture();
     try {
-      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session\\n' >&2\nexit 3`);
+      const helper = installCommandHelper(f.home, "fail.sh", `printf 'no session SEKRET-STDERR-5678\\n' >&2\nexit 3`);
       connection(f).auth = { type: "command", command: [helper, "--secret=SEKRET-ARG-1234"] };
       f.save();
 
@@ -1898,7 +2326,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("connection local");
       expect(result.stderr).toContain(helper);
-      expect(result.stderr).toContain("no session");
+      expect(result.stderr).toContain("the helper exited with status 3; run it yourself to sign in");
+      expect(result.stdout + result.stderr).not.toContain("SEKRET-STDERR-5678");
       expect(result.stdout + result.stderr).not.toContain("SEKRET-ARG-1234");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -1915,7 +2344,8 @@ describe("custom connection command auth", () => {
       expect(result.code).not.toBe(0);
       expect(result.stdout + result.stderr).not.toContain("\x1b");
       expect(result.stdout + result.stderr).not.toContain("\x07");
-      expect(result.stderr).toContain("bad session");
+      expect(result.stderr).toContain("the helper exited with status 3");
+      expect(result.stderr).not.toContain("bad session");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);
@@ -2044,7 +2474,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env: fxChildEnv(f.env),
         stdin: "ignore",
@@ -2052,17 +2482,10 @@ describe("custom connection command auth", () => {
         stderr: "pipe",
       });
 
-      const pidAppeared = await waitForCondition(() => {
-        if (!existsSync(pidFile)) return false;
-        const parsed = Number(readFileSync(pidFile, "utf8").trim());
-        if (Number.isInteger(parsed) && parsed > 0) {
-          helperPid = parsed;
-          return true;
-        }
-        return false;
-      }, 5000);
-      expect(pidAppeared).toBe(true);
-      expect(helperPid).not.toBeNull();
+      // The shell creates the file before it writes the pid: wait for the
+      // whole line (FXC-4311).
+      helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
+      expect(processAlive(helperPid)).toBe(true);
 
       child.kill("SIGINT");
       const exitPromise = child.exited;
@@ -2075,19 +2498,10 @@ describe("custom connection command auth", () => {
         throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
       }
 
-      const helperGone = await waitForCondition(() => {
-        try {
-          process.kill(helperPid!, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      }, 3000);
+      const helperGone = await waitForCondition(() => !processAlive(helperPid!), 3000);
       expect(helperGone).toBe(true);
     } finally {
-      if (helperPid !== null) {
-        try { process.kill(helperPid, "SIGKILL"); } catch {}
-      }
+      if (helperPid !== null && processAlive(helperPid)) signalProcess(helperPid, "SIGKILL");
       f.close();
     }
   }, 25000);
@@ -2099,7 +2513,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const okDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const okDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(okDoctor.code).toBe(0);
       expect(okDoctor.stdout).toContain(`uses auth type command (${helper}, executable)`);
 
@@ -2107,7 +2521,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [missing] };
       f.save();
 
-      const failDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const failDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(failDoctor.code).not.toBe(0);
       expect(failDoctor.stdout).toContain(`uses auth type command (${missing}, not found or not executable)`);
       expect(failDoctor.stdout).toContain("providers.local.auth.command");
@@ -2155,14 +2569,14 @@ describe("custom connection command auth", () => {
       const pidFile = join(f.home, "helper.pid");
       const helper = installCommandHelper(f.home, "ignores-signals.sh", [
         "trap '' TERM HUP INT",
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "while true; do sleep 1; done",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env,
         stdin: "ignore",
@@ -2208,15 +2622,15 @@ describe("custom connection command auth", () => {
       // helper's process group, then waits.
       const helper = installCommandHelper(f.home, "starts-child.sh", [
         "sleep 61 &",
-        `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "exec sleep 60",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env,
         stdin: "ignore",
@@ -2261,11 +2675,11 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [installChildStartingHelper(f.home, pids)] };
       f.save();
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
-      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
-      // which a run in flight passes on to the helper's group.
+      // `fx ask` closes on SIGHUP: the closer stops the helper's group, and
+      // only the closer ends fx, by the signal.
       child.kill("SIGHUP");
       const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
       if (!exitedInTime) {
@@ -2320,8 +2734,8 @@ function helperPidFiles(home: string): HelperPids {
 function installChildStartingHelper(home: string, pids: HelperPids): string {
   return installCommandHelper(home, "starts-child.sh", [
     "sleep 61 &",
-    `echo $! > "${pids.childFile}.part" && mv "${pids.childFile}.part" "${pids.childFile}"`,
-    `echo $$ > "${pids.helperFile}.part" && mv "${pids.helperFile}.part" "${pids.helperFile}"`,
+    `echo $! > "${pids.childFile}.$$.part" && mv "${pids.childFile}.$$.part" "${pids.childFile}"`,
+    `echo $$ > "${pids.helperFile}.$$.part" && mv "${pids.helperFile}.$$.part" "${pids.helperFile}"`,
     "exec sleep 60",
   ].join("\n"));
 }
@@ -2345,9 +2759,1208 @@ function killHelperPids(pids: HelperPids) {
   }
 }
 
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
-function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-  const stat = (ps.stdout ?? "").trim();
-  return stat.length > 0 && !stat.startsWith("Z");
-}
+describe("outbound proxy", () => {
+  const user = "fixture-user-7741";
+  const password = "fixture-pw-7741";
+  const noProxy = { HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: undefined, https_proxy: undefined, ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined };
+
+  // Records the first bytes of each connection, then closes it: the request
+  // line a proxy would see.
+  function recordingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {},
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1"));
+          socket.end();
+        },
+        close() {},
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
+  const firstLine = (head: string) => head.split("\r\n")[0];
+
+  // Records the first line of each connection, then refuses the tunnel with
+  // 407, so a request that reaches the proxy fails at once instead of retrying.
+  function refusingProxy() {
+    const heads: string[] = [];
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          heads.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
+          socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        },
+      },
+    });
+    return { port: server.port, url: `http://127.0.0.1:${server.port}`, heads, close: () => server.stop(true) };
+  }
+
+  async function ask(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("HTTPS_PROXY carries a non-loopback model connection through the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const result = await ask(f, { HTTPS_PROXY: proxy.url });
+      expect(result.code).not.toBe(0);
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(f.requests).toHaveLength(0);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("NO_PROXY names the model host, so its connection never reaches the proxy", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: "model.invalid" });
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a loopback model connection goes direct even when a proxy is set", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const result = await ask(f, { HTTPS_PROXY: proxy.url, HTTP_PROXY: proxy.url });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(f.requests).toHaveLength(1);
+      expect(proxy.heads).toEqual([]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A loopback release server that redirects every request to `location`.
+  function redirectingReleases(location: string) {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("", { status: 302, headers: { location } }),
+    });
+    return { url: `http://127.0.0.1:${server.port}`, close: () => server.stop(true) };
+  }
+
+  async function upgrade(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["upgrade", "--json"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("an upgrade redirect to another HTTPS host tunnels through HTTPS_PROXY", async () => {
+    const proxy = recordingProxy();
+    const releases = redirectingReleases("https://cdn.invalid/latest.txt");
+    const f = fixture();
+    try {
+      // The release server is loopback, so the first hop goes direct; the
+      // redirect's host is not, so its hop takes the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTPS_PROXY: proxy.url });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT cdn.invalid:443 HTTP/1.1");
+    } finally { releases.close(); proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an upgrade redirect to a loopback host goes direct, never through HTTP_PROXY", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` });
+      expect(served).toContain("/latest.txt");
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy URL of exactly 2048 bytes is used, and one byte more is ignored", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      const base = `http://127.0.0.1:${proxy.port}/`;
+      const at = base + "a".repeat(2048 - base.length);
+      const over = base + "a".repeat(2049 - base.length);
+      expect(at).toHaveLength(2048);
+      expect(over).toHaveLength(2049);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: at, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      // The one byte past the limit makes the whole value invalid: fx connects
+      // directly and says why, without the URL.
+      proxy.heads.length = 0;
+      const result = await ask(f, { HTTPS_PROXY: over, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads).toEqual([]);
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=HTTPS_PROXY reason=invalid_url");
+      expect(result.stderr).toContain("HTTPS_PROXY is not a valid proxy URL, so fx connects directly.");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
+
+  test("a NO_PROXY value over 4096 bytes keeps only whole entries, so a cut entry never bypasses", async () => {
+    const proxy = refusingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      // The cut falls inside `model.invalid.example`, which would read as
+      // `model.invalid` and send the model's own host direct.
+      const value = "a".repeat(4082) + ",model.invalid.example";
+      expect(value.length > 4096).toBe(true);
+      const tracePath = join(f.home, "trace.log");
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: proxy.url, NO_PROXY: value, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT model.invalid:443 HTTP/1.1");
+      expect(readFileSync(tracePath, "utf8")).toContain("variable=NO_PROXY kept_bytes=4082");
+    } finally { proxy.close(); f.close(); }
+  }, 90000);
+  test("an upgrade redirect to a host in NO_PROXY goes direct, never through the proxy", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      // Both hosts are named by NO_PROXY, so neither hop may reach the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: proxy.url, NO_PROXY: "127.0.0.1" });
+      expect(served).toEqual(["/latest.txt"]);
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
+  }, 60000);
+
+
+  test("a proxy password reaches no stdout, stderr, or trace line", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "never reached"));
+    try {
+      f.settings.providers.local.base_url = "https://model.invalid/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const proxyUrl = `http://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: proxyUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,gateway" });
+      expect(proxy.heads.length > 0).toBe(true);
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      expect(result.stdout.includes(password) || result.stdout.includes(user)).toBe(false);
+      expect(result.stderr.includes(password) || result.stderr.includes(user)).toBe(false);
+      expect(trace.includes(password) || trace.includes(user)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an unsupported proxy scheme is not used, and the trace names only the variable and scheme", async () => {
+    const proxy = recordingProxy();
+    const f = fixture(body => completion(body.model, "direct reply"));
+    try {
+      const tracePath = join(f.home, "trace.log");
+      const socksUrl = `socks5://${user}:${password}@127.0.0.1:${proxy.port}`;
+      const result = await ask(f, { HTTPS_PROXY: socksUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy" });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("direct reply");
+      expect(proxy.heads).toEqual([]);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
+      // The user sees it once, as a warning, not only in the trace.
+      const warning = "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(warning).length - 1).toBe(1);
+      expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
+  // set), then 200, and pipes the tunnel to `target` or records what fx sends
+  // into it. `extra` goes right after the 200 head, as if part of the tunnel.
+  async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
+    const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
+    const sockets = new Set<Socket>();
+    const server = createServer(sock => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+      sock.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      const onHead = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        sock.off("data", onHead);
+        const head = buf.subarray(0, end + 4).toString("latin1");
+        const rest = buf.subarray(end + 4);
+        seen.heads.push(head.split("\r\n")[0]);
+        if (!head.startsWith("CONNECT ")) {
+          sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        const given = /\r\nproxy-authorization: *([^\r\n]*)/i.exec(head)?.[1] ?? null;
+        seen.auth.push(given);
+        if (opts.auth !== undefined && given !== opts.auth) {
+          sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        sock.write("HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? ""));
+        if (opts.target === undefined) {
+          const record = (d: Buffer) => { seen.tunnelBytes.push(d); sock.destroy(); };
+          if (rest.length > 0) record(rest); else sock.once("data", record);
+          return;
+        }
+        const up = netConnect(opts.target, "127.0.0.1", () => {
+          if (rest.length > 0) up.write(rest);
+          sock.pipe(up);
+          up.pipe(sock);
+        });
+        up.on("error", () => sock.destroy());
+        sock.on("close", () => up.destroy());
+      };
+      sock.on("data", onHead);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    return {
+      port,
+      seen,
+      close: () => { for (const s of sockets) s.destroy(); server.close(); },
+    };
+  }
+
+  const basic = (u: string, p: string) => `Basic ${Buffer.from(`${u}:${p}`).toString("base64")}`;
+
+  // A TLS model server for model.test, signed by a private CA that fx trusts
+  // through SSL_CERT_FILE. model.test never resolves: only the proxy reaches it.
+  function privateModelServer() {
+    const dir = mkdtempSync(join(tmpdir(), "fx-proxy-ca-"));
+    const pki = makePrivateCa(dir, "DNS:model.test");
+    const served: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const body = await request.json();
+        served.push(new URL(request.url).pathname);
+        return completion(body.model, "reply through the proxy");
+      },
+    });
+    return { port: server.port, caPath: pki.caPath, served, close: () => { server.stop(true); rmSync(dir, { recursive: true, force: true }); } };
+  }
+
+  function expectNoCredentials(texts: string[]) {
+    for (const text of texts) {
+      expect(text.includes(password)).toBe(false);
+      expect(text.includes(user)).toBe(false);
+      expect(text.includes(Buffer.from(`${user}:${password}`).toString("base64"))).toBe(false);
+    }
+  }
+
+  test("HTTPS through a proxy that needs a password returns the model's reply over TLS", async () => {
+    const model = privateModelServer();
+    const proxy = await connectProxy({ auth: basic(user, password), target: model.port });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        SSL_CERT_FILE: model.caPath,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("reply through the proxy");
+      expect(model.served).toEqual(["/v1/chat/completions"]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+      for (const head of proxy.seen.heads) expect(head).toBe("CONNECT model.test:443 HTTP/1.1");
+      for (const auth of proxy.seen.auth) expect(auth).toBe(basic(user, password));
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=ok status=200 proxy=127.0.0.1:");
+      expectNoCredentials([result.stdout, result.stderr, trace]);
+    } finally { proxy.close(); model.close(); f.close(); }
+  }, 90000);
+
+  test("a wrong proxy password fails at once with a clear error and sends nothing in plain text", async () => {
+    const proxy = await connectProxy({ auth: basic(user, "the-right-one") });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const started = Date.now();
+      const result = await ask(f, {
+        HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "proxy,gateway",
+      });
+      expect(result.code).not.toBe(0);
+      expect(JSON.parse(result.stdout).error).toBe("ProxyAuthenticationRequired");
+      // Not retried: one CONNECT, and no wait for the retry schedule.
+      expect(proxy.seen.heads).toEqual(["CONNECT model.test:443 HTTP/1.1"]);
+      expect(Date.now() - started < 20000).toBe(true);
+      // The text output says what to fix.
+      const text = await runFx(["ask", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` },
+        timeoutMs: 30000,
+      });
+      expect(text.code).not.toBe(0);
+      expect(text.stdout + text.stderr).toContain("the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=tunnel result=auth_required status=407");
+      expectNoCredentials([result.stdout, result.stderr, text.stdout, text.stderr, trace]);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("a proxy without a password carries TLS in its tunnel, never the plain request", async () => {
+    const proxy = await connectProxy({});
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      await ask(f, { HTTPS_PROXY: `http://127.0.0.1:${proxy.port}` });
+      expect(proxy.seen.auth[0]).toBeNull();
+      expect(proxy.seen.tunnelBytes.length > 0).toBe(true);
+      for (const bytes of proxy.seen.tunnelBytes) {
+        // A TLS handshake record, not "POST /v1/chat/completions".
+        expect(bytes[0]).toBe(0x16);
+        expect(bytes.toString("latin1").includes("POST")).toBe(false);
+      }
+      for (const head of proxy.seen.heads) expect(head.startsWith("CONNECT ")).toBe(true);
+    } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  test("bytes after the proxy's CONNECT reply reach TLS and are never skipped", async () => {
+    // The same setup as the password test passes. With 3 stray bytes after the
+    // 200 head, TLS must see them and fail; a reader that read past the head
+    // would drop them and reach the model.
+    const model = privateModelServer();
+    const proxy = await connectProxy({ target: model.port, extra: "XYZ" });
+    const f = fixture();
+    try {
+      f.settings.providers.local.base_url = "https://model.test/v1";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, ...noProxy, HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`, SSL_CERT_FILE: model.caPath },
+        timeoutMs: 15000,
+      });
+      expect(result.code).not.toBe(0);
+      expect(model.served).toEqual([]);
+      expect(proxy.seen.heads.length > 0).toBe(true);
+    } finally { proxy.close(); model.close(); f.close(); }
+  }, 60000);
+});
+
+// A custom connection's reply can name a model other than the one requested.
+// fx notices it once per session, and JSON and the saved session name the
+// model that answered.
+const servedNotice = (requested: string, served: string) => `requested model "${requested}", but the server answered with "${served}"`;
+
+describe("served model on openai-chat-completions", () => {
+  test("the notice shows once per session, and the JSON and the saved session name the model that answered", async () => {
+    const f = fixture(body => completion("served-model-AAA", `asked=${body.model}`));
+    try {
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const json = JSON.parse(first.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-AAA");
+      expect(occurrences(first.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+      expect(savedText(f.home, json.session_id)).toContain("\"served_model\":\"served-model-AAA\"");
+
+      const second = await runFx(["ask", "--json", "--resume", json.session_id, "say again"], { cwd: f.workspace, env: f.env });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(JSON.parse(second.stdout).served_model).toBe("served-model-AAA");
+      expect(second.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  }, 30000);
+
+  test.each([
+    ["the requested model", (model: string) => model],
+    ["the requested model in other case", (model: string) => model.toUpperCase()],
+    ["a dated snapshot of the requested model", (model: string) => `${model}-2024-08-06`],
+  ])("a reply naming %s shows no notice and no served model", async (_label, answer) => {
+    const f = fixture(body => completion(answer(body.model), "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a reply that names no model shows no notice and no served model", async () => {
+    const f = fixture(() => new Response(
+      `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: { role: "assistant", content: "local reply" }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ id: "chat-none", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    ));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  test("a served model name is bounded and shown terminal-safe", async () => {
+    const f = fixture(() => completion("evil\u001b[2Jname", "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.served_model).toContain("evil");
+      expect(json.served_model).not.toContain("\u001b");
+      expect(result.stderr).toContain("but the server answered with");
+      expect(result.stderr).not.toContain("\u001b");
+    } finally { f.close(); }
+  });
+
+  test("a reply naming another model of the same family is noticed", async () => {
+    const f = fixture(body => completion(`${body.model}-mini`, "local reply"));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).served_model).toBe("local-model-mini");
+      expect(occurrences(result.stderr, servedNotice("local-model", "local-model-mini"))).toBe(1);
+    } finally { f.close(); }
+  });
+
+  // A saved served model is cut to 256 bytes, but a model ID may be longer.
+  test("a reply that echoes a requested model ID longer than 256 bytes shows no notice and no served model", async () => {
+    const longModel = `local-${"m".repeat(294)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(longModel).toHaveLength(300);
+      expect(f.requests[0].body.model).toBe(longModel);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe(longModel);
+      expect(json.served_model).toBeUndefined();
+      expect(result.stderr).not.toContain("but the server answered with");
+    } finally { f.close(); }
+  });
+
+  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+    } finally { f.close(); }
+  }, 60000);
+
+  // A reply with reasoning saves its replay with the model ID, under the same bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID whose reply carries reasoning saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => withReasoning(completion(body.model, "local reply"), { reasoning_content: "Thinking about the greeting." }));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+      expect(f.requests[1].body.messages.at(-2)?.reasoning_content).toBe("Thinking about the greeting.");
+    } finally { f.close(); }
+  }, 60000);
+
+  // The JSON names the model of the run's last model call only.
+  test.each([
+    ["a matching last call clears an earlier mismatch", "served-model-AAA", undefined],
+    ["a mismatched last call is reported after a matching one", undefined, "served-model-AAA"],
+  ])("served_model follows the last model call of a run: %s", async (_label, firstAnswer, lastAnswer) => {
+    let calls = 0;
+    const f = fixture(body => {
+      calls++;
+      const answer = calls === 1 ? firstAnswer ?? body.model : lastAnswer ?? body.model;
+      return calls === 1
+        ? toolCompletion(answer, "read_file", { path: "note.txt" })
+        : completion(answer, "read complete");
+    });
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const result = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(JSON.parse(result.stdout).served_model).toBe(lastAnswer);
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-AAA"))).toBe(1);
+    } finally { f.close(); }
+  }, 30000);
+});
+
+describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake }) => {
+  test("a reply naming another model is noticed once and reported in the JSON", async () => {
+    const f = fixture(undefined, { [fake.path]: () => fake.completion("served-model-CCC", "local reply") });
+    for (const name of ["local", "remote"] as const) connection(f, name).protocol = protocol;
+    f.save();
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      const json = JSON.parse(result.stdout);
+      expect(json.model).toBe("local-model");
+      expect(json.served_model).toBe("served-model-CCC");
+      expect(occurrences(result.stderr, servedNotice("local-model", "served-model-CCC"))).toBe(1);
+    } finally { f.close(); }
+  });
+});
+
+describe("a custom connection as a run's choice", () => {
+  test("fx ask does not keep a --provider that has no model outside FX_MODEL, says so, and the session goes on with its own", async () => {
+    const f = fixture();
+    try {
+      // `remote` has no saved model, so this run's model comes from FX_MODEL alone.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ model: f.requests.at(-1)!.body.model, authorization: f.requests.at(-1)!.authorization });
+
+      const first = await ask(["first"]);
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      const flagged = await ask(["--resume", "last", "--provider", "remote", "second"], { FX_MODEL: "remote-model" });
+      expect(flagged.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(flagged.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+
+      // The session keeps the provider and model it had.
+      const resumed = await ask(["--resume", "last", "third"]);
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+      expect(resumed.stderr).not.toContain("is not kept");
+
+      // With --model beside it, the flagged provider is kept with that model.
+      const both = await ask(["--resume", "last", "--provider", "remote", "--model", "remote-model", "fourth"]);
+      expect(both.code).toBe(0);
+      expect(both.stderr).not.toContain("is not kept");
+      const after = await ask(["--resume", "last", "fifth"]);
+      expect(after.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+
+      // A new session started that way starts from the settings' provider
+      // and model, so a resume goes on with those.
+      const fresh = await ask(["--provider", "remote", "new session"], { FX_MODEL: "remote-model" });
+      expect(fresh.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(fresh.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+      expect((await ask(["--resume", "last", "after the new session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      // So does a new session that the environment alone pointed elsewhere.
+      const fromEnv = await ask(["environment session"], { FX_PROVIDER: "remote", FX_MODEL: "remote-model" });
+      expect(fromEnv.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect((await ask(["--resume", "last", "after the environment session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+    } finally { f.close(); }
+  });
+
+  // A provider's input-token count calibrates fx's estimate for that provider
+  // and model only: another provider that names the same model counts its own
+  // way, so a resume on it starts uncalibrated, and a resume back on the first
+  // takes the first's calibration from its saved call.
+  test("a resume on another provider that names the same model takes no token calibration from the first", async () => {
+    // The first provider counts many more tokens than fx estimates, so its
+    // calibration makes the next request look due for compaction. Each answer
+    // gives the conversation enough of the room the instructions and tools
+    // leave for that to count.
+    const inflatedTokens = 15_000;
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      return completion(body.model, `ANSWER ${"detail ".repeat(330)}`, provider === "local" ? inflatedTokens : 100);
+    });
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 20000, max_output_tokens: 1024, supports_tool_use: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.save();
+    try {
+      let run = 0;
+      // The compaction decisions of one run, read from its trace, and the
+      // providers its requests went to.
+      const ask = async (args: string[]) => {
+        run += 1;
+        const tracePath = join(f.home, `trace-${run}.log`);
+        const before = f.requests.length;
+        const result = await runFx(["ask", "--auto", ...args], {
+          cwd: f.workspace,
+          env: { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          timeoutMs: 30000,
+        });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        const decisions = readFileSync(tracePath, "utf8").match(/decision=\w+/g) ?? [];
+        const providers = f.requests.slice(before).map((request) => (request.authorization === null ? "local" : "remote"));
+        return { decisions, providers: [...new Set(providers)] };
+      };
+      expect(await ask(["--provider", "local", "first question"])).toEqual({ decisions: ["decision=no_op"], providers: ["local"] });
+      // On the other provider, the request goes as fx estimates it: no compaction.
+      expect(await ask(["--resume", "last", "--provider", "remote", "--model", "shared-model", "second question"]))
+        .toEqual({ decisions: ["decision=no_op"], providers: ["remote"] });
+      // Back on the first provider, its own calibration makes the request due.
+      const back = await ask(["--resume", "last", "--provider", "local", "--model", "shared-model", "third question"]);
+      expect(back.decisions[0]).toBe("decision=compact");
+      expect(back.providers).toEqual(["local"]);
+    } finally { f.close(); }
+  }, 120_000);
+
+  // Two providers that name the same model, each counting input tokens its
+  // own way: by default `local` many more than fx estimates. Each reply names
+  // the question it answers, and a summary request gets a summary.
+  // A model list the test can hold: a request that comes while it is held
+  // gets its answer only once the test releases it.
+  function heldModelList() {
+    let open: Promise<void> = Promise.resolve();
+    let release = () => {};
+    return {
+      hold() { open = new Promise<void>((resolve) => (release = resolve)); },
+      release() { release(); },
+      async answer() {
+        await open;
+        return Response.json({ object: "list", data: [{ id: "shared-model", object: "model" }] });
+      },
+    };
+  }
+
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number; modelList?: ReturnType<typeof heldModelList>; longAnswer?: string } = {}) {
+    const inflates = options.inflates ?? ((provider: string) => provider === "local");
+    // With a model list, `local` also lists its models from the server.
+    const modelList = options.modelList;
+    const routes: Record<string, () => Promise<Response>> = modelList ? { "/v1/models": () => modelList.answer() } : {};
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      const last = String((body.messages as Array<{ content?: unknown }>).at(-1)?.content ?? "");
+      const question = /question \d/.exec(last)?.[0];
+      const answer = question === options.longAnswer ? `ANSWERED ${question} ${"detail ".repeat(620)}` : `ANSWERED ${question}`;
+      const reply = completion(body.model, question ? answer : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
+      return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
+    }, routes);
+    if (modelList) (f.settings.providers.local as any).fetch_models = true;
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: options.contextWindow ?? 16384, max_output_tokens: 1024, supports_tool_use: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.save();
+    return f;
+  }
+
+  // The trace lines a TUI session wrote while `step` ran.
+  async function traceDuring(tracePath: string, step: () => Promise<void>): Promise<string> {
+    const before = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+    await step();
+    return readFileSync(tracePath, "utf8").slice(before);
+  }
+
+  // A switch back to a provider in the same session takes that provider's
+  // calibration from the history again, as a resume on it does.
+  test.skipIf(!tmuxAvailable())("a switch back to a provider in the same session takes its token calibration again", async () => {
+    const f = twoCountingProviders();
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --provider local`,
+        cwd: f.workspace,
+        env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+        width: 160,
+        height: 40,
+      });
+      const session = tui;
+      await session.waitForComposer(30000);
+      const ask = (question: string) => traceDuring(tracePath, async () => {
+        await session.sendText(question);
+        await session.waitForReplyAndTurnEnd(`ANSWERED ${question}`, 20000);
+      });
+      const decisions = (trace: string) => trace.match(/decision=\w+/g) ?? [];
+      expect(decisions(await ask("question 1"))).toEqual(["decision=no_op"]);
+
+      await session.sendText("/provider remote");
+      await session.waitForText("Switched to remote", 10000);
+      expect(decisions(await ask("question 2"))).toEqual(["decision=no_op"]);
+
+      await session.sendText("/provider local");
+      await session.waitForText("Switched to local", 10000);
+      // Back on `local`, its own calibration from question 1 makes the
+      // request due.
+      expect(decisions(await ask("question 3"))[0]).toBe("decision=compact");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  // `/compact` sizes its result with the part of the last request that it
+  // cannot shrink, as the provider and model that measured it count it:
+  // another provider that names the same model has measured none yet.
+  test.skipIf(!tmuxAvailable())("a /compact on another provider that names the same model uses no fixed request size from the first", async () => {
+    // No count runs high, so only `/compact` compacts.
+    const f = twoCountingProviders({ inflates: () => false });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --provider local`,
+        cwd: f.workspace,
+        env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+        width: 160,
+        height: 40,
+      });
+      const session = tui;
+      await session.waitForComposer(30000);
+      const fixedTokens = async (step: () => Promise<void>) => {
+        const trace = await traceDuring(tracePath, step);
+        return /room after compaction .*?fixed_tokens=(\S+)/.exec(trace)?.[1];
+      };
+      // A short history needs no summary request, so the trace says when
+      // the compaction is saved.
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      const compact = async () => {
+        const before = commits();
+        await session.sendText("/compact");
+        expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+        await session.waitForComposer(15000);
+      };
+      // `/compact` keeps the newest turn, so each one follows a few.
+      const askAll = async (questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      await askAll([1, 2, 3]);
+      await session.sendText("/provider remote");
+      await session.waitForText("Switched to remote", 10000);
+      expect(await fixedTokens(compact)).toBe("null");
+
+      // Once `remote` measured its own request, `/compact` uses that.
+      await askAll([4, 5, 6]);
+      expect(Number(await fixedTokens(compact))).toBeGreaterThan(0);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  // `/compact` runs outside a turn, so it takes the calibration the history
+  // saved for its provider and model itself, as a turn's first request does:
+  // after a resume, and after a switch back from another provider.
+  // A catalog that lists the models from the server can still be loading
+  // when the compaction starts, so the compaction waits for it, as a turn
+  // does.
+  test.skipIf(!tmuxAvailable()).each([
+    ["from settings", false],
+    ["from a server that answers only while fx waits for it", true],
+  ] as const)("a /compact after a resume or a switch back scales its room by the provider's own token count, with models %s", async (_label, fromServer) => {
+    const modelList = fromServer ? heldModelList() : undefined;
+    // A window large enough that `local`'s count never makes a turn due.
+    const f = twoCountingProviders({ contextWindow: 262144, modelList });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string) => {
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args}`,
+          cwd: f.workspace,
+          env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          width: 160,
+          height: 40,
+        });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      const askAll = async (session: TmuxSession, questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      // The room the compaction chose, and the token count it scaled it by.
+      const roomOf = async (session: TmuxSession, holdList = false) => {
+        const trace = await traceDuring(tracePath, async () => {
+          const before = commits();
+          if (holdList) modelList!.hold();
+          await session.sendText("/compact");
+          if (holdList) {
+            // The list answers once the compaction waits for it.
+            const waits = await waitForCondition(() => readFileSync(tracePath, "utf8").includes("manual compaction resolves capabilities"), 10000);
+            modelList!.release();
+            expect(waits).toBe(true);
+          }
+          expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+          await session.waitForComposer(15000);
+        });
+        const line = /room after compaction .*/.exec(trace)?.[0] ?? "";
+        const field = (name: string) => new RegExp(`\\b${name}=(\\S+)`).exec(line)?.[1];
+        return { measured: field("measured_tokens"), after: Number(field("after_tokens")), compacted: Number(field("compacted_tokens")) };
+      };
+      // `local` counts about three times what fx estimates, so its calibration
+      // makes the compacted part's room smaller than the room after it.
+      const expectScaledRoom = (room: { measured?: string; after: number; compacted: number }) => {
+        expect(room.measured).toBe("15000");
+        expect(Number.isSafeInteger(room.after)).toBe(true);
+        expect(room.compacted).toBeLessThan(room.after);
+      };
+
+      tui = await launch("--provider local");
+      await askAll(tui, [1, 2, 3]);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      tui = await launch("--resume last");
+      const resumed = await roomOf(tui);
+      expectScaledRoom(resumed);
+
+      await askAll(tui, [4, 5, 6]);
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await askAll(tui, [7]);
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      // Right after the switch no request reached `local` yet, so the
+      // compaction finds its context window itself.
+      const switched = await roomOf(tui, fromServer);
+      expectScaledRoom(switched);
+      expect(switched.after).toBe(resumed.after);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 120_000);
+
+  // Turns a provider's compaction block kept right after it keep their
+  // reasoning only for the provider and model that wrote the block: another
+  // provider reads fx's text of the compacted turns instead, so reasoning
+  // there would follow a start it was never written after
+  // (tests/tla/compaction/ProviderCompaction.tla KeptAfterBlock).
+  test("a resume on another provider that names the block's model sends the kept turn's reasoning as text", async () => {
+    // Only question 1 counts high, so question 2 compacts and question 3 does
+    // not. Question 1's long answer gives the conversation enough of the room
+    // the instructions and tools leave for its count to make question 2 due.
+    const f = twoCountingProviders({ inflates: (_provider, question) => question === "question 1", reasoning: true, contextWindow: 20000, longAnswer: "question 1" });
+    const reasoning = (body: any) => (body.messages as Array<Record<string, unknown>>).map((message) => message.reasoning_content).filter(Boolean);
+    try {
+      const ask = async (args: string[]) => {
+        const result = await runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      };
+      await ask(["--provider", "local", "question 1"]);
+      // Question 1's count makes this request due, so fx compacts first.
+      await ask(["--resume", "last", "question 2"]);
+      expect(reasoning(f.requests.at(-1)!.body)).toEqual([]);
+      const [id] = rootSessionIds(f.home);
+      // The compaction becomes a block that `remote` wrote and that kept
+      // question 2's turn right after it.
+      const block = { provider: "remote", model: "shared-model", text: "REMOTE_BLOCK", parts_json: "[]", kept_turns: 1 };
+      let edited = 0;
+      rebuildLog(f.home, id, (line) => {
+        if (line.kind !== "compacted") return line;
+        edited += 1;
+        return { ...line, data: { ...line.data, summary: line.data.summary.replace('"provider":null', `"provider":${JSON.stringify(block)}`) } };
+      });
+      expect(edited).toBe(1);
+
+      await ask(["--resume", "last", "question 3"]);
+      const sent = f.requests.at(-1)!.body;
+      expect(sent.messages.at(-1).content).toBe("question 3");
+      expect(sent.messages.some((message: any) => message.role === "assistant" && message.content === "ANSWERED question 2")).toBe(true);
+      expect(reasoning(sent)).toEqual([]);
+    } finally { f.close(); }
+  }, 120_000);
+
+  // What a conversation learned about an image on one provider says nothing
+  // about another provider that names the same model: each counts tokens
+  // and takes images its own way.
+  test.skipIf(!tmuxAvailable())("a provider that names the same model as the one that took an image gets its own resend when it refuses the image", async () => {
+    const imagesIn = (body: any) =>
+      (body.messages as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "image_url").length;
+    const calls: Array<{ provider: string; images: number }> = [];
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      const images = imagesIn(body);
+      calls.push({ provider, images });
+      if (provider === "local") {
+        const read = (body.messages as Array<{ role?: string }>).some((message) => message.role === "tool");
+        return read ? completion(body.model, "LOCAL_LOOKED") : toolCompletion(body.model, "read_file", { path: "pixel.png" }, "read_png");
+      }
+      if (images > 0) {
+        return new Response(JSON.stringify({ error: { message: "This provider takes no images like this one.", type: "invalid_request_error" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return completion(body.model, "REMOTE_ANSWERED");
+    });
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true, supports_vision: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.settings.permission_mode = "full-access";
+    f.save();
+    writeFileSync(join(f.workspace, "pixel.png"), solidPng(4, 4));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --provider local`, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, width: 160, height: 40 });
+      await tui.waitForComposer(30000);
+      await tui.sendText("Look at the image in this folder.");
+      await tui.waitForReplyAndTurnEnd("LOCAL_LOOKED", 15000);
+      expect(calls).toEqual([{ provider: "local", images: 0 }, { provider: "local", images: 1 }]);
+
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await tui.sendText("And now?");
+      // The remote provider answers once fx leaves the image out, or the
+      // request waits for the person.
+      await tui.waitForPane((pane) => pane.includes("REMOTE_ANSWERED") || pane.includes("The provider rejected this request"), 15000);
+      expect(calls.slice(2)).toEqual([{ provider: "remote", images: 1 }, { provider: "remote", images: 0 }]);
+      await tui.waitForReplyAndTurnEnd("REMOTE_ANSWERED", 15000);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 60_000);
+
+  // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
+  // choice since then is the person's own: FX_PROVIDER never moves a session
+  // this launch resumes to its provider (R4.7).
+  test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
+    const f = fixture();
+    let tui: TmuxSession | null = null;
+    const chats = (model: string) => f.requests.filter((request) => request.path === "/v1/chat/completions" && request.body.model === model).length;
+    const settle = async (session: TmuxSession, prompt: string, before: number) => {
+      await session.sendText(prompt);
+      await session.waitForPane(() => f.requests.filter((request) => request.path === "/v1/chat/completions").length > before, 15000);
+      await session.waitForComposer(15000);
+    };
+    try {
+      const start = async (args: string, extraEnv: Record<string, string>) => {
+        const session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}`, cwd: f.workspace, env: { ...f.env, ...extraEnv, TMPDIR: f.home }, width: 200, height: 40 });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      tui = await start("--provider local", {});
+      await settle(tui, "first local prompt", 0);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+      expect(chats("local-model")).toBe(1);
+
+      tui = await start("--provider local", { FX_PROVIDER: "remote" });
+      await tui.sendText("/model local-model");
+      await tui.waitForText("local-model", 10000);
+      // This launch saved no turn yet, so the picker lists the local session only.
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "second local prompt", 1);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(2);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      // A `/provider` switch is the person's choice the same way.
+      tui = await start("", { FX_PROVIDER: "remote" });
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "third local prompt", 2);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(3);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("the terminal app's launch says, as fx ask does, that it keeps neither a --model under FX_PROVIDER nor a --provider with no model of its own", async () => {
+    const f = fixture();
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string, extraEnv: Record<string, string>, note: string) => {
+        tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}`, cwd: f.workspace, env: { ...f.env, ...extraEnv, TMPDIR: f.home }, width: 220, height: 40 });
+        await tui.waitForComposer(30000);
+        await tui.waitForText(note, 15000);
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd()).toBe(true);
+        await tui.kill();
+        tui = null;
+      };
+      // FX_PROVIDER moves this run to remote, so the session keeps the settings' pair.
+      await launch("--model remote-model", { FX_PROVIDER: "remote" },
+        "--model remote-model is not kept for this session: it ran on remote from FX_PROVIDER, which applies to this run only");
+      // `remote` has no saved model, so this run's model comes from FX_MODEL alone.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      await launch("--provider remote", { FX_MODEL: "remote-model" },
+        "--provider remote is not kept for this session: no remote model is set outside FX_MODEL");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
+  test("fx ask under FX_PROVIDER keeps neither the provider nor its --model, says so, and the session goes on with its own pair, new or resumed", async () => {
+    const f = fixture();
+    try {
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ model: f.requests.at(-1)!.body.model, authorization: f.requests.at(-1)!.authorization });
+      const note = "fx ask: note: --model remote-model is not kept for this session: it ran on remote from FX_PROVIDER, which applies to this run only\n";
+
+      // A new session: the run goes to remote, the session keeps the settings' pair.
+      const fresh = await ask(["--model", "remote-model", "first"], { FX_PROVIDER: "remote" });
+      expect(fresh.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(fresh.stderr).toContain(note);
+      expect((await ask(["--resume", "last", "second"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      // A resumed session: the same, and it keeps the pair it had.
+      const resumed = await ask(["--resume", "last", "--model", "remote-model", "third"], { FX_PROVIDER: "remote" });
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(resumed.stderr).toContain(note);
+      expect((await ask(["--resume", "last", "fourth"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+      // Every request went to a provider the person chose, with its own sign-in.
+      expect(f.requests.every((request) => request.path === "/v1/chat/completions")).toBe(true);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("a --model under a settings provider with no saved model is kept with that provider, so a resume goes back to it", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[]) => runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const last = () => ({ path: f.requests.at(-1)!.path, model: f.requests.at(-1)!.body?.model, authorization: f.requests.at(-1)!.authorization });
+
+      const first = await ask(["--model", "remote-model", "first"]);
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(first.stderr).not.toContain("is not kept");
+      // The person's default moves to local; the saved session still runs on remote.
+      f.settings.provider = "local";
+      f.save();
+      const resumed = await ask(["--resume", "last", "second"]);
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      // Nothing went to AI Gateway.
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
+
+  // A new session keeps the settings' provider with no model when the
+  // settings name no model for it: never this run's FX_MODEL, and never AI
+  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, and a resume takes the model a new run takes for that provider", async () => {
+    const f = fixture();
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ path: f.requests.at(-1)!.path, model: f.requests.at(-1)!.body?.model, authorization: f.requests.at(-1)!.authorization });
+      const notSelected = 'fx ask: no model is selected for this connection; save one under "models" in ~/.fx/settings.json, or set a model for this run with --model or FX_MODEL\n';
+      // The provider and model the session's newest `prefs` line saved.
+      const saved = () => {
+        const [id] = rootSessionIds(f.home);
+        const prefs = endedLogLines(f.home, id!).filter((line: any) => line.kind === "set" && line.key === "prefs");
+        const value = (prefs.at(-1) as any).value;
+        // A custom connection is saved by its name and its binding.
+        return { provider: value.provider?.name ?? value.provider, model: value.model };
+      };
+
+      const first = await ask(["first"], { FX_MODEL: "remote-model" });
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      // The saved no-model id, which a released fx reads as a model id.
+      expect(saved()).toEqual({ provider: "remote", model: "(no model selected)" });
+      const sent = f.requests.length;
+
+      // With the same settings and no FX_MODEL, the resume stops as a new run does.
+      const bare = await ask(["--resume", "last", "second"]);
+      expect(bare.code).toBe(1);
+      expect(bare.stderr).toContain(notSelected);
+      // The default moves to local: the session still needs a model of its own provider.
+      f.settings.provider = "local";
+      f.save();
+      const moved = await ask(["--resume", "last", "third"]);
+      expect(moved.code).toBe(1);
+      expect(moved.stderr).toContain(notSelected);
+      // Neither sent anything, to any provider.
+      expect(f.requests.length).toBe(sent);
+
+      // With FX_MODEL again, the resume runs on the session's provider, and
+      // the session still keeps no model.
+      const again = await ask(["--resume", "last", "fourth"], { FX_MODEL: "remote-model" });
+      expect(again.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "(no model selected)" });
+
+      // As fx said: save a model for remote in the settings. The resume runs
+      // with it on the session's own provider, though the default is still
+      // local, and the session still saves no model.
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.save();
+      const saved_model = await ask(["--resume", "last", "fifth"]);
+      expect(saved_model.code).toBe(0);
+      expect(last()).toEqual({ path: "/v1/chat/completions", model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(saved()).toEqual({ provider: "remote", model: "(no model selected)" });
+      expect(f.requests.filter((request) => request.body?.model === "local-model")).toEqual([]);
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
+});

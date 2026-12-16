@@ -30,11 +30,12 @@ const model = @import("model.zig");
 const progress = @import("progress.zig");
 const checkpoint = @import("checkpoint.zig");
 const records = @import("records.zig");
-const settings = @import("settings.zig");
+const settings = @import("../config/auto_compact_percent.zig");
 const trace = @import("trace.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,16 +64,18 @@ pub const trace_failure_capacity = trace.failure_ring_capacity;
 pub const snapshotTraceFailures = trace.snapshotFailures;
 pub const traceFailureCount = trace.failureCount;
 pub const resetTrace = trace.reset;
+pub const openTraceChat = trace.openChat;
+pub const closeTraceChat = trace.closeChat;
+pub const traceChatFailureCount = trace.chatFailureCount;
 
 // The `auto_compact_percent` setting.
 pub const default_percent = settings.default_percent;
 pub const isValidPercent = settings.isValidPercent;
-pub const resolvePercent = settings.resolvePercent;
-pub const parsePercent = settings.parsePercent;
 
 // Saved checkpoints, read back when a session is loaded or shown.
 pub const modelText = checkpoint.modelText;
 pub const replacesPriorContext = checkpoint.replacesPriorContext;
+pub const contextStart = checkpoint.contextStart;
 pub const ProviderBlock = checkpoint.ProviderBlock;
 pub const providerBlock = checkpoint.providerBlock;
 pub const savedRuntimeContext = checkpoint.savedRuntimeContext;
@@ -120,10 +123,32 @@ pub const Progress = struct {
     written_fn: ?*const fn (context: *anyopaque, percent: u8) void = null,
     /// A summary request is about to be sent; called before each one.
     asked_fn: ?*const fn (context: *anyopaque) void = null,
+    /// The model's provider writes compaction blocks, but this compaction
+    /// gets none, so fx writes its own summary of every turn, which takes
+    /// longer; called once, before that summary.
+    own_summary_fn: ?*const fn (context: *anyopaque, reason: OwnSummaryReason) void = null,
 
     fn report(self: ?Progress, step: Step) !void {
         if (self) |reported| try reported.report_fn(reported.context, step);
     }
+
+    fn ownSummary(self: ?Progress, reason: OwnSummaryReason) void {
+        const reported = self orelse return;
+        if (reported.own_summary_fn) |tell| tell(reported.context, reason);
+    }
+};
+
+/// Why a compaction on a model whose provider writes compaction blocks gets
+/// fx's own summary instead.
+pub const OwnSummaryReason = union(enum) {
+    /// The provider was asked for its block and wrote none.
+    block_failed: FailureReason,
+    /// The provider refused the agent's request as too long, so no request
+    /// it could compact fits.
+    overflow_recovery,
+    /// The compaction runs outside a request, so the provider has none to
+    /// compact.
+    no_request,
 };
 
 /// Appends the chat messages the model saw for `history`. The session owns
@@ -169,6 +194,14 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// The name a call has when it is fx's toolbox tool, whose calls open and
+    /// run skills and MCP tools (`toolbox.call_name`), or null in a build
+    /// without it, where a host's own tool may have the name: its calls are
+    /// that tool's, and open or run nothing.
+    toolbox_name: ?[]const u8,
+    /// The effort the conversation's requests named, for a model that takes
+    /// effort changes as messages. A provider block keeps it (D106).
+    reasoning_anchor: ?[]const u8 = null,
     /// Compacts every turn into fx's own summary, whatever the size, and asks
     /// for no provider block: the repair of a session saved with raw turns
     /// after fx's summary whose reasoning a provider binds
@@ -238,7 +271,8 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         return error.ContextCompactionUnavailable;
     }
     try Progress.report(request.progress, .summarizing);
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
+    const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
+    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
 
     var chosen_window = chosen;
     var earlier = try earlierFrom(out, request.records, chosen.earlier);
@@ -251,13 +285,16 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         } else {
-            // Overflow recovery has no request the provider could compact.
-            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request; fx writes its own summary and keeps no turns", .{caller.model});
+            // Overflow recovery and a compaction outside a turn have no
+            // request the provider could compact.
+            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps no turns", .{ caller.model, request.size.overflow });
+            Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
         }
     }
-    const bound_kept = if (caller.bindsReasoning()) null else boundReasoningModel(caller, chosen.kept);
-    if (bound_kept) |bound_model| trace.log(false, "kept turns hold reasoning that model={s} binds; fx's summary keeps no turns", .{bound_model});
-    if (caller.bindsReasoning() or bound_kept != null) {
+    // A fold already chose every turn, so it keeps none to check.
+    const bound_kept = if (caller.bindsReasoning() or request.fold_every_turn) null else boundReasoningModel(caller, chosen.kept);
+    if (bound_kept) |bound_model| trace.log(false, "kept turns hold reasoning that model={f} binds; fx's summary keeps no turns", .{text_utils.terminalSafe(bound_model)});
+    if (!request.fold_every_turn and (caller.bindsReasoning() or bound_kept != null)) {
         // fx's own summary keeps no turn whose reasoning a provider binds: it
         // would follow a summary the provider never read before it
         // (`tests/tla/compaction/ProviderCompaction.tla` Commit). The
@@ -283,7 +320,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={} store={}", .{ caller.model, turns.len, chosen_fx.earlier != null, request.records != null });
     // `work`, so the summary gives its working memory back as it goes
     // instead of keeping it in this result.
-    var summary = try summarize.compact(work, .{
+    var summary = summarize.compact(work, .{
         .model = caller.model,
         .earlier = earlier,
         .turns = turns,
@@ -293,25 +330,47 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
+        .toolbox_name = request.toolbox_name,
         .instructions = request.instructions,
-    }, summarizer.model(), request.records);
+    }, summarizer.model(), request.records) catch |err| {
+        if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
+        return err;
+    };
     defer summary.deinit();
     trace.info(trace_ctx, .provider_completed, "model={s} summaries={d} shown_turns={d} turns={d} tools={d} entries={d} used={d} text_bytes={d} fallback={s}", .{ caller.model, summarizer.summaries, summary.compacted.turns.len, summary.compacted.turn_count, summary.compacted.tool_count, summary.compacted.entries.len, summary.compacted.used.len, summary.text.len, summarizer.fallback_used orelse "none" });
     var payload = summary.compacted;
     payload.toolbox_menu = request.toolbox_menu;
     payload.runtime_context = request.summary_runtime_context;
+    return try finished(arena, request.history, chosen_fx, payload, summary.text);
+}
 
+/// The result of a compaction that replaces the part of `history` before
+/// `chosen`'s cut with `payload`; `model_text` is what other models read in
+/// its place. Every compaction builds its result here, so its checkpoint
+/// counts the turns it keeps as a resume of the session counts them: a
+/// session that stays open reads the same turns as kept, both to repair
+/// their reasoning after a switch (`keptReasoningToRefold`) and to calibrate
+/// its requests (`Agent.restoreRequestTokenCalibration`).
+fn finished(
+    arena: *std.heap.ArenaAllocator,
+    history: []const types.HistoryTurn,
+    chosen: window.Window,
+    payload: checkpoint.Payload,
+    model_text: []const u8,
+) !Result {
+    const out = arena.allocator();
     return .{
         .arena = arena,
         .checkpoint = .{
             .summary = try checkpoint.encode(out, payload),
-            .removed_turn_count = chosen_fx.cut.turns,
-            .compaction_count = latestCompactionCount(request.history) + 1,
+            .removed_turn_count = chosen.cut.turns,
+            .compaction_count = latestCompactionCount(history) + 1,
+            .kept_turns = chosen.retained_history.len,
         },
-        .model_text = try out.dupe(u8, summary.text),
-        .retained_history = chosen_fx.retained_history,
-        .cut = chosen_fx.cut,
-        .tool_count = summary.compacted.tool_count,
+        .model_text = try out.dupe(u8, model_text),
+        .retained_history = chosen.retained_history,
+        .cut = chosen.cut,
+        .tool_count = payload.tool_count,
     };
 }
 
@@ -330,9 +389,20 @@ pub fn keptReasoningToRefold(arena: Allocator, history: []const types.HistoryTur
             .assistant, .interrupted => continue,
         };
         if (!checkpoint.replacesPriorContext(entry.summary)) continue;
-        if ((try checkpoint.providerBlock(arena, entry.summary)) != null) return null;
-        const kept = history[index + 1 ..][0..@min(entry.kept_turns, history.len - index - 1)];
-        return boundReasoningModel(binds, kept);
+        // A block whose provider fx cannot name goes as fx's text and keeps
+        // nothing, so the turns after it are fx's kept ones.
+        if (try checkpoint.providerBlock(arena, entry.summary)) |block| {
+            if (model_provider.parse(block.provider) != null) return null;
+        }
+        // The kept turns are the raw ones after it; a note beside the
+        // summary, as an open that cut a cycle adds, is not one.
+        const after = history[index + 1 ..];
+        var end: usize = 0;
+        var raw: usize = 0;
+        while (end < after.len and raw < entry.kept_turns) : (end += 1) {
+            if (after[end] != .compacted_summary) raw += 1;
+        }
+        return boundReasoningModel(binds, after[0..end]);
     }
     return null;
 }
@@ -389,13 +459,17 @@ fn compactWithProvider(
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
+        .toolbox_name = request.toolbox_name,
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
-        // What the agent's request sends before the kept turns: the newest
-        // checkpoint, where its context starts, then the older raw turns.
+        // What the agent's request sends before the kept turns: the summary
+        // where its context starts and any note beside it, then the older
+        // raw turns.
         var sent_turns: std.ArrayList(types.HistoryTurn) = .empty;
-        if (newestCheckpoint(request.history)) |turn| try sent_turns.append(out, turn);
+        if (checkpoint.contextStart(request.history)) |start| {
+            for (request.history[start..]) |turn| if (turn == .compacted_summary) try sent_turns.append(out, turn);
+        }
         try sent_turns.appendSlice(out, chosen.older);
         var messages: std.ArrayList(types.ChatMessage) = .empty;
         try request.append_messages(out, &messages, sent_turns.items);
@@ -410,6 +484,7 @@ fn compactWithProvider(
         .block => |block| block,
         .failed => |failure| {
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason={s} {s}; fx writes its own summary and keeps no turns", .{ caller.model, @tagName(failure.reason), failure.detail });
+            Progress.ownSummary(request.progress, .{ .block_failed = failure.reason });
             return null;
         },
     };
@@ -421,30 +496,11 @@ fn compactWithProvider(
         .parts_json = block.parts_json,
         .kept_turns = chosen.retained_history.len,
         .runtime_context = request.runtime_context,
+        .reasoning_anchor = request.reasoning_anchor,
     };
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
-    return .{
-        .arena = arena,
-        .checkpoint = .{
-            .summary = try checkpoint.encode(out, payload),
-            .removed_turn_count = chosen.cut.turns,
-            .compaction_count = latestCompactionCount(request.history) + 1,
-        },
-        .model_text = try out.dupe(u8, exact.text),
-        .retained_history = chosen.retained_history,
-        .cut = chosen.cut,
-        .tool_count = exact.compacted.tool_count,
-    };
-}
-
-fn newestCheckpoint(history: []const types.HistoryTurn) ?types.HistoryTurn {
-    var index = history.len;
-    while (index > 0) {
-        index -= 1;
-        if (history[index] == .compacted_summary) return history[index];
-    }
-    return null;
+    return try finished(arena, request.history, chosen, payload, exact.text);
 }
 
 fn latestCompactionCount(history: []const types.HistoryTurn) usize {
@@ -554,12 +610,12 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var claude_steps = [_]types.ToolExecutionStep{.{ .provider_replay = claude }};
     var gemini_steps = [_]types.ToolExecutionStep{.{ .provider_replay = gemini }};
     const plain: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } };
@@ -582,12 +638,12 @@ test "a finished turn counts as bound when only one of its tool steps holds boun
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var steps = [_]types.ToolExecutionStep{ .{ .provider_replay = gemini }, .{ .provider_replay = claude } };
     // The answer's own replay does not bind, so only the second tool step
     // makes the turn bound.
@@ -607,7 +663,7 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     };
     const binds: AnthropicOnly = .{};
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     const signed: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = claude } };
     const unbound: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini } };
     const fx_summary = "fx-compactor-v1\n{\"earlier\":\"e\"}";
@@ -628,8 +684,311 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(fx_summary, 2), unbound, unbound }, binds) == null);
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(block, 2), signed, signed }, binds) == null);
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ signed, signed }, binds) == null);
+    // A block whose provider fx cannot name goes as fx's text, so its kept
+    // turns are fx's kept ones.
+    const unnamed_block = "fx-compactor-v1\n{\"entries\":[],\"used\":[],\"earlier\":\"\",\"turns\":[],\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"anthropic/claude-sonnet-4.6\",\"text\":\"sum\",\"parts_json\":\"[]\",\"kept_turns\":2}}";
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(unnamed_block, 2), signed, signed }, binds)).?);
     // A count past the history's end reads what is there.
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(fx_summary, 9), signed }, binds)).?);
+}
+
+/// What an open that cut a cycle reads the model after the summary
+/// (`open_cut_model_note` in `src/core/session/session_adapter.zig`).
+const test_open_cut_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+
+test "the turns fx's own summary kept follow a note beside it, as an open that cut a cycle adds" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const AnthropicOnly = struct {
+        pub fn modelBindsReasoning(_: @This(), reply_model: []const u8) bool {
+            return std.mem.startsWith(u8, reply_model, "anthropic/");
+        }
+    };
+    const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
+    const signed: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = claude } };
+    const unbound: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini } };
+    const fx_summary: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\"}"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 2 } };
+    const note: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast(test_open_cut_note), .removed_turn_count = 0, .compaction_count = 0 } };
+
+    // The second kept turn, which Claude signed, counts though the note
+    // stands between the summary and the kept turns.
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena_state.allocator(), &.{ fx_summary, note, unbound, signed }, AnthropicOnly{})) orelse "none");
+}
+
+test "a compaction after an open that cut a cycle builds on the earlier checkpoint, not the note beside it" {
+    const Fake = struct {
+        older_has_checkpoint: bool = false,
+        older_has_note: bool = false,
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // Every summary request fails, so fx's own summary is the exact text
+        // of the compacted turns.
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(context: *anyopaque, alloc: Allocator, call: ProviderCall) CallError!ProviderReply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            for (call.older orelse &.{}) |message| {
+                const content = message.content orelse continue;
+                if (std.mem.find(u8, content, "\"turn_count\":7") != null) self.older_has_checkpoint = true;
+                if (std.mem.eql(u8, content, test_open_cut_note)) self.older_has_note = true;
+            }
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        // Each summary goes as its text, so the block's request shows which
+        // ones it was sent.
+        fn appendSummaries(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+            for (turns) |turn| if (turn == .compacted_summary) try messages.append(alloc, .{ .role = .user, .content = turn.compacted_summary.summary });
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    // As an open restores it: the earlier compaction's checkpoint, which
+    // numbered 7 turns, the note for the turns the open left out, and the
+    // turns it loaded.
+    var history: [8]types.HistoryTurn = undefined;
+    history[0] = .{ .compacted_summary = .{ .summary = @constCast("fx-compactor-v1\n{\"turn_count\":7,\"tool_count\":3}"), .removed_turn_count = 7, .compaction_count = 1 } };
+    history[1] = .{ .compacted_summary = .{ .summary = @constCast(test_open_cut_note), .removed_turn_count = 0, .compaction_count = 0 } };
+    for (history[2..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+
+    // fx's own summary numbers the turns it compacts after the earlier ones.
+    var fake: Fake = .{};
+    var own = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Fake.appendSummaries,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &fake,
+            .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send },
+            .model = "google/gemini-3-flash",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer own.deinit();
+    const payload = (try checkpoint.parse(arena_state.allocator(), own.checkpoint.summary)).?;
+    try std.testing.expectEqual(@as(usize, 7 + 6 - own.retained_history.len), payload.turn_count);
+    try std.testing.expectEqual(@as(usize, 3), payload.tool_count);
+
+    // The provider reads where the agent's request starts: the checkpoint,
+    // then the note beside it.
+    var block = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Fake.appendSummaries,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &fake,
+            .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send, .compact_with_provider = Fake.writeBlock },
+            .model = "openai/gpt-6.1-sol",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = .openai,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer block.deinit();
+    try std.testing.expect(fake.older_has_checkpoint);
+    try std.testing.expect(fake.older_has_note);
+}
+
+test "fx's own summary counts the raw turns it keeps, as a resumed session counts them" {
+    const Refusing = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // Every summary request fails, so the summary is the exact text of
+        // the compacted turns.
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
+            .model = "google/gemini-3-flash",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer result.deinit();
+    try std.testing.expect(result.retained_history.len > 0);
+    try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+
+    // Everything compacted keeps none.
+    var everything = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
+            .model = "google/gemini-3-flash",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+        .fold_every_turn = true,
+    })).?;
+    defer everything.deinit();
+    try std.testing.expectEqual(@as(usize, 0), everything.retained_history.len);
+    try std.testing.expectEqual(@as(usize, 0), everything.checkpoint.kept_turns);
+}
+
+test "a provider's block counts the raw turns it keeps, as fx's own summary does" {
+    const Provider = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // fx's text of the compacted turns asks no model, so nothing is sent.
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.dupe(u8, "provider summary"), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    var result = (try compact(std.testing.allocator, std.testing.allocator, .{
+        .history = &history,
+        .append_messages = Provider.appendNothing,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &unused,
+            .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+            .model = "openai/gpt-6.1-sol",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .sends_after_conversation = true,
+            .provider_compaction = .openai,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })).?;
+    defer result.deinit();
+    try std.testing.expect((try checkpoint.providerBlock(arena_state.allocator(), result.checkpoint.summary)) != null);
+    try std.testing.expect(result.retained_history.len > 0);
+    // A session that stays open after the compaction reads the same kept
+    // turns as a resume of it (`Agent.restoreRequestTokenCalibration`).
+    try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+}
+
+test "a compaction that gets no provider block says why before fx writes its own summary" {
+    const Provider = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn refuseBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            return .{ .failed = .{ .reason = .overflow, .detail = try alloc.dupe(u8, "kind=request_too_large") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    const Told = struct {
+        reasons: [2]?OwnSummaryReason = @splat(null),
+        count: usize = 0,
+
+        fn report(_: *anyopaque, _: Step) anyerror!void {}
+
+        fn ownSummary(context: *anyopaque, reason: OwnSummaryReason) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reasons[self.count] = reason;
+            self.count += 1;
+        }
+    };
+    const Case = struct { sends_after_conversation: bool, overflow: bool, expected: OwnSummaryReason };
+    const cases = [_]Case{
+        // A compaction outside a turn, such as an ACP /compact.
+        .{ .sends_after_conversation = false, .overflow = false, .expected = .no_request },
+        // Overflow recovery: the agent's request was refused as too long.
+        .{ .sends_after_conversation = false, .overflow = true, .expected = .overflow_recovery },
+        // The provider was asked and refused the compaction as too long.
+        .{ .sends_after_conversation = true, .overflow = false, .expected = .{ .block_failed = .overflow } },
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    for (cases) |case| {
+        var told: Told = .{};
+        const outcome = compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = Provider.appendNothing,
+            .toolbox_name = null,
+            .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = case.overflow, .request_tokens = if (case.overflow) 130_000 else null },
+            .caller = .{
+                .context = &unused,
+                .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.refuseBlock },
+                .model = "openai/gpt-6.3-astra",
+                .provider = .gateway,
+                .credential_source = .ai_gateway_api_key,
+                .sends_after_conversation = case.sends_after_conversation,
+                .provider_compaction = .openai,
+            },
+            .progress = .{ .context = &told, .report_fn = Told.report, .own_summary_fn = Told.ownSummary },
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        // fx's own summary then fails here, since `send` refuses it; only the
+        // notice before it matters.
+        if (outcome) |maybe| {
+            if (maybe) |result| {
+                var kept = result;
+                kept.deinit();
+            }
+        } else |_| {}
+        try std.testing.expectEqual(@as(usize, 1), told.count);
+        try std.testing.expectEqualDeep(@as(?OwnSummaryReason, case.expected), told.reasons[0]);
+    }
 }
 
 test "a question's result gives the user's answers, not the questions" {
@@ -727,8 +1086,12 @@ test "an unreadable checkpoint numbers new turns, tool calls and ledgers after t
 
 // The fuzz binary reaches the compactor only through this file, so the
 // count's fuzz target lives here.
+/// The most bytes of an input that `fuzzNotesCount` reads. A saved input past it
+/// reads as empty.
+const compaction_progress_buffer_bytes = 1024;
+
 fn fuzzNotesCount(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [compaction_progress_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     var flags: [2][64]bool = undefined;
@@ -759,13 +1122,24 @@ fn fuzzNotesCount(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "the notes count keeps its laws on fuzzed replies" {
-    try std.testing.fuzz({}, fuzzNotesCount, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "Turn 1\nIn between: none\nT1: ran it\n- **T2**: read it\n\nRules:\nnone\n\n## Facts\nF1 (T1): x\n",
-            "T1\u{2013}T999:\nRules:\nFacts:\nDecisions:\nStatus:\nOpen:\nEarlier:\n",
-        }) ++ @import("fuzz_corpus").compaction_progress.*),
-    });
+    // Each reply with no notes, with 12 notes that fold from turn 1 read whole, and with 64 notes from
+    // turn 300 that do not fold, fed in pieces of 7 and 32 bytes and then the rest. An empty reply is
+    // fed in no pieces, so it takes only the first two.
+    const tails: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{ .{ .int = 12 }, .{ .int = 1 }, .{ .int = 1 } },
+        &.{ .{ .int = 64 }, .{ .int = 300 }, .{ .int = 0 }, .{ .eos = false }, .{ .int = 7 }, .{ .eos = false }, .{ .int = 32 } },
+    };
+    const seeds = @import("fuzz_seed").slicesThen(.{""}, tails[0..2]) ++ @import("fuzz_seed").slicesThen(.{
+        "Turn 1\nIn between: none\nT1: ran it\n- **T2**: read it\n\nRules:\nnone\n\n## Facts\nF1 (T1): x\n",
+        "T1\u{2013}T999:\nRules:\nFacts:\nDecisions:\nStatus:\nOpen:\nEarlier:\n",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzNotesCount, &seeds);
+    try std.testing.fuzz({}, fuzzNotesCount, .{ .corpus = &(seeds ++ @import("fuzz_corpus").compaction_progress.*) });
+}
+
+test "every saved input of the compaction_progress fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").compaction_progress, compaction_progress_buffer_bytes);
 }
 
 test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
@@ -781,6 +1155,14 @@ test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
     });
 }
 
+test "every saved input of the checkpoint_provider_block fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").checkpoint_provider_block, checkpoint_provider_block_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzProviderBlock` reads. A saved input past it
+/// reads as empty.
+const checkpoint_provider_block_buffer_bytes = 4096;
+
 /// A provider block a saved checkpoint holds reads back unchanged after fx
 /// writes it again, and another model still gets fx's text for it. So does
 /// the runtime context the checkpoint keeps.
@@ -788,7 +1170,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [checkpoint_provider_block_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const payload = try checkpoint.parse(arena, bytes) orelse return;
     const encoded = try checkpoint.encode(arena, payload);

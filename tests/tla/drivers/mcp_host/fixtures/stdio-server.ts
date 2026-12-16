@@ -10,6 +10,7 @@
 //   FIXTURE_CONTROL       a folder; the elicit tool waits for "go" in it, and the hold tool for "release"
 //   FIXTURE_HOLD_TOOL     "1" adds the hold tool: it logs call_start, answers once "release" is in
 //                         FIXTURE_CONTROL, and logs call_end just before it answers
+//   FIXTURE_KEEP_ON_TERM  "1" logs each SIGTERM and runs on, so the log counts every SIGTERM it got
 // Tools: echo (answers at once), elicit (2025 elicitations, see below), hold (when asked for).
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -20,6 +21,7 @@ const initDelay = Number(process.env.FIXTURE_INIT_DELAY_MS ?? "0");
 const exitDelay = Number(process.env.FIXTURE_EXIT_DELAY_MS ?? "0");
 const control = process.env.FIXTURE_CONTROL;
 const holdTool = process.env.FIXTURE_HOLD_TOOL === "1";
+const keepOnTerm = process.env.FIXTURE_KEEP_ON_TERM === "1";
 const log = (ev: string, extra: object = {}) => {
   if (logPath) appendFileSync(logPath, JSON.stringify({ t: Date.now(), name, pid: process.pid, ev, ...extra }) + "\n");
 };
@@ -30,7 +32,7 @@ const send = (message: object) => {
 log("start");
 process.on("SIGTERM", () => {
   log("sigterm");
-  process.exit(0);
+  if (!keepOnTerm) process.exit(0);
 });
 
 const tools = [

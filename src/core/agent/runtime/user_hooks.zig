@@ -2,20 +2,27 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const input_loop_guard = @import("../../shared/input_loop_guard.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
+const permissions = @import("../../permissions/permissions.zig");
+const mcp_tool_names = @import("../../mcp/tool_names.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
+const testing_pid = @import("../../shared/testing_pid.zig");
 const profile_paths = @import("../../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
 
@@ -23,12 +30,15 @@ const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
 
 /// How many PermissionDenied retries a turn can take from its hooks. The cap bounds
 /// how often a hook can make the model try a denied call again.
-pub const max_denied_retries: u8 = 3;
+const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
 pub const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
+    /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
+    /// not run, so the caller says fx stopped the compaction rather than that a hook blocked it.
+    stopped_by_changed_hook: bool = false,
     /// Extra instructions for the summary, as the hook wrote them.
     instructions: ?[]const u8 = null,
 };
@@ -56,14 +66,18 @@ pub const TurnHooks = struct {
     trust_required: bool,
     surface: hooks_engine.Surface,
     session_id: ?[]const u8,
+    /// A subagent's chat and names, for its hooks (`LifecycleContext.program_identity`).
+    chat_session_id: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
     subagent_id: ?u64,
     workspace_root: []const u8,
     turn_id: ?u64,
     cancel: ?*const std.atomic.Value(bool),
     /// PreToolUse context waiting for the step's results; arena memory, never freed one by one.
     pending_notes: std.ArrayList([]const u8) = .empty,
-    /// The permission mode the turn's hooks report; the orchestrator sets it at each step.
-    mode: types.PermissionMode = .ask,
+    /// The mode the turn was started in: what its hooks report when neither
+    /// the subagent's live mode nor the root's can be read (`reportedMode`).
+    captured_mode: types.PermissionMode,
     /// How many PermissionDenied retries hooks gave in this turn; at most `max_denied_retries`.
     denied_retries: u8 = 0,
     /// The person's tool result limit. A hook's replacement output is cut to it, as a tool's own output is.
@@ -74,13 +88,17 @@ pub const TurnHooks = struct {
         deps: *const AgentRuntimeDeps,
         turn_id: ?u64,
         cancel: ?*const std.atomic.Value(bool),
+        captured_mode: types.PermissionMode,
     ) TurnHooks {
         return .{
+            .captured_mode = captured_mode,
             .deps = deps,
             .runtime = lifecycle.user_hooks,
             .trust_required = lifecycle.trust_required,
             .surface = surfaceOf(lifecycle),
             .session_id = lifecycle.scope.session_id,
+            .chat_session_id = chatOf(lifecycle),
+            .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
             .subagent_id = lifecycle.scope.subagent_id,
             .workspace_root = lifecycle.scope.workspace_root,
             .turn_id = turn_id,
@@ -94,10 +112,23 @@ pub const TurnHooks = struct {
         return self.runtime != null;
     }
 
-    pub fn scope(self: *const TurnHooks, mode: types.PermissionMode) hooks_engine.Scope {
+    /// The permission mode a hook reports now: the mode the agent's actions
+    /// run under at this moment, a subagent's own live mode before the
+    /// root's, as `permissionModeForAction` chooses it for a tool call. Only
+    /// an event that a hook listens for asks it, so a turn without hooks
+    /// never looks it up.
+    fn reportedMode(self: *const TurnHooks, arena: std.mem.Allocator) types.PermissionMode {
+        const child_live = if (self.deps.live_tool_authority) |provider| provider.livePermissionMode(arena) else null;
+        const root_live = if (self.deps.snapshot_root_permission_mode) |snapshot| snapshot(self.deps.ctx) else null;
+        return deps_mod.permissionModeForAction(self.captured_mode, root_live, child_live);
+    }
+
+    fn scope(self: *const TurnHooks, mode: types.PermissionMode) hooks_engine.Scope {
         return .{
             .surface = self.surface,
             .session_id = self.session_id,
+            .chat_session_id = self.chat_session_id,
+            .agent = self.agent,
             .turn_id = self.turn_id,
             .subagent_id = self.subagent_id,
             .cwd = self.workspace_root,
@@ -108,34 +139,83 @@ pub const TurnHooks = struct {
     }
 
     /// Whether a hook listens for this event (cheap; no process starts).
-    pub fn wants(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+    fn wants(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
         const runtime = self.runtime.?;
         return runtime.wants(name, match_value, self.trust_required);
     }
 
+    /// `wants` for a tool event: a hook listens for the tool's own name or,
+    /// for an MCP tool, for its permission name or a name an older fx gave it.
+    /// It asks about the event a dispatch would run (`matchingEvent`), so it
+    /// never skips a hook that the dispatch would run.
+    fn wantsTool(self: *const TurnHooks, name: hooks_engine.EventName, tool: HookTool, mcp: ?types.McpPermission) bool {
+        if (comptime host_target.is_wasm) return false;
+        if (!self.active()) return false;
+        return self.runtime.?.wantsEvent(self.matchingEvent(name, tool.name, mcp, tool.also), self.trust_required);
+    }
+
+    /// The event hooks match for `name` and `match_value`, with no fields
+    /// yet. For an MCP tool, `mcp` holds its names: a matcher on its
+    /// permission name fires too, and so does one that spells whole a name an
+    /// older fx cut short or numbered (`mcp_tool_names.olderFxAliasOf`). A
+    /// hook matched only by an older name runs every action but an allow: it
+    /// can deny or ask, change the input or the output, add context, or stop
+    /// the turn, and its allow counts as no decision. It runs whatever tools
+    /// the MCP servers list now, so a server that lists a tool with that name
+    /// never stops a hook the person trusted from running for this tool. Any
+    /// other allow stands only as `permissions.mcpAllowStands` says. `also` is
+    /// a second name for any other tool (`HookTool.also`). The scope holds the
+    /// turn's captured mode; a dispatch puts in the live one, which no matcher
+    /// reads.
+    fn matchingEvent(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8, mcp: ?types.McpPermission, also: ?[]const u8) hooks_engine.Event {
+        const alt: ?[]const u8 = if (mcp) |permission|
+            if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
+        else
+            also;
+        return .{
+            .name = name,
+            .scope = self.scope(self.captured_mode),
+            .match_value = match_value,
+            .alt_match_value = alt,
+            .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
+            // The alias names one tool; the permission name can be several tools', so it only denies or asks.
+            .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
+        };
+    }
+
     /// Runs the hooks for one event. Null when none listens. The outcome is
     /// allocated with `arena`; its notices are already shown.
-    pub fn dispatch(
+    fn dispatch(
         self: *const TurnHooks,
         arena: std.mem.Allocator,
         name: hooks_engine.EventName,
         match_value: ?[]const u8,
         fields: []const hooks_engine.Field,
-        mode: types.PermissionMode,
+    ) std.mem.Allocator.Error!?hooks_engine.Outcome {
+        return self.dispatchWithInputDepth(arena, name, .{ .name = match_value }, fields, json_depth.stringify_max_depth, null);
+    }
+
+    /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
+    /// For an MCP tool, `mcp` holds its names, which hooks match as `matchingEvent` says.
+    fn dispatchWithInputDepth(
+        self: *const TurnHooks,
+        arena: std.mem.Allocator,
+        name: hooks_engine.EventName,
+        match: Match,
+        fields: []const hooks_engine.Field,
+        updated_input_max_depth: usize,
+        mcp: ?types.McpPermission,
     ) std.mem.Allocator.Error!?hooks_engine.Outcome {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
-        if (!runtime.wants(name, match_value, self.trust_required)) return null;
-
-        const event = hooks_engine.Event{
-            .name = name,
-            .scope = self.scope(mode),
-            .match_value = match_value,
-            .fields = fields,
-        };
+        var event = self.matchingEvent(name, match.name, mcp, match.also);
+        if (!runtime.wantsEvent(event, self.trust_required)) return null;
+        event.scope = self.scope(self.reportedMode(arena));
+        event.fields = fields;
+        event.updated_input_max_depth = updated_input_max_depth;
         const maybe = try runtime.dispatch(arena, event, self.trust_required, self.cancel);
         if (maybe) |held| {
             var outcome = held;
@@ -146,7 +226,7 @@ pub const TurnHooks = struct {
     }
 
     /// Shows each notice of `outcome` as a system notice.
-    pub fn applyNotices(self: *const TurnHooks, arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) void {
+    fn applyNotices(self: *const TurnHooks, arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) void {
         if (comptime host_target.is_wasm) return;
         for (outcome.notices) |notice| {
             const text = noticeText(arena, notice) catch |err| {
@@ -163,7 +243,12 @@ pub const TurnHooks = struct {
     pub fn permissionRequestHook(self: *TurnHooks) ?permission_auto_classifier.PermissionRequestHook {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
-        return .{ .context = self, .run = runPermissionRequest };
+        return .{ .context = self, .checks_tool = checksTool, .run = runPermissionRequest };
+    }
+
+    fn checksTool(context: *anyopaque, name: []const u8) bool {
+        const self: *TurnHooks = @ptrCast(@alignCast(context));
+        return self.wants(.pre_tool_use, name) or self.wants(.permission_request, name);
     }
 
     /// Runs the PermissionRequest hooks for one prompt. An allow or deny answer
@@ -175,44 +260,59 @@ pub const TurnHooks = struct {
         label: []const u8,
     ) ?permission_auto_classifier.PermissionRequestVerdict {
         const self: *TurnHooks = @ptrCast(@alignCast(context));
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+        const mcp = mcpNamesOf(call, call.mcp_permission);
+        const tool = hookToolOf(call);
+        var buffer = [_]hooks_engine.Field{
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "permission_label", .value = .{ .string = label } },
+            undefined,
         };
-        const outcome = (self.dispatch(arena, .permission_request, call.name, &fields, self.mode) catch |err| {
+        const fields = withPermissionName(&buffer, 4, mcp);
+        const outcome = (self.dispatchWithInputDepth(arena, .permission_request, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
             return null;
         }) orelse return null;
+        // A cancel wins over every answer: fx never prompts and never allows after a cancel.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .cancelled;
+        }
         return switch (outcome.decision) {
             .allow => .allow,
-            .deny => .{ .deny = outcome.reason orelse "no reason given" },
+            .deny => permissionRequestDenial(&outcome),
             .proceed, .ask => null,
         };
     }
 
     /// Runs the user's PermissionDenied hooks after the automatic reviewer denied `call`.
     /// True when a hook allows one retry and the turn still has retries left.
+    /// `permission` holds an MCP tool's names, which the hooks match beside
+    /// its alias; null for any other call.
     pub fn permissionDenied(
         self: *TurnHooks,
         arena: std.mem.Allocator,
         call: types.ToolCall,
+        permission: ?types.McpPermission,
         reason: []const u8,
     ) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
         // Checked before any hook starts, so a capped turn never runs the hooks again.
         if (self.denied_retries >= max_denied_retries) return false;
-        if (!self.wants(.permission_denied, call.name)) return false;
+        const mcp = mcpNamesOf(call, permission);
+        const tool = hookToolOf(call);
+        if (!self.wantsTool(.permission_denied, tool, mcp)) return false;
 
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+        var buffer = [_]hooks_engine.Field{
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "reason", .value = .{ .string = reason } },
+            undefined,
         };
-        const outcome = (self.dispatch(arena, .permission_denied, call.name, &fields, self.mode) catch |err| {
+        const fields = withPermissionName(&buffer, 4, mcp);
+        const outcome = (self.dispatchWithInputDepth(arena, .permission_denied, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped PermissionDenied hooks: {s}", .{@errorName(err)});
             return false;
         }) orelse return false;
@@ -234,17 +334,18 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return .{ .output = output };
         if (!self.active()) return .{ .output = output };
         const event_name: hooks_engine.EventName = if (succeeded) .post_tool_use else .post_tool_use_failure;
-        if (!self.wants(event_name, call.name)) return .{ .output = output };
+        const tool = hookToolOf(call);
+        if (!self.wantsTool(event_name, tool, mcpNamesOf(call, call.mcp_permission))) return .{ .output = output };
         const outcome = self.postToolDispatch(arena, succeeded, call, output) orelse return .{ .output = output };
 
         var applied = PostToolApplied{ .output = output };
         if (succeeded) {
             if (outcome.updated_output) |updated| {
-                applied = self.capReplacement(arena, call.name, updated, output);
+                applied = self.capReplacement(arena, tool.name, updated, output);
             }
         }
         const framed_event: []const u8 = if (succeeded) "PostToolUse" else "PostToolUseFailure";
-        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, call.name, text);
+        if (outcome.additional_context) |text| appendPostToolNote(arena, batch, framed_event, tool.name, text);
         if (outcome.stop_reason) |reason| {
             if (batch.stop_reason == null) {
                 batch.stop_reason = reason;
@@ -269,7 +370,7 @@ pub const TurnHooks = struct {
             return .{ .output = original };
         };
         if (prepared.truncated) {
-            if (arena.print("Hook output for {s} was cut to {d} bytes, the tool result limit", .{ tool_name, self.max_tool_result_bytes })) |text| {
+            if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -289,26 +390,34 @@ pub const TurnHooks = struct {
         output: []const u8,
     ) ?hooks_engine.Outcome {
         const input_json = if (call.arguments_json.len > 0) call.arguments_json else "{}";
+        const mcp = mcpNamesOf(call, call.mcp_permission);
+        const tool = hookToolOf(call);
         if (succeeded) {
-            const fields = [_]hooks_engine.Field{
-                .{ .key = "tool_name", .value = .{ .string = call.name } },
+            const response_value = toolResponseValue(arena, output) catch |err| {
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                return null;
+            };
+            var buffer = [_]hooks_engine.Field{
+                .{ .key = "tool_name", .value = .{ .string = tool.name } },
                 .{ .key = "tool_input", .value = .{ .json = input_json } },
                 .{ .key = "tool_use_id", .value = .{ .string = call.id } },
-                .{ .key = "tool_response", .value = toolResponseValue(arena, output) },
+                .{ .key = "tool_response", .value = response_value },
+                undefined,
             };
-            return self.dispatch(arena, .post_tool_use, call.name, &fields, self.mode) catch |err| {
+            return self.dispatchWithInputDepth(arena, .post_tool_use, tool.match(), withPermissionName(&buffer, 4, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
                 return null;
             };
         }
-        const fields = [_]hooks_engine.Field{
-            .{ .key = "tool_name", .value = .{ .string = call.name } },
+        var buffer = [_]hooks_engine.Field{
+            .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = input_json } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
             .{ .key = "error", .value = .{ .string = output } },
             .{ .key = "is_interrupt", .value = .{ .boolean = false } },
+            undefined,
         };
-        return self.dispatch(arena, .post_tool_use_failure, call.name, &fields, self.mode) catch |err| {
+        return self.dispatchWithInputDepth(arena, .post_tool_use_failure, tool.match(), withPermissionName(&buffer, 5, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
             debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
             return null;
         };
@@ -334,7 +443,7 @@ pub const TurnHooks = struct {
         const fields = [_]hooks_engine.Field{
             .{ .key = "tool_calls", .value = .{ .json = tool_calls } },
         };
-        const outcome = (self.dispatch(arena, .post_tool_batch, null, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, .post_tool_batch, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped PostToolBatch hooks: {s}", .{@errorName(err)});
             return;
         }) orelse return;
@@ -371,7 +480,7 @@ pub const TurnHooks = struct {
             .{ .key = "stop_hook_active", .value = .{ .boolean = continuations > 0 } },
             .{ .key = "last_assistant_message", .value = .{ .string = last_reply } },
         };
-        const outcome = (self.dispatch(arena, event_name, null, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, event_name, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped Stop hooks: {s}; the turn ends", .{@errorName(err)});
             return null;
         }) orelse return null;
@@ -398,29 +507,29 @@ pub const TurnHooks = struct {
         if (comptime host_target.is_wasm) return;
         if (!self.active()) return;
         const session_id = self.session_id orelse {
-            // The empty id is this turn's key for the trust notices (see `trustNoticeDue`).
-            self.noticeWaitingHooks(arena, "");
-            self.noticeAgentTrust(arena, "");
+            // The empty id is this turn's key for the trust notices (see `Runtime.heldNoticeDue`).
+            self.noticeHeldHooks(arena, "");
             return;
         };
         const first = self.runtime.?.beginSession(.{
             .session_id = session_id,
             .surface = self.surface,
             .cwd = self.workspace_root,
-            .permission_mode = self.mode.label(),
+            // Only a SessionEnd at `deinit` reads it, and a surface that ends its session passes the mode it
+            // ends in, so the start needs no live lookup.
+            .permission_mode = self.captured_mode.label(),
             .trust_required = self.trust_required,
         }) catch |err| {
             debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
             return;
         };
-        self.noticeWaitingHooks(arena, session_id);
-        self.noticeAgentTrust(arena, session_id);
+        self.noticeHeldHooks(arena, session_id);
         if (!first) return;
 
         if (self.surface == .subagent) {
             // The subagent's number reaches a SubagentStart hook as the scope's `agent_id`, which
             // protocol.zig writes, so the event adds no field of its own.
-            const outcome = self.dispatch(arena, .subagent_start, null, &.{}, self.mode) catch |err| {
+            const outcome = self.dispatch(arena, .subagent_start, null, &.{}) catch |err| {
                 debug_trace.logf("hooks", "dropped SubagentStart hooks: {s}", .{@errorName(err)});
                 return;
             };
@@ -431,57 +540,36 @@ pub const TurnHooks = struct {
         // The session's source is both the matcher value and a field, so a matcher can name it.
         const source: []const u8 = if (resumed) "resume" else "startup";
         const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = source } }};
-        const outcome = self.dispatch(arena, .session_start, source, &fields, self.mode) catch |err| {
+        const outcome = self.dispatch(arena, .session_start, source, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
             return;
         };
         self.keepStartContext(arena, session_id, "SessionStart", outcome);
     }
 
-    /// Tells the person, at the start of each turn where the count of hooks waiting for trust rose, that they
-    /// wait and do not run. The interactive shell, fx ask, and an ACP session are told, each with the command that
-    /// lists the hooks on that surface. A subagent's turns are not told, since the person does not read them.
-    fn noticeWaitingHooks(self: *const TurnHooks, arena: std.mem.Allocator, session_id: []const u8) void {
+    /// Tells the person, at the start of a turn, which hook files do not run here: those that wait for the folder's
+    /// trust (or the person's approval of their own file), and those that changed since the person trusted them.
+    /// A session is told again only when that changes. The interactive shell, fx ask, and an ACP session are told,
+    /// each with the way to trust the folder there; a subagent's turns are not, since the person does not read them.
+    fn noticeHeldHooks(self: *const TurnHooks, arena: std.mem.Allocator, session_id: []const u8) void {
         if (comptime host_target.is_wasm) return;
         if (!self.trust_required) return;
-        const review = reviewCommand(self.surface) orelse return;
+        const hint = trustHint(self.surface) orelse return;
         const runtime = self.runtime orelse return;
-        const count = runtime.waitingHooks();
-        const due = runtime.trustNoticeDue(session_id, count) orelse return;
-        const text = waitingTrustText(arena, due, review) catch |err| {
-            debug_trace.logf("hooks", "dropped the trust notice: {s}", .{@errorName(err)});
+        const notices = heldNotices(arena, runtime.heldHooks(arena) catch |err| {
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
+            return;
+        }, hint, self.workspace_root) catch |err| {
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
             return;
         };
-        self.deps.pushHookNotice(.neutral, text) catch |err| {
-            debug_trace.logf("hooks", "dropped the trust notice: {s}", .{@errorName(err)});
+        if (!runtime.heldNoticeDue(session_id, notices.key())) return;
+        if (notices.waiting) |text| self.deps.pushHookNotice(.neutral, text) catch |err| {
+            debug_trace.logf("hooks", "dropped the waiting-hooks notice: {s}", .{@errorName(err)});
         };
-    }
-
-    /// Tells the person, once per hook per session, that fx's own agent trusted a hook. It names the same command
-    /// as the waiting notice, and a surface that is not told (a subagent, libfx) gets none.
-    fn noticeAgentTrust(self: *const TurnHooks, arena: std.mem.Allocator, session_id: []const u8) void {
-        if (comptime host_target.is_wasm) return;
-        if (!self.trust_required) return;
-        const review = reviewCommand(self.surface) orelse return;
-        const runtime = self.runtime orelse return;
-        const trusted = runtime.agentTrustedHooks(arena) catch |err| {
-            debug_trace.logf("hooks", "dropped the agent-trust notice: {s}", .{@errorName(err)});
-            return;
+        if (notices.changed) |text| self.deps.pushHookNotice(.warning, text) catch |err| {
+            debug_trace.logf("hooks", "dropped the changed-hooks notice: {s}", .{@errorName(err)});
         };
-        for (trusted) |hook| {
-            const due = runtime.agentTrustNoticeDue(session_id, hook.identity) catch |err| {
-                debug_trace.logf("hooks", "dropped the agent-trust notice: {s}", .{@errorName(err)});
-                continue;
-            };
-            if (!due) continue;
-            const text = agentTrustText(arena, hook.id, review) catch |err| {
-                debug_trace.logf("hooks", "dropped the agent-trust notice: {s}", .{@errorName(err)});
-                continue;
-            };
-            self.deps.pushHookNotice(.neutral, text) catch |err| {
-                debug_trace.logf("hooks", "dropped the agent-trust notice: {s}", .{@errorName(err)});
-            };
-        }
     }
 
     /// The session's start context, framed for the model, or null when no start hook added any.
@@ -546,19 +634,14 @@ pub const TurnHooks = struct {
         const fields = [_]hooks_engine.Field{
             .{ .key = "prompt", .value = .{ .string = prompt } },
         };
-        const outcome = (self.dispatch(arena, .user_prompt_submit, null, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, .user_prompt_submit, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {s}; the prompt goes on unchanged", .{@errorName(err)});
             return .{};
         }) orelse return .{};
 
         // A block never turns into a proceed: if the notice cannot be built, a fixed notice is used.
         if (outcome.decision == .deny or outcome.stop_reason != null) {
-            const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason.?;
-            const notice = arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this prompt.";
-            };
-            return .{ .blocked_notice = notice };
+            return .{ .blocked_notice = promptBlockNotice(arena, &outcome) };
         }
 
         var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
@@ -582,19 +665,12 @@ pub const TurnHooks = struct {
             .{ .key = "trigger", .value = .{ .string = trigger } },
             .{ .key = "custom_instructions", .value = .null_value },
         };
-        const outcome = (self.dispatch(arena, .pre_compact, trigger, &fields, self.mode) catch |err| {
+        const outcome = (self.dispatch(arena, .pre_compact, trigger, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped PreCompact hooks: {s}; the compaction goes on unchanged", .{@errorName(err)});
             return .{};
         }) orelse return .{};
 
-        if (outcome.decision == .deny) {
-            const reason = outcome.reason orelse "no reason given";
-            const notice = arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this compaction.";
-            };
-            return .{ .blocked_notice = notice };
-        }
+        if (outcome.decision == .deny) return preCompactDenied(arena, &outcome);
         return .{ .instructions = outcome.additional_context };
     }
 
@@ -609,7 +685,7 @@ pub const TurnHooks = struct {
             .{ .key = "removed_turns", .value = tokenValue(@as(u64, removed_turns)) },
             .{ .key = "summary_bytes", .value = tokenValue(@as(u64, summary_bytes)) },
         };
-        _ = self.dispatch(arena, .post_compact, trigger, &fields, self.mode) catch |err| {
+        _ = self.dispatch(arena, .post_compact, trigger, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped PostCompact hooks: {s}", .{@errorName(err)});
             return;
         };
@@ -634,7 +710,7 @@ pub const TurnHooks = struct {
         if (!self.active()) return;
         if (!self.wants(.interrupt, null)) return;
 
-        _ = self.dispatch(arena, .interrupt, null, &.{}, self.mode) catch |err| {
+        _ = self.dispatch(arena, .interrupt, null, &.{}) catch |err| {
             debug_trace.logf("hooks", "dropped Interrupt hooks: {s}", .{@errorName(err)});
             return;
         };
@@ -647,11 +723,17 @@ pub const TurnHooks = struct {
         if (!self.active()) return;
         if (!self.wants(.stop_failure, null)) return;
 
+        // A provider's error can quote the key it refused, whole or cut short,
+        // and a hook is a program fx does not own (R4.8).
+        const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            return;
+        };
         const fields = [_]hooks_engine.Field{
-            .{ .key = "error", .value = .{ .string = detail } },
+            .{ .key = "error", .value = .{ .string = masked_detail } },
             .{ .key = "status", .value = .{ .integer = status } },
         };
-        _ = self.dispatch(arena, .stop_failure, null, &fields, self.mode) catch |err| {
+        _ = self.dispatch(arena, .stop_failure, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
             return;
         };
@@ -667,7 +749,7 @@ pub const TurnHooks = struct {
             .{ .key = "model", .value = .{ .string = model } },
             .{ .key = "message_count", .value = .{ .integer = @intCast(message_count) } },
         };
-        _ = self.dispatch(arena, .pre_model_request, null, &fields, self.mode) catch |err| {
+        _ = self.dispatch(arena, .pre_model_request, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped PreModelRequest hooks: {s}", .{@errorName(err)});
             return;
         };
@@ -693,7 +775,7 @@ pub const TurnHooks = struct {
             .{ .key = "input_tokens", .value = tokenValue(input_tokens) },
             .{ .key = "output_tokens", .value = tokenValue(output_tokens) },
         };
-        _ = self.dispatch(arena, .post_model_request, null, &fields, self.mode) catch |err| {
+        _ = self.dispatch(arena, .post_model_request, null, &fields) catch |err| {
             debug_trace.logf("hooks", "dropped PostModelRequest hooks: {s}", .{@errorName(err)});
             return;
         };
@@ -710,10 +792,13 @@ pub const TurnHooks = struct {
     }
 
     /// Runs PreToolUse for one ready call and applies the answer to `prepared` and `subject`.
+    /// An MCP call's `mcp_permission` holds its names, which the hooks match
+    /// beside its alias. A deny or a stop blocks `prepared` and keeps
+    /// `subject`, so the rest of the step names the call as its hooks did:
+    /// PostToolBatch, the row, and the record.
     pub fn preToolUse(
         self: *TurnHooks,
         arena: std.mem.Allocator,
-        mode: types.PermissionMode,
         prepared: *runtime_lifecycle.PreparedToolCall,
         subject: *?types.ToolCall,
     ) std.mem.Allocator.Error!PreToolUseApplied {
@@ -722,26 +807,36 @@ pub const TurnHooks = struct {
         if (prepared.* != .ready) return .{};
 
         const call = subject.* orelse prepared.call();
-        const name = call.name;
-        if (!self.wants(.pre_tool_use, name)) return .{};
+        const tool = hookToolOf(call);
+        const name = tool.name;
+        const mcp = mcpNamesOf(call, call.mcp_permission);
+        if (!self.wantsTool(.pre_tool_use, tool, mcp)) return .{};
 
-        const fields = [_]hooks_engine.Field{
+        var buffer = [_]hooks_engine.Field{
             .{ .key = "tool_name", .value = .{ .string = name } },
             .{ .key = "tool_input", .value = .{ .json = if (call.arguments_json.len > 0) call.arguments_json else "{}" } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
+            undefined,
         };
+        const fields = withPermissionName(&buffer, 3, mcp);
 
-        const outcome = (try self.dispatch(arena, .pre_tool_use, name, &fields, mode)) orelse return .{};
+        // A toolbox run wraps its input one level deeper, so the input it can take is one level shallower.
+        const carried = subject.* != null and subject.*.?.carried_by != null;
+        const updated_input_depth: usize = if (carried) json_depth.stringify_max_depth - 1 else json_depth.stringify_max_depth;
+        const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, tool.match(), fields, updated_input_depth, mcp)) orelse return .{};
+        // The cancel already shows where it happened, and the orchestrator ends the still-ready call as cancelled before it can run.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .{};
+        }
 
         if (outcome.stop_reason) |stop_reason| {
-            const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
+            const reason = try fmt_rt.allocPrint(arena, "A hook ended the turn: {s}", .{stop_reason});
             prepared.* = try runtime_lifecycle.makePreparedBlocked(arena, prepared.call(), .lifecycle_block, reason);
-            subject.* = null;
             return .{ .stop_reason = stop_reason };
         }
 
         if (outcome.decision == .deny) {
-            const notice = try denyNoticeText(arena, outcome.decided_by orelse "?", name, outcome.reason);
+            const notice = try denyNoticeFor(arena, &outcome, name);
             self.deps.pushHookNotice(.warning, notice) catch |err| {
                 debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
             };
@@ -751,7 +846,6 @@ pub const TurnHooks = struct {
                 .lifecycle_block,
                 outcome.reason orelse "A hook blocked this call.",
             );
-            subject.* = null;
             return .{};
         }
 
@@ -779,14 +873,145 @@ pub const TurnHooks = struct {
     }
 };
 
+/// What an event's matchers test: its name, and a second name a matcher may
+/// name instead (`hooks_engine.Event.alt_match_value`).
+const Match = struct {
+    name: ?[]const u8,
+    also: ?[]const u8 = null,
+};
+
+/// The tool a call's tool hooks see. `name` is `tool_name` and what
+/// matchers test: the name its permission rule uses, `skill` for a toolbox
+/// open of a skill, else the call's own name. `also` is a second name a
+/// matcher may name: `toolbox` for that open, which hooks were given before,
+/// so a hook written for it still runs.
+const HookTool = struct {
+    name: []const u8,
+    also: ?[]const u8 = null,
+
+    fn match(self: HookTool) Match {
+        return .{ .name = self.name, .also = self.also };
+    }
+};
+
+fn hookToolOf(call: types.ToolCall) HookTool {
+    if (call.toolbox_lookup) |lookup| {
+        if (std.mem.eql(u8, lookup.permission, "skill")) return .{ .name = "skill", .also = call.name };
+    }
+    return .{ .name = call.name };
+}
+
+/// The names of the MCP tool `call` runs, for its tool hooks: `permission`
+/// when `call` is the MCP call itself, not a toolbox call that opens one.
+fn mcpNamesOf(call: types.ToolCall, permission: ?types.McpPermission) ?types.McpPermission {
+    if (!types.isMcpToolName(call.name)) return null;
+    return permission;
+}
+
+/// `buffer[0..count]`, the event's fields, and for an MCP tool its
+/// permission name as `mcp_permission_name` in the slot after them.
+fn withPermissionName(buffer: []hooks_engine.Field, count: usize, mcp: ?types.McpPermission) []const hooks_engine.Field {
+    const permission = mcp orelse return buffer[0..count];
+    buffer[count] = .{ .key = "mcp_permission_name", .value = .{ .string = permission.name } };
+    return buffer[0 .. count + 1];
+}
+
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
-/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id and reason
-/// are hook text, so they are escaped here, where the person's text is built (R4.6).
+/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
-        if (text.len > 0) return arena.print("Hook {f} blocked {s}: {f}", .{ text_utils.terminalSafe(hook_id), tool, text_utils.terminalSafe(text) });
+        if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
     }
-    return arena.print("Hook {f} blocked {s}.", .{ text_utils.terminalSafe(hook_id), tool });
+    return arena.print("Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
+}
+
+/// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
+/// block anything: fx stopped the compaction, and the notice says how to trust the hook again. Any other
+/// deny came from a hook that ran. Allocated with `arena`.
+fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            break :blk "Compaction stopped: a hook changed since you trusted this folder.";
+        };
+    }
+    return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this compaction.";
+    };
+}
+
+/// Whether the hook that decided an outcome changed since it was trusted: its notice has kind `.changed` and its id.
+fn decidedByChangedHook(outcome: *const hooks_engine.Outcome) bool {
+    const decider = outcome.decided_by orelse return false;
+    for (outcome.notices) |notice| {
+        if (notice.kind == .changed and std.mem.eql(u8, notice.hook_id, decider)) return true;
+    }
+    return false;
+}
+
+/// The notice for a UserPromptSubmit deny or stop. A changed hook did not run, so it did not block the prompt:
+/// fx stopped it. Every other stop keeps the blocked wording. Allocated with `arena`; a notice that cannot be
+/// built falls back to a fixed one.
+fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
+        const reason = outcome.reason orelse "no reason given";
+        return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
+            break :blk "Prompt stopped: a hook changed since you trusted this folder.";
+        };
+    }
+    const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
+    return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this prompt.";
+    };
+}
+
+/// What a PreCompact deny becomes: its notice, and whether a changed hook stopped the compaction.
+fn preCompactDenied(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) PreCompactApplied {
+    return .{
+        .blocked_notice = compactionStopNotice(arena, outcome),
+        .stopped_by_changed_hook = decidedByChangedHook(outcome),
+    };
+}
+
+/// The refusal for a setting or model change that a deny stopped. A changed hook did not run, so it did not
+/// refuse the change: fx stopped it. Allocated with `arena`; a refusal that cannot be built falls back to a fixed one.
+fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
+            break :blk kind.fallbackStopped();
+        };
+    }
+    return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
+        break :blk kind.fallbackRefusal();
+    };
+}
+
+/// The PermissionRequest verdict for a hook's deny. A changed hook did not run, so fx stops the request
+/// instead of denying it; tool admission words the two differently.
+fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto_classifier.PermissionRequestVerdict {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) return .{ .stopped = reason };
+    return .{ .deny = reason };
+}
+
+/// The warning for a PreToolUse deny. A changed hook did not run, so fx stopped the call rather than a hook
+/// blocking it; its reason says how to trust the hook again. Allocated with `arena`.
+fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome, tool: []const u8) std.mem.Allocator.Error![]u8 {
+    if (decidedByChangedHook(outcome)) {
+        if (outcome.reason) |text| {
+            if (text.len > 0) return arena.print("Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
+        }
+        return arena.print("Call to {f} stopped: a hook changed since you trusted this folder.", .{text_utils.terminalSafe(tool)});
+    }
+    return denyNoticeText(arena, outcome.decided_by orelse "?", tool, outcome.reason);
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
@@ -839,20 +1064,31 @@ fn isJsonObject(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Er
 /// Frames hook context so the model can tell it came from a hook.
 fn frameContext(arena: std.mem.Allocator, event: []const u8, tool: ?[]const u8, text: []const u8) std.mem.Allocator.Error![]u8 {
     if (tool) |name| {
-        return arena.print("<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
+        return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
     }
-    return arena.print("<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
+    return fmt_rt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
 }
 
 /// The step's calls as one JSON array, in order, for the PostToolBatch hook input.
-fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) ![]u8 {
+fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    const writer = &out.writer;
+    errdefer out.deinit();
+    writeToolCallsJson(&out.writer, arena, calls) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn writeToolCallsJson(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    calls: []const types.ToolCall,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     try writer.writeAll("[");
     for (calls, 0..) |call, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"tool_name\":");
-        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.name, .{}));
+        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, hookToolOf(call).name, .{}));
         try writer.writeAll(",\"tool_use_id\":");
         try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.id, .{}));
         try writer.writeAll(",\"tool_input\":");
@@ -860,7 +1096,6 @@ fn toolCallsJson(arena: std.mem.Allocator, calls: []const types.ToolCall) ![]u8 
         try writer.writeAll("}");
     }
     try writer.writeAll("]");
-    return out.toOwnedSlice();
 }
 
 /// A call's arguments when they are a JSON object, else `{}`, so the hook input stays valid JSON.
@@ -889,8 +1124,11 @@ fn appendPostToolNote(
 }
 
 /// The tool's output as hook input: parsed JSON when it parses, else plain text.
-fn toolResponseValue(arena: std.mem.Allocator, output: []const u8) hooks_engine.Value {
-    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch return .{ .string = output };
+fn toolResponseValue(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!hooks_engine.Value {
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .string = output },
+    };
     return .{ .json = output };
 }
 
@@ -916,12 +1154,23 @@ pub fn notification(lifecycle: runtime_lifecycle.LifecycleContext, notification_
     runtime.dispatchDetached(event, lifecycle.trust_required);
 }
 
+/// The chat a subagent's hooks name: its program identity's chat. A subagent
+/// whose chat has none, as in `fx ask --no-save`, names the empty id, which
+/// fx gives as no `FX_SESSION_ID`, not its own session. Null for an agent
+/// whose own session is the chat.
+fn chatOf(lifecycle: runtime_lifecycle.LifecycleContext) ?[]const u8 {
+    const identity = lifecycle.program_identity orelse return null;
+    return identity.session_id orelse "";
+}
+
 /// The scope of an event that fx raises outside a turn. Such an event has no permission mode,
 /// so the scope reports an empty one.
 fn noModeScope(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Scope {
     return .{
         .surface = surfaceOf(lifecycle),
         .session_id = lifecycle.scope.session_id,
+        .chat_session_id = chatOf(lifecycle),
+        .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
         .subagent_id = lifecycle.scope.subagent_id,
         .cwd = lifecycle.scope.workspace_root,
         .project_dir = lifecycle.scope.workspace_root,
@@ -937,10 +1186,12 @@ pub const InstructionFilterState = struct {
 
     /// The filter to pass into a context input, or null when no user hooks can run here. With no
     /// InstructionsLoaded hook for either reason, there is no filter, so the gather does no stat or hook work.
+    /// The context gather runs before a turn's first refresh, so this refreshes the hook files first.
     pub fn filter(self: *InstructionFilterState) ?context_contract.InstructionFilter {
         if (comptime host_target.is_wasm) return null;
         const lifecycle = self.lifecycle orelse return null;
         const runtime = lifecycle.user_hooks orelse return null;
+        runtime.refresh();
         const trust = lifecycle.trust_required;
         if (!runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.session_start), trust) and
             !runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.nested_traversal), trust)) return null;
@@ -1053,7 +1304,7 @@ fn modelSwitchEvent(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_e
 
 /// What a ChangeDecision is about: a refusal names it, and the fallback text uses it when the reason cannot be written.
 /// `observed` is an observe-only event (PostModelSwitch): it never refuses, so its refusal texts are never shown.
-pub const ChangeKind = enum {
+const ChangeKind = enum {
     setting,
     model,
     observed,
@@ -1069,6 +1320,20 @@ pub const ChangeKind = enum {
         return switch (self) {
             .setting => "A hook refused this setting change.",
             .model, .observed => "A hook refused the model change.",
+        };
+    }
+
+    fn stoppedLabel(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped",
+            .model, .observed => "Model change stopped",
+        };
+    }
+
+    fn fallbackStopped(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped: a hook changed since you trusted this folder.",
+            .model, .observed => "Model change stopped: a hook changed since you trusted this folder.",
         };
     }
 };
@@ -1095,18 +1360,13 @@ fn decideChange(
     const notices = decidedNotices(arena, outcome.notices);
     if (outcome.decision != .deny) return .{ .notices = notices };
 
-    const reason = outcome.reason orelse "no reason given";
-    const refusal = arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
-        break :blk kind.fallbackRefusal();
-    };
-    return .{ .refusal = refusal, .notices = notices };
+    return .{ .refusal = changeRefusal(arena, kind, &outcome), .notices = notices };
 }
 
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
 /// wait for its answer. It picks up an edited hook file first, as the synchronous paths do. False means no such hook
 /// runs: the change applies at once.
-pub fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
     if (comptime host_target.is_wasm) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     runtime.refresh();
@@ -1154,6 +1414,8 @@ fn copyEvent(arena: std.mem.Allocator, event: hooks_engine.Event) std.mem.Alloca
     }
     var scope = event.scope;
     scope.session_id = try dupeOptional(arena, event.scope.session_id);
+    scope.chat_session_id = try dupeOptional(arena, event.scope.chat_session_id);
+    scope.agent = try dupeOptional(arena, event.scope.agent);
     scope.cwd = try arena.dupe(u8, event.scope.cwd);
     scope.project_dir = try arena.dupe(u8, event.scope.project_dir);
     scope.permission_mode = try arena.dupe(u8, event.scope.permission_mode);
@@ -1228,7 +1490,7 @@ pub const HookGate = struct {
 
     /// Starts the decision as an `std.Io` task. `runtime` must outlive the gate: `take` or `deinit` must run before the runtime
     /// is freed. Returns error.HookGateBusy while another gate is open.
-    pub fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
+    fn start(self: *HookGate, runtime: *runtime_lifecycle.UserHooksRuntime, kind: ChangeKind, event: hooks_engine.Event, trust_required: bool) !void {
         if (self.current != null) return error.HookGateBusy;
         const job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(job);
@@ -1244,7 +1506,11 @@ pub const HookGate = struct {
     pub fn take(self: *HookGate) ?Result {
         const job = self.current orelse return null;
         if (!job.done.load(.acquire)) return null;
-        if (job.future) |*future| future.await(io_mod.getIo());
+        if (job.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(job.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         self.current = null;
         const outcome: Outcome = if (job.cancel.load(.acquire)) .cancelled else if (job.decision.refusal != null) .refused else .allowed;
         var context = job.decision.context;
@@ -1264,11 +1530,20 @@ pub const HookGate = struct {
     }
 
     /// Asks the open decision to stop. The hooks stop within one poll, and the next `take` returns `cancelled`. It
-    /// does not wait. Returns false when no gate is open.
+    /// does not wait. Returns false, and sets nothing, when no gate is open or its decision has already finished: the
+    /// decision then keeps its meaning, and the key does what it does otherwise.
     pub fn requestCancel(self: *HookGate) bool {
         const job = self.current orelse return false;
+        if (job.done.load(.acquire)) return false;
         job.cancel.store(true, .seq_cst);
         return true;
+    }
+
+    /// Whether Esc can still stop the open gate: it is open and its decision has not finished. It agrees with
+    /// `requestCancel`, so a finished gate is not active work while it waits for `take`.
+    pub fn cancelable(self: *const HookGate) bool {
+        const job = self.current orelse return false;
+        return !job.done.load(.acquire);
     }
 
     /// Whether a gate is open: started, and not yet taken.
@@ -1366,9 +1641,10 @@ pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecy
     return true;
 }
 
-/// The note the model reads when a PermissionDenied hook allowed one retry of `tool`.
-pub fn deniedRetryNote(arena: std.mem.Allocator, tool: []const u8) ![]u8 {
-    return frameContext(arena, "PermissionDenied", tool, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
+/// The note the model reads when a PermissionDenied hook allowed one retry of
+/// `call`, which it names as the call's hooks name it (`hookToolOf`).
+pub fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
+    return frameContext(arena, "PermissionDenied", hookToolOf(call).name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
 }
 
 /// Rewrites a toolbox run's outer arguments so its `arguments` key holds `updated`.
@@ -1382,6 +1658,11 @@ fn toolboxWithArguments(arena: std.mem.Allocator, outer_json: []const u8, update
     };
     if (outer != .object) {
         debug_trace.logf("hooks", "could not rewrite toolbox arguments; the call runs with the hook's input", .{});
+        return outer_json;
+    }
+    // A carried call takes one level less than a direct call, so the wrapped arguments still fit Stringify.
+    if (json_depth.exceedsDepth(updated, json_depth.stringify_max_depth - 1)) {
+        debug_trace.logf("hooks", "could not rewrite toolbox arguments: the hook's input nests too deeply; the call runs with the hook's input", .{});
         return outer_json;
     }
     const updated_value = std.json.parseFromSliceLeaky(std.json.Value, arena, updated, .{}) catch |err| switch (err) {
@@ -1447,7 +1728,8 @@ fn noticeText(arena: std.mem.Allocator, notice: hooks_engine.answer.Notice) std.
     };
 }
 
-/// The tone a hook notice shows with: a failure, a dropped answer, or a hook that changed since it was trusted is a warning, a message or a cut is neutral.
+/// The tone a hook notice shows with: a failure, a dropped answer, or a hook whose file changed is a warning, a
+/// message or a cut is neutral.
 fn hookNoticeTone(kind: hooks_engine.answer.NoticeKind) deps_mod.HookNoticeTone {
     return switch (kind) {
         .failure, .dropped, .changed => .warning,
@@ -1455,25 +1737,77 @@ fn hookNoticeTone(kind: hooks_engine.answer.NoticeKind) deps_mod.HookNoticeTone 
     };
 }
 
-/// The command that lists the hooks on `surface`, as the trust notice names it. Null when the surface is not told.
-fn reviewCommand(surface: hooks_engine.Surface) ?[]const u8 {
+/// How the person trusts a folder on a surface, as the held-hooks notice says it: `/trust` in the interactive shell,
+/// `fx hook trust` in the folder elsewhere.
+const TrustHint = enum { slash_command, command_in_folder };
+
+/// The trust hint for `surface`, or null when the surface is not told (a subagent, libfx).
+fn trustHint(surface: hooks_engine.Surface) ?TrustHint {
     return switch (surface) {
-        .interactive => "/hook list",
-        .ask, .acp => "fx hook list",
+        .interactive => .slash_command,
+        .ask, .acp => .command_in_folder,
         .libfx, .subagent => null,
     };
 }
 
-/// The trust notice's text: the singular for one hook, the plural for more, and the command that lists them.
-/// Allocated with `arena`.
-fn waitingTrustText(arena: std.mem.Allocator, count: usize, review: []const u8) std.mem.Allocator.Error![]u8 {
-    if (count == 1) return arena.print("1 hook waits for trust and does not run. Run {s} to review it.", .{review});
-    return arena.print("{d} hooks wait for trust and do not run. Run {s} to review them.", .{ count, review });
+/// The held-hooks notices of one turn: the hook files that wait for trust, and those that changed. Allocated with the
+/// caller's arena.
+const HeldNotices = struct {
+    waiting: ?[]const u8 = null,
+    changed: ?[]const u8 = null,
+
+    /// A key that names both notices, so a session is told again only when they change. 0 when there is none.
+    fn key(self: HeldNotices) u64 {
+        if (self.waiting == null and self.changed == null) return 0;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(self.waiting orelse "");
+        hasher.update("\x00");
+        hasher.update(self.changed orelse "");
+        return hasher.final() | 1;
+    }
+};
+
+/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (R4.6). Allocated with
+/// `arena`.
+fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint, folder: []const u8) std.mem.Allocator.Error!HeldNotices {
+    var notices: HeldNotices = .{};
+    if (held.waiting_files.len > 0) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        if (held.waiting_hooks == 1) {
+            w.writeAll("This folder has 1 hook (") catch return error.OutOfMemory;
+        } else {
+            fmt_rt.print(w, "This folder has {d} hooks (", .{held.waiting_hooks}) catch return error.OutOfMemory;
+        }
+        writeFileList(w, held.waiting_files) catch return error.OutOfMemory;
+        w.writeAll(if (held.waiting_hooks == 1) "). It doesn't run until you trust this folder" else "). They don't run until you trust this folder") catch return error.OutOfMemory;
+        writeTrustHint(w, hint, folder, ". Run /trust.") catch return error.OutOfMemory;
+        notices.waiting = out.written();
+    }
+    if (held.changed_files.len > 0) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        w.writeAll("Hooks in ") catch return error.OutOfMemory;
+        writeFileList(w, held.changed_files) catch return error.OutOfMemory;
+        w.writeAll(" changed since you trusted this folder") catch return error.OutOfMemory;
+        writeTrustHint(w, hint, folder, ". Run /trust to review them.") catch return error.OutOfMemory;
+        notices.changed = out.written();
+    }
+    return notices;
 }
 
-/// The notice that fx's own agent trusted a hook: names the hook and the command that lists it. Allocated with `arena`.
-fn agentTrustText(arena: std.mem.Allocator, id: []const u8, review: []const u8) std.mem.Allocator.Error![]u8 {
-    return arena.print("Hook {f} was trusted by fx's agent. Run {s} to review it.", .{ text_utils.terminalSafe(id), review });
+fn writeFileList(w: *std.Io.Writer, files: []const []const u8) std.Io.Writer.Error!void {
+    for (files, 0..) |file, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.print("{f}", .{text_utils.terminalSafe(file)});
+    }
+}
+
+fn writeTrustHint(w: *std.Io.Writer, hint: TrustHint, folder: []const u8, slash_ending: []const u8) std.Io.Writer.Error!void {
+    switch (hint) {
+        .slash_command => try w.writeAll(slash_ending),
+        .command_in_folder => try w.print(": run fx hook trust in {f}.", .{text_utils.terminalSafe(folder)}),
+    }
 }
 
 fn testLifecycle(kind: @import("../../hooks/definitions.zig").ScopeKind) runtime_lifecycle.LifecycleContext {
@@ -1486,11 +1820,11 @@ fn testLifecycle(kind: @import("../../hooks/definitions.zig").ScopeKind) runtime
 
 test "with no runtime nothing runs" {
     const lifecycle = testLifecycle(.ask);
-    const turn = TurnHooks.init(lifecycle, undefined, 3, null);
+    const turn = TurnHooks.init(lifecycle, undefined, 3, null, .auto);
 
     try std.testing.expect(!turn.active());
     try std.testing.expect(!turn.wants(.pre_tool_use, "shell"));
-    const outcome = try turn.dispatch(std.testing.allocator, .pre_tool_use, "shell", &.{}, .auto);
+    const outcome = try turn.dispatch(std.testing.allocator, .pre_tool_use, "shell", &.{});
     try std.testing.expect(outcome == null);
 }
 
@@ -1533,11 +1867,11 @@ test "applyNotices shows a failure or a dropped answer as a warning and the rest
     defer arena_state.deinit();
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
-    const turn = TurnHooks.init(testLifecycle(.interactive), &deps, 3, null);
+    const turn = TurnHooks.init(testLifecycle(.interactive), &deps, 3, null, .auto);
 
     var notices = [_]hooks_engine.answer.Notice{
         .{ .kind = .message, .hook_id = @constCast("guard"), .text = @constCast("remember the style guide") },
@@ -1566,11 +1900,11 @@ test "applyNotices falls back to a system notice when the host has no hook tone"
     defer arena_state.deinit();
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = null;
-    const turn = TurnHooks.init(testLifecycle(.interactive), &deps, 3, null);
+    const turn = TurnHooks.init(testLifecycle(.interactive), &deps, 3, null, .auto);
 
     var notices = [_]hooks_engine.answer.Notice{
         .{ .kind = .failure, .hook_id = @constCast("slow"), .text = @constCast("slow failed: timed out") },
@@ -1585,6 +1919,55 @@ test "applyNotices falls back to a system notice when the host has no hook tone"
 
 const guard_hooks_text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}]}}";
 const two_hooks_text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}],\"PostToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"log\"}]}]}}";
+
+test "a session start looks up no child mode, with hooks off or with no hook file" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const Child = struct {
+        mode_lookups: usize = 0,
+
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: types.ToolCall, _: []const u8, _: []const u8, _: @import("../../tooling/tool_dispatch.zig").PermissionTargetKind) !deps_mod.ResolvedLiveToolAuthority {
+            return error.Unexpected;
+        }
+
+        fn mode(raw: *anyopaque, _: std.mem.Allocator) anyerror!types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mode_lookups += 1;
+            return .auto;
+        }
+    };
+
+    for ([_]bool{ false, true }) |enabled| {
+        var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = enabled, .home = home, .workspace_root = workspace });
+        defer runtime.deinit();
+        runtime.refresh();
+        var lifecycle = testLifecycle(.interactive);
+        lifecycle.user_hooks = &runtime;
+        lifecycle.scope.session_id = "session-no-lookup";
+        lifecycle.scope.workspace_root = workspace;
+
+        var child = Child{};
+        var deps = testDeps();
+        deps.ctx = &ignoring_notice_ctx;
+        deps.push_system_notice = ignoreSystemNoticeForTest;
+        deps.push_hook_notice = ignoreHookNoticeForTest;
+        deps.live_tool_authority = .{ .context = &child, .resolve_fn = Child.resolve, .permission_mode_fn = Child.mode };
+        var turn = TurnHooks.init(lifecycle, &deps, 1, null, .ask);
+        turn.sessionStart(arena_state.allocator(), false);
+        turn.sessionStart(arena_state.allocator(), false);
+
+        try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
+    }
+}
 
 /// Runs `turns` session starts of one session in a workspace whose `.fx/hooks.json` is `hooks_text`
 /// (empty: no file). What the host was shown lands in `capture`; its texts live in `arena`.
@@ -1620,15 +2003,15 @@ fn sessionStartsWithHooks(
     lifecycle.scope.session_id = "session-trust-notice";
     lifecycle.scope.workspace_root = workspace;
 
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
-    var turn = TurnHooks.init(lifecycle, &deps, 1, null);
+    var turn = TurnHooks.init(lifecycle, &deps, 1, null, .auto);
     for (0..turns) |_| turn.sessionStart(arena, false);
 }
 
-test "the first interactive turn tells the person once that one hook waits for trust" {
+test "the first interactive turn tells the person once that the folder's hook waits for its trust" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1638,13 +2021,13 @@ test "the first interactive turn tells the person once that one hook waits for t
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
     try std.testing.expectEqual(deps_mod.HookNoticeTone.neutral, capture.tones[0]);
     try std.testing.expectEqualStrings(
-        "1 hook waits for trust and does not run. Run /hook list to review it.",
+        "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder. Run /trust.",
         capture.hook_texts[0],
     );
     try std.testing.expectEqual(@as(usize, 0), capture.system_count);
 }
 
-test "the trust notice counts several hooks in the plural" {
+test "the held-hooks notice counts several hooks in the plural" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1653,32 +2036,28 @@ test "the trust notice counts several hooks in the plural" {
     try sessionStartsWithHooks(alloc, arena_state.allocator(), &capture, two_hooks_text, true, .interactive, 1);
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
     try std.testing.expectEqualStrings(
-        "2 hooks wait for trust and do not run. Run /hook list to review them.",
+        "This folder has 2 hooks (.fx/hooks.json). They don't run until you trust this folder. Run /trust.",
         capture.hook_texts[0],
     );
 }
 
-test "fx ask and an ACP session tell the person to run fx hook list, and the interactive shell keeps /hook list" {
+test "fx ask and an ACP session tell the person to run fx hook trust in the folder, and the interactive shell says /trust" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const ask_start = "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ";
 
     var ask = NoticeCapture{};
     try sessionStartsWithHooks(alloc, arena, &ask, guard_hooks_text, true, .ask, 1);
     try std.testing.expectEqual(@as(usize, 1), ask.hook_count);
-    try std.testing.expectEqualStrings(
-        "1 hook waits for trust and does not run. Run fx hook list to review it.",
-        ask.hook_texts[0],
-    );
+    try std.testing.expect(std.mem.startsWith(u8, ask.hook_texts[0], ask_start));
+    try std.testing.expect(std.mem.endsWith(u8, ask.hook_texts[0], "/workspace."));
 
     var acp = NoticeCapture{};
     try sessionStartsWithHooks(alloc, arena, &acp, two_hooks_text, true, .acp, 1);
     try std.testing.expectEqual(@as(usize, 1), acp.hook_count);
-    try std.testing.expectEqualStrings(
-        "2 hooks wait for trust and do not run. Run fx hook list to review them.",
-        acp.hook_texts[0],
-    );
+    try std.testing.expect(std.mem.startsWith(u8, acp.hook_texts[0], "This folder has 2 hooks (.fx/hooks.json). They don't run until you trust this folder: run fx hook trust in "));
 }
 
 test "a turn with no session still tells the person once that hooks wait for trust" {
@@ -1709,23 +2088,21 @@ test "a turn with no session still tells the person once that hooks wait for tru
     lifecycle.scope.workspace_root = workspace;
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
-    var turn = TurnHooks.init(lifecycle, &deps, 1, null);
+    var turn = TurnHooks.init(lifecycle, &deps, 1, null, .auto);
 
     turn.sessionStart(arena, false);
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
-    try std.testing.expectEqualStrings(
-        "1 hook waits for trust and does not run. Run fx hook list to review it.",
-        capture.hook_texts[0],
-    );
+    const expected = try arena.print("This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in {s}.", .{workspace});
+    try std.testing.expectEqualStrings(expected, capture.hook_texts[0]);
     try std.testing.expectEqual(@as(usize, 0), capture.system_count);
 }
 
-test "the trust notice stays silent without trust, in a subagent, or with no hook waiting" {
+test "the held-hooks notice stays silent without trust, in a subagent, or with no hook waiting" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1744,7 +2121,7 @@ test "the trust notice stays silent without trust, in a subagent, or with no hoo
     try std.testing.expectEqual(@as(usize, 0), nothing_waiting.hook_count);
 }
 
-test "a rise in the waiting count is told again mid-session, and a fall is not" {
+test "a change in the held hooks is told again mid-session, and a hook file changed after trust is a warning" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1768,54 +2145,54 @@ test "a rise in the waiting count is told again mid-session, and a fall is not" 
     var lifecycle = testLifecycle(.interactive);
     lifecycle.user_hooks = &runtime;
     lifecycle.trust_required = true;
-    lifecycle.scope.session_id = "session-trust-rise";
+    lifecycle.scope.session_id = "session-trust-change";
     lifecycle.scope.workspace_root = workspace;
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
-    var turn = TurnHooks.init(lifecycle, &deps, 1, null);
+    var turn = TurnHooks.init(lifecycle, &deps, 1, null, .auto);
 
-    // The first turn tells the singular once; a repeat turn with the same count tells nothing.
+    // The first turn tells the singular once; a repeat turn with the same hooks tells nothing.
     turn.sessionStart(arena, false);
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
-    try std.testing.expectEqualStrings(
-        "1 hook waits for trust and does not run. Run /hook list to review it.",
-        capture.hook_texts[0],
-    );
 
-    // The hook files reload with a second waiting hook: the count rises, so the plural is told once.
+    // A second waiting hook changes the notice, so it is told once.
     try io_mod.writeFileAtomic(alloc, hooks_path, two_hooks_text);
     runtime.refresh();
     turn.sessionStart(arena, false);
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 2), capture.hook_count);
     try std.testing.expectEqualStrings(
-        "2 hooks wait for trust and do not run. Run /hook list to review them.",
+        "This folder has 2 hooks (.fx/hooks.json). They don't run until you trust this folder. Run /trust.",
         capture.hook_texts[1],
     );
 
-    // The count falls to one (a person trusted a hook, say): nothing is told. Back to two, it is told again.
-    try io_mod.writeFileAtomic(alloc, hooks_path, guard_hooks_text);
+    // The person trusts the folder: nothing is held, so nothing is told. Then the file changes outside fx.
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = workspace });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
     runtime.refresh();
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 2), capture.hook_count);
 
-    try io_mod.writeFileAtomic(alloc, hooks_path, two_hooks_text);
+    try io_mod.writeFileAtomic(alloc, hooks_path, guard_hooks_text);
     runtime.refresh();
     turn.sessionStart(arena, false);
     try std.testing.expectEqual(@as(usize, 3), capture.hook_count);
+    try std.testing.expectEqual(deps_mod.HookNoticeTone.warning, capture.tones[2]);
     try std.testing.expectEqualStrings(
-        "2 hooks wait for trust and do not run. Run /hook list to review them.",
+        "Hooks in .fx/hooks.json changed since you trusted this folder. Run /trust to review them.",
         capture.hook_texts[2],
     );
 }
 
 test "the scope carries the turn's data" {
     const turn = TurnHooks{
+        .captured_mode = .ask,
         .deps = undefined,
         .runtime = null,
         .trust_required = false,
@@ -1970,7 +2347,17 @@ var ignoring_notice_ctx: u8 = 0;
 fn ignoreHookNoticeForTest(_: *anyopaque, _: deps_mod.HookNoticeTone, _: []const u8) anyerror!void {}
 fn ignoreSystemNoticeForTest(_: *anyopaque, _: []const u8) anyerror!void {}
 
+/// Deps whose fields a test sets one by one. The two the hooks read for the
+/// mode they report start empty, so the turn's own mode is reported.
+fn testDeps() AgentRuntimeDeps {
+    var deps: AgentRuntimeDeps = undefined;
+    deps.live_tool_authority = null;
+    deps.snapshot_root_permission_mode = null;
+    return deps;
+}
+
 fn ignoringNoticeDeps() *const AgentRuntimeDeps {
+    ignoring_notice_deps = testDeps();
     ignoring_notice_deps.ctx = &ignoring_notice_ctx;
     ignoring_notice_deps.push_system_notice = ignoreSystemNoticeForTest;
     ignoring_notice_deps.push_hook_notice = ignoreHookNoticeForTest;
@@ -1993,7 +2380,7 @@ fn hookTurnWithDeps(
         .outcome_allocator = arena,
         .user_hooks = runtime,
         .trust_required = false,
-    }, deps, 1, null);
+    }, deps, 1, null, .auto);
 }
 
 fn readyCall() runtime_lifecycle.PreparedToolCall {
@@ -2037,6 +2424,227 @@ test "a toolbox run takes the rewritten arguments" {
     try std.testing.expectEqualStrings(untouched, try toolboxWithArguments(arena, untouched, "{\"command\":\"pwd\"}"));
 }
 
+/// `arrays` nested arrays, as the text of one value.
+fn nestedArrays(arena: std.mem.Allocator, arrays: usize) std.mem.Allocator.Error![]u8 {
+    const text = try arena.alloc(u8, arrays * 2);
+    @memset(text[0..arrays], '[');
+    @memset(text[arrays..], ']');
+    return text;
+}
+
+/// `{"a":` then `arrays` nested arrays and a closing brace. The object is one level, so `arrays` make `arrays + 1` levels.
+fn objectWithNestedArrays(arena: std.mem.Allocator, arrays: usize) ![]u8 {
+    return arena.print("{{\"a\":{s}}}", .{try nestedArrays(arena, arrays)});
+}
+
+test "a toolbox run keeps its arguments when a hook's input passes the stringify limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+
+    // 255 arrays make 256 levels, one past what a carried call takes. The fallback keeps the
+    // outer arguments. Before the guard, Stringify aborted here.
+    const too_deep = try objectWithNestedArrays(arena, 255);
+    try std.testing.expectEqualStrings(outer, try toolboxWithArguments(arena, outer, too_deep));
+
+    // 254 arrays make 255 levels, which the outer object wraps to the 256 that Stringify takes.
+    const rewritten = try toolboxWithArguments(arena, outer, try objectWithNestedArrays(arena, 254));
+    try std.testing.expect(!json_depth.exceedsDepth(rewritten, 256));
+    try std.testing.expect(json_depth.exceedsDepth(rewritten, 255));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, rewritten, .{});
+    try std.testing.expectEqualStrings("read_file", parsed.object.get("run").?.string);
+}
+
+/// A PreToolUse hook that cats an answer with an `updatedInput` of `arrays` nested arrays under `a`, and runs
+/// under `on_failure`. The answer goes in a file, so the command stays short.
+fn updatedInputHookFile(arena: std.mem.Allocator, workspace: []const u8, arrays: usize, on_failure: []const u8) ![]u8 {
+    const answer_path = try arena.print("{s}/deep-answer.json", .{workspace});
+    const answer = try arena.print(
+        "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}",
+        .{try nestedArrays(arena, arrays)},
+    );
+    try io_mod.writeFileAtomic(arena, answer_path, answer);
+    return arena.print(
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat '{s}'\",\"on_failure\":\"{s}\"}}]}}]}}}}",
+        .{ answer_path, on_failure },
+    );
+}
+
+test "a hook's too deep updated input for a carried tool use keeps the call's input" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    // 255 arrays make 256 levels, one past what a carried call takes.
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "proceed"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+
+    try std.testing.expectEqualStrings(outer, prepared.ready.arguments_json);
+    try std.testing.expectEqualStrings(inner, subject.?.arguments_json);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.find(u8, capture.hook_texts[0], "updatedInput nests too deeply") != null);
+}
+
+test "a block on failure denies a carried tool use whose hook input is too deep" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "block"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+
+    switch (prepared) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    // The blocked run keeps its carried tool, which the step's later hooks name.
+    try std.testing.expectEqualStrings("read_file", subject.?.name);
+    try std.testing.expectEqualStrings("toolbox", subject.?.carried_by.?);
+}
+
+/// Writes one `event` hook that writes its pid to `pid_signal`, then sleeps, and fails into a block.
+fn writeSleepingBlockHook(alloc: std.mem.Allocator, fixture: *const HookFixtures, pid_signal: *const hooks_host.test_signal.Signal, event: []const u8) !void {
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"",
+        event,
+        "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeHookFile(alloc, fixture, text);
+}
+
+/// Sets `cancel` once the hook has written its pid, so a test cancels the turn while the hook runs.
+fn cancelWhenHookStarts(pid_signal: *hooks_host.test_signal.Signal, cancel: *std.atomic.Value(bool)) void {
+    var buf: [64]u8 = undefined;
+    _ = pid_signal.waitLine(&buf, gate_wait_ms) catch return;
+    cancel.store(true, .seq_cst);
+}
+
+test "a cancel stops a block-on-failure PreToolUse hook: no notice, and the call stays ready" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "pre.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PreToolUse");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    var prepared = readyCall();
+    var subject: ?types.ToolCall = prepared.call();
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+
+    try std.testing.expect(prepared == .ready);
+    try std.testing.expect(subject != null);
+    try std.testing.expectEqual(@as(usize, 0), capture.hook_count);
+}
+
+test "a cancel stops a block-on-failure PermissionRequest hook, and the request ends as cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "request.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PermissionRequest");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
+test "a PermissionRequest hook that allows does not answer once the turn is cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, permission_allow_file);
+    runtime.refresh();
+    var cancel = std.atomic.Value(bool).init(true);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
 test "PreToolUse applies deny, allow, stop, and context" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2048,7 +2656,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     var runtime = try startRuntime(alloc, &fixture);
     defer runtime.deinit();
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
@@ -2058,7 +2666,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var denied_call = readyCall();
     var denied_subject: ?types.ToolCall = null;
-    const denied = try turn.preToolUse(arena, .auto, &denied_call, &denied_subject);
+    const denied = try turn.preToolUse(arena, &denied_call, &denied_subject);
     switch (denied_call) {
         .blocked => |blocked| try std.testing.expectEqual(runtime_lifecycle.PreparedToolBlockKind.lifecycle_block, blocked.kind),
         else => return error.ExpectedBlocked,
@@ -2075,7 +2683,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var allowed_call = readyCall();
     var allowed_subject: ?types.ToolCall = null;
-    const allowed = try turn.preToolUse(arena, .auto, &allowed_call, &allowed_subject);
+    const allowed = try turn.preToolUse(arena, &allowed_call, &allowed_subject);
     try std.testing.expectEqual(PermissionHint.allow, allowed.permission);
     const rewritten = try std.json.parseFromSliceLeaky(std.json.Value, arena, allowed_call.ready.arguments_json, .{});
     try std.testing.expectEqualStrings("pwd", rewritten.object.get("command").?.string);
@@ -2085,7 +2693,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var stopped_call = readyCall();
     var stopped_subject: ?types.ToolCall = null;
-    const stopped = try turn.preToolUse(arena, .auto, &stopped_call, &stopped_subject);
+    const stopped = try turn.preToolUse(arena, &stopped_call, &stopped_subject);
     switch (stopped_call) {
         .blocked => {},
         else => return error.ExpectedBlocked,
@@ -2096,7 +2704,7 @@ test "PreToolUse applies deny, allow, stop, and context" {
     runtime.refresh();
     var context_call = readyCall();
     var context_subject: ?types.ToolCall = null;
-    _ = try turn.preToolUse(arena, .auto, &context_call, &context_subject);
+    _ = try turn.preToolUse(arena, &context_call, &context_subject);
     try std.testing.expectEqual(@as(usize, 1), turn.pending_notes.items.len);
     try std.testing.expectEqualStrings(
         "<hook-context event=\"PreToolUse\" tool=\"shell\">\nuse rg\n</hook-context>",
@@ -2123,7 +2731,7 @@ test "a PermissionRequest hook allow answers the prompt" {
     const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
     switch (verdict) {
         .allow => {},
-        .deny => return error.ExpectedAllow,
+        .deny, .stopped, .cancelled => return error.ExpectedAllow,
     }
 }
 
@@ -2147,6 +2755,7 @@ test "a PermissionRequest hook deny carries its message" {
     switch (verdict) {
         .allow => return error.ExpectedDeny,
         .deny => |reason| try std.testing.expectEqualStrings("not here", reason),
+        .stopped, .cancelled => return error.ExpectedDeny,
     }
 }
 
@@ -2184,7 +2793,7 @@ test "a PermissionDenied hook that answers retry allows one more try" {
     runtime.refresh();
 
     const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
-    try std.testing.expect(turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectEqual(@as(u8, 1), turn.denied_retries);
 }
 
@@ -2205,7 +2814,7 @@ test "a PermissionDenied retry stops after the turn's cap" {
     const first_marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "first.txt" });
     try writeHookFile(alloc, &fixture, try permissionDeniedMarkerFile(arena, first_marker));
     runtime.refresh();
-    try std.testing.expect(turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(turn.permissionDenied(arena, call, null, "auto_denied"));
     var first = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/first.txt", .{});
     first.close(io_mod.getIo());
 
@@ -2214,7 +2823,7 @@ test "a PermissionDenied retry stops after the turn's cap" {
     const capped_marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "capped.txt" });
     try writeHookFile(alloc, &fixture, try permissionDeniedMarkerFile(arena, capped_marker));
     runtime.refresh();
-    try std.testing.expect(!turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(!turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectError(
         error.FileNotFound,
         fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/capped.txt", .{}),
@@ -2236,8 +2845,67 @@ test "a turn with no PermissionDenied hook keeps the denial" {
     runtime.refresh();
 
     const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
-    try std.testing.expect(!turn.permissionDenied(arena, call, "auto_denied"));
+    try std.testing.expect(!turn.permissionDenied(arena, call, null, "auto_denied"));
     try std.testing.expectEqual(@as(u8, 0), turn.denied_retries);
+}
+
+/// Hooks on PreToolUse (deny), PermissionDenied (retry), and PostToolUse
+/// (replace the output), each with the matcher `MATCHER`.
+const older_name_hooks_template =
+    \\{"hooks":{"PreToolUse":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"older\"}}'"}]}],"PermissionDenied":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionDenied\",\"retry\":true}}'"}]}],"PostToolUse":[{"matcher":"MATCHER","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"redacted\"}}'"}]}]}}
+;
+
+/// Checks that hooks whose matcher is `matcher`, a name an older fx gave the
+/// MCP tool whose permission name is `permission_name`, run for a call of the
+/// tool by `alias`: PreToolUse denies it, PermissionDenied retries it, and
+/// PostToolUse replaces its output. Each case is its own call, so a failure's
+/// trace names the case.
+fn expectOlderNameHooksRun(matcher: []const u8, alias: []const u8, permission_name: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const text = try std.mem.replaceOwned(u8, alloc, older_name_hooks_template, "MATCHER", matcher);
+    defer alloc.free(text);
+    try writeHookFile(alloc, &fixture, text);
+    runtime.refresh();
+
+    const permission: types.McpPermission = .{ .name = permission_name, .alias = alias };
+    const call = types.ToolCall{ .id = "call-1", .name = alias, .arguments_json = "{}", .mcp_permission = permission };
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = call };
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &prepared, &subject);
+    switch (prepared) {
+        .blocked => |blocked| try std.testing.expectEqual(runtime_lifecycle.PreparedToolBlockKind.lifecycle_block, blocked.kind),
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expect(turn.permissionDenied(arena, call, permission, "auto_denied"));
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, call, "secret", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqualStrings("redacted", applied.output);
+}
+
+test "hooks written with a name an older fx cut or numbered run for the tool's PreToolUse, PermissionDenied, and PostToolUse" {
+    const long = "mcp_a_server_name_long_enough_that_an_older_fx_cut_its_tool_names_send_message";
+    try expectOlderNameHooksRun(long[0..64], long[0..47] ++ "_0123456789abcdef", long);
+    try expectOlderNameHooksRun("mcp_fixture_get_item_2", "mcp_fixture_get_item_8010c6f790f03b57", "mcp_fixture_get_item");
+    try expectOlderNameHooksRun("Read|mcp_fixture_get_item_2", "mcp_fixture_get_item", "mcp_fixture_get_item");
+}
+
+test "hooks written with a hyphenated name an older fx numbered run for the tool, though `-` makes the matcher a regular expression" {
+    try expectOlderNameHooksRun("mcp_my-fixture_get_item_2", "mcp_my-fixture_get_item_8010c6f790f03b57", "mcp_my-fixture_get_item");
+    try expectOlderNameHooksRun("Read|mcp_my-fixture_get_item_2", "mcp_my-fixture_get_item", "mcp_my-fixture_get_item");
+    const long = "mcp_a-server-name-long-enough-that-an-older-fx-cut-its-tool-names_send_message";
+    try expectOlderNameHooksRun(long[0..62] ++ "_2", long[0..47] ++ "_0123456789abcdef", long);
+    // A cut name already matches as a regular expression: the permission name holds it.
+    try expectOlderNameHooksRun(long[0..64], long[0..47] ++ "_0123456789abcdef", long);
 }
 
 test "the PermissionDenied retry note is framed for the model" {
@@ -2247,7 +2915,7 @@ test "the PermissionDenied retry note is framed for the model" {
 
     try std.testing.expectEqualStrings(
         "<hook-context event=\"PermissionDenied\" tool=\"shell\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
-        try deniedRetryNote(arena, "shell"),
+        try deniedRetryNote(arena, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }),
     );
 }
 
@@ -2282,7 +2950,7 @@ test "a PostToolUse replacement longer than the tool result limit is cut like a 
     runtime.refresh();
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
@@ -2300,6 +2968,38 @@ test "a PostToolUse replacement longer than the tool result limit is cut like a 
     try std.testing.expectEqualStrings("Hook output for shell was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
 }
 
+test "a PostToolUse replacement cut for a tool with an escaped name shows the name as text" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const call = types.ToolCall{ .id = "call-1", .name = "evil\x1b[31mtool", .arguments_json = "{\"command\":\"ls\"}" };
+    const applied = turn.postToolResult(arena, &batch, call, "short", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.findScalar(u8, capture.hook_texts[0], 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook output for evil\\x1b[31mtool was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
 test "a PostToolUse replacement within the tool result limit is kept as it is, with no notice" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2314,7 +3014,7 @@ test "a PostToolUse replacement within the tool result limit is kept as it is, w
     runtime.refresh();
 
     var capture = NoticeCapture{};
-    var deps: AgentRuntimeDeps = undefined;
+    var deps = testDeps();
     deps.ctx = &capture;
     deps.push_system_notice = NoticeCapture.pushSystem;
     deps.push_hook_notice = NoticeCapture.pushHook;
@@ -2469,6 +3169,167 @@ test "a PostToolBatch hook sees every call of the step in order and adds one not
     try std.testing.expect(shell_at < read_at);
 }
 
+/// A toolbox open of skill `demo`, which hooks see as `skill`.
+const skill_open_call = types.ToolCall{
+    .id = "call-skill",
+    .name = "toolbox",
+    .arguments_json = "{\"open\":\"demo\"}",
+    .toolbox_lookup = .{ .permission = "skill", .target = "demo" },
+};
+
+const post_tool_context_on_toolbox_file =
+    \\{"hooks":{"PostToolUse":[{"matcher":"toolbox","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"check the skill\"}}'"}]}]}}
+;
+
+test "a skill open's PostToolUse context names the tool skill, and a toolbox matcher still runs for it" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, post_tool_context_on_toolbox_file);
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUse\" tool=\"skill\">\ncheck the skill\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
+}
+
+test "a PermissionDenied retry note names a skill open as its hooks do" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PermissionDenied\" tool=\"skill\">\nA user hook allows one retry of this denied call. Try it again only if a change makes it safe.\n</hook-context>",
+        try deniedRetryNote(arena_state.allocator(), skill_open_call),
+    );
+}
+
+test "a skill open reaches PostToolBatch as skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const copied_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "batch.json" });
+    try writeHookFile(alloc, &fixture, try postToolBatchCopyFile(arena, copied_path));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const calls = [_]types.ToolCall{
+        skill_open_call,
+        .{ .id = "call-search", .name = "toolbox", .arguments_json = "{\"search\":\"demo\"}", .toolbox_lookup = .{ .permission = "capability_search", .target = "*" } },
+    };
+    turn.postToolBatch(arena, &batch, &calls);
+
+    var copied = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/batch.json", .{});
+    defer copied.close(io_mod.getIo());
+    const input = try io_mod.readFileToEnd(alloc, &copied, 65536);
+    defer alloc.free(input);
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"skill\",\"tool_use_id\":\"call-skill\"") != null);
+    // A search is still toolbox, as its other hooks name it.
+    try std.testing.expect(std.mem.find(u8, input, "{\"tool_name\":\"toolbox\",\"tool_use_id\":\"call-search\"") != null);
+}
+
+test "a skill open that PreToolUse denies or stops keeps its subject, which later hooks name skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    for ([_][]const u8{ deny_file, stop_file }) |file| {
+        try writeHookFile(alloc, &fixture, file);
+        runtime.refresh();
+        var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = skill_open_call.id, .name = skill_open_call.name, .arguments_json = skill_open_call.arguments_json } };
+        var subject: ?types.ToolCall = skill_open_call;
+        _ = try turn.preToolUse(arena, &prepared, &subject);
+        switch (prepared) {
+            .blocked => {},
+            else => return error.ExpectedBlocked,
+        }
+        try std.testing.expectEqualStrings("skill", hookToolOf(subject orelse return error.SubjectDropped).name);
+    }
+}
+
+test "a cut PostToolUse replacement of a skill open names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const applied = turn.postToolResult(arena, &batch, skill_open_call, "skill body", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expect(std.mem.find(u8, applied.output, "tool result truncated for skill:") != null);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expectEqualStrings("Hook output for skill was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
+test "a failed skill open's PostToolUseFailure context names the tool skill" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    const marker = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "failure-ran" });
+    try writeHookFile(alloc, &fixture, try postToolFailureMarkerFile(arena, marker));
+    runtime.refresh();
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    _ = turn.postToolResult(arena, &batch, skill_open_call, "no such skill", false);
+    try std.testing.expectEqual(@as(usize, 1), batch.pending_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "<hook-context event=\"PostToolUseFailure\" tool=\"skill\">\nran\n</hook-context>",
+        batch.pending_notices.items[0].content.?,
+    );
+}
+
 test "a SubagentStart hook gets the subagent id once, as agent_id" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2497,7 +3358,7 @@ test "a SubagentStart hook gets the subagent id once, as agent_id" {
         .outcome_allocator = arena,
         .user_hooks = &runtime,
         .trust_required = false,
-    }, ignoringNoticeDeps(), 1, null);
+    }, ignoringNoticeDeps(), 1, null, .auto);
     turn.sessionStart(arena, false);
 
     var copied = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/subagent-start.json", .{});
@@ -2514,6 +3375,47 @@ test "a SubagentStart hook gets the subagent id once, as agent_id" {
         rest = rest[at + "\"agent_id\"".len ..];
     }
     try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "a StopFailure hook gets the provider's error with every key masked, and none runs when the mask cannot be made" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    const payload_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "stop-failure.json" });
+    try writeHookFile(alloc, &fixture, try arena.print(
+        "{{\"hooks\":{{\"StopFailure\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{payload_path},
+    ));
+    runtime.refresh();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+
+    // A raw JSON error body: one key after a spelled line break, one cut short.
+    const detail = "{\"error\":{\"message\":\"Invalid key:\\nvck_LeakWhole1234567890 cut vca_LeakCut1...\"}}";
+    turn.stopFailure(arena, 403, detail);
+    var payload_file = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/stop-failure.json", .{});
+    const payload = try io_mod.readFileToEnd(arena, &payload_file, 65536);
+    payload_file.close(io_mod.getIo());
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
+    try std.testing.expectEqualStrings("StopFailure", parsed.object.get("hook_event_name").?.string);
+    try std.testing.expectEqual(@as(i64, 403), parsed.object.get("status").?.integer);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"message\":\"Invalid key:\\n[redacted] cut [redacted]...\"}}",
+        parsed.object.get("error").?.string,
+    );
+
+    // The mask's own allocation fails: the hook gets nothing rather than the
+    // unmasked text, though later allocations would succeed (R4.8).
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), "workspace/stop-failure.json");
+    var one_shot = testing_allocator.OneShotFailure{ .child = arena, .fail_index = 0 };
+    turn.stopFailure(one_shot.allocator(), 403, detail);
+    try std.testing.expect(one_shot.induced);
+    try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/stop-failure.json", .{}));
 }
 
 test "a PostToolBatch hook's stop request ends the turn after the step" {
@@ -2699,6 +3601,32 @@ test "an InstructionsLoaded hook decides each instruction file once per session 
     try std.testing.expectEqualStrings("ran\nran\n", written);
 }
 
+test "the instruction filter reads the hook files on its own before the first turn" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"InstructionsLoaded\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}");
+    // Built without startRuntime, so no refresh runs before the filter is asked.
+    var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = fixture.home,
+        .workspace_root = fixture.workspace,
+    });
+    defer runtime.deinit();
+    runtime.native.base_env = &fixture.env;
+
+    const lifecycle: runtime_lifecycle.LifecycleContext = .{
+        .view = old_hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .interactive, .workspace_root = fixture.workspace, .session_id = "session-1" },
+        .outcome_allocator = alloc,
+        .user_hooks = &runtime,
+        .trust_required = false,
+    };
+    var state: InstructionFilterState = .{ .lifecycle = lifecycle };
+    const filter = state.filter() orelse return error.MissingInstructionFilter;
+    try std.testing.expect(!filter.allow(filter.context, "/workspace/AGENTS.md", .session_start, 1));
+}
+
 test "hook text a person reads is escaped where it is built, and the model's copy keeps its bytes" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2792,6 +3720,278 @@ test "a PreToolUse deny notice names the hook and the tool, with the reason when
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", ""));
 }
 
+test "a PreToolUse deny notice shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeText(arena, "guard", tool, "no rm");
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool: no rm", with_reason);
+
+    const without_reason = try denyNoticeText(arena, "guard", tool, null);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool.", without_reason);
+}
+
+test "a PreToolUse deny by a changed hook shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    var changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        with_reason,
+    );
+
+    changed.reason = null;
+    const without_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Call to evil\\x1b[31mtool stopped: a hook changed since you trusted this folder.", without_reason);
+}
+
+test "a compaction stopped by a changed hook says fx stopped it and how to review the hook" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        compactionStopNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &plain));
+
+    // A hook that ran and denied wins over a changed hook that did not run, so its own notice stays.
+    const ran_wins: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &ran_wins));
+}
+
+test "a prompt stopped by a changed hook says fx stopped it, and other stops keep the blocked wording" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Prompt stopped: hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        promptBlockNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no secrets"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", promptBlockNotice(arena, &plain));
+
+    // A stop reason is not a deny, so it keeps the blocked wording even when a changed hook also has notices.
+    const stopped: hooks_engine.Outcome = .{
+        .decision = .proceed,
+        .stop_reason = try arena.dupe(u8, "enough"),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: enough", promptBlockNotice(arena, &stopped));
+}
+
+test "a setting or model change stopped by a changed hook says fx stopped it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Setting change stopped: hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        changeRefusal(arena, .setting, &changed),
+    );
+    try std.testing.expectEqualStrings(
+        "Model change stopped: hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        changeRefusal(arena, .model, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "locked"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", changeRefusal(arena, .setting, &plain));
+    try std.testing.expectEqualStrings("A hook refused the model change: locked", changeRefusal(arena, .model, &plain));
+}
+
+test "a PreCompact deny by a changed hook marks the compaction as stopped, not blocked" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    const stopped = preCompactDenied(arena, &changed);
+    try std.testing.expect(stopped.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        stopped.blocked_notice.?,
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    const blocked = preCompactDenied(arena, &plain);
+    try std.testing.expect(!blocked.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", blocked.blocked_notice.?);
+}
+
+test "a PermissionRequest deny by a changed hook stops the request, and a hook's own deny still denies" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    switch (permissionRequestDenial(&changed)) {
+        .stopped => |reason| try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", reason),
+        else => return error.ChangedDenyWasNotStopped,
+    }
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    switch (permissionRequestDenial(&plain)) {
+        .deny => |reason| try std.testing.expectEqualStrings("no", reason),
+        else => return error.PlainDenyWasNotDenied,
+    }
+}
+
+test "a PreToolUse deny by a changed hook says fx stopped the call, and a hook's own deny keeps its notice" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+        try denyNoticeFor(arena, &changed, "shell"),
+    );
+
+    var unexplained = changed;
+    unexplained.reason = null;
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: a hook changed since you trusted this folder.",
+        try denyNoticeFor(arena, &unexplained, "shell"),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no rm"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("Hook guard blocked shell: no rm", try denyNoticeFor(arena, &plain, "shell"));
+}
+
 test "a ConfigChange hook that fails does not refuse, and its notice names the hook" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2880,7 +4080,7 @@ fn waitForPid(signal: *hooks_host.test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// A ConfigChange event for a setting, as `configChange` builds it. `source` is also the match value.
@@ -2893,19 +4093,11 @@ fn settingEvent(fixture: *const HookFixtures, source: []const u8, fields: []cons
     };
 }
 
-/// Trusts the one hook in `text`, as `fx hook trust` does, so a test can run it without a trust step.
-fn trustOnlyHook(alloc: std.mem.Allocator, fixture: *const HookFixtures, text: []const u8) !void {
-    var parsed = try hooks_engine.config.parse(alloc, text, .{ .layer = .profile, .workspace_root = fixture.workspace });
-    defer parsed.deinit(alloc);
-    var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[0].command, fixture.workspace, fixture.home);
-    defer named.deinit(alloc);
-    const value = try hooks_host.trust.digest(alloc, &parsed.hooks[0], fixture.workspace, named.files);
-    var store = hooks_host.trust.Store{};
-    defer store.deinit(alloc);
-    try store.add(alloc, value, "gate test hook");
-    const trust_file = try hooks_host.trust.path(alloc, fixture.home);
-    defer alloc.free(trust_file);
-    try hooks_host.trust.save(alloc, trust_file, &store);
+/// Approves the hook files of the fixture, as `fx hook trust` does, so a test can run their hooks.
+fn trustFixtureHooks(alloc: std.mem.Allocator, fixture: *const HookFixtures) !void {
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, fixture.home, &listed);
 }
 
 fn gateLifecycle(alloc: std.mem.Allocator, fixture: *const HookFixtures, runtime: *runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {
@@ -3024,6 +4216,27 @@ test "requestCancel stops the hooks, and take returns cancelled once they are go
     try std.testing.expect(hooks_host.test_signal.groupGone(pid));
 }
 
+test "Esc does not cancel a gate whose decision already finished, so its refusal keeps its meaning" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo locked >&2; exit 2\"}]}]}}");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var gate: HookGate = .{ .alloc = alloc };
+    defer gate.deinit();
+    const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
+
+    try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
+    // The decision is done, and the tick has not taken it yet: the window in which Esc used to turn it into a cancel.
+    if (!testing_listener.waitFor(&gate.current.?.done, gate_wait_ms)) return error.GateTimedOut;
+    try std.testing.expect(!gate.requestCancel());
+    var result = gate.take() orelse return error.GateNotFinished;
+    defer result.deinit();
+    try std.testing.expectEqual(HookGate.Outcome.refused, result.outcome);
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", result.refusal orelse return error.MissingRefusal);
+}
+
 test "deinit stops an open gate's hooks, so a late write never happens" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -3093,7 +4306,7 @@ test "wouldRunFor is true only for an enabled, trusted hook that listens for the
     defer untrusted.deinit();
     try std.testing.expect(!wouldRunFor(gateLifecycle(alloc, &fixture, &untrusted), .config_change, "settings"));
 
-    try trustOnlyHook(alloc, &fixture, hook_text);
+    try trustFixtureHooks(alloc, &fixture);
     var trusted = try startRuntime(alloc, &fixture);
     defer trusted.deinit();
     try std.testing.expect(wouldRunFor(gateLifecycle(alloc, &fixture, &trusted), .config_change, "settings"));
@@ -3125,4 +4338,37 @@ test "a PostModelSwitch hook's context is queued for the session's next turn onl
     try std.testing.expect(std.mem.startsWith(u8, notes, "<hook-context event=\"PostModelSwitch\">"));
     try std.testing.expect(std.mem.find(u8, notes, "the new model is faster") != null);
     try std.testing.expect(turn.takeSessionNotes(arena) == null);
+}
+
+test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const calls = [_]types.ToolCall{
+        .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        .{ .id = "c2", .name = "edit_file", .arguments_json = "{not json" },
+    };
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator, items: []const types.ToolCall) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const json_text = toolCallsJson(arena_state.allocator(), items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            try std.testing.expect(std.mem.find(u8, json_text, "\"tool_input\":{}") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{&calls});
+}
+
+test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
+    try std.testing.expectError(error.OutOfMemory, result);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const invalid = try toolResponseValue(arena_state.allocator(), "plain text");
+    switch (invalid) {
+        .string => |s| try std.testing.expectEqualStrings("plain text", s),
+        else => return error.TestUnexpectedResult,
+    }
 }

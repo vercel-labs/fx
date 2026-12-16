@@ -52,7 +52,10 @@
 #
 # The SteerQueue configs:
 #
-# steer-queue.cfg and steer-queue-deep.cfg are the design and must pass.
+# steer-queue.cfg, steer-queue-deep.cfg and steer-queue-rules.cfg are the
+# design and must pass. The deep one asks nothing of the report rule, so it
+# checks the queue with three subagents; steer-queue-rules.cfg checks every
+# report rule.
 # steer-queue-today.cfg is fx before it: one list for every subagent, with
 # settled entries counted and kept until the same subagent starts again, and
 # steer-queue-today-close.cfg its second defect, a closed subagent's entries
@@ -66,6 +69,21 @@
 #   no-limit         no limit at all                                WaitingBounded
 #   no-start-prune   a new work keeps the last work's entries      EntriesFromThisWork
 #   no-close-forget  a closed subagent keeps its entries            ClosedHoldsNothing
+#   accept-keeps-rule  an accepted message leaves the report rule as it was
+#                                                                   AcceptedSetsRule
+#   restart-default  a restart gives every subagent the default report rule
+#                                                                   IdleRuleLogged
+#   queue-sets-idle-rule  a message that waits while no work runs sets the
+#                    report rule, which no line writes              IdleRuleLogged
+#   replay-sets-rule  a replayed call of a waiting message sets its rule again
+#                                                                   ReplayChangesNothing
+#   settle-drops-queued-rule  the work waiting messages start runs under the
+#                    old rule                                       AcceptedSetsRule
+#
+# steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
+# the report rule fixes: a refused message set the rule (FXC-4561), and only
+# a spawn line wrote it, so a restart lost a rule a message changed while the
+# subagent worked (FXC-4564).
 #
 # SteerQueueTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/subagent/driver.ts runs it.
@@ -108,6 +126,10 @@
 #   wait-always-follows  wait says it follows whatever the mail does   WaitHonest
 #   lost-at-finish       a finished turn drops the mail left for it    NoneLost
 #   close-with-mail      a final boundary closes with mail unread      JoinsOpenTurn
+#   hangup-next-turn     the loop starts a turn after the terminal hung up  NoTurnAfterHangUp
+#
+# main-mail-hangup.cfg is fx ask with the terminal hang-up: a tool question
+# that finds it gone starts no turn after it (`HangUp`, `NoTurnAfterHangUp`).
 #
 # main-mail-commit.cfg is the design where the host commits a finished turn
 # in a step of its own, as the app's main loop does: mail that missed the
@@ -119,6 +141,20 @@
 #   stuck-gate           a commit leaves the gate's count as it was          GateNeverStuck
 #   drop-unacknowledged  a finish the loop drops unsaved (a cancel, a            GateNeverStuck
 #                        session switch) leaves the count as it was
+#   compact-first        a compaction is saved before an earlier finish's commit  CommitBeforeCompaction
+#
+# main-mail-cooperative.cfg is the browser terminal, whose turn saves its
+# compaction on its own stack: it holds the save until no finish waits, and
+# must pass. publish-at-once, the browser terminal before that hold, saves at
+# once and must break CommitBeforeCompaction. main-mail-cooperative-pacer.cfg
+# adds paced text that holds a finish's commit while the save waits, with the
+# host's steps fair: the pulse reveals it, so the liveness rule PacerAdvances
+# must hold. pulse-no-tick, a pulse that reveals no paced text, must break it.
+# The browser terminal also runs the commit gate, and saves each piece of a
+# running turn on its stack behind every waiting finish, as its compaction:
+#
+#   cooperative-no-gate  the next turn starts without the gate             CommitBeforeNextTurn
+#   piece-at-once        a turn's piece is saved with a finish waiting     PieceAfterCommit
 #
 # tests/tla/drivers/subagent/main-mail.test.ts checks runs of the built fx
 # against it (MainMailTrace.tla) where turns commit as they finish, as in
@@ -151,6 +187,43 @@
 # "a wait that starts as a subagent's work ends with nothing to report still
 # returns" in tests/e2e/gateway-stream-lifecycle.test.ts hold fx in the gap.
 #
+# The TurnStop configs:
+#
+# TurnStop models every cancel of a subagent's turns on the child's own
+# agent, whose one worker runs the parent's works' turns among the person's
+# turns and its own child's reports: the work's start (hostedTurnBegins and
+# hostedPromptNamed in managed_owner.zig), the parent's stop and close
+# (stopHostedTurn, stopTurnWorkLocked in tool_host.zig), the slot's wait for
+# the run (waitForCompletion in app_agents_runtime.zig), the person's Esc, the
+# worker's take and end (cancelRunningTurn and stopTurn in
+# src/core/agent/worker_runtime.zig), the loop's commit, the session's cancel
+# marker and log turn (Session.turnBegins and TurnMarks), the screen's "Cancelled"
+# (finishCancelNotice in app_worker_runtime.zig), and a crash.
+# turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
+# it at random. Each turn-stop-current-*.cfg is fx before a fix of #5089's
+# review, and each turn-stop-mutation-*.cfg plants one defect; the rule each
+# names must catch it:
+#
+#   current-untargeted-poll  the slot's wait cancels whatever turn runs while
+#                            the work's stop flag is set                    StopOnlyItsTurn
+#   current-split-stop       the stop reads that its turn runs, lets go of
+#                            the lock, then cancels the turn that runs then  StopOnlyItsTurn
+#   current-stale-label      the next turn continues a log turn a failed
+#                            commit left open, so its mark names the turn
+#                            before                                          SyncedMarkNamesItsTurn
+#   mutation-counted         fx in #4922: a stop latches "the next turn" by a
+#                            count of turns begun, which a failed start
+#                            leaves armed                                    StopOnlyItsTurn
+#   mutation-counted-skips   the same: a turn queued ahead moves the count,
+#                            so the stop cancels it and the work's own runs  StopReachesItsTurn
+#   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
+#                            mark settles an earlier turn whose end failed
+#                            to save                                         ShownCancelKept
+#
+# No trace driver runs fx along it: the tests that name it in
+# managed_owner.zig, tool_host.zig, worker_runtime.zig and
+# app_worker_runtime.zig hold fx at each step.
+#
 # The ParentApproval configs:
 #
 # ParentApproval models a subagent's approval request reaching main and main
@@ -181,18 +254,49 @@
 #   no-nudge      the mark does not wake the blocked loop, so a
 #                 request noted after the loop looked is never
 #                 answered                                           deadlock
+#   refuse-first  main's stop refuses the request before it cancels
+#                 the subagent's turn, as fx did before, so the
+#                 subagent can save the call as refused              StopSavesCancelled
 #
-# No trace driver runs fx along it yet.
+# No trace driver runs fx along it yet. The inline tests "a stop cancels the
+# child's turn before it refuses the request the child waits on" and "a close
+# cancels the child's turn ..." in tool_host.zig hold fx between the stop's two
+# steps.
+#
+# The QuestionRoute configs:
+#
+# QuestionRoute models where a subagent's question goes (ask_user_question in
+# src/tools/agent/ask_user_question.zig, posted as the child's own message by
+# messageParent in tool_host.zig): to its parent, never the user. The parent
+# answers with a message back, relays it to its own parent, or, as main, asks
+# the user in its own box, with a nested child, a parent busy in a long tool,
+# Esc on the box, a stopped turn, a closed child, and a full mailbox.
+# question-route.cfg and question-route-deep.cfg are the design and must pass.
+# question-route-today.cfg is fx before it: the child's question opens a box
+# on the user's screen. Each question-route-mutation-*.cfg plants one defect,
+# and the rule it names must catch it:
+#
+#   route-to-main     a grandchild's question goes to main            QuestionsGoUp
+#   wrong-child       an answer goes to another open child             AnswersReachAsker
+#   silent-drop       a question fx cannot post is not read back       NoSilentLoss
+#   no-cap            a question is posted past the mailbox bound      MailboxBounded
+#   mail-after-close  a closed child keeps its mail                    ClosedHoldsNothing
+#   idle-only         mail reaches only an idle parent, so a busy one
+#                     never reads the question                        temporal
+#
+# QuestionRouteTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/subagent/question-route.test.ts runs them.
 
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
 SteerQueue steer-queue -
 SteerQueue steer-queue-deep -
+SteerQueue steer-queue-rules -
 SteerQueue steer-queue-today RefusedOnlyWhenFull
 SteerQueue steer-queue-today-close ClosedHoldsNothing
 SteerQueue steer-queue-mutation-global-waiting RefusedOnlyWhenFull
@@ -201,6 +305,13 @@ SteerQueue steer-queue-mutation-off-by-one RefusedOnlyWhenFull
 SteerQueue steer-queue-mutation-no-limit WaitingBounded
 SteerQueue steer-queue-mutation-no-start-prune EntriesFromThisWork
 SteerQueue steer-queue-mutation-no-close-forget ClosedHoldsNothing
+SteerQueue steer-queue-today-rule-refusal RefusalChangesNothing
+SteerQueue steer-queue-today-rule-restart IdleRuleLogged
+SteerQueue steer-queue-mutation-accept-keeps-rule AcceptedSetsRule
+SteerQueue steer-queue-mutation-restart-default IdleRuleLogged
+SteerQueue steer-queue-mutation-queue-sets-idle-rule IdleRuleLogged
+SteerQueue steer-queue-mutation-replay-sets-rule ReplayChangesNothing
+SteerQueue steer-queue-mutation-settle-drops-queued-rule AcceptedSetsRule
 StopMessage stop-message -
 StopMessage stop-message-deep -
 StopMessage stop-message-today RefusedOnlyWhenClosing
@@ -239,10 +350,19 @@ MainMail main-mail-commit -
 MainMail main-mail-mutation-no-gate CommitBeforeNextTurn
 MainMail main-mail-mutation-stuck-gate GateNeverStuck
 MainMail main-mail-mutation-drop-unacknowledged GateNeverStuck
+MainMail main-mail-mutation-compact-first CommitBeforeCompaction
+MainMail main-mail-cooperative -
+MainMail main-mail-mutation-publish-at-once CommitBeforeCompaction
+MainMail main-mail-cooperative-pacer -
+MainMail main-mail-mutation-pulse-no-tick temporal
+MainMail main-mail-mutation-cooperative-no-gate CommitBeforeNextTurn
+MainMail main-mail-mutation-piece-at-once PieceAfterCommit
 MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
 MainMail main-mail-mutation-wait-behind NoPointlessWait
+MainMail main-mail-hangup -
+MainMail main-mail-mutation-hangup-next-turn NoTurnAfterHangUp
 QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell
@@ -250,6 +370,14 @@ QuietRelay quiet-relay-mutation-relay-after-close NoRelayAfterClose
 QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
+TurnStop turn-stop -
+TurnStop turn-stop-simulate simulate -simulate num=20000 -depth 20 -seed 1
+TurnStop turn-stop-current-untargeted-poll StopOnlyItsTurn
+TurnStop turn-stop-current-split-stop StopOnlyItsTurn
+TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
+TurnStop turn-stop-mutation-counted StopOnlyItsTurn
+TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
+TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock
@@ -263,14 +391,26 @@ ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
+ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
+QuestionRoute question-route -
+QuestionRoute question-route-deep -
+QuestionRoute question-route-today NoChildAsksUser
+QuestionRoute question-route-mutation-route-to-main QuestionsGoUp
+QuestionRoute question-route-mutation-wrong-child AnswersReachAsker
+QuestionRoute question-route-mutation-silent-drop NoSilentLoss
+QuestionRoute question-route-mutation-no-cap MailboxBounded
+QuestionRoute question-route-mutation-mail-after-close ClosedHoldsNothing
+QuestionRoute question-route-mutation-idle-only temporal
 # The TuiParentApproval configs:
 # The trial (step 3b) and a must break: the trial breaks NoStaleLent (a lent
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).
 # a2, b and c must pass; c is the code in this change (the prompt owns its
 # copy, so NoStalePrompt holds by construction).
-# lend_routed, free_anyway, note_typed and screen_worker each break the rule
-# named on its row. screen_worker is a screen that cannot open, submitting its
-# deny through the screen's own worker instead of the request's owner.
+# lend_routed, free_anyway, note_typed, screen_worker and flag_left_behind each
+# break the rule named on its row. screen_worker is a screen that cannot open,
+# submitting its deny through the screen's own worker instead of the request's
+# owner. flag_left_behind reads the mark that keeps a command's fx mcp call
+# with the person from the kid's own prompt, which a lend empties.
 # Two defects have no config because they cannot fail: no_withdraw (one request
 # per kid) and b_note_keeps_prompt (b's free guard waits on the prompt).
 # The simulate pair runs under ideal and non-ideal conditions.
@@ -287,6 +427,7 @@ TuiParentApproval tui-approval-mutant-lend-routed NoPersonPromptForParentRouted
 TuiParentApproval tui-approval-mutant-free-anyway NoStalePrompt
 TuiParentApproval tui-approval-mutant-note-typed TypedStaysWithPerson
 TuiParentApproval tui-approval-mutant-screen-worker NoAnswerToNonOwner
+TuiParentApproval tui-approval-mutant-flag-left-behind BlockedWhileShown
 TuiParentApproval tui-approval-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 # The ViewWaits configs:
@@ -319,16 +460,28 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                   ShownOnlyWhileWaiting
 #     lend-under-picker a view lends the card under the picker it opened
 #                                                    CardYieldsToPicker
+#     lend-under-own    a view lends the card under its own prompt, such as
+#                       the sign-in a card's Sign in opens  OneAtATime
+#     lend-under-hook   a view lends the card while a hook checks its pick
+#                                                    CardYieldsToHeldPick
+#     lend-beside-hook  a view lends another card beside a held pick
+#                                            NothingLentBesideHeldPick
+#     check-outlives-close  a child's hook check runs on after it closed
+#                                                    HeldOnlyWhileOpen
 #     stale-pick        a continue keeps its pick       OnceForTheWait
 #     own-model-keeps-pick  the own-screen model does not beat an older pick
 #                                                    LatestChoiceWins
 #   The simulate pair runs under ideal and non-ideal conditions.
+#
+#   view-waits-held-deep is design A three passes deeper with two children,
+#   deep enough for a held pick beside another child's wait.
 #
 #   view-waits-chart is the same design with one child in each tree, small enough
 #   to draw every state as a chart.
 ViewWaits view-waits-chart -
 ViewWaits view-waits-design-a -
 ViewWaits view-waits-design-b -
+ViewWaits view-waits-held-deep -
 ViewWaits view-waits-current-e ShownWhenFree
 ViewWaits view-waits-current-b FooterQuietForShown
 ViewWaits view-waits-current-model ActionReachesOwner
@@ -343,6 +496,10 @@ ViewWaits view-waits-mutant-main-answers MainOnlyTellsOrStops
 ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
+ViewWaits view-waits-mutant-lend-under-own OneAtATime
+ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
+ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
+ViewWaits view-waits-mutant-check-outlives-close HeldOnlyWhileOpen
 ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1

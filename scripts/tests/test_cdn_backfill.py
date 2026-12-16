@@ -8,6 +8,9 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.sigterm import default_sigterm_in_child
+from scripts.tests.test_ci_modules import ci_runs_module
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "cdn-backfill.yml"
@@ -107,6 +110,10 @@ class BackfillLoopTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            # The runner's shell has SIGTERM's default action, so a
+            # cancelled step ends there. Under `trap '' TERM` the step's
+            # shell ignored it and ran on to its summary (FXC-4211).
+            preexec_fn=default_sigterm_in_child,
         )
         return result, log.read_text().split() if log.exists() else []
 
@@ -170,8 +177,7 @@ class BackfillLoopTests(unittest.TestCase):
             self.assertEqual(list(tmp.iterdir()), [], "the cancelled step left its version folder behind")
 
     def test_ci_runs_this_test(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertTrue("scripts.tests.test_cdn_backfill" in ci, "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_cdn_backfill"), "ci.yml must run this test")
 
 
 if __name__ == "__main__":

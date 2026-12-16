@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Event = enum {
     toggle,
@@ -47,6 +48,7 @@ pub const Snapshot = struct {
     bookmark_entry_id: ?u32,
     bookmark_command_line: ?CommandLineBookmark,
     bookmark_intra_row: u32,
+    bookmark_at_end: bool,
     bookmark_pending: bool,
     projection_cols: ?u16,
 };
@@ -65,6 +67,9 @@ pub const State = struct {
     bookmark_entry_id: ?u32 = null,
     bookmark_command_line: ?CommandLineBookmark = null,
     bookmark_intra_row: u32 = 0,
+    /// The pending bookmark lands with its entry's end at the bottom of the
+    /// view rather than its start at the top.
+    bookmark_at_end: bool = false,
     bookmark_pending: bool = false,
     projection_cols: ?u16 = null,
 
@@ -92,6 +97,7 @@ pub const State = struct {
         next.bookmark_entry_id = null;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.bookmark_pending = false;
         next.projection_cols = null;
         return next;
@@ -118,7 +124,18 @@ pub const State = struct {
         next.bookmark_entry_id = entry_id;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.bookmark_pending = true;
+        return next;
+    }
+
+    /// Like `select_page_boundary`, but the entry's end lands at the bottom
+    /// of the view: a page up then shows what was just above the page before,
+    /// also for an entry the page does not draw, such as a trimmed command
+    /// row that stands for the end of its command's output.
+    pub fn select_page_end(self: State, entry_id: u32) State {
+        var next = self.select_page_boundary(entry_id);
+        next.bookmark_at_end = true;
         return next;
     }
 
@@ -137,6 +154,7 @@ pub const State = struct {
         next.bookmark_entry_id = null;
         next.bookmark_command_line = null;
         next.bookmark_intra_row = 0;
+        next.bookmark_at_end = false;
         next.depth = .inline_mode;
         return next;
     }
@@ -145,6 +163,7 @@ pub const State = struct {
         var next = self;
         next.follow_tail = false;
         next.bookmark_pending = false;
+        next.bookmark_at_end = false;
         switch (direction) {
             .up => next.scroll_rows -|= rows,
             .down => next.scroll_rows +|= rows,
@@ -167,6 +186,7 @@ pub const State = struct {
         next.bookmark_entry_id = item.entry_id;
         next.bookmark_command_line = item.command_line;
         next.bookmark_intra_row = self.scroll_rows - item.row;
+        next.bookmark_at_end = false;
         next.bookmark_pending = true;
         return next;
     }
@@ -179,10 +199,18 @@ pub const State = struct {
     ) OffsetSelection {
         var next = self;
         const max_offset = total_rows -| visible_rows;
-        const anchor_rows = resolve_bookmark_row(item_rows, next.anchor_entry_id);
         const offset = if (next.bookmark_pending) blk: {
             next.bookmark_pending = false;
             next.follow_tail = false;
+            if (next.bookmark_at_end) {
+                next.bookmark_at_end = false;
+                const item_index = resolve_bookmark_index(
+                    item_rows,
+                    next.bookmark_entry_id,
+                ) orelse break :blk @min(next.scroll_rows, max_offset);
+                const entry_end = entry_end_row(item_rows, item_index) orelse total_rows;
+                break :blk @min(entry_end -| visible_rows, max_offset);
+            }
             const item_row = resolve_command_line_row(
                 item_rows,
                 next.bookmark_command_line,
@@ -197,10 +225,10 @@ pub const State = struct {
                 item_row +| @min(next.bookmark_intra_row, max_intra_row),
                 max_offset,
             );
-        } else if (next.anchor_pending and anchor_rows != null) blk: {
+        } else if (pending_anchor_row(next, item_rows)) |anchor_row| blk: {
             next.anchor_pending = false;
             next.follow_tail = false;
-            break :blk @min(anchor_rows.?, max_offset);
+            break :blk @min(anchor_row, max_offset);
         } else if (next.follow_tail)
             max_offset
         else
@@ -222,6 +250,7 @@ pub const State = struct {
             .bookmark_entry_id = self.bookmark_entry_id,
             .bookmark_command_line = self.bookmark_command_line,
             .bookmark_intra_row = self.bookmark_intra_row,
+            .bookmark_at_end = self.bookmark_at_end,
             .bookmark_pending = self.bookmark_pending,
             .projection_cols = self.projection_cols,
         };
@@ -237,6 +266,7 @@ pub const State = struct {
             .bookmark_entry_id = saved.bookmark_entry_id,
             .bookmark_command_line = saved.bookmark_command_line,
             .bookmark_intra_row = saved.bookmark_intra_row,
+            .bookmark_at_end = saved.bookmark_at_end,
             .bookmark_pending = saved.bookmark_pending,
             .projection_cols = saved.projection_cols,
         };
@@ -288,9 +318,21 @@ pub const State = struct {
         next.bookmark_entry_id = item.entry_id;
         next.bookmark_command_line = item.command_line;
         next.bookmark_intra_row = offset -| item.row;
+        next.bookmark_at_end = false;
         return next;
     }
 };
+
+/// Where the entry of `item_rows[index]` ends: the row of the next item of
+/// another entry, which is the entry's own row when it draws no rows, or
+/// null when no entry follows it on the page.
+fn entry_end_row(item_rows: []const ItemRow, index: usize) ?u32 {
+    const entry_id = item_rows[index].entry_id;
+    for (item_rows[index + 1 ..]) |item| {
+        if (item.entry_id != entry_id) return item.row;
+    }
+    return null;
+}
 
 fn last_item_index_at_or_before(item_rows: []const ItemRow, row: u32) ?usize {
     if (item_rows.len == 0 or item_rows[0].row > row) return null;
@@ -326,26 +368,42 @@ fn resolve_command_line_row(
     return if (preceding) |item| item.row else null;
 }
 
+/// Resolves the anchor only while it is pending: a settled anchor keeps its id,
+/// and scanning every row for it on each scroll frame would be wasted work.
+fn pending_anchor_row(state: State, item_rows: []const ItemRow) ?u32 {
+    if (!state.anchor_pending) return null;
+    return resolve_bookmark_row(item_rows, state.anchor_entry_id);
+}
+
+/// Counts row lookups in test builds only, so a test can show that a frame with
+/// a settled anchor does no lookup. It is atomic because the UI thread and the
+/// full transcript worker both select offsets.
+var resolve_bookmark_row_calls_in_test: if (builtin.is_test) std.atomic.Value(usize) else void =
+    if (builtin.is_test) .init(0) else {};
+
 fn resolve_bookmark_row(item_rows: []const ItemRow, entry_id: ?u32) ?u32 {
+    const index = resolve_bookmark_index(item_rows, entry_id) orelse return null;
+    return item_rows[index].row;
+}
+
+/// The index of the first item of the entry `entry_id`, else of the nearest
+/// entry before it on the page, else after it.
+fn resolve_bookmark_index(item_rows: []const ItemRow, entry_id: ?u32) ?usize {
+    if (builtin.is_test) _ = resolve_bookmark_row_calls_in_test.fetchAdd(1, .monotonic);
     const target = entry_id orelse return null;
-    var preceding: ?ItemRow = null;
-    var following: ?ItemRow = null;
-    for (item_rows) |item| {
-        if (item.entry_id == target) return item.row;
+    var preceding: ?usize = null;
+    var following: ?usize = null;
+    for (item_rows, 0..) |item, index| {
+        if (item.entry_id == target) return index;
         if (item.entry_id < target) {
-            if (preceding == null or item.entry_id > preceding.?.entry_id) {
-                preceding = item;
+            if (preceding == null or item.entry_id > item_rows[preceding.?].entry_id) {
+                preceding = index;
             }
-        } else if (following == null or item.entry_id < following.?.entry_id) {
-            following = item;
+        } else if (following == null or item.entry_id < item_rows[following.?].entry_id) {
+            following = index;
         }
     }
-    return if (preceding) |item|
-        item.row
-    else if (following) |item|
-        item.row
-    else
-        null;
+    return preceding orelse following;
 }
 
 fn next_bookmark_item_row(item_rows: []const ItemRow, current_row: u32) ?u32 {
@@ -504,6 +562,139 @@ test "transcript presentation pins the reading position to its entry for a rebui
     try std.testing.expectEqual(@as(u32, 5), kept.select_visual_offset(20, 4, &with_records).offset);
 }
 
+test "transcript presentation moves to a pending anchor once and then keeps the scroll offset" {
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 1, .row = 0 },
+        .{ .entry_id = 2, .row = 6 },
+        .{ .entry_id = 3, .row = 12 },
+    };
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 1,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+    };
+    const first = pending.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 6), first.offset);
+    try std.testing.expect(!first.state.anchor_pending);
+    try std.testing.expectEqual(@as(?u32, 2), first.state.anchor_entry_id);
+
+    // The settled anchor keeps its id, but a later frame follows the scroll offset.
+    const scrolled = first.state.scroll(.up, 3);
+    const later = scrolled.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 3), later.offset);
+
+    // A pending anchor that is not on the page leaves the scroll offset alone.
+    const missing = State{
+        .depth = .full,
+        .scroll_rows = 2,
+        .follow_tail = false,
+        .anchor_entry_id = 9,
+        .anchor_pending = true,
+    };
+    const still_missing = missing.select_visual_offset(40, 4, &[_]ItemRow{});
+    try std.testing.expectEqual(@as(u32, 2), still_missing.offset);
+    try std.testing.expect(still_missing.state.anchor_pending);
+
+    // A pending anchor without an entry id also leaves the scroll offset alone.
+    const no_id = State{
+        .depth = .full,
+        .scroll_rows = 2,
+        .follow_tail = false,
+        .anchor_entry_id = null,
+        .anchor_pending = true,
+    };
+    const no_id_selected = no_id.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 2), no_id_selected.offset);
+    try std.testing.expect(no_id_selected.state.anchor_pending);
+
+    // A pending bookmark wins over a pending anchor, and the anchor stays pending.
+    const both = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+        .bookmark_entry_id = 3,
+        .bookmark_pending = true,
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    const both_selected = both.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(usize, 1), resolve_bookmark_row_calls_in_test.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 12), both_selected.offset);
+    try std.testing.expect(both_selected.state.anchor_pending);
+    try std.testing.expect(!both_selected.state.bookmark_pending);
+
+    // An anchor below the last full screen clamps to it and follows the tail.
+    const near_end = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 3,
+        .anchor_pending = true,
+    };
+    const clamped = near_end.select_visual_offset(14, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 10), clamped.offset);
+    try std.testing.expect(!clamped.state.anchor_pending);
+    try std.testing.expect(clamped.state.follow_tail);
+}
+
+test "transcript presentation looks up no anchor row on frames after the anchor settles" {
+    var item_rows: [4096]ItemRow = undefined;
+    for (&item_rows, 0..) |*item, index| item.* = .{ .entry_id = @intCast(index + 1), .row = @intCast(index * 2) };
+
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 4096,
+        .anchor_pending = true,
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    const first = pending.select_visual_offset(8192, 40, &item_rows);
+    try std.testing.expectEqual(@as(usize, 1), resolve_bookmark_row_calls_in_test.load(.monotonic));
+    try std.testing.expect(!first.state.anchor_pending);
+
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    var state = first.state;
+    for (0..8) |_| {
+        state = state.scroll(.up, 3).select_visual_offset(8192, 40, &item_rows).state;
+    }
+    try std.testing.expectEqual(@as(usize, 0), resolve_bookmark_row_calls_in_test.load(.monotonic));
+}
+
+test "transcript presentation selects offsets on two threads at once" {
+    // The UI thread and the full transcript worker both select offsets.
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 1, .row = 0 },
+        .{ .entry_id = 2, .row = 10 },
+        .{ .entry_id = 3, .row = 20 },
+    };
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+    };
+    const rounds = 20_000;
+    const Worker = struct {
+        fn run(state: State, rows: []const ItemRow, offset_out: *u32) void {
+            for (0..rounds) |_| offset_out.* = state.select_visual_offset(40, 4, rows).offset;
+        }
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    var thread_offset: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ pending, &item_rows, &thread_offset });
+    var own_offset: u32 = 0;
+    Worker.run(pending, &item_rows, &own_offset);
+    thread.join();
+    try std.testing.expectEqual(@as(u32, 10), own_offset);
+    try std.testing.expectEqual(@as(u32, 10), thread_offset);
+    try std.testing.expectEqual(@as(usize, 2 * rounds), resolve_bookmark_row_calls_in_test.load(.monotonic));
+}
+
 test "transcript presentation snapshot round trips all state" {
     const state = State{
         .depth = .full,
@@ -542,6 +733,81 @@ test "transcript presentation pins reading position to a command output line acr
         @as(?CommandLineBookmark, .{ .owner_entry_id = 7, .record_ordinal = 20 }),
         selected.state.bookmark_command_line,
     );
+}
+
+test "transcript presentation page end lands an entry's end at the bottom of the view" {
+    // A note (rows 0-1), a command (rows 2-401) whose trimmed row 50 the
+    // page does not draw, and a note after it (rows 402-404).
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 2 },
+        .{ .entry_id = 41, .row = 3, .command_line = .{ .owner_entry_id = 41, .record_ordinal = 1 } },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const full = State{ .depth = .full };
+    const trimmed = full.select_page_end(50).select_visual_offset(405, 30, &item_rows);
+    try std.testing.expectEqual(@as(u32, 402 - 30), trimmed.offset);
+    try std.testing.expect(!trimmed.state.bookmark_at_end);
+    try std.testing.expect(!trimmed.state.bookmark_pending);
+    try std.testing.expectEqual(@as(u32, 405 - 30), full.select_page_end(60).select_visual_offset(405, 30, &item_rows).offset);
+    try std.testing.expectEqual(@as(u32, 0), full.select_page_end(40).select_visual_offset(405, 30, &item_rows).offset);
+    // A page boundary lands an entry's start at the top instead.
+    try std.testing.expectEqual(@as(u32, 2), full.select_page_boundary(50).select_visual_offset(405, 30, &item_rows).offset);
+}
+
+test "transcript presentation page end ends at an entry that draws no rows" {
+    // Entry 41 draws nothing, so the command after it starts on its row.
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 40 },
+        .{ .entry_id = 42, .row = 40 },
+        .{ .entry_id = 42, .row = 41, .command_line = .{ .owner_entry_id = 42, .record_ordinal = 1 } },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const full = State{ .depth = .full };
+    try std.testing.expectEqual(@as(u32, 40 - 30), full.select_page_end(41).select_visual_offset(405, 30, &item_rows).offset);
+    try std.testing.expectEqual(@as(u32, 402 - 30), full.select_page_end(42).select_visual_offset(405, 30, &item_rows).offset);
+}
+
+test "transcript presentation scroll drops a page end that a resize would land on later" {
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 2 },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const opened = (State{ .depth = .full }).prepare_projection(80);
+    // The person scrolls before the page lands, then the terminal resizes.
+    const scrolled = opened.select_page_end(41).scroll(.down, 3);
+    try std.testing.expect(!scrolled.bookmark_at_end);
+    const resized = scrolled.prepare_projection(100);
+    try std.testing.expect(resized.bookmark_pending);
+    try std.testing.expectEqual(@as(u32, 2), resized.select_visual_offset(405, 30, &item_rows).offset);
+}
+
+test "transcript presentation resolve_command_line_row falls back to preceding ordinal or entry bookmark" {
+    const preceding_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 36, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 18 } },
+        .{ .entry_id = 7, .row = 43, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+    };
+    const preceding_state = State{
+        .depth = .full,
+        .bookmark_entry_id = 28,
+        .bookmark_command_line = .{ .owner_entry_id = 7, .record_ordinal = 20 },
+        .bookmark_pending = true,
+        .follow_tail = false,
+    };
+    const from_preceding = preceding_state.select_visual_offset(100, 12, &preceding_rows);
+    try std.testing.expectEqual(@as(u32, 36), from_preceding.offset);
+
+    const missing_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 30, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+        .{ .entry_id = 9, .row = 45, .command_line = .{ .owner_entry_id = 9, .record_ordinal = 20 } },
+        .{ .entry_id = 28, .row = 60 },
+    };
+    const from_entry_fallback = preceding_state.select_visual_offset(100, 12, &missing_rows);
+    try std.testing.expectEqual(@as(u32, 60), from_entry_fallback.offset);
 }
 
 test "transcript presentation bookmark skips synthetic id-0 full-detail records" {

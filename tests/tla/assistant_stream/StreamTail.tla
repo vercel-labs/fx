@@ -12,17 +12,28 @@
 \* its source token: every mark cell on screen is a mark of the final output on the same
 \* row, with the same token.
 \*
+\* Requirement NoUnfinalCell: never show a cell in a kind it does not keep. Every word or
+\* mark cell on screen is in the final output on the same row, from the same token, in the
+\* same inline kind (plain, bold, or mark).
+\*
 \* Unpaced variants (original StreamTail model, 1 token per Receive, immediate reveal):
 \*   "current"              today: held text is not shown, the tail is empty.
 \*   "design_a"             held text is shown in the tail. A line whose nl has come shows
-\*                          its final cells, as it will commit. The open line is repaired:
-\*                          an "o" opens bold. Rule A: an open line whose tokens are only "o"
-\*                          and "c" shows nothing, as fx's block-marker hide does. Rule B: a
-\*                          run of adjacent "c" with no open "o" before it shows as marks once
-\*                          a token other than "c" follows the run on the line; the run that
-\*                          ends the open text shows nothing.
+\*                          its final cells, as it will commit. The open line shows only its
+\*                          decided prefix, in its final cells: fx shows whole words, so the
+\*                          last word of the open line waits, and so does everything from an
+\*                          "o" that has no "c" yet (FXC-2779). A blank comes before every
+\*                          token except a "c" and a token right after an "o", as
+\*                          tests/tla/drivers/assistant_stream/encode.ts writes them, so a
+\*                          word is a run of tokens with no blank inside. A decided prefix
+\*                          whose tokens are only "o" and "c" shows nothing (rule A).
+\*   "current_repair"       fx before FXC-2779: the open line is repaired. An "o" opens bold
+\*                          to the end of the held text, and a run of adjacent "c" with no
+\*                          open "o" before it shows as marks once a token other than "c"
+\*                          follows it on the line (rule B). A word shown bold under an "o"
+\*                          that never closes turns plain, which NoUnfinalCell catches.
 \*   "design_b"             no tail: each word is written at once, speculatively.
-\*   "mutant_no_repair"     design_a, but the open line shows an unclosed "o" as a mark cell.
+\*   "mutant_no_repair"     current_repair, but the open line shows an unclosed "o" as a mark cell.
 \*   "mutant_tail_history"  design_a, but scrolling may move tail rows to history.
 \*   "mutant_commit_early"  design_a, but a line commits at its nl, before a "u"
 \*                          after it can be seen.
@@ -30,20 +41,32 @@
 \*   "mutant_drop_waiting"  design_a, but the tail shows only the open line, not a line
 \*                          that waits for a possible "u".
 \*
-\* Paced and language-gated variants (worker queues 1 presentation step per token in Q;
-\* UI reveals k steps per Reveal, applying only the k-th step's tail; Boundary and Finish
-\* wait until Q is empty; language gate stages text in the tail only until Accept or Reject):
-\*   "design_paced"               new design: smooth reveal within window W, gate preview, safe finish/boundary.
-\*   "current_paced"              today's unpaced reveal: Reveal drains all of Q at once (breaks SmoothReveal).
-\*   "current_gate"               today's gate: shows nothing while staging, then reveals all at once on Accept (breaks SmoothReveal).
-\*   "mutant_finish_ignores_tail" Finish allowed while Q holds tail-only steps (breaks NoLossAtFinish).
-\*   "mutant_boundary_flush"      Boundary flushes Q at once without waiting (breaks BoundaryAfterQueue).
-\*   "mutant_reject_commits"      GateReject commits staged text instead of clearing it (breaks NoRejectedCommit).
-\*   "mutant_no_age_cap"          Reveal ignores the age >= W - 1 cap (breaks BoundedStall).
+\* Queued / live-frame variants (worker queues 1 presentation step per received chunk in Q;
+\* UI reveals all of Q on the next writable frame, boundaries flush Q without waiting for a
+\* timer, Finish commits only once Q is empty, and the language gate stages text in the tail
+\* only until Accept or Reject):
+\*   "design_next_frame"             next-frame visibility design: Reveal drains all of Q on
+\*                                   the next writable frame, Boundary flushes pending text
+\*                                   immediately before continuing, safe finish/cancel/gate,
+\*                                   no blank handoff or duplicate history.
+\*   "current_word_paced"            previous word-paced behavior: Reveal holds back part of Q
+\*                                   for timed word steps across frames (breaks NextFrameShowsAll).
+\*   "mutant_delayed_reveal"         planted artificial delay: Reveal takes fewer than Len(Q)
+\*                                   steps when multiple steps are queued (breaks NextFrameShowsAll).
+\*   "mutant_finish_ignores_tail"    Finish allowed while Q holds tail-only steps (breaks NoLossAtFinish).
+\*   "mutant_boundary_skips_pending" Boundary runs while Q is non-empty without flushing Q first
+\*                                   (breaks BoundaryShowsPending).
+\*   "mutant_reject_commits"         GateReject commits staged text instead of clearing it
+\*                                   (breaks NoRejectedCommit).
+\*   "mutant_blank_handoff"          Reveal clears the screen to blank during a handoff
+\*                                   (breaks RevealNeverShrinks).
+\*   "mutant_duplicate_history"      Finish appends a duplicate committed row to history
+\*                                   (breaks CommittedIsPrefixOfFinal).
 \*
 \* ScrollLag 0: the terminal scrolls as soon as rows overflow. 1: one row later.
-\* ChunkMax: maximum tokens per received chunk. W: reveal smoothing window in frames.
-EXTENDS Naturals, Sequences
+\* ChunkMax: maximum tokens per received chunk. W: unused by design_next_frame; kept as a
+\* constant (set to 1) for compatibility with shared configs.
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxLen, Variant, ScreenRows, ScrollLag, ChunkMax, W
 
@@ -54,48 +77,38 @@ VARIABLES
     tail,              \* rows below committed
     history,           \* rows moved into terminal scrollback
     spec,              \* design_b only: a word after an open mark is written as bold
-    Q,                 \* FIFO queue of presentation steps awaiting reveal
+    Q,                 \* FIFO queue of presentation steps awaiting the next writable frame
     shown,             \* revealed screen record: [rows |-> ..., len |-> ...]
     stalled,           \* Reveal actions since the oldest queued step arrived
     gate,              \* language gate state: "none", "staging", "accepted", "rejected"
     finished,          \* flag: TRUE once Finish has committed the reply
     cancelled,         \* flag: TRUE once Cancel has stopped the turn
     stagedIds,         \* token indices received while gate = "staging"
-    lastRevealCount,   \* steps shown by the immediately preceding Reveal (or flush)
-    lastRevealQueue,   \* Len(Q) before that Reveal (or flush)
-    lastRevealExpired, \* queued steps with age >= W - 1 before that Reveal
-    lastBoundaryQueue, \* Len(Q) when Boundary ran (must be 0)
+    lastRevealCount,   \* steps shown by the immediately preceding Reveal
+    lastRevealQueue,   \* Len(Q) before that Reveal
+    lastBoundaryQueue, \* Len(Q) left unshown when Boundary ran (must be 0)
     lastBoundaryLen    \* Len(src) at the last Boundary, to avoid redundant boundary stutters
 
 vars == << fullSrc, src, committed, tail, history, spec, Q, shown, stalled, gate,
            finished, cancelled, stagedIds, lastRevealCount, lastRevealQueue,
-           lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+           lastBoundaryQueue, lastBoundaryLen >>
 
 Toks == {"w", "o", "c", "nl", "u"}
 
-PacedVariants == {
-    "current_paced",
-    "current_gate",
-    "design_paced",
+QueuedVariants == {
+    "design_next_frame",
+    "current_word_paced",
+    "mutant_delayed_reveal",
     "mutant_finish_ignores_tail",
-    "mutant_boundary_flush",
+    "mutant_boundary_skips_pending",
     "mutant_reject_commits",
-    "mutant_no_age_cap"
+    "mutant_blank_handoff",
+    "mutant_duplicate_history"
 }
-IsPaced(V) == V \in PacedVariants
+IsQueued(V) == V \in QueuedVariants
 
 Min(a, b) == IF a <= b THEN a ELSE b
 Max(a, b) == IF a >= b THEN a ELSE b
-CeilDiv(a, b) == (a + b - 1) \div b
-PaceCap(q) == Max(1, CeilDiv(q, W))
-
-\* Number of oldest queued steps whose age has reached W - 1 (must drain on this Reveal).
-RECURSIVE ExpiredPrefixLen(_, _)
-ExpiredPrefixLen(q, w) ==
-    IF q = <<>> THEN 0
-    ELSE IF Head(q).age >= w - 1
-    THEN 1 + ExpiredPrefixLen(Tail(q), w)
-    ELSE 0
 
 \* A line of only "o" and "c" tokens, from a line start to the next nl or the end.
 MarkOnlyLine(s) ==
@@ -142,12 +155,13 @@ HeadingAt(i, L) == i + 1 < Len(L) /\ IsUOnly(L[i + 1])
 
 HasClose(ts) == \E j \in 1..Len(ts) : ts[j].tok = "c"
 
+
 WordKind(heading, bold) == IF heading THEN "heading" ELSE IF bold THEN "bold" ELSE "plain"
 
 \* Cells of one line, by mode:
 \*   "final"   the reference rule: a paired mark is hidden, an unpaired "o" or a
 \*             lone "c" is a "mark" cell.
-\*   "tail"    the repaired rule: an "o" opens bold to the end of the held text, and
+\*   "tail"    current_repair's rule: an "o" opens bold to the end of the held text, and
 \*             a run of "c" with no open "o" before it is a "mark" cell only when a
 \*             token other than "c" follows it on the line (rule B).
 \*   "mutant"  the final rule for "o", but the repaired rule for "c".
@@ -172,6 +186,53 @@ Cells(ts, bold, heading, mode) ==
             THEN << [k |-> "mark", n |-> x.n] >> \o Cells(rest, bold, heading, mode)
             ELSE Cells(rest, bold, heading, mode)
 
+\* A blank comes before token j unless it is a "c" or the token before it is an "o"
+\* (tests/tla/drivers/assistant_stream/encode.ts pieceOf), so a word starts at j.
+WordStart(ts, j) == j = 1 \/ (ts[j - 1].tok /= "o" /\ ts[j].tok /= "c")
+
+\* Start of the word that holds token k.
+WordOf(ts, k) == CHOOSE g \in 1..k : WordStart(ts, g) /\ \A h \in (g + 1)..k : ~WordStart(ts, h)
+
+\* An "o" at k that the final rule shows as a mark: it has no partner in ts yet.
+UnpairedOpener(ts, k) ==
+    /\ ts[k].tok = "o"
+    /\ \E j \in 1..Len(Cells(ts, FALSE, FALSE, "final")) :
+           Cells(ts, FALSE, FALSE, "final")[j] = [k |-> "mark", n |-> ts[k].n]
+
+\* Drops everything from the word of the first unpaired "o", until none is left: a pair
+\* that the cut split loses its "c" and must wait too.
+RECURSIVE Settle(_)
+Settle(ts) ==
+    LET open == { k \in 1..Len(ts) : UnpairedOpener(ts, k) }
+    IN IF open = {} THEN ts
+       ELSE LET first == CHOOSE k \in open : \A m \in open : k <= m
+            IN Settle(SubSeq(ts, 1, WordOf(ts, first) - 1))
+
+\* The decided prefix of an open line: its last word may still grow, so it waits, and
+\* so does everything from an "o" that has no "c" yet (src/core/agent/presentation/
+\* inline_render.zig decidedOpenLength).
+Decided(ts) == IF ts = <<>> THEN ts ELSE Settle(SubSeq(ts, 1, WordOf(ts, Len(ts)) - 1))
+
+\* Position in ts of the token that a cell shows.
+PosOf(ts, n) == CHOOSE p \in 1..Len(ts) : ts[p].n = n
+
+\* The wrap's hold on the open line (src/ui/render_engine/assistant_wrap.zig
+\* OpenLineWords): each of the line's last two words waits when another word comes
+\* before it on its row, since a later word could still move it to another row. A
+\* word is a group of tokens between blanks that shows a cell. The driver's rows are
+\* wide, so the open line is one row. cs are the cells of ts.
+WrapShown(ts, cs) ==
+    LET starts == { WordOf(ts, PosOf(ts, cs[j].n)) : j \in 1..Len(cs) }
+        k == Cardinality(starts)
+        Nth(r) == CHOOSE g \in starts : Cardinality({ h \in starts : h < g }) = r - 1
+        cut == IF k >= 3 THEN Nth(k - 1) ELSE IF k = 2 THEN Nth(2) ELSE Len(ts) + 1
+    IN SelectSeq(cs, LAMBDA c : PosOf(ts, c.n) < cut)
+
+\* The cells of open line ts: its decided prefix in final cells, less what the wrap holds.
+OpenCells(ts, heading) ==
+    IF MarksOnly(Decided(ts)) THEN <<>>
+    ELSE WrapShown(Decided(ts), Cells(Decided(ts), FALSE, heading, "final"))
+
 \* Line i is final when the line after it has ended (its nl has come), or the stream
 \* ended. fx holds a line until the next line is processed, and it processes a line
 \* only once its nl has come. A blank line that has ended also settles the line before
@@ -193,7 +254,8 @@ Info(s, e, V) ==
              ended  |-> i < m,
              skip   |-> IsUOnly(L[i]) \/ (i = m /\ Len(L[i]) = 0),
              fcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "final"),
-             tcells |-> IF i = m /\ MarksOnly(L[i]) THEN <<>> ELSE Cells(L[i], FALSE, HeadingAt(i, L), "tail"),
+             tcells |-> OpenCells(L[i], HeadingAt(i, L)),
+             rcells |-> IF i = m /\ MarksOnly(L[i]) THEN <<>> ELSE Cells(L[i], FALSE, HeadingAt(i, L), "tail"),
              mcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "mutant")]]
 
 RECURSIVE CollectFinal(_), CollectHeld(_, _)
@@ -202,13 +264,15 @@ CollectFinal(inf) ==
     ELSE (IF inf[1].final /\ ~inf[1].skip THEN << inf[1].fcells >> ELSE <<>>)
          \o CollectFinal(Tail(inf))
 
-\* A held line whose nl has come shows its final cells. Only the open line shows
-\* repaired cells, or, in mutant_no_repair, its unclosed marks.
+\* A held line whose nl has come shows its final cells. Only the open line shows its
+\* decided cells, or, in current_repair, repaired cells, or, in mutant_no_repair, its
+\* unclosed marks.
 CollectHeld(inf, V) ==
     IF inf = <<>> THEN <<>>
     ELSE (IF ~inf[1].final /\ ~inf[1].skip
           THEN << IF inf[1].ended THEN inf[1].fcells
                   ELSE IF V = "mutant_no_repair" THEN inf[1].mcells
+                  ELSE IF V = "current_repair" THEN inf[1].rcells
                   ELSE inf[1].tcells >>
           ELSE <<>>)
          \o CollectHeld(Tail(inf), V)
@@ -253,7 +317,7 @@ StepFor(s, g, V) ==
      len       |-> Len(s),
      age       |-> 0]
 
-Screen == IF IsPaced(Variant) THEN shown.rows ELSE committed \o tail
+Screen == IF IsQueued(Variant) THEN shown.rows ELSE committed \o tail
 
 \* Word indexes on screen. A word is any cell that is not a "mark".
 ScreenWords(scr) ==
@@ -291,16 +355,14 @@ Init ==
     /\ Q = <<>>
     /\ shown = [rows |-> <<>>, len |-> 0]
     /\ stalled = 0
-    /\ gate \in (IF ~IsPaced(Variant) THEN {"none"}
-                 ELSE IF Variant \in {"current_gate", "mutant_reject_commits"} THEN {"staging"}
-                 ELSE IF Variant = "mutant_no_age_cap" THEN {"none"}
+    /\ gate \in (IF ~IsQueued(Variant) THEN {"none"}
+                 ELSE IF Variant = "mutant_reject_commits" THEN {"staging"}
                  ELSE {"none", "staging"})
     /\ finished = FALSE
     /\ cancelled = FALSE
     /\ stagedIds = {}
     /\ lastRevealCount = 0
     /\ lastRevealQueue = 0
-    /\ lastRevealExpired = 0
     /\ lastBoundaryQueue = 0
     /\ lastBoundaryLen = 0
 
@@ -324,10 +386,12 @@ ReceiveUnpaced ==
           /\ shown' = [rows |-> comm2 \o tail2, len |-> Len(s2)]
           /\ spec' = IF Variant = "design_b" THEN step.sp ELSE FALSE
     /\ UNCHANGED << fullSrc, history, Q, stalled, gate, finished, cancelled, stagedIds,
-                  lastRevealCount, lastRevealQueue, lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+                  lastRevealCount, lastRevealQueue, lastBoundaryQueue, lastBoundaryLen >>
 
-\* Paced Receive: one chunk of 1..ChunkMax tokens arrives; worker produces 1 step per token.
-ReceivePaced ==
+\* Queued Receive: one chunk of 1..ChunkMax tokens arrives; worker queues one step for the
+\* chunk (or one per token in current_word_paced / mutant_delayed_reveal so artificial
+\* pacing can split a single chunk across frames).
+ReceiveQueued ==
     /\ ~finished /\ ~cancelled /\ gate /= "rejected"
     /\ Len(src) < Len(fullSrc)
     /\ \E c \in 1..Min(ChunkMax, Len(fullSrc) - Len(src)) :
@@ -336,55 +400,59 @@ ReceivePaced ==
            /\ stagedIds' = IF gate = "staging"
                            THEN stagedIds \cup ((Len(src) + 1)..Len(s2))
                            ELSE stagedIds
-           /\ IF Variant = "current_gate" /\ gate = "staging"
-              THEN /\ Q' = Q
-                   /\ UNCHANGED << lastRevealCount, lastRevealQueue, lastRevealExpired, lastBoundaryQueue >>
-              ELSE /\ Q' = Q \o [j \in 1..c |-> StepFor(SubSeq(fullSrc, 1, Len(src) + j), gate, Variant)]
-                   /\ lastRevealCount' = 0
-                   /\ lastRevealQueue' = 0
-                   /\ lastRevealExpired' = 0
-                   /\ lastBoundaryQueue' = 0
+           /\ Q' = IF Variant \in {"current_word_paced", "mutant_delayed_reveal"}
+                   THEN Q \o [j \in 1..c |-> StepFor(SubSeq(fullSrc, 1, Len(src) + j), gate, Variant)]
+                   ELSE Append(Q, StepFor(s2, gate, Variant))
+           /\ lastRevealCount' = 0
+           /\ lastRevealQueue' = 0
+           /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, committed, tail, history, spec, shown, stalled, gate,
                   finished, cancelled, lastBoundaryLen >>
 
-Receive == IF IsPaced(Variant) THEN ReceivePaced ELSE ReceiveUnpaced
+Receive == IF IsQueued(Variant) THEN ReceiveQueued ELSE ReceiveUnpaced
 
-\* UI reveals the oldest k steps from Q, applying only the k-th step's tail.
-\* Requiring k >= ceil(Len(Q) / W) matches the implementation's window_steps floor;
-\* requiring k >= ExpiredPrefixLen(Q, W) (steps with age >= W - 1) enforces the
-\* drain-window age cap so shrinking ceil(Len(Q)/W) cannot leave a slot stalled > W.
+\* Next writable frame: reveals all queued steps at once, showing the latest combined state.
+\* current_word_paced and mutant_delayed_reveal hold back part of Q across frames, breaking
+\* NextFrameShowsAll. mutant_blank_handoff clears the screen to blank during a handoff,
+\* breaking RevealNeverShrinks.
 Reveal ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled /\ gate /= "rejected"
     /\ Q /= <<>>
-    /\ LET expired == ExpiredPrefixLen(Q, W)
-           minK == IF Variant = "mutant_no_age_cap" THEN CeilDiv(Len(Q), W)
-                   ELSE Max(CeilDiv(Len(Q), W), expired)
-           maxK == IF Variant = "mutant_no_age_cap" THEN PaceCap(Len(Q))
-                   ELSE Max(PaceCap(Len(Q)), expired)
-       IN \E k \in (IF Variant = "current_paced" THEN {Len(Q)} ELSE minK..maxK) :
+    /\ LET kChoices == IF Variant \in {"current_word_paced", "mutant_delayed_reveal"}
+                       THEN 1..Len(Q)
+                       ELSE {Len(Q)}
+       IN \E k \in kChoices :
             LET chosen == Q[k]
                 rem == [i \in 1..(Len(Q) - k) |-> [Q[k + i] EXCEPT !.age = @ + 1]]
-            IN /\ committed' = chosen.committed
-               /\ tail' = chosen.tail
-               /\ shown' = [rows |-> chosen.committed \o chosen.tail, len |-> chosen.len]
+                blank == Variant = "mutant_blank_handoff" /\ shown.rows /= <<>>
+            IN /\ committed' = IF blank THEN <<>> ELSE chosen.committed
+               /\ tail' = IF blank THEN <<>> ELSE chosen.tail
+               /\ shown' = IF blank
+                           THEN [rows |-> <<>>, len |-> 0]
+                           ELSE [rows |-> chosen.committed \o chosen.tail, len |-> chosen.len]
                /\ Q' = rem
                /\ stalled' = IF rem = <<>> THEN 0 ELSE rem[1].age
                /\ lastRevealCount' = k
                /\ lastRevealQueue' = Len(Q)
-               /\ lastRevealExpired' = IF Variant = "mutant_no_age_cap" THEN 0 ELSE expired
                /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, cancelled, stagedIds, lastBoundaryLen >>
 
-\* Block boundary (closed code block, table, or rule): must wait until Q is empty.
+\* Block or tool boundary: flushes all pending text immediately with no timer wait.
+\* mutant_boundary_skips_pending leaves Q unshown at the boundary, breaking BoundaryShowsPending.
 Boundary ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled
     /\ gate \in {"none", "accepted"}
     /\ Len(src) > 0
     /\ lastBoundaryLen < Len(src)
-    /\ (Variant = "mutant_boundary_flush" \/ Q = <<>>)
-    /\ IF Variant = "mutant_boundary_flush" /\ Q /= <<>>
+    /\ IF Variant = "mutant_boundary_skips_pending" /\ Q /= <<>>
+       THEN /\ lastRevealCount' = 0
+            /\ lastRevealQueue' = 0
+            /\ lastBoundaryQueue' = Len(Q)
+            /\ lastBoundaryLen' = Len(src)
+            /\ UNCHANGED << committed, tail, shown, Q, stalled >>
+       ELSE IF Q /= <<>>
        THEN LET last == Q[Len(Q)]
             IN /\ committed' = last.committed
                /\ tail' = last.tail
@@ -393,12 +461,10 @@ Boundary ==
                /\ stalled' = 0
                /\ lastRevealCount' = Len(Q)
                /\ lastRevealQueue' = Len(Q)
-               /\ lastRevealExpired' = 0
-               /\ lastBoundaryQueue' = Len(Q)
+               /\ lastBoundaryQueue' = 0
                /\ lastBoundaryLen' = Len(src)
        ELSE /\ lastRevealCount' = 0
             /\ lastRevealQueue' = 0
-            /\ lastRevealExpired' = 0
             /\ lastBoundaryQueue' = 0
             /\ lastBoundaryLen' = Len(src)
             /\ UNCHANGED << committed, tail, shown, Q, stalled >>
@@ -406,17 +472,20 @@ Boundary ==
 
 \* Turn Finish / commit: must wait until Q is empty and gate is not staging/rejected.
 Finish ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled
     /\ gate \in {"none", "accepted"}
     /\ Len(src) = Len(fullSrc)
     /\ IF Variant = "mutant_finish_ignores_tail"
        THEN (Q = <<>> \/ \A i \in 1..Len(Q) : Q[i].committed = committed)
        ELSE Q = <<>>
-    /\ LET comm2 == IF Variant = "mutant_finish_ignores_tail" /\ Q /= <<>>
-                    THEN IF shown.len = 0 THEN <<>>
-                         ELSE Rendered(SubSeq(src, 1, shown.len), TRUE, Variant)
-                    ELSE Rendered(src, TRUE, Variant)
+    /\ LET base == IF Variant = "mutant_finish_ignores_tail" /\ Q /= <<>>
+                   THEN IF shown.len = 0 THEN <<>>
+                        ELSE Rendered(SubSeq(src, 1, shown.len), TRUE, Variant)
+                   ELSE Rendered(src, TRUE, Variant)
+           comm2 == IF Variant = "mutant_duplicate_history" /\ Len(base) > 0
+                    THEN Append(base, base[Len(base)])
+                    ELSE base
            len2 == IF Variant = "mutant_finish_ignores_tail" /\ Q /= <<>>
                    THEN shown.len
                    ELSE Len(src)
@@ -426,44 +495,31 @@ Finish ==
     /\ finished' = TRUE
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
-    /\ lastRevealExpired' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, Q, stalled, gate, cancelled, stagedIds, lastBoundaryLen >>
 
 \* Language gate accepts the staged candidate text.
 GateAccept ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled
     /\ gate = "staging"
     /\ Len(src) > 0
     /\ gate' = "accepted"
-    /\ IF Variant = "current_gate"
-       THEN LET comm2 == Rendered(src, FALSE, Variant)
-                tail2 == Held(src, FALSE, Variant)
-            IN /\ committed' = comm2
-               /\ tail' = tail2
-               /\ shown' = [rows |-> comm2 \o tail2, len |-> Len(src)]
-               /\ lastRevealCount' = Len(src)
-               /\ lastRevealQueue' = Len(src)
-               /\ lastRevealExpired' = 0
-               /\ lastBoundaryQueue' = 0
-               /\ UNCHANGED << Q >>
-       ELSE LET comm2 == IF shown.len = 0 THEN <<>> ELSE Rendered(SubSeq(src, 1, shown.len), FALSE, Variant)
-                tail2 == IF shown.len = 0 THEN <<>> ELSE Held(SubSeq(src, 1, shown.len), FALSE, Variant)
-            IN /\ committed' = comm2
-               /\ tail' = tail2
-               /\ shown' = [rows |-> comm2 \o tail2, len |-> shown.len]
-               /\ Q' = [i \in 1..Len(Q) |->
-                        [StepFor(SubSeq(src, 1, Q[i].len), "accepted", Variant) EXCEPT !.age = Q[i].age]]
-               /\ lastRevealCount' = 0
-               /\ lastRevealQueue' = 0
-               /\ lastRevealExpired' = 0
-               /\ lastBoundaryQueue' = 0
+    /\ LET comm2 == IF shown.len = 0 THEN <<>> ELSE Rendered(SubSeq(src, 1, shown.len), FALSE, Variant)
+           tail2 == IF shown.len = 0 THEN <<>> ELSE Held(SubSeq(src, 1, shown.len), FALSE, Variant)
+       IN /\ committed' = comm2
+          /\ tail' = tail2
+          /\ shown' = [rows |-> comm2 \o tail2, len |-> shown.len]
+          /\ Q' = [i \in 1..Len(Q) |->
+                   [StepFor(SubSeq(src, 1, Q[i].len), "accepted", Variant) EXCEPT !.age = Q[i].age]]
+          /\ lastRevealCount' = 0
+          /\ lastRevealQueue' = 0
+          /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, stalled, finished, cancelled, stagedIds, lastBoundaryLen >>
 
 \* Language gate rejects the staged candidate text: clears tail and commits nothing.
 GateReject ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled
     /\ gate = "staging"
     /\ Len(src) > 0
@@ -480,13 +536,12 @@ GateReject ==
     /\ stalled' = 0
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
-    /\ lastRevealExpired' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, finished, cancelled, stagedIds, lastBoundaryLen >>
 
 \* Cancel stops the turn fast at any active step.
 Cancel ==
-    /\ IsPaced(Variant)
+    /\ IsQueued(Variant)
     /\ ~finished /\ ~cancelled /\ gate /= "rejected"
     /\ cancelled' = TRUE
     /\ Q' = <<>>
@@ -498,7 +553,6 @@ Cancel ==
        ELSE UNCHANGED << committed, tail, shown >>
     /\ lastRevealCount' = 0
     /\ lastRevealQueue' = 0
-    /\ lastRevealExpired' = 0
     /\ lastBoundaryQueue' = 0
     /\ UNCHANGED << fullSrc, src, history, spec, gate, finished, stagedIds, lastBoundaryLen >>
 
@@ -509,16 +563,16 @@ ScrollToHistory ==
     /\ history' = history + 1
     /\ UNCHANGED << fullSrc, src, committed, tail, spec, Q, shown, stalled, gate,
                   finished, cancelled, stagedIds, lastRevealCount, lastRevealQueue,
-                  lastRevealExpired, lastBoundaryQueue, lastBoundaryLen >>
+                  lastBoundaryQueue, lastBoundaryLen >>
 
 Done ==
-    /\ IF IsPaced(Variant)
+    /\ IF IsQueued(Variant)
        THEN (finished \/ cancelled \/ gate = "rejected")
        ELSE Len(src) = Len(fullSrc)
     /\ UNCHANGED vars
 
 Next ==
-    IF IsPaced(Variant)
+    IF IsQueued(Variant)
     THEN Receive \/ Reveal \/ Boundary \/ Finish \/ GateAccept \/ GateReject \/ Cancel \/ ScrollToHistory \/ Done
     ELSE Receive \/ ScrollToHistory \/ Done
 
@@ -537,11 +591,10 @@ TypeOK ==
     /\ \A i \in 1..Len(Q) : Q[i].len \in 1..Len(src) /\ Q[i].age \in Nat
     /\ lastRevealCount \in Nat
     /\ lastRevealQueue \in Nat
-    /\ lastRevealExpired \in Nat
     /\ lastBoundaryQueue \in Nat
     /\ lastBoundaryLen \in 0..Len(src)
 
-\* 1. Committed rows are never different from the rows the final output has.
+\* 1. Committed rows are never different from the rows the final output has, and never repeat.
 CommittedIsPrefixOfFinal ==
     LET finalRows == Batch(fullSrc)
     IN /\ Len(committed) <= Len(finalRows)
@@ -570,32 +623,60 @@ NoUnfinalMark ==
 EveryWordVisible ==
     \A i \in 1..Len(src) : src[i] = "w" => i \in ScreenWords(Screen)
 
+\* 5b. Every decided word is on screen in the step it arrives. A word of the open line
+\* waits only while it is the line's last word, comes after an "o" that has no "c"
+\* yet, or is one of the two words the wrap holds; when the stream ends nothing waits.
+WaitingWords ==
+    IF Len(src) = Len(fullSrc) THEN {}
+    ELSE LET L == Lines(src)
+             open == L[Len(L)]
+             shownCells == OpenCells(open, HeadingAt(Len(L), L))
+         IN { open[j].n : j \in { jj \in 1..Len(open) : open[jj].tok = "w" } }
+            \ { shownCells[j].n : j \in 1..Len(shownCells) }
+
+EveryDecidedWordVisible ==
+    \A i \in 1..Len(src) : (src[i] = "w" /\ i \notin WaitingWords) => i \in ScreenWords(Screen)
+
+\* 5c. Never show a cell in a kind it does not keep. A setext line that waits for its "u"
+\* shows as text and then turns into a heading; that is a line kind, which this property
+\* leaves to the held-line rule, so it skips a row that ends as a heading.
+HeadingRow(row) == \E j \in 1..Len(row) : row[j].k = "heading"
+
+NoUnfinalCell ==
+    LET B == Batch(fullSrc)
+    IN \A l \in 1..Len(Screen) : \A j \in 1..Len(Screen[l]) :
+           /\ l <= Len(B)
+           /\ (HeadingRow(B[l]) \/ \E jj \in 1..Len(B[l]) : B[l][jj] = Screen[l][j])
+
 \* A word that is on screen stays on screen.
 VisibleNeverShrinks ==
     [][ ScreenWords(committed \o tail) \subseteq ScreenWords(committed' \o tail') ]_vars
+
+\* A word on screen stays on screen while the language gate keeps its state: a reject or a
+\* cancel may clear a staged preview, nothing else may take a shown word away or flash blank.
+RevealNeverShrinks ==
+    [][ (gate' = gate /\ cancelled' = cancelled) =>
+            ScreenWords(committed \o tail) \subseteq ScreenWords(committed' \o tail') ]_vars
 
 \* 6. The revealed screen is always the presentation of a prefix of the received tokens, in order.
 ShownIsPrefix ==
     /\ shown.len \in 0..Len(src)
     /\ shown.rows = Presentation(SubSeq(src, 1, shown.len), finished, gate, Variant)
 
-\* 7. One Reveal shows at most max(1, ceil(Len(Q) / W)) steps, unless draining expired steps (age >= W - 1).
-SmoothReveal ==
-    lastRevealCount > 0 => lastRevealCount <= Max(PaceCap(lastRevealQueue), lastRevealExpired)
+\* 7. Every Reveal shows all queued steps on the next writable frame with no artificial delay.
+NextFrameShowsAll ==
+    lastRevealCount > 0 => (lastRevealCount = lastRevealQueue /\ Q = <<>> /\ stalled = 0)
 
-\* 8. While Q is non-empty, stalled <= W (the backlog clears within W reveals).
-BoundedStall ==
-    Q /= <<>> => stalled <= W
-
-\* 9. When Finish happens, Q is empty and the screen shows every received token.
+\* 8. When Finish happens, Q is empty and the screen shows every received token.
 NoLossAtFinish ==
     finished => (Q = <<>> /\ shown.len = Len(src) /\ committed = Batch(src) /\ tail = <<>>)
 
-\* 10. Boundary happens only when Q is empty.
-BoundaryAfterQueue ==
-    lastBoundaryQueue = 0
+\* 9. A boundary flushes all pending text before continuing (no boundary delay and no unshown queue).
+BoundaryShowsPending ==
+    /\ lastBoundaryQueue = 0
+    /\ (lastBoundaryLen > 0 /\ ~cancelled /\ gate /= "rejected") => shown.len >= lastBoundaryLen
 
-\* 11. No token received while staging ever reaches committed rows after GateReject.
+\* 10. No token received while staging ever reaches committed rows after GateReject.
 NoRejectedCommit ==
     (gate = "rejected") =>
         \A l \in 1..Len(committed) : \A j \in 1..Len(committed[l]) :

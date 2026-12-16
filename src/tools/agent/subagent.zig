@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
 const tool_provider = @import("../../core/subagent/tool_provider.zig");
@@ -123,9 +124,9 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else
             "message needs agent and message.",
         error.UnknownField => if (problem.action.len == 0)
-            try arena.print("{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
+            try fmt_rt.allocPrint(arena, "{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
         else
-            try arena.print("{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
+            try fmt_rt.allocPrint(arena, "{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
         error.ConflictingFields => "close takes either agent or agents, not both.",
         error.InvalidFieldType => if (problem.field.len == 0)
             "subagent arguments must be a JSON object."
@@ -134,7 +135,7 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else if (std.mem.eql(u8, problem.field, "agents"))
             "agents must be a list of strings."
         else
-            try arena.print("{s} must be a string.", .{problem.field}),
+            try fmt_rt.allocPrint(arena, "{s} must be a string.", .{problem.field}),
     };
 }
 
@@ -380,7 +381,7 @@ fn expectDecodeFailure(args_json: []const u8, code: []const u8) !void {
         },
         .failure => |message| {
             defer alloc.free(message);
-            const needle = try alloc.print("\"error_code\":\"{s}\"", .{code});
+            const needle = try fmt_rt.allocPrint(alloc, "\"error_code\":\"{s}\"", .{code});
             defer alloc.free(needle);
             try std.testing.expect(std.mem.find(u8, message, needle) != null);
         },
@@ -521,6 +522,34 @@ test "decode accepts the seven actions and nothing else" {
     try expectDecodeFailure("{\"request\":{\"action\":\"run\",\"task\":\"do it\"}}", "invalid_enum");
     try expectDecodeFailure("{\"request\":{\"action\":\"stop\",\"child_id\":\"01J00000000000000000000000\"}}", "unknown_field");
     try expectDecodeFailure("{\"request\":{\"action\":\"cancel\",\"child_id\":\"01J00000000000000000000000\"}}", "invalid_enum");
+}
+
+test "decode parses in the scratch allocator and leaves only the request in the turn" {
+    const line = "line\n";
+    const line_count = 32 * 1024 / line.len;
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"");
+    for (0..line_count) |_| try args.writer.writeAll("line\\n");
+    try args.writer.writeAll("\"}");
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const decoded = try decode(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+    }, args.written());
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    defer input.deinit(turn.allocator());
+    const message = input.as(Input).request.message.message;
+    try std.testing.expectEqual(line_count, std.mem.count(u8, message, line));
+    try std.testing.expectEqual(line_count * line.len, message.len);
+    // The turn keeps the validated request, one copy of the message. The
+    // parse of the arguments, another copy, went back when decode returned.
+    try std.testing.expect(turn.requested_bytes < message.len + 4096);
 }
 
 fn expectCorrection(args_json: []const u8, code: []const u8, correction: []const u8) !void {
@@ -685,11 +714,6 @@ fn checkInstructionsAreWhitespace(request: model_contract.Request) anyerror!void
     try std.testing.expectEqualStrings("  ", request.message.instructions.?);
 }
 
-fn checkModelIsWhitespace(request: model_contract.Request) anyerror!void {
-    try std.testing.expectEqualStrings("  ", request.message.model.?);
-    try std.testing.expect(request.override().present());
-}
-
 test "a message still refuses what an empty optional field does not excuse" {
     // An empty or missing agent or message text is a mistake, not an optional field.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"\",\"message\":\"next\",\"instructions\":\"\",\"model\":\"\"}", "invalid_agent");
@@ -706,8 +730,9 @@ test "a message still refuses what an empty optional field does not excuse" {
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"effort\":\"  \"}", "invalid_effort");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"report\":\"  \"}", "invalid_report");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"profile\":\"  \"}", "invalid_profile");
+    // A model is held to the saved model rule, which refuses a space at either end.
+    try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", "invalid_model");
     try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"instructions\":\"  \"}", checkInstructionsAreWhitespace);
-    try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", checkModelIsWhitespace);
     // A message to the parent that carries a real field is still refused.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"done\",\"instructions\":\"\",\"effort\":\"high\"}", "invalid_parent_message");
 }

@@ -1,13 +1,17 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const observation = @import("../../core/agent/runtime/observation.zig");
 const question_answer = @import("../../core/agent/question_answer.zig");
+const question_form = @import("../../core/agent/question_form.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
+const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -16,7 +20,23 @@ const legacy_permission_request_sentinel =
     "(ask_user_question: permission_request_id is no longer supported; use the safety review advice to choose a different action)";
 
 pub const cancel_sentinel = "(user cancelled the question)";
-pub const not_available_sentinel = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+/// What a subagent reads once its question went to its parent
+/// (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
+pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
+const not_sent_lead = "fx could not send your question to your parent: ";
+const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
+/// What a call reads where no one can answer it, such as `fx ask`, which
+/// does not offer the tool: from a session saved where it was offered, or a
+/// model that calls it anyway.
+pub const no_answer_route_text = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the person gave no answer in the time the host
+/// waits for one.
+pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the host's form cannot show its questions in full.
+pub const too_long_text = std.fmt.comptimePrint(
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+    .{ question_form.max_title_bytes, question_form.max_message_bytes },
+);
 
 const invalid_args_sentinel = "(ask_user_question: invalid arguments; provide {questions})";
 const question_count_sentinel = std.fmt.comptimePrint(
@@ -48,6 +68,12 @@ const ParsePosition = struct {
     question: usize = 0,
     option: usize = 0,
 };
+
+/// The fields of the batch, of each question, and of each option, in the
+/// order its schema advertises them (`src/builtins/tools.zig` pins them equal).
+pub const fields = [_][]const u8{"questions"};
+pub const question_fields = [_][]const u8{ "question", "options" };
+pub const option_fields = [_][]const u8{ "label", "description" };
 
 pub const Input = struct {
     args_json: []u8,
@@ -85,32 +111,150 @@ pub fn validate(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
+    // Where no one can answer, call says so before any field is read: a
+    // refusal of a field would have the model fix it and call again.
+    if (!canAsk(ctx)) return null;
     const input = erased.as(Input);
-    if (try hasLegacyPermissionRequestId(ctx.allocator, input.args_json)) {
-        return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
-    }
-    return null;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refusal = try findFieldRefusal(arena, input.args_json) orelse return null;
+    return switch (refusal) {
+        .legacy_permission_request => try ctx.allocator.dupe(u8, legacy_permission_request_sentinel),
+        .unknown_fields => |*unknown| try unknownFieldsText(ctx.allocator, unknown),
+    };
 }
 
-fn hasLegacyPermissionRequestId(
-    alloc: Allocator,
-    args_json: []const u8,
-) Allocator.Error!bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch |err| switch (err) {
+/// Why `validate` refuses a batch by its fields, before call parses it.
+const FieldRefusal = union(enum) {
+    /// The legacy `permission_request_id` field, which the tool no longer takes.
+    legacy_permission_request,
+    unknown_fields: UnknownFields,
+};
+
+/// The field refusal for `args_json`, or null. A batch that is not an object
+/// is left for call to explain. Scratch memory comes from `arena`, and the
+/// names borrow from it.
+fn findFieldRefusal(arena: Allocator, args_json: []const u8) Allocator.Error!?FieldRefusal {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return null,
     };
-    defer parsed.deinit();
-    return parsed.value == .object and
-        parsed.value.object.get("permission_request_id") != null;
+    if (parsed != .object) return null;
+    if (parsed.object.get("permission_request_id") != null) return .legacy_permission_request;
+    const unknown = try findUnknownFields(arena, parsed.object);
+    if (unknown.count == 0) return null;
+    return .{ .unknown_fields = unknown };
+}
+
+/// The most places, the batch, a question, or an option, that one refusal
+/// names; it counts the rest.
+const max_named_places = 8;
+
+/// The fields outside the schema at one place in the batch.
+const PlaceUnknownFields = struct {
+    names: tool_args.FieldNames,
+    position: ParsePosition,
+};
+
+/// Every place in the batch that has fields outside the schema: the first
+/// `max_named_places`, and how many there are in all.
+const UnknownFields = struct {
+    places: [max_named_places]PlaceUnknownFields = undefined,
+    count: usize = 0,
+
+    fn add(self: *UnknownFields, names: tool_args.FieldNames, position: ParsePosition) void {
+        if (names.count == 0) return;
+        if (self.count < max_named_places) self.places[self.count] = .{ .names = names, .position = position };
+        self.count += 1;
+    }
+
+    fn named(self: *const UnknownFields) []const PlaceUnknownFields {
+        return self.places[0..@min(self.count, max_named_places)];
+    }
+};
+
+/// Every field outside the schema in the batch, each question, and each
+/// option, so a field such as a multi-select flag never reads as if the call
+/// had left it out, and one refusal names them all. Parts that are not
+/// objects or arrays are skipped: call explains those. JSON text read on the
+/// way is allocated in `arena`, and the names borrow from it and `args`.
+fn findUnknownFields(arena: Allocator, args: std.json.ObjectMap) Allocator.Error!UnknownFields {
+    var unknown: UnknownFields = .{};
+    unknown.add(tool_args.unknownFields(args, &fields), .{});
+    const questions = try arrayItems(arena, args.get("questions"));
+    for (questions, 1..) |question, question_number| {
+        if (question != .object) continue;
+        unknown.add(tool_args.unknownFields(question.object, &question_fields), .{ .question = question_number });
+        const options = try arrayItems(arena, question.object.get("options"));
+        for (options, 1..) |option, option_number| {
+            if (option != .object) continue;
+            unknown.add(tool_args.unknownFields(option.object, &option_fields), .{ .question = question_number, .option = option_number });
+        }
+    }
+    return unknown;
+}
+
+/// The items of an array, or of an array sent as JSON text, as
+/// parseQuestionBatch reads them; none for any other value.
+fn arrayItems(arena: Allocator, maybe_value: ?std.json.Value) Allocator.Error![]const std.json.Value {
+    var value = maybe_value orelse return &.{};
+    tool_args.normalizeCompositeArrayValue(arena, &value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    if (value != .array) return &.{};
+    return value.array.items;
+}
+
+/// The refusal that names every place's unknown fields, such as
+/// `ask_user_question has no field "a"; its fields are questions; question 2
+/// has no field "b"; its fields are question, options`. Owned by the caller.
+fn unknownFieldsText(alloc: Allocator, unknown: *const UnknownFields) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    writeUnknownFields(&out.writer, unknown) catch return error.OutOfMemory;
+    return try out.toOwnedSlice();
+}
+
+fn writeUnknownFields(out: *std.Io.Writer, unknown: *const UnknownFields) std.Io.Writer.Error!void {
+    try out.writeAll("ask_user_question");
+    for (unknown.named(), 0..) |place, index| {
+        if (index > 0) try out.writeByte(';');
+        try writePlaceUnknownFields(out, place);
+    }
+    const unnamed = unknown.count - unknown.named().len;
+    if (unnamed == 1) try out.writeAll("; and 1 more question or option has fields it does not take");
+    if (unnamed > 1) try out.print("; and {d} more questions or options have fields they do not take", .{unnamed});
+}
+
+fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.Io.Writer.Error!void {
+    const position = place.position;
+    if (position.option > 0) {
+        return out.print(" question {d}, option {d} {s} {f}; its fields are {s}", .{
+            position.question, position.option, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&option_fields),
+        });
+    }
+    if (position.question > 0) {
+        return out.print(" question {d} {s} {f}; its fields are {s}", .{
+            position.question, place.names.hasNoText(), place.names, comptime tool_args.fieldList(&question_fields),
+        });
+    }
+    return out.print(" {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
+}
+
+/// Whether someone can answer a question in `ctx`: the parent of a subagent,
+/// or the person through the host's asker.
+fn canAsk(ctx: tool_dispatch.DispatchContext) bool {
+    return ctx.questions_go_to_parent or ctx.ask_question_batch != null;
 }
 
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const request = ctx.ask_question_batch orelse {
-        return .{ .success = try ctx.allocator.dupe(u8, not_available_sentinel) };
-    };
     const input = erased.as(Input);
-    const output = executeWithRequester(ctx.allocator, input.args_json, .{
+    if (!canAsk(ctx)) return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
+    if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
+    const request = ctx.ask_question_batch.?;
+    const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
         .call_id = ctx.tool_call_id,
         .ctx = ctx.ask_question_ctx,
@@ -118,13 +262,74 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .request = request,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try ctx.allocator.print("ask_user_question failed: {s}", .{@errorName(err)}) },
+        error.QuestionTimedOut => return .{ .failure = try ctx.allocator.dupe(u8, timed_out_text) },
+        error.QuestionsTooLong => return .{ .failure = try ctx.allocator.dupe(u8, too_long_text) },
+        else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
 }
 
-pub fn executeWithRequester(result_alloc: Allocator, args_json: []const u8, requester: Requester) ![]u8 {
-    var parse_arena_state = std.heap.ArenaAllocator.init(result_alloc);
+/// A subagent's questions go to its parent as its own message, the one
+/// `message` to "parent" sends, and never to the user, on every surface. The
+/// call returns at once: the parent's answer is a message back, which starts
+/// the child's next turn (`tests/tla/subagent/QuestionRoute.tla`).
+fn askParent(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var position: ParsePosition = .{};
+    const entries = parseQuestionBatch(arena, args_json, &position) catch |err|
+        return .{ .success = try invalidArgsBody(ctx.allocator, err, position) };
+    const provider = ctx.subagent_provider orelse
+        return .{ .success = try notSentBody(ctx.allocator, "this run has no way to reach it.") };
+    const text = try parentQuestionText(arena, entries);
+    // The limits a `message` to the parent keeps, from the one place that
+    // defines them.
+    var request = subagent_model_contract.validateRequest(arena, .{ .message = .{
+        .agent = subagent_model_contract.parent_agent,
+        .message = text,
+    } }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .success = try notSentBody(ctx.allocator, "the question is too long to send; ask a shorter one.") },
+    };
+    const result = try provider.execute(arena, &request, ctx.tool_call_id);
+    return switch (result.status) {
+        .success => .{ .success = try ctx.allocator.dupe(u8, sent_to_parent_text) },
+        .failure => .{ .success = try notSentBody(ctx.allocator, result.body) },
+    };
+}
+
+fn notSentBody(alloc: Allocator, why: []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(alloc, u8, &.{ not_sent_lead, why, not_sent_tail });
+}
+
+/// The child's message to its parent: each question with its options, and
+/// how to answer. Allocated in `arena`.
+fn parentQuestionText(arena: Allocator, entries: []const core_types.QuestionBatchEntry) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writeParentQuestion(writer, entries) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.QuestionBatchEntry) std.Io.Writer.Error!void {
+    try writer.writeAll(if (entries.len == 1) "I have a question for you. fx sends it to you instead of the user.\n" else "I have questions for you. fx sends them to you instead of the user.\n");
+    for (entries, 1..) |entry, number| {
+        try fmt_rt.print(writer, "\n{d}. {s}\n", .{ number, entry.question });
+        for (entry.options) |option| {
+            try fmt_rt.print(writer, "   - {s}", .{option.label});
+            if (option.description) |description| try fmt_rt.print(writer, ": {s}", .{description});
+            try writer.writeAll("\n");
+        }
+    }
+    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.");
+}
+
+/// The caller owns the returned text, allocated in `result_alloc`. The parsed
+/// batch lives in `scratch_alloc` until this returns; the requester and the
+/// observer only borrow it.
+pub fn executeWithRequester(result_alloc: Allocator, scratch_alloc: Allocator, args_json: []const u8, requester: Requester) ![]u8 {
+    var parse_arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer parse_arena_state.deinit();
     const parse_arena = parse_arena_state.allocator();
 
@@ -162,7 +367,7 @@ test "question observer records answers cancellation and failure at the real req
     var observer = capture.observer();
     for ([_]bool{ false, true }) |cancelled| {
         fixture.cancelled = cancelled;
-        const output = try executeWithRequester(std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
+        const output = try executeWithRequester(std.testing.allocator, std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
             .ctx = &fixture,
             .response_alloc = std.testing.allocator,
             .request = Fixture.request,
@@ -173,7 +378,7 @@ test "question observer records answers cancellation and failure at the real req
         try std.testing.expect(if (cancelled) std.mem.eql(u8, output, cancel_sentinel) else std.mem.find(u8, output, "Yes") != null);
     }
     fixture.failure = true;
-    try std.testing.expectError(error.OutOfMemory, executeWithRequester(std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
+    try std.testing.expectError(error.OutOfMemory, executeWithRequester(std.testing.allocator, std.testing.allocator, "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}", .{
         .ctx = &fixture,
         .response_alloc = std.testing.allocator,
         .request = Fixture.request,
@@ -183,6 +388,157 @@ test "question observer records answers cancellation and failure at the real req
     try std.testing.expectEqual(@as(usize, 3), capture.count(.wait_start));
     try std.testing.expectEqual(capture.count(.wait_start), capture.count(.wait_end));
     try std.testing.expect(!capture.invalid);
+}
+
+test "a question batch is parsed in the scratch allocator and leaves only the answer in the turn" {
+    const Fixture = struct {
+        fn request(_: ?*anyopaque, alloc: Allocator, entries: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            const answers = try alloc.alloc([]u8, entries.len);
+            for (answers) |*answer| answer.* = try alloc.dupe(u8, "Yes");
+            return answers;
+        }
+    };
+    const description_line = "a long note\n";
+    const description_line_count = 32 * 1024 / description_line.len;
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"");
+    for (0..description_line_count) |_| try args.writer.writeAll("a long note\\n");
+    try args.writer.writeAll("\"},{\"label\":\"No\"}]}]}");
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, args.written());
+    const input = decoded.input;
+    defer input.deinit(std.testing.allocator);
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const result = try call(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .ask_question_batch = Fixture.request,
+    }, input);
+    try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", result.success);
+    // The turn keeps the answer. The parsed batch, with its 32 KiB
+    // description, went back when the call returned.
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "validate looks for a legacy permission request in the scratch allocator, not in the turn" {
+    const note = text_utils.repeat("a long note\\n", 2730);
+    const batch = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"" ++ note ++ "\"},{\"label\":\"No\"}]}]";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator, .ask_question_batch = requesterCancel };
+    for ([_]struct { args: []const u8, refused: bool }{
+        .{ .args = batch ++ "}", .refused = false },
+        .{ .args = batch ++ ",\"permission_request_id\":\"p1\"}", .refused = true },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(ctx, input);
+        try std.testing.expectEqual(case.refused, reason != null);
+        if (reason) |text| try std.testing.expectEqualStrings(legacy_permission_request_sentinel, text);
+    }
+    // The turn keeps only the refusal. Each parse of the 32 KiB batch went
+    // back when validate returned.
+    try std.testing.expect(turn.requested_bytes < legacy_permission_request_sentinel.len + 1024);
+}
+
+test "validate refuses a field outside the schema in the batch, a question, or an option" {
+    const yes_no = "[{\"label\":\"Yes\"},{\"label\":\"No\"}]";
+    const question = "{\"question\":\"Q?\",\"options\":" ++ yes_no ++ "}";
+    const Case = struct { args: []const u8, refusal: ?[]const u8 };
+    for ([_]Case{
+        .{ .args = "{\"questions\":[" ++ question ++ "]}", .refusal = null },
+        .{
+            .args = "{\"questions\":[" ++ question ++ "],\"multi_select\":true}",
+            .refusal = "ask_user_question has no field \"multi_select\"; its fields are questions",
+        },
+        .{
+            .args = "{\"questions\":[" ++ question ++ ",{\"question\":\"Q?\",\"header\":\"H\",\"options\":" ++ yes_no ++ "}]}",
+            .refusal = "ask_user_question question 2 has no field \"header\"; its fields are question, options",
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Q?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\",\"v\\u001b\":2}]}]}",
+            .refusal = "ask_user_question question 1, option 2 has no field \"v\\u001b\"; its fields are label, description",
+        },
+        // The questions and each question's options can come as JSON text.
+        .{
+            .args = "{\"questions\":\"[{\\\"question\\\":\\\"Q?\\\",\\\"multiSelect\\\":true,\\\"options\\\":[{\\\"label\\\":\\\"Yes\\\"},{\\\"label\\\":\\\"No\\\"}]}]\"}",
+            .refusal = "ask_user_question question 1 has no field \"multiSelect\"; its fields are question, options",
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Q?\",\"options\":\"[{\\\"label\\\":\\\"Yes\\\",\\\"value\\\":1},{\\\"label\\\":\\\"No\\\"}]\"}]}",
+            .refusal = "ask_user_question question 1, option 1 has no field \"value\"; its fields are label, description",
+        },
+        // A null asks for nothing, as in every other tool.
+        .{
+            .args = "{\"questions\":[{\"question\":\"Q?\",\"header\":null,\"options\":[{\"label\":\"Yes\",\"value\":null},{\"label\":\"No\"}]}],\"multi_select\":null}",
+            .refusal = null,
+        },
+        // A batch call cannot read is left for call to explain.
+        .{ .args = "not-json", .refusal = null },
+        .{ .args = "{\"questions\":7}", .refusal = null },
+        .{ .args = "{\"questions\":[1,{\"question\":\"Q?\",\"options\":[2,{\"label\":\"Yes\"}]}]}", .refusal = null },
+        // The legacy field keeps its own advice.
+        .{
+            .args = "{\"questions\":[" ++ question ++ "],\"permission_request_id\":\"p1\",\"other\":1}",
+            .refusal = legacy_permission_request_sentinel,
+        },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
+        defer if (reason) |text| std.testing.allocator.free(text);
+        if (case.refusal) |expected| {
+            try std.testing.expectEqualStrings(expected, reason orelse return error.TestExpectedRefusal);
+        } else {
+            try std.testing.expectEqual(@as(?[]u8, null), reason);
+        }
+    }
+}
+
+test "FXC-4866: validate names every field outside the schema, in every place, in one refusal" {
+    const Case = struct { args: []const u8, refusal: []const u8 };
+    const ten_questions = "{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}" ++
+        text_utils.repeat(",{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}", 9);
+    for ([_]Case{
+        .{
+            .args = "{\"multi_select\":true,\"questions\":[{\"question\":\"Q?\",\"header\":\"H\",\"multiSelect\":true,\"options\":[{\"label\":\"Yes\",\"value\":1},{\"label\":\"No\"}]}],\"title\":\"T\"}",
+            .refusal = "ask_user_question has no fields \"multi_select\", \"title\"; its fields are questions" ++
+                "; question 1 has no fields \"header\", \"multiSelect\"; its fields are question, options" ++
+                "; question 1, option 1 has no field \"value\"; its fields are label, description",
+        },
+        .{
+            .args = "{\"questions\":[" ++ ten_questions ++ "]}",
+            .refusal = "ask_user_question question 1 has no field \"x\"; its fields are question, options" ++
+                "; question 2 has no field \"x\"; its fields are question, options" ++
+                "; question 3 has no field \"x\"; its fields are question, options" ++
+                "; question 4 has no field \"x\"; its fields are question, options" ++
+                "; question 5 has no field \"x\"; its fields are question, options" ++
+                "; question 6 has no field \"x\"; its fields are question, options" ++
+                "; question 7 has no field \"x\"; its fields are question, options" ++
+                "; question 8 has no field \"x\"; its fields are question, options" ++
+                "; and 2 more questions or options have fields they do not take",
+        },
+    }) |case| {
+        const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
+        defer input.deinit(std.testing.allocator);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
+        defer if (reason) |text| std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case.refusal, reason orelse return error.TestExpectedRefusal);
+    }
+}
+
+/// Whether `args_json` is a question batch this tool would ask, by the same
+/// rules as `validate` and call. Scratch memory comes from `arena`.
+pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    if (try findFieldRefusal(arena, args_json) != null) return false;
+    var position: ParsePosition = .{};
+    _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
 }
 
 /// Parses the batch into `arena`. On a question or option error, `position`
@@ -473,7 +829,7 @@ const TerminalSafeRequester = struct {
 fn expectRequesterOutput(args_json: []const u8, expected: []const u8) !void {
     const alloc = std.testing.allocator;
     var fake = FakeRequester{};
-    const output = try executeWithRequester(alloc, args_json, .{
+    const output = try executeWithRequester(alloc, alloc, args_json, .{
         .ctx = &fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -540,6 +896,7 @@ test "ask_user_question leaves the Other row to the prompt" {
     var requester = OtherLabelRequester{};
     const output = try executeWithRequester(
         alloc,
+        alloc,
         "{\"questions\":[" ++
             "{\"question\":\"First?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"},{\"label\":\" other \",\"description\":\"Something else\"}]}," ++
             "{\"question\":\"Second?\",\"options\":[{\"label\":\"Other\"},{\"label\":\"Keep\"}]}]}",
@@ -563,6 +920,7 @@ test "ask_user_question normalizes descriptions and encodes ordered answers" {
     var fake = FakeRequester{};
     const output = try executeWithRequester(
         alloc,
+        alloc,
         "{\"questions\":[{\"question\":\" Choose? \",\"options\":[{\"label\":\" Yes \",\"description\":\" Go ahead \"},{\"label\":\"No\",\"description\":3}]}]}",
         .{
             .ctx = &fake,
@@ -581,6 +939,7 @@ test "ask_user_question accepts the questions array sent as JSON text" {
     const alloc = std.testing.allocator;
     var fake = FakeRequester{};
     const output = try executeWithRequester(
+        alloc,
         alloc,
         "{\"questions\":\"[{\\\"question\\\":\\\" Choose? \\\",\\\"options\\\":[{\\\"label\\\":\\\" Yes \\\"},{\\\"label\\\":\\\"No\\\"}]}]\"}",
         .{
@@ -609,7 +968,7 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     const options_text = "[{\"label\":\" Yes \"},{\"label\":\"No\"}]";
 
     var fake = FakeRequester{};
-    const output = try executeWithRequester(alloc, try questionWithOptionsText(arena, options_text), .{
+    const output = try executeWithRequester(alloc, alloc, try questionWithOptionsText(arena, options_text), .{
         .ctx = &fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -621,7 +980,7 @@ test "ask_user_question accepts each question's options sent as JSON text" {
     // Both levels can be text.
     const batch_text = try std.json.Stringify.valueAlloc(arena, .{.{ .question = "Choose?", .options = options_text }}, .{});
     var nested_fake = FakeRequester{};
-    const nested = try executeWithRequester(alloc, try std.json.Stringify.valueAlloc(arena, .{ .questions = batch_text }, .{}), .{
+    const nested = try executeWithRequester(alloc, alloc, try std.json.Stringify.valueAlloc(arena, .{ .questions = batch_text }, .{}), .{
         .ctx = &nested_fake,
         .response_alloc = alloc,
         .request = FakeRequester.request,
@@ -647,8 +1006,24 @@ test "ask_user_question accepts each question's options sent as JSON text" {
 
 const max_fuzz_questions_text_bytes: usize = 16 * 1024;
 
+/// The most bytes of an input that `fuzzQuestionsText` reads. A saved input past it
+/// reads as empty.
+const ask_questions_text_buffer_bytes = max_fuzz_questions_text_bytes + 1;
+
+/// validate takes a batch, or refuses it only for a field outside the schema.
+fn expectValidateTakesOrNamesField(args_json: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const input = (try decode(.{ .allocator = alloc }, args_json)).input;
+    defer input.deinit(alloc);
+    const reason = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse return;
+    defer alloc.free(reason);
+    try std.testing.expect(std.mem.startsWith(u8, reason, "ask_user_question "));
+    // " has no field " for one name, " has no fields " for more.
+    try std.testing.expect(std.mem.find(u8, reason, " has no field ") != null or std.mem.find(u8, reason, " has no fields ") != null);
+}
+
 fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_questions_text_bytes + 1]u8 = undefined;
+    var buffer: [ask_questions_text_buffer_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     // Text that is not UTF-8 fails the argument parse before questions is
     // read, so it never reaches the JSON-text decode this target covers.
@@ -659,6 +1034,7 @@ fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const args_json = try std.json.Stringify.valueAlloc(arena, .{ .questions = text }, .{});
+    try expectValidateTakesOrNamesField(args_json);
     var position: ParsePosition = .{};
     if (parseQuestionBatch(arena, args_json, &position)) |entries| {
         try std.testing.expect(entries.len >= 1 and entries.len <= question_answer.max_questions);
@@ -669,6 +1045,7 @@ fn fuzzQuestionsText(_: void, smith: *std.testing.Smith) !void {
 
     // The same bytes as one question's options text.
     const options_json = try questionWithOptionsText(arena, text);
+    try expectValidateTakesOrNamesField(options_json);
     position = .{};
     if (parseQuestionBatch(arena, options_json, &position)) |entries| {
         try std.testing.expectEqual(@as(usize, 1), entries.len);
@@ -691,10 +1068,15 @@ test "ask_user_question questions sent as JSON text decode or refuse arbitrary b
     });
 }
 
+test "every saved input of the ask_questions_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").ask_questions_text, ask_questions_text_buffer_bytes);
+}
+
 test "ask_user_question makes model-controlled prompt text safe for terminal display" {
     const alloc = std.testing.allocator;
     var requester = TerminalSafeRequester{};
     const output = try executeWithRequester(
+        alloc,
         alloc,
         "{\"questions\":[{\"question\":\"Q\\n\\u001b[31m?\",\"options\":[{\"label\":\"Alpha\\nFake\",\"description\":\"Desc\\tGap\"},{\"label\":\"\\u001b[31mRed\\u001b[0m\"}]}]}",
         .{
@@ -749,7 +1131,7 @@ test "ask_user_question keeps the lines of a question and a description" {
             .{ .label = "Later", .description = "One line." },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -787,7 +1169,7 @@ test "ask_user_question shows control bytes on every line of a question and a de
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -824,7 +1206,7 @@ test "ask_user_question shows bidi overrides and zero-width characters as text" 
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -868,7 +1250,7 @@ test "ask_user_question writes each tab as the spaces up to its tab stop" {
             .{ .label = "No" },
         },
     }} }, .{});
-    const output = try executeWithRequester(alloc, args, .{
+    const output = try executeWithRequester(alloc, alloc, args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = MultilineRequester.request,
@@ -948,7 +1330,7 @@ test "ask_user_question accepts a full batch and rejects one more question" {
     defer alloc.free(full_args);
 
     var requester = FullBatchRequester{};
-    const output = try executeWithRequester(alloc, full_args, .{
+    const output = try executeWithRequester(alloc, alloc, full_args, .{
         .ctx = &requester,
         .response_alloc = alloc,
         .request = FullBatchRequester.request,
@@ -979,7 +1361,7 @@ test "ask_user_question accepts a full batch and rejects one more question" {
     const oversized_args = try questionBatchArgs(alloc, question_answer.max_questions + 1);
     defer alloc.free(oversized_args);
     var oversized_requester = FullBatchRequester{};
-    const rejected = try executeWithRequester(alloc, oversized_args, .{
+    const rejected = try executeWithRequester(alloc, alloc, oversized_args, .{
         .ctx = &oversized_requester,
         .response_alloc = alloc,
         .request = FullBatchRequester.request,
@@ -1000,7 +1382,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
         const alloc = failing.allocator();
         var requester = FullBatchRequester{};
-        const completed = if (executeWithRequester(alloc, args, .{
+        const completed = if (executeWithRequester(alloc, alloc, args, .{
             .ctx = &requester,
             .response_alloc = alloc,
             .request = FullBatchRequester.request,
@@ -1008,8 +1390,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
             alloc.free(output);
             break :blk !failing.has_induced_failure;
         } else |err| switch (err) {
-            // The answer encoder reports allocation failure as a write failure.
-            error.OutOfMemory, error.WriteFailed => blk: {
+            error.OutOfMemory => blk: {
                 try std.testing.expect(failing.has_induced_failure);
                 break :blk false;
             },
@@ -1022,9 +1403,102 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     try std.testing.expect(fail_index > question_answer.max_questions);
 }
 
+test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
+    const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, valid_args);
+    const input = switch (decoded) {
+        .failure => |body| {
+            defer std.testing.allocator.free(body);
+            return error.TestExpectedEqual;
+        },
+        .input => |owned| owned,
+    };
+    defer input.deinit(std.testing.allocator);
+
+    const CallSweep = struct {
+        fn run(alloc: Allocator, in: tool_dispatch.ToolInput) !void {
+            var fake = FakeRequester{};
+            const result = try call(.{
+                .allocator = alloc,
+                .ask_question_ctx = &fake,
+                .ask_question_batch = FakeRequester.request,
+            }, in);
+            defer result.deinit(alloc);
+            switch (result) {
+                .success => |body| {
+                    try std.testing.expect(!std.mem.eql(u8, body, invalid_args_sentinel));
+                    try std.testing.expectEqualStrings("[{\"question\":\"Continue?\",\"answer\":\"Yes\"}]", body);
+                },
+                .failure, .rich => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, CallSweep.run, .{input});
+
+    // Also test a single-allocation failure (e.g. parse buffer fails while a small
+    // invalid-arguments reply would succeed if OOM were turned into InvalidArguments).
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try CallSweep.run(count_probe.allocator(), input);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (CallSweep.run(single.allocator(), input)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+}
+
 test "ask_user_question cancellation returns sentinel" {
     const alloc = std.testing.allocator;
     const output = try executeWithRequester(
+        alloc,
         alloc,
         "{\"questions\":[{\"question\":\"Q?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
         .{
@@ -1052,31 +1526,54 @@ test "ask_user_question validation rejects legacy permission references before p
         .input => |owned| owned,
     };
     defer input.deinit(alloc);
-    const failure = (try validate(.{ .allocator = alloc }, input)) orelse
+    const failure = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse
         return error.TestExpectedEqual;
     defer alloc.free(failure);
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);
 }
 
-test "ask_user_question noninteractive returns sentinel before parsing" {
+test "ask_user_question with no one to answer fails before parsing, and one the user leaves too long or the form cannot show fails with why" {
     const alloc = std.testing.allocator;
-    const decoded = try decode(.{ .allocator = alloc }, "not-json");
-    const input = switch (decoded) {
-        .failure => |body| {
-            defer alloc.free(body);
-            return error.TestExpectedEqual;
-        },
-        .input => |owned| owned,
+    const Late = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionTimedOut;
+        }
     };
-    defer input.deinit(alloc);
+    const TooLong = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionsTooLong;
+        }
+    };
+    const cases = [_]struct { args: []const u8, ctx: tool_dispatch.DispatchContext, says: []const u8 }{
+        .{ .args = "not-json", .ctx = .{ .allocator = alloc }, .says = no_answer_route_text },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = Late.request },
+            .says = timed_out_text,
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = TooLong.request },
+            .says = too_long_text,
+        },
+    };
+    for (cases) |case| {
+        const decoded = try decode(case.ctx, case.args);
+        const input = switch (decoded) {
+            .failure => |body| {
+                defer alloc.free(body);
+                return error.TestExpectedEqual;
+            },
+            .input => |owned| owned,
+        };
+        defer input.deinit(alloc);
 
-    const result = try call(.{ .allocator = alloc }, input);
-    defer result.deinit(alloc);
-
-    switch (result) {
-        .rich => return error.TestUnexpectedRichResult,
-        .success => |body| try std.testing.expectEqualStrings(not_available_sentinel, body),
-        .failure => return error.TestExpectedEqual,
+        const result = try call(case.ctx, input);
+        defer result.deinit(alloc);
+        switch (result) {
+            .failure => |body| try std.testing.expectEqualStrings(case.says, body),
+            else => return error.TestExpectedEqual,
+        }
     }
 }
 
@@ -1096,7 +1593,7 @@ test "parseQuestionBatch returns OutOfMemory on parse OOM and InvalidArguments o
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var fake = FakeRequester{};
-    try std.testing.expectError(error.OutOfMemory, executeWithRequester(failing.allocator(), valid_args, .{
+    try std.testing.expectError(error.OutOfMemory, executeWithRequester(failing.allocator(), failing.allocator(), valid_args, .{
         .ctx = &fake,
         .response_alloc = failing.allocator(),
         .request = FakeRequester.request,
@@ -1105,4 +1602,108 @@ test "parseQuestionBatch returns OutOfMemory on parse OOM and InvalidArguments o
     var position: ParsePosition = .{};
     try std.testing.expectError(error.InvalidArguments, parseQuestionBatch(alloc, "{not json", &position));
     try expectRequesterOutput("{not json", invalid_args_sentinel);
+}
+
+const ParentRouteFixture = struct {
+    sent: ?[]u8 = null,
+    agent: ?[]u8 = null,
+    refuse: bool = false,
+    /// A run with no subagent provider, which has no way to reach a parent.
+    no_provider: bool = false,
+    asked_user: bool = false,
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/tool_provider.zig").ExecuteError!@import("../../core/subagent/tool_provider.zig").Result {
+        const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
+        self.agent = try std.testing.allocator.dupe(u8, request.message.agent);
+        self.sent = try std.testing.allocator.dupe(u8, request.message.message);
+        if (self.refuse) return .{ .status = .failure, .body = try alloc.dupe(u8, "{\"ok\":false,\"error\":\"queue_full\"}") };
+        return .{ .status = .success, .body = try alloc.dupe(u8, "{\"ok\":true}") };
+    }
+
+    fn askUser(raw: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+        const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
+        self.asked_user = true;
+        return error.TestUnexpectedQuestionBatch;
+    }
+
+    fn deinit(self: *ParentRouteFixture) void {
+        if (self.sent) |text| std.testing.allocator.free(text);
+        if (self.agent) |name| std.testing.allocator.free(name);
+    }
+
+    fn run(self: *ParentRouteFixture, args_json: []const u8) !tool_dispatch.ToolResult {
+        const alloc = std.testing.allocator;
+        const decoded = try decode(.{ .allocator = alloc }, args_json);
+        const input = switch (decoded) {
+            .failure => |body| {
+                alloc.free(body);
+                return error.TestExpectedEqual;
+            },
+            .input => |owned| owned,
+        };
+        defer input.deinit(alloc);
+        return call(.{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .tool_call_id = "child-ask",
+            .ask_question_ctx = self,
+            .ask_question_batch = askUser,
+            .questions_go_to_parent = true,
+            .subagent_provider = if (self.no_provider) null else .{ .context = self, .execute_fn = execute },
+        }, input);
+    }
+};
+
+test "a subagent's question goes to its parent as its message, with every option, and never to the user" {
+    var fixture: ParentRouteFixture = .{};
+    defer fixture.deinit();
+    const result = try fixture.run("{\"questions\":[{\"question\":\"What should I inspect?\",\"options\":[{\"label\":\"The open file\",\"description\":\"Name it.\"},{\"label\":\"The workspace\"}]}]}");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!fixture.asked_user);
+    try std.testing.expectEqualStrings("parent", fixture.agent.?);
+    try std.testing.expectEqualStrings(
+        "I have a question for you. fx sends it to you instead of the user.\n\n1. What should I inspect?\n   - The open file: Name it.\n   - The workspace\n\n" ++
+            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.",
+        fixture.sent.?,
+    );
+    try std.testing.expectEqualStrings(sent_to_parent_text, result.success);
+}
+
+test "a subagent's question its parent cannot take reads why, and a bad batch reads what is wrong" {
+    var refused: ParentRouteFixture = .{ .refuse = true };
+    defer refused.deinit();
+    const result = try refused.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!refused.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "{\"ok\":false,\"error\":\"queue_full\"}" ++ not_sent_tail, result.success);
+
+    var bad: ParentRouteFixture = .{};
+    defer bad.deinit();
+    const invalid = try bad.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"}]}]}");
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(bad.sent == null and !bad.asked_user);
+    try std.testing.expectEqualStrings("(ask_user_question: question 1: provide 2 to 6 options)", invalid.success);
+}
+
+test "a subagent's question with no way to its parent, or too long to send, reads why and is never sent" {
+    var unreachable_parent: ParentRouteFixture = .{ .no_provider = true };
+    defer unreachable_parent.deinit();
+    const unreached = try unreachable_parent.run("{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}");
+    defer unreached.deinit(std.testing.allocator);
+    try std.testing.expect(unreachable_parent.sent == null and !unreachable_parent.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "this run has no way to reach it." ++ not_sent_tail, unreached.success);
+
+    // One question past the limit of a message to the parent.
+    const alloc = std.testing.allocator;
+    const long_question = try alloc.alloc(u8, subagent_model_contract.max_message_bytes + 1);
+    defer alloc.free(long_question);
+    @memset(long_question, 'q');
+    const args = try std.mem.concat(alloc, u8, &.{ "{\"questions\":[{\"question\":\"", long_question, "\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}" });
+    defer alloc.free(args);
+    var long: ParentRouteFixture = .{};
+    defer long.deinit();
+    const too_long = try long.run(args);
+    defer too_long.deinit(alloc);
+    try std.testing.expect(long.sent == null and !long.asked_user);
+    try std.testing.expectEqualStrings(not_sent_lead ++ "the question is too long to send; ask a shorter one." ++ not_sent_tail, too_long.success);
 }

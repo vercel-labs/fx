@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-4772",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "a planted pull request without the architecture label that adds src/host/x.zig fails a step of a job that Build & Test needs; the step runs the base commit's lane check, so editing it does not help",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_lane_step.py"],
+      "passes": true
+    }
+  ]
+}

@@ -130,7 +130,7 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     const canonical = try encode(arena, started);
     if (!fits(canonical)) return .invalid;
     var again: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(block, .{}, &again.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(block, &again.writer) catch return error.OutOfMemory;
     if (!std.mem.eql(u8, again.written(), canonical)) return .invalid;
     return .{ .started = started };
 }
@@ -389,11 +389,15 @@ test "a copy of a block is owned by its allocator" {
     }.run, .{started});
 }
 
+/// The most bytes of an input that `fuzzRead` reads. A saved input past it
+/// reads as empty.
+const subagent_started_with_buffer_bytes = 4096;
+
 fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [subagent_started_with_buffer_bytes]u8 = undefined;
     const spawn = buffer[0..smith.slice(&buffer)];
     switch (try read(arena, spawn)) {
         .none, .invalid => {},
@@ -428,6 +432,10 @@ test "a saved profile block stays canonical for fuzzed spawn data" {
             "{\"started_with\": { \"v\": 1, \"from\": \"pr\\u006fject\", \"tools\": [ \"read_file\" ] }}",
         }) ++ @import("fuzz_corpus").subagent_started_with.*),
     });
+}
+
+test "every saved input of the subagent_started_with fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_started_with, subagent_started_with_buffer_bytes);
 }
 
 test "a mod profile started_with round trips with its mod name and never carries permission_mode" {

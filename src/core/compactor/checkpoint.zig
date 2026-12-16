@@ -19,6 +19,7 @@ const trace = @import("trace.zig");
 const records = @import("records.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -60,6 +61,12 @@ pub const Turn = struct {
     tools: []const Tool = &.{},
 };
 
+/// The text a turn in progress keeps in a new payload, where its part
+/// records hold its text so far. An fx that knows only the text, such as one
+/// that forked the session, saves the turn with this in place of its earlier
+/// part, so the record says what it lacks and where the rest is.
+pub const open_turn_marker = "[This saved turn is partial: its earlier part is in part records that this fx could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n";
+
 /// The turn that was still running when it was compacted. Its first user
 /// message stays in the conversation right after the checkpoint.
 pub const OpenTurn = struct {
@@ -67,9 +74,14 @@ pub const OpenTurn = struct {
     users: []const []const u8 = &.{},
     /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, kept so the saved turn is complete once the
-    /// turn ends.
+    /// Its exact text so far, in payloads fx wrote before part records held
+    /// it. In new ones, `open_turn_marker` when `last_part` names a part, so
+    /// an fx that reads only this field saves a turn that says it is
+    /// partial, and empty when the session keeps no records.
     text: []const u8 = "",
+    /// The newest part record P<n> that holds its text so far, each part
+    /// naming the one before it; zero when `text` holds it.
+    last_part: usize = 0,
     first_tool: usize = 0,
     last_tool: usize = 0,
     tools: []const Tool = &.{},
@@ -207,6 +219,25 @@ pub const ProviderBlock = struct {
     /// system message text each. Later requests send it unchanged, so
     /// nothing before those turns changes (D94).
     runtime_context: []const []const u8 = &.{},
+    /// The effort the compaction request named, for a model that takes
+    /// effort changes as messages. Later requests name it too, so the block's
+    /// reasoning stays valid (D106). An older block has none.
+    reasoning_anchor: ?[]const u8 = null,
+
+    /// Leaves out an absent anchor, so a block without one keeps the bytes an
+    /// fx from before anchors wrote.
+    pub fn jsonStringify(self: ProviderBlock, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "provider", "model", "text", "parts_json", "kept_turns", "runtime_context" }) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.reasoning_anchor) |anchor| {
+            try writer.objectField("reasoning_anchor");
+            try writer.write(anchor);
+        }
+        try writer.endObject();
+    }
 };
 
 /// The provider block a checkpoint holds, or null for fx's own summary.
@@ -267,6 +298,28 @@ pub fn replacesPriorContext(summary: []const u8) bool {
     return isPayload(summary) or std.mem.startsWith(u8, summary, legacy_handoff_open);
 }
 
+/// The index of the summary where the context of `history` starts: the
+/// newest one that stands in for everything before it, or, when none does,
+/// the oldest one, which a session saved before such checkpoints starts
+/// with. Null without a summary. A later summary that does not stand in for
+/// the turns before it, such as the note an open adds for the turns it left
+/// out of a cycle that failed to compact, is read beside this one and never
+/// takes its place.
+pub fn contextStart(history: []const types.HistoryTurn) ?usize {
+    var oldest: ?usize = null;
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (replacesPriorContext(entry.summary)) return index;
+        oldest = index;
+    }
+    return oldest;
+}
+
 /// Checkpoints written by the previous compactor name a state file in the
 /// session's tool-results store that holds the user messages word for word
 /// and the summary, as `fx-compaction-state-v1 <handle> <bytes> <sha256>`.
@@ -305,7 +358,9 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
         return null;
     }
     const State = struct { summary: []const u8, users: []const []const u8 };
-    const state = json_decode.parseFromSliceLeaky(State, arena, bytes, .{
+    // The older compactor wrote the summary and the user's words, both
+    // UTF-8, as JSON strings.
+    const state = json_decode.text_only.parseFromSliceLeaky(State, arena, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -324,7 +379,9 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
 /// damaged payload, which is traced. `arena` owns everything returned.
 pub fn parse(arena: Allocator, summary: []const u8) Allocator.Error!?Payload {
     if (!isPayload(summary)) return null;
-    const payload = json_decode.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
+    // `encode` writes every text as a JSON string: each is UTF-8, cut only at
+    // a character boundary, so text saved as an array of numbers is not fx's.
+    const payload = json_decode.text_only.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -720,6 +777,32 @@ test "payload checkpoints round trip and render each turn in order, then the ent
     try testing.expect(std.mem.find(u8, text, "\"turn_count\"") == null);
 }
 
+test "a provider block keeps the request effort it was written at, and an older block reads without one (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runtime_context = [_][]const u8{"ctx"};
+    const block: ProviderBlock = .{ .provider = "gateway", .model = "openai/gpt-6.1-sol", .parts_json = "[]", .kept_turns = 2, .runtime_context = &runtime_context };
+    // The bytes an fx from before the anchor wrote for this block, and still
+    // writes for a block without one.
+    const older = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"text\":\"\",\"parts_json\":\"[]\",\"kept_turns\":2,\"runtime_context\":[\"ctx\"]}";
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(block, .{}, &plain.writer);
+    try testing.expectEqualStrings(older, plain.written());
+
+    var anchored_block = block;
+    anchored_block.reasoning_anchor = "high";
+    var anchored: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(anchored_block, .{}, &anchored.writer);
+    try testing.expectEqualStrings(older[0 .. older.len - 1] ++ ",\"reasoning_anchor\":\"high\"}", anchored.written());
+
+    const saved = try encode(arena, .{ .provider = anchored_block });
+    try testing.expectEqualStrings("high", (try providerBlock(arena, saved)).?.reasoning_anchor.?);
+    const older_saved = try encode(arena, .{ .provider = block });
+    try testing.expect((try providerBlock(arena, older_saved)).?.reasoning_anchor == null);
+    try testing.expectEqualStrings("ctx", (try providerBlock(arena, older_saved)).?.runtime_context[0]);
+}
+
 test "the turn in progress shows its summary, added messages and tools" {
     const alloc = testing.allocator;
     // Written before tool lines, so its tools show as a range.
@@ -902,6 +985,33 @@ test "older checkpoints yield their exact users from the named state file" {
     try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1]) == null);
     try testing.expect(legacyStateRef(legacy_handoff_open ++ "no state here") == null);
     try testing.expect(legacyStateRef(marker ++ "{}") == null);
+}
+
+test "a payload or an older state file whose text is an array of numbers is not read" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Earlier work.", (try parse(arena, marker ++ "{\"earlier\":\"Earlier work.\"}")).?.earlier);
+    // `encode` writes every text as a JSON string.
+    for ([_][]const u8{
+        marker ++ "{\"earlier\":[27,91,50,74]}",
+        marker ++ "{\"turns\":[{\"number\":1,\"users\":[[104,105]]}],\"turn_count\":1}",
+        marker ++ "{\"entries\":[{\"id\":\"R1\",\"text\":[82,49]}]}",
+        marker ++ "{\"runtime_context\":[[109]]}",
+    }) |summary| try testing.expect(try parse(arena, summary) == null);
+    // So did the older compactor, for its state file's summary and users.
+    for ([_][]const u8{
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[\"hi\"],\"archives\":[]}",
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[[104,105]],\"archives\":[]}",
+        "{\"version\":1,\"summary\":[69],\"users\":[\"hi\"],\"archives\":[]}",
+    }, [_]bool{ true, false, false }) |state, readable| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(state, &digest, .{});
+        const summary = try arena.print("{s}\n## Conversation summary\n> fx-compaction-state-v1 result-state-1-2.txt {d} {x}\n", .{ legacy_handoff_open, state.len, digest });
+        const read = try parseLegacyState(arena, legacyStateRef(summary).?, state);
+        try testing.expectEqual(readable, read != null);
+    }
 }
 
 test "a payload saved before the summary kept a runtime context reads the same, and a new one keeps its copy apart from the text" {

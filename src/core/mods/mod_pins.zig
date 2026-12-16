@@ -9,8 +9,10 @@
 //! libfx and builds standalone in unit tests (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const manifest = @import("manifest.zig");
 const pins = @import("pins.zig");
 const store = @import("store.zig");
@@ -95,12 +97,12 @@ pub const ModPins = struct {
         });
         defer listing.deinit(alloc);
 
-        var pinned: std.ArrayList(pins.Pin) = .empty;
+        var pinned: collections.List(pins.Pin) = .empty;
         errdefer {
             for (pinned.items) |*p| p.release(alloc, io);
             pinned.deinit(alloc);
         }
-        var problems: std.ArrayList([]u8) = .empty;
+        var problems: collections.List([]u8) = .empty;
         errdefer {
             for (problems.items) |msg| alloc.free(msg);
             problems.deinit(alloc);
@@ -180,7 +182,7 @@ pub const ModPins = struct {
         const root_copy = try alloc.dupeSentinel(u8, root, 0);
         errdefer alloc.free(root_copy);
 
-        var cloned: std.ArrayList(pins.Pin) = .empty;
+        var cloned: collections.List(pins.Pin) = .empty;
         errdefer {
             for (cloned.items) |*p| p.release(alloc, self.io);
             cloned.deinit(alloc);
@@ -188,7 +190,11 @@ pub const ModPins = struct {
         try cloned.ensureTotalCapacity(alloc, self.pins.len);
         for (self.pins) |p| {
             switch (try pins.pinVersion(alloc, root_copy, p.name, p.token, ops.pin_ops)) {
-                .pinned => |np| cloned.appendAssumeCapacity(np),
+                .pinned => |np| {
+                    var pinned_copy = np;
+                    errdefer pinned_copy.release(alloc, self.io);
+                    try cloned.append(alloc, pinned_copy);
+                },
                 .not_installed, .bad_link, .busy => {},
             }
         }
@@ -216,14 +222,15 @@ pub const ModPins = struct {
     /// after its pin goes (`tests/tla/mods/ModUse.tla` Check). On error `next`
     /// still belongs to the caller; on success it belongs to this set.
     pub fn replaceWith(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, next: ModPins) !void {
-        var collect_names: std.ArrayList([]u8) = .empty;
+        var collect_names: collections.List([]u8) = .empty;
         defer freeNames(alloc, &collect_names);
         try self.appendNamesNotPinnedBy(alloc, &collect_names, &next);
 
         var old = self.*;
         self.* = next;
         old.deinit(alloc);
-        collectEach(self.resolved_root orelse root_path, ops, collect_names.items);
+        // A cancel ends the cleanup and stays requested for the caller; the next change of each mod left collects it.
+        collectEach(self.resolved_root orelse root_path, ops, collect_names.items) catch ops.store_ops.io.recancel();
     }
 
     /// Releases every pin, then runs a best-effort cleanup for each mod whose
@@ -235,7 +242,8 @@ pub const ModPins = struct {
     pub fn releaseAndCollect(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, current: ?*const ModPins) void {
         const names = self.releaseForCleanup(alloc, current);
         defer freeCleanupNames(alloc, names);
-        collectEach(root_path, ops, names);
+        // A cancel ends the cleanup and stays requested for the caller; the next change of each mod left collects it.
+        collectEach(root_path, ops, names) catch ops.store_ops.io.recancel();
     }
 
     /// The first half of `releaseAndCollect`, for a loader on the input or
@@ -246,7 +254,7 @@ pub const ModPins = struct {
     /// Without memory for the names it returns none, and the next change
     /// collects.
     pub fn releaseForCleanup(self: *ModPins, alloc: std.mem.Allocator, current: ?*const ModPins) [][]u8 {
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         // Without memory for the names, none are returned, and the next change collects.
         self.appendNamesNotPinnedBy(alloc, &names, current) catch {};
         self.deinit(alloc);
@@ -257,7 +265,7 @@ pub const ModPins = struct {
     }
 
     /// Appends a copy of each name this set pins at a version `other` does not pin.
-    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *std.ArrayList([]u8), other: ?*const ModPins) !void {
+    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *collections.List([]u8), other: ?*const ModPins) !void {
         for (self.pins) |p| {
             if (other) |o| if (findPinToken(o.pins, p.name, &p.token)) continue;
             const copy = try alloc.dupe(u8, p.name);
@@ -270,7 +278,7 @@ pub const ModPins = struct {
     /// whose version folder contains `kind` as a real directory (not a symlink).
     pub fn roots(self: *const ModPins, alloc: std.mem.Allocator, kind: RootKind) !ModRoots {
         const sub = kind.subDir();
-        var list: std.ArrayList(ModRoot) = .empty;
+        var list: collections.List(ModRoot) = .empty;
         errdefer {
             for (list.items) |item| {
                 alloc.free(item.mod_name);
@@ -283,16 +291,25 @@ pub const ModPins = struct {
             var mod_dir = std.Io.Dir.openDirAbsolute(self.io, p.path, .{
                 .iterate = false,
                 .follow_symlinks = false,
-            }) catch continue;
+            }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             defer mod_dir.close(self.io);
 
-            const stat = mod_dir.statFile(self.io, sub, .{ .follow_symlinks = false }) catch continue;
+            const stat = mod_dir.statFile(self.io, sub, .{ .follow_symlinks = false }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             if (stat.kind != .directory) continue;
 
             var sub_dir = mod_dir.openDir(self.io, sub, .{
                 .iterate = false,
                 .follow_symlinks = false,
-            }) catch continue;
+            }) catch |err| {
+                store.keepCancel(self.io, err);
+                continue;
+            };
             sub_dir.close(self.io);
 
             const mod_name = try alloc.dupe(u8, p.name);
@@ -332,7 +349,10 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
         .follow_symlinks = true,
     }) catch |err| switch (err) {
         error.FileNotFound => return emptyOrMissingStamp(0),
-        else => return errorStamp(@errorName(err)),
+        else => {
+            store.keepCancel(io, err);
+            return errorStamp(@errorName(err));
+        },
     };
     defer dir.close(io);
 
@@ -344,7 +364,10 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
 
     var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var it = dir.iterate();
-    while (it.next(io) catch return errorStamp("IterateFailed")) |entry| {
+    while (it.next(io) catch |err| {
+        store.keepCancel(io, err);
+        return errorStamp("IterateFailed");
+    }) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
 
         var h = std.hash.Wyhash.init(0);
@@ -358,6 +381,7 @@ pub fn computeStamp(io: std.Io, root_path: []const u8) u64 {
                 const clamped = @min(target_len, link_buf.len);
                 h.update(link_buf[0..clamped]);
             } else |err| {
+                store.keepCancel(io, err);
                 h.update(&.{1});
                 h.update(@errorName(err));
             }
@@ -390,7 +414,7 @@ fn errorStamp(name: []const u8) u64 {
     return h.final();
 }
 
-fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
+fn freeNames(alloc: std.mem.Allocator, names: *collections.List([]u8)) void {
     for (names.items) |name| alloc.free(name);
     names.deinit(alloc);
 }
@@ -400,11 +424,17 @@ fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
 /// another fx's store lock, up to the lock deadline in `ops`, so a loader on the
 /// input or render path runs it on another thread.
 pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
-    collectEach(root_path, ops, names);
+    // A cancel ends the cleanup, the sweep too, and stays requested for the caller; the next change of each mod left
+    // collects it.
+    collectEach(root_path, ops, names) catch return ops.store_ops.io.recancel();
     var sweep_ops = ops.store_ops;
     sweep_ops.lock_deadline_ms = 0;
-    // A version that is still pinned or locked stays, and the next sweep collects it.
-    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch {};
+    store.collectUninstalled(alloc, .{ .root_path = root_path, .ops = sweep_ops }) catch |err| switch (err) {
+        // A cancel ends the sweep and stays requested for the caller.
+        error.Canceled => ops.store_ops.io.recancel(),
+        // A version that is still pinned or locked stays, and the next sweep collects it.
+        else => {},
+    };
 }
 
 /// Frees the names `releaseForCleanup` returned.
@@ -414,26 +444,52 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 }
 
 /// Takes ownership of `root` and `names`, freeing both with `alloc` once
-/// done. Runs best-effort store cleanup on a detached thread so callers on
-/// input, render, or runtime threads never wait on another fx's store lock.
-/// Logs under `"mods"` when the background job cannot start.
-pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
-    const job = alloc.create(CleanupJob) catch {
-        dropCleanup(alloc, root, names, "out of memory");
-        return;
-    };
-    job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
-    if (comptime builtin.single_threaded) {
-        alloc.destroy(job);
-        dropCleanup(alloc, root, names, "threads are unavailable");
-        return;
+/// done, and runs best-effort store cleanup as a task of `group`, so the
+/// caller never waits on another fx's store lock and the group's owner awaits
+/// or cancels it (`RULES.md` R3.9). `alloc` must be thread-safe. Logs under
+/// `"mods"` when the task cannot start; the next change of the mod collects.
+pub fn collectInGroup(group: *std.Io.Group, io: std.Io, alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
+    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
+    if (builtin.is_test) {
+        job.counted = true;
+        countCleanup(.started);
     }
-    const thread = std.Thread.spawn(.{}, CleanupJob.run, .{job}) catch {
+    group.concurrent(io, CleanupJob.run, .{job}) catch {
         job.release();
-        debug_trace.logf("mods", "mod cleanup not started: thread unavailable; the next change of the mod collects", .{});
-        return;
+        debug_trace.logf("mods", "mod cleanup not started: no task available; the next change of the mod collects", .{});
     };
-    thread.detach();
+}
+
+/// Test only: the cleanups `collectInGroup` started that have not ended yet.
+var cleanups_running: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn countCleanup(comptime delta: enum { started, ended }) void {
+    switch (delta) {
+        .started => _ = cleanups_running.fetchAdd(1, .acq_rel),
+        .ended => _ = cleanups_running.fetchSub(1, .acq_rel),
+    }
+    io_mod.getIo().futexWake(u32, &cleanups_running.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cleanups `collectInGroup` started that have not ended yet.
+pub fn cleanupsRunning() u32 {
+    if (!builtin.is_test) @compileError("cleanupsRunning is for tests");
+    return cleanups_running.load(.acquire);
+}
+
+/// Test only: waits until more than `count` cleanups run, at most `limit_ms`; whether they do.
+pub fn cleanupsRunningAbove(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("cleanupsRunningAbove is for tests");
+    const io = io_mod.getIo();
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = cleanups_running.load(.acquire);
+        if (now > count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io.futexWaitTimeout(u32, &cleanups_running.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
 }
 
 const CleanupJob = struct {
@@ -441,11 +497,25 @@ const CleanupJob = struct {
     root: []u8,
     names: [][]u8,
     ops: ModPins.Ops,
+    /// Test only: `cleanups_running` counts it.
+    counted: bool = false,
+
+    /// Null when there is no memory for it; then `root` and `names` are freed.
+    fn create(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) ?*CleanupJob {
+        const job = alloc.create(CleanupJob) catch {
+            dropCleanup(alloc, root, names, "out of memory");
+            return null;
+        };
+        job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+        return job;
+    }
 
     fn release(job: *CleanupJob) void {
         freeCleanupNames(job.alloc, job.names);
         job.alloc.free(job.root);
+        const counted = job.counted;
         job.alloc.destroy(job);
+        if (builtin.is_test and counted) countCleanup(.ended);
     }
 
     fn run(job: *CleanupJob) void {
@@ -462,10 +532,14 @@ fn dropCleanup(alloc: std.mem.Allocator, root: []u8, names: [][]u8, reason: []co
 
 /// Cleanup after a set's pins go is best-effort: another reader or a lock
 /// holder may keep a version busy, and the next change or collect sweeps it.
-fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
+/// Stops at a cancel of its task, which can come while it waits on another fx's store lock.
+fn collectEach(root_path: []const u8, ops: ModPins.Ops, names: []const []u8) error{Canceled}!void {
     for (names) |mod_name| {
-        // A version that is still busy stays, and the next change or collect sweeps it.
-        _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch {};
+        _ = store.collect(.{ .root_path = root_path, .ops = ops.store_ops }, mod_name) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // A version that is still busy stays, and the next change or collect sweeps it.
+            else => {},
+        };
     }
 }
 
@@ -991,4 +1065,104 @@ test "ModPins roots returns only real subfolders and withPinnedMods releases on 
     };
     ex.unlock(std.testing.io);
     ex.close(std.testing.io);
+}
+
+test "a cancel during the sweep of uninstalled mods ends the sweep and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A version folder of a mod that has no link: the sweep collects it under that mod's lock.
+    try tmp.dir.createDirPath(io, ".store/alpha-0123456789abcdef");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const Sweep = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+
+        /// Another fx holds the mod's lock: the sweep waits for it until a cancel ends the wait.
+        fn acquire(_: ?*anyopaque, lock_io: std.Io, _: []const u8, _: []const u8, _: u64) anyerror!store.LockAttempt {
+            waiting.set(lock_io);
+            released.wait(lock_io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+            return .busy;
+        }
+
+        /// Whether a cancel of this task is still requested once the sweep returns.
+        fn run(sweep_root: []const u8) bool {
+            const ops: ModPins.Ops = .{
+                .store_ops = .{ .io = std.testing.io, .acquire_lock = acquire },
+                .pin_ops = .{ .io = std.testing.io },
+            };
+            collectNames(std.testing.allocator, sweep_root, ops, &.{});
+            std.testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    Sweep.waiting = .unset;
+    Sweep.released = .unset;
+    var sweeping = try io.concurrent(Sweep.run, .{root});
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = sweeping.cancel(io);
+    };
+    try Sweep.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const still_requested = sweeping.cancel(io);
+    cancelled = true;
+    try std.testing.expect(still_requested);
+}
+
+test "a mods folder's stamp and a pin set's roots keep a cancel that reaches them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "mods");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, "mods", alloc);
+    defer alloc.free(root);
+    const src = try writeTestMod(alloc, &tmp, "src_a", "alpha", "1.0.0", &.{"skills"});
+    defer alloc.free(src);
+    var lock_state: TestLockState = .{};
+    const s = testStore(root, &lock_state);
+    try std.testing.expectEqual(store.Outcome.ok, try store.add(alloc, s, "alpha", src, null));
+
+    const stamps = [_]store.testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = root },
+        .{ .cancel = .dir_read },
+        .{ .cancel = .read_link, .cancel_path = "alpha" },
+    };
+    for (stamps) |stamp| for ([_]@TypeOf(stamp.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("stamp, at: {t}, answer: {t}\n", .{ stamp.cancel, answer });
+        var plan = stamp;
+        plan.answer = answer;
+        _ = computeStamp(store.testing_cancel.io(&plan), root);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
+
+    var set = try ModPins.load(alloc, root, .{
+        .store_ops = s.ops,
+        .pin_ops = .{ .io = std.testing.io, .lock_deadline_ms = 20 },
+    });
+    defer set.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), set.pins.len);
+    const lookups = [_]store.testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = set.pins[0].path },
+        .{ .cancel = .stat_file, .cancel_path = "skills" },
+        .{ .cancel = .open_dir, .cancel_path = "skills" },
+    };
+    for (lookups) |lookup| for ([_]@TypeOf(lookup.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("roots, at: {t} {s}, answer: {t}\n", .{ lookup.cancel, lookup.cancel_path, answer });
+        var plan = lookup;
+        plan.answer = answer;
+        const real_io = set.io;
+        set.io = store.testing_cancel.io(&plan);
+        defer set.io = real_io;
+        var found = try set.roots(alloc, .skills);
+        found.deinit(alloc);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }

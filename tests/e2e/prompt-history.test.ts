@@ -15,6 +15,7 @@ import {
   FAKE_GATEWAY_MODEL,
   hasEmptyComposer,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -43,7 +44,7 @@ function rejectedGatewayEnv(
 }
 
 function currentComposerLine(pane: string): string {
-  return pane.split("\n").filter(isComposerLine).at(-1) ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function slashMenuRows(pane: string): string[] {

@@ -8,7 +8,12 @@ const match = @import("match.zig");
 const limits = @import("limits.zig");
 
 /// Where a hook comes from. Later layers run after earlier ones.
-pub const Layer = enum { profile, workspace, project, claude_user, claude_project };
+pub const Layer = enum { profile, workspace, project };
+
+/// The profile key that once made fx read hooks from Claude Code settings files. fx reads hooks only from its own
+/// files now (`RULES.md` R4.10), so a file that still sets it is told why its Claude Code hooks stopped.
+const removed_claude_settings_key = "claude_settings";
+const removed_claude_settings_message = "fx no longer reads Claude Code settings files, so this key does nothing; move their hooks into an fx hook file such as ~/.fx/hooks.json";
 
 /// How fx starts a hook process.
 pub const Command = union(enum) {
@@ -34,15 +39,16 @@ pub const Hook = struct {
     where: []u8,
 };
 
-/// One problem fx found in a file. Owns its memory.
-const Diagnostic = struct { where: []u8, message: []u8 };
+/// One problem fx found in a file. Owns its memory. `cause` is the error that
+/// made it, such as `SyntaxError` for a file that is not JSON; the engine has
+/// no words for errors, so the host that shows the problem says it in words
+/// after `message`.
+const Diagnostic = struct { where: []u8, message: []u8, cause: ?anyerror = null };
 
 /// Everything fx read from one file. Owns its memory; free it with deinit.
 pub const File = struct {
     hooks: []Hook = &.{},
     diagnostics: []Diagnostic = &.{},
-    /// The profile file asked fx to read hooks from Claude Code settings files.
-    claude_settings: bool = false,
 
     pub fn deinit(self: *File, alloc: std.mem.Allocator) void {
         for (self.hooks) |*hook| freeHook(alloc, hook);
@@ -60,8 +66,6 @@ pub const ParseOptions = struct {
     layer: Layer,
     /// For the profile file: also read `workspaces["<workspace_root>"].hooks`.
     workspace_root: ?[]const u8 = null,
-    /// Report keys fx does not know. Off for Claude Code settings files, which hold other settings.
-    report_unknown_keys: bool = true,
 };
 
 /// Parses `bytes`. The caller owns the result. Only running out of memory is an error;
@@ -70,9 +74,9 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions)
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            const message = try alloc.print("not valid JSON: {s}", .{@errorName(err)});
-            defer alloc.free(message);
-            return singleDiagnostic(alloc, "", message);
+            var file = try singleDiagnostic(alloc, "", "not valid JSON");
+            file.diagnostics[0].cause = err;
+            return file;
         },
     };
     defer parsed.deinit();
@@ -178,8 +182,6 @@ const Builder = struct {
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     /// Whether the cap diagnostic was already added.
     capped: bool = false,
-    /// Whether the profile file asked for Claude Code settings files.
-    claude_settings: bool = false,
 
     fn deinit(self: *Builder) void {
         for (self.hooks.items) |*hook| freeHook(self.alloc, hook);
@@ -196,38 +198,43 @@ const Builder = struct {
         errdefer file.deinit(self.alloc);
         file.hooks = try self.hooks.toOwnedSlice(self.alloc);
         file.diagnostics = try self.diagnostics.toOwnedSlice(self.alloc);
-        file.claude_settings = self.claude_settings;
         return file;
     }
 
-    fn report(self: *Builder, where: []const u8, message: []const u8) std.mem.Allocator.Error!void {
+    noinline fn report(self: *Builder, where: []const u8, message: []const u8) std.mem.Allocator.Error!void {
+        const owned_message = try self.alloc.dupe(u8, message);
+        try self.reportOwned(where, owned_message);
+    }
+
+    noinline fn reportOwned(self: *Builder, where: []const u8, owned_message: []u8) std.mem.Allocator.Error!void {
+        errdefer self.alloc.free(owned_message);
         const owned_where = try self.alloc.dupe(u8, where);
         errdefer self.alloc.free(owned_where);
-        const owned_message = try self.alloc.dupe(u8, message);
-        errdefer self.alloc.free(owned_message);
         try self.diagnostics.append(self.alloc, .{ .where = owned_where, .message = owned_message });
     }
 
-    /// Reports each key that `isKnown` does not accept, when the file asks for unknown keys to be reported.
-    fn reportUnknownKeys(
+    noinline fn concat3(self: *Builder, a: []const u8, b: []const u8, c: []const u8) std.mem.Allocator.Error![]u8 {
+        return std.mem.concat(self.alloc, u8, &.{ a, b, c });
+    }
+
+    noinline fn reportParts(self: *Builder, where: []const u8, a: []const u8, b: []const u8, c: []const u8) std.mem.Allocator.Error!void {
+        const message = try self.concat3(a, b, c);
+        try self.reportOwned(where, message);
+    }
+
+    /// Reports each key that `isKnown` does not accept.
+    noinline fn reportUnknownKeys(
         self: *Builder,
         where: []const u8,
         keys: []const []const u8,
         isKnown: *const fn ([]const u8) bool,
     ) std.mem.Allocator.Error!void {
-        if (!self.options.report_unknown_keys) return;
         for (keys) |key| {
             if (isKnown(key)) continue;
-            const key_path = try self.alloc.print("{s}.{s}", .{ where, key });
+            const key_path = try self.concat3(where, ".", key);
             defer self.alloc.free(key_path);
-            try self.reportFormat(key_path, "unknown key \"{s}\"", .{key});
+            try self.reportParts(key_path, "unknown key \"", key, "\"");
         }
-    }
-
-    fn reportFormat(self: *Builder, where: []const u8, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
-        const message = try self.alloc.print(fmt, args);
-        defer self.alloc.free(message);
-        try self.report(where, message);
     }
 
     fn readTop(self: *Builder, root: std.json.Value) std.mem.Allocator.Error!void {
@@ -241,30 +248,19 @@ const Builder = struct {
         if (root.object.get("workspaces")) |workspaces_value| {
             try self.readWorkspaces(workspaces_value);
         }
-        if (root.object.get("claude_settings")) |claude_value| {
-            if (self.options.layer == .profile) {
-                if (claude_value != .bool) {
-                    try self.report("claude_settings", "claude_settings must be true or false");
-                } else {
-                    self.claude_settings = claude_value.bool;
-                }
-            } else if (self.options.report_unknown_keys) {
-                try self.report("claude_settings", "claude_settings is read only from the profile hook file");
-            }
+        if (root.object.get(removed_claude_settings_key) != null) {
+            try self.report(removed_claude_settings_key, removed_claude_settings_message);
         }
         for (root.object.keys()) |key| {
             if (std.mem.eql(u8, key, "hooks") or std.mem.eql(u8, key, "workspaces") or
-                std.mem.eql(u8, key, "claude_settings") or std.mem.eql(u8, key, "$schema")) continue;
-            if (!self.options.report_unknown_keys) continue;
-            try self.reportFormat(key, "unknown key \"{s}\"", .{key});
+                std.mem.eql(u8, key, removed_claude_settings_key) or std.mem.eql(u8, key, "$schema")) continue;
+            try self.reportParts(key, "unknown key \"", key, "\"");
         }
     }
 
     fn readWorkspaces(self: *Builder, value: std.json.Value) std.mem.Allocator.Error!void {
         if (self.options.layer != .profile) {
-            if (self.options.report_unknown_keys) {
-                try self.report("workspaces", "workspaces is read only from the profile hook file");
-            }
+            try self.report("workspaces", "workspaces is read only from the profile hook file");
             return;
         }
         if (value != .object) {
@@ -278,18 +274,18 @@ const Builder = struct {
             return;
         }
 
-        const prefix = try self.alloc.print("workspaces[\"{s}\"].hooks", .{root});
+        const prefix = try self.concat3("workspaces[\"", root, "\"].hooks");
         defer self.alloc.free(prefix);
         if (entry.object.get("hooks")) |hooks_value| {
             try self.readEvents(hooks_value, .workspace, prefix);
         }
-        if (self.options.report_unknown_keys) {
-            for (entry.object.keys()) |key| {
-                if (std.mem.eql(u8, key, "hooks")) continue;
-                const where = try self.alloc.print("workspaces[\"{s}\"].{s}", .{ root, key });
-                defer self.alloc.free(where);
-                try self.reportFormat(where, "unknown key \"{s}\"", .{key});
-            }
+        for (entry.object.keys()) |key| {
+            if (std.mem.eql(u8, key, "hooks")) continue;
+            const where = try self.concat3("workspaces[\"", root, "\"]");
+            defer self.alloc.free(where);
+            const key_path = try self.concat3(where, ".", key);
+            defer self.alloc.free(key_path);
+            try self.reportParts(key_path, "unknown key \"", key, "\"");
         }
     }
 
@@ -304,15 +300,15 @@ const Builder = struct {
             return;
         }
         for (value.object.keys(), value.object.values()) |key, event_value| {
-            const where = try self.alloc.print("{s}.{s}", .{ prefix, key });
+            const where = try self.concat3(prefix, ".", key);
             defer self.alloc.free(where);
 
             const name = event.EventName.fromFileName(key) orelse {
-                try self.reportFormat(where, "unknown event \"{s}\"", .{key});
+                try self.reportParts(where, "unknown event \"", key, "\"");
                 continue;
             };
             if (event_value != .array) {
-                try self.reportFormat(where, "{s} must be a list", .{key});
+                try self.reportParts(where, "", key, " must be a list");
                 continue;
             }
             for (event_value.array.items, 0..) |group, index| {
@@ -346,7 +342,7 @@ const Builder = struct {
             matcher_text = matcher_value.string;
         }
         if (name.capabilities().match == .none and matcher_text.len > 0 and !std.mem.eql(u8, matcher_text, "*")) {
-            try self.reportFormat(where, "{s} has no matcher; this matcher is ignored", .{name.fileName()});
+            try self.reportParts(where, "", name.fileName(), " has no matcher; this matcher is ignored");
             matcher_text = "";
         }
         {
@@ -381,11 +377,11 @@ const Builder = struct {
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidMatcher => {
-                try self.reportFormat(where, "matcher \"{s}\" is not valid", .{matcher_text});
+                try self.reportParts(where, "matcher \"", matcher_text, "\" is not valid");
                 return null;
             },
             error.MatcherTooLong => {
-                try self.reportFormat(where, "matcher is longer than {d} bytes", .{limits.matcher_bytes});
+                try self.report(where, comptime std.fmt.comptimePrint("matcher is longer than {d} bytes", .{limits.matcher_bytes}));
                 return null;
             },
         }
@@ -402,10 +398,10 @@ const Builder = struct {
         if (self.hooks.items.len >= limits.hooks_per_file) {
             if (!self.capped) {
                 self.capped = true;
-                try self.reportFormat(where, "this file has more than {d} hooks; fx reads the first {d}", .{
+                try self.report(where, comptime std.fmt.comptimePrint("this file has more than {d} hooks; fx reads the first {d}", .{
                     limits.hooks_per_file,
                     limits.hooks_per_file,
-                });
+                }));
             }
             return;
         }
@@ -428,7 +424,7 @@ const Builder = struct {
             if (std.mem.eql(u8, type_text, "http") or std.mem.eql(u8, type_text, "prompt") or
                 std.mem.eql(u8, type_text, "agent") or std.mem.eql(u8, type_text, "mcp_tool"))
             {
-                try self.reportFormat(where, "type \"{s}\" is not supported yet", .{type_text});
+                try self.reportParts(where, "type \"", type_text, "\" is not supported yet");
             } else {
                 try self.report(where, "type must be \"command\"");
             }
@@ -518,10 +514,10 @@ const Builder = struct {
             const scaled = @round(seconds * @as(f64, ms_per_second));
             if (scaled > @as(f64, @floatFromInt(limits.max_timeout_ms))) {
                 timeout_ms = limits.max_timeout_ms;
-                try self.reportFormat(where, "timeout is above {d} seconds; fx uses {d}", .{
+                try self.report(where, comptime std.fmt.comptimePrint("timeout is above {d} seconds; fx uses {d}", .{
                     limits.max_timeout_ms / ms_per_second,
                     limits.max_timeout_ms / ms_per_second,
-                });
+                }));
             } else if (scaled < 1.0) {
                 timeout_ms = 1;
             } else {
@@ -572,7 +568,7 @@ const Builder = struct {
         var explicit_id: ?[]const u8 = null;
         if (value.object.get("id")) |id_value| {
             if (id_value != .string or !validId(id_value.string)) {
-                try self.reportFormat(where, "id must be 1 to {d} letters, digits, dots, dashes, or underscores", .{limits.hook_id_bytes});
+                try self.report(where, comptime std.fmt.comptimePrint("id must be 1 to {d} letters, digits, dots, dashes, or underscores", .{limits.hook_id_bytes}));
                 return;
             }
             explicit_id = id_value.string;
@@ -601,7 +597,7 @@ const Builder = struct {
 
         for (self.hooks.items) |existing| {
             if (!std.mem.eql(u8, existing.id, id_owned.?)) continue;
-            try self.reportFormat(where, "id \"{s}\" is used twice; this hook is skipped", .{id_owned.?});
+            try self.reportParts(where, "id \"", id_owned.?, "\" is used twice; this hook is skipped");
             return;
         }
 
@@ -953,7 +949,8 @@ test "a file that is not JSON is reported" {
         defer file.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
         try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expect(std.mem.startsWith(u8, file.diagnostics[0].message, "not valid JSON: "));
+        try std.testing.expectEqualStrings("not valid JSON", file.diagnostics[0].message);
+        try std.testing.expectEqual(@as(?anyerror, error.UnexpectedEndOfInput), file.diagnostics[0].cause);
     }
     {
         var file = try parse(alloc, "[]", .{ .layer = .profile });
@@ -963,21 +960,12 @@ test "a file that is not JSON is reported" {
     }
 }
 
-test "unknown keys are reported only when asked" {
+test "unknown keys are reported" {
     const alloc = std.testing.allocator;
-    const text = "{\"hooks\":{},\"foo\":1}";
-
-    {
-        var file = try parse(alloc, text, .{ .layer = .profile });
-        defer file.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expectEqualStrings("unknown key \"foo\"", file.diagnostics[0].message);
-    }
-    {
-        var file = try parse(alloc, text, .{ .layer = .profile, .report_unknown_keys = false });
-        defer file.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
-    }
+    var file = try parse(alloc, "{\"hooks\":{},\"foo\":1}", .{ .layer = .profile });
+    defer file.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+    try std.testing.expectEqualStrings("unknown key \"foo\"", file.diagnostics[0].message);
 }
 
 test "the profile file reads the workspace hooks for its root" {
@@ -1081,12 +1069,12 @@ test "the hash covers the timeout but not the id" {
     try std.testing.expectEqualSlices(u8, &base_file.hooks[0].hash, &named_file.hooks[0].hash);
 }
 
-test "a Claude Code settings file loads its command hooks" {
+test "a hook copied from a Claude Code settings file loads, and its matcher names fx's tools" {
     const alloc = std.testing.allocator;
     const text =
-        \\{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"npx prettier --write","statusMessage":"fmt"}]}]}}
+        \\{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"npx prettier --write","statusMessage":"fmt"}]}]}}
     ;
-    var file = try parse(alloc, text, .{ .layer = .claude_user, .report_unknown_keys = false });
+    var file = try parse(alloc, text, .{ .layer = .profile });
     defer file.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), file.hooks.len);
@@ -1131,35 +1119,16 @@ test "the number of hooks in a file is capped" {
     try std.testing.expectEqualStrings("this file has more than 256 hooks; fx reads the first 256", file.diagnostics[0].message);
 }
 
-test "the profile file may ask for Claude Code settings" {
+test "claude_settings is reported as removed in every hook file, and reads no Claude Code settings" {
     const alloc = std.testing.allocator;
-
-    {
-        var file = try parse(alloc, "{\"claude_settings\":true,\"hooks\":{}}", .{ .layer = .profile });
-        defer file.deinit(alloc);
-        try std.testing.expect(file.claude_settings);
-        try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
-    }
-    {
-        var file = try parse(alloc, "{\"claude_settings\":\"yes\"}", .{ .layer = .profile });
-        defer file.deinit(alloc);
-        try std.testing.expect(!file.claude_settings);
-        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expectEqualStrings("claude_settings", file.diagnostics[0].where);
-        try std.testing.expectEqualStrings("claude_settings must be true or false", file.diagnostics[0].message);
-    }
-    {
-        var file = try parse(alloc, "{\"claude_settings\":true}", .{ .layer = .project });
-        defer file.deinit(alloc);
-        try std.testing.expect(!file.claude_settings);
-        try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
-        try std.testing.expectEqualStrings("claude_settings", file.diagnostics[0].where);
-        try std.testing.expectEqualStrings("claude_settings is read only from the profile hook file", file.diagnostics[0].message);
-    }
-    {
-        var file = try parse(alloc, "{\"claude_settings\":true}", .{ .layer = .claude_user, .report_unknown_keys = false });
-        defer file.deinit(alloc);
-        try std.testing.expect(!file.claude_settings);
-        try std.testing.expectEqual(@as(usize, 0), file.diagnostics.len);
+    for ([_]Layer{ .profile, .project }) |layer| {
+        for ([_][]const u8{ "{\"claude_settings\":true,\"hooks\":{}}", "{\"claude_settings\":\"yes\"}" }) |text| {
+            var file = try parse(alloc, text, .{ .layer = layer });
+            defer file.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 0), file.hooks.len);
+            try std.testing.expectEqual(@as(usize, 1), file.diagnostics.len);
+            try std.testing.expectEqualStrings("claude_settings", file.diagnostics[0].where);
+            try std.testing.expectEqualStrings(removed_claude_settings_message, file.diagnostics[0].message);
+        }
     }
 }

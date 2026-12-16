@@ -7,6 +7,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const native_keychain = @import("native_keychain.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const secret = @import("../auth/secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
@@ -179,4 +181,103 @@ test "Keychain reads over libc return the reply and leave the marker to the scan
 fn expectMarkerFirst(reply: []const u8, first: []const u8, second: []const u8) !void {
     try std.testing.expect(std.mem.startsWith(u8, reply, first));
     try std.testing.expect(std.mem.startsWith(u8, reply[first.len..], second));
+}
+
+test "a Keychain read refuses a reply larger than the key cap and wipes it" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(trace_dir);
+    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "oversize.log" });
+    defer std.testing.allocator.free(trace_path);
+    try debug_trace.configure(.{ .file_path = trace_path });
+    defer debug_trace.shutdown();
+
+    // Stream over max_key_reply_bytes is rejected while reading.
+    const marker = "KEYCHAIN_OVERSIZE_MARK";
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
+        const argv = replyArgv(marker, "16384", "; printf '\\n'");
+        try std.testing.expectError(
+            error.KeychainReplyTooLarge,
+            native_keychain.loadFromChild(scan.allocator(), &argv),
+        );
+        try scan.expectWiped();
+    }
+
+    // Exact max_stored_key_bytes + 1 without trailing newline is also refused after trim.
+    {
+        const over_by_one_marker = "KEYCHAIN_OVERONE_MARK";
+        var scan: testing_allocator.ReleaseScan = .{ .needle = over_by_one_marker };
+        var len_buf: [16]u8 = undefined;
+        const filler_len = try std.mem.print(&len_buf, "{d}", .{native_keychain.max_stored_key_bytes + 1 - over_by_one_marker.len});
+        const argv = replyArgv(over_by_one_marker, filler_len, "");
+        try std.testing.expectError(
+            error.KeychainReplyTooLarge,
+            native_keychain.loadFromChild(scan.allocator(), &argv),
+        );
+        try scan.expectWiped();
+    }
+
+    // Exact max_stored_key_bytes with trailing newline succeeds and wipes intermediate buffers.
+    {
+        const exact_marker = "KEYCHAIN_EXACT_MARK";
+        var scan: testing_allocator.ReleaseScan = .{ .needle = exact_marker };
+        var len_buf: [16]u8 = undefined;
+        const filler_len = try std.mem.print(&len_buf, "{d}", .{native_keychain.max_stored_key_bytes - exact_marker.len});
+        const argv = replyArgv(exact_marker, filler_len, "; printf '\\n'");
+        const key = (try native_keychain.loadFromChild(scan.allocator(), &argv)) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(native_keychain.max_stored_key_bytes, key.len);
+        secret.zeroAndFree(scan.allocator(), key);
+        try scan.expectWiped();
+    }
+
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "oversize.log", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "err=KeychainReplyTooLarge") != null);
+    try std.testing.expect(std.mem.find(u8, trace, marker) == null);
+    try std.testing.expect(std.mem.find(u8, trace, "KEYCHAIN_OVERONE_MARK") == null);
+}
+
+test "a Keychain read stops a child that sleeps past the deadline and wipes partial output" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(trace_dir);
+    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "timeout.log" });
+    defer std.testing.allocator.free(trace_path);
+    try debug_trace.configure(.{ .file_path = trace_path });
+    defer debug_trace.shutdown();
+
+    const marker = "KEYCHAIN_TIMEOUT_MARK";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
+    const half = marker.len / 2;
+    const argv = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        "printf '%s%s' \"$1\" \"$2\"; exec sleep 12",
+        "sh",
+        marker[0..half],
+        marker[half..],
+    };
+    const started_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    try std.testing.expectError(
+        error.KeychainReadTimedOut,
+        native_keychain.loadFromChildWithTimeout(scan.allocator(), &argv, 200),
+    );
+    const elapsed_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started_ns;
+    try std.testing.expect(elapsed_ns < 2_000 * std.time.ns_per_ms);
+    try scan.expectWiped();
+
+    const trace = try tmp.dir.readFileAlloc(std.testing.io, "timeout.log", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "err=KeychainReadTimedOut") != null);
+    try std.testing.expect(std.mem.find(u8, trace, marker) == null);
 }

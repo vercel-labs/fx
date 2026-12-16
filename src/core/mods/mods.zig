@@ -4,6 +4,7 @@
 //! contracts and provides the production `Ops` backed by `src/core/shared/io.zig`.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const io_mod = @import("../shared/io.zig");
 const bounded_process = @import("../shared/bounded_process.zig");
@@ -668,6 +669,7 @@ fn prepareFrom(
         }
     }
 
+    // check_alloc_literals: `owned` is `arena.allocator()`, a `std.heap.ArenaAllocator` made at this function's start.
     return .{ .prepared = .{
         .manifest = decoded,
         .providers = providers_reg,
@@ -823,8 +825,8 @@ pub fn loadModProvidersInto(
     if (scanned.entries.len == 0 and !scanned.over_limit) return .{};
 
     const owned = target_arena.allocator();
-    var entries: std.ArrayList(ModProviderEntry) = .empty;
-    var problems: std.ArrayList([]u8) = .empty;
+    var entries: collections.List(ModProviderEntry) = .empty;
+    var problems: collections.List([]u8) = .empty;
 
     for (scanned.entries) |item| {
         if (!manifest.validName(item.base)) {
@@ -987,14 +989,27 @@ fn acquireRealModLock(
     var lock_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, locks_dir_name);
     defer lock_dir.close();
 
-    const lock = io_mod.acquireTimedAdvisoryLockWithOps(&lock_dir, name, deadline_ms, .{}) catch |err| switch (err) {
+    // A cancel of the task that waits ends the wait at its next try, not at its deadline.
+    var canceled: std.atomic.Value(bool) = .init(false);
+    const ops: io_mod.LockOps = .{ .ctx = &canceled, .sleep_ms = sleepUntilCanceled };
+    const lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(&lock_dir, name, deadline_ms, &canceled, ops) catch |err| switch (err) {
         error.LockBusy => return .busy,
+        error.Cancelled => return error.Canceled,
         else => return err,
     };
     return .{ .acquired = .{
         .file = lock.file,
         .release_fn = releaseRealModLock,
     } };
+}
+
+/// The store lock wait's sleep between tries. A cancel of the waiting task ends the sleep, and `context`, the wait's
+/// `std.atomic.Value(bool)`, keeps it, so the wait stops at its next try: std.Io reports a cancel only once.
+fn sleepUntilCanceled(context: ?*anyopaque, millis: u64) void {
+    const canceled: *std.atomic.Value(bool) = @ptrCast(@alignCast(context.?));
+    io_mod.getIo().sleep(.fromMilliseconds(@intCast(millis)), .awake) catch |err| switch (err) {
+        error.Canceled => canceled.store(true, .release),
+    };
 }
 
 fn releaseRealModLock(self: *store.Lock, _: std.Io) void {
@@ -1023,7 +1038,7 @@ fn gitRun(alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
 
 fn gitCommit(alloc: std.mem.Allocator, repo: []const u8, message: []const u8) !void {
     _ = try gitRun(alloc, &.{ "git", "-C", repo, "add", "-A" });
-    var argv: std.ArrayList([]const u8) = .empty;
+    var argv: collections.List([]const u8) = .empty;
     try argv.appendSlice(alloc, &.{ "git", "-C", repo, "-c", "user.name=fx test", "-c", "user.email=test@example.com" });
     try argv.appendSlice(alloc, &.{ "-c", "commit.gpgsign=false", "commit", "-q", "-m", message });
     _ = try gitRun(alloc, argv.items);

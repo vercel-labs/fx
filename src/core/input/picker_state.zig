@@ -1,55 +1,55 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("file_picker_path.zig");
 const file_completion_state = @import("file_completion_state.zig");
+const recent_files = @import("recent_files.zig");
 const editor_state = @import("editor_state.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
+const picker_columns = @import("picker_columns.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ModelPickerStage = enum {
-    model,
-    effort,
-    fast,
-};
-
-/// Columns of the `/provider` picker, left to right. Each stage owns one
-/// whitespace-free token in the composer, so the next column anchors under the
-/// argument it belongs to.
-pub const ProviderPickerStage = enum {
-    provider,
-    method,
-    team,
-    /// Which detected key to use, or `new` to paste one.
-    key_source,
-    /// Not a list: the column is the masked API key field.
-    api_key,
-};
+pub const ModelPickerStage = picker_columns.ModelPickerStage;
+pub const ProviderPickerStage = picker_columns.ProviderPickerStage;
 
 pub const InlinePickerKind = enum {
     slash,
     model,
+    copy,
     provider,
     file,
     skill,
 };
 
-const InlinePickerSuppression = union(enum) {
-    dismissed_until_trigger_change: InlinePickerKind,
-    history_slash_recall_until_edit,
+/// The level an untouched Enter wrote into the `/model` text, and that text.
+pub const UntouchedEffort = struct {
+    level: types.ReasoningEffort,
+    text_len: usize,
+    text_hash: u64,
 
-    fn kind(self: InlinePickerSuppression) InlinePickerKind {
-        return switch (self) {
-            .dismissed_until_trigger_change => |suppressed_kind| suppressed_kind,
-            .history_slash_recall_until_edit => .slash,
-        };
+    pub fn of(level: types.ReasoningEffort, text: []const u8) UntouchedEffort {
+        return .{ .level = level, .text_len = text.len, .text_hash = std.hash.Wyhash.hash(0, text) };
+    }
+
+    /// The text still starts with the text the level was written in, so
+    /// only the speed query after it changed.
+    pub fn holds(self: UntouchedEffort, text: []const u8) bool {
+        if (text.len < self.text_len) return false;
+        return std.hash.Wyhash.hash(0, text[0..self.text_len]) == self.text_hash;
     }
 };
 
 pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafast" };
 
+/// `/copy` and its picker read at most this many of the newest replies.
+pub const max_copy_replies = 3;
+
 /// The composer text that opens the effort column for the current model.
 pub const effort_prefix = "/effort ";
+/// The composer text that opens the `/model` columns.
+pub const model_prefix = "/model ";
 
 /// `/login` is an alias of `/provider`: both open the same columnar picker.
 /// Typed text keeps whichever spelling the user wrote; executing the bare
@@ -67,15 +67,30 @@ pub const ModelPickerQuery = struct {
     query: []const u8,
     token_start: usize,
     command: ModelPickerCommand = .model,
+    /// The catalog id the text picked, in the effort and speed columns of
+    /// `/model`. Borrows the catalog's storage.
+    model: []const u8 = "",
+    /// The level the text picked, in the speed column.
+    effort: types.ReasoningEffort = .auto,
+    /// The picked model's capabilities, from the one read that chose the
+    /// column, so the column and the pick never see two catalogs.
+    capabilities: model_capabilities.Capabilities = .{},
 };
 
-pub const ProviderPickerQuery = struct {
-    stage: ProviderPickerStage,
-    /// The `/provider ` or `/login ` the user typed, kept verbatim so rewriting
-    /// the composer does not swap one alias for the other.
+/// A `/model ` or `/effort ` command in the composer, before its columns are
+/// read: the words after `args_start` say which column is active.
+pub const ModelCommand = struct {
+    command: ModelPickerCommand,
+    args_start: usize,
+};
+
+/// A `/provider ` or `/login ` command in the composer, before its columns
+/// are read: the words after `args_start` say which column is active.
+pub const ProviderCommand = struct {
+    /// The alias the person typed, kept verbatim so rewriting the composer
+    /// does not swap one alias for the other.
     prefix: []const u8,
-    query: []const u8,
-    token_start: usize,
+    args_start: usize,
 };
 
 pub const FilePickerQuery = file_picker_path.Query;
@@ -136,24 +151,53 @@ const FileListingWait = struct {
     }
 };
 
-/// Owns layout-independent composer picker state. Call `deinit` with the
-/// allocator used by `beginModelPickerFlow`.
-pub const State = struct {
+/// The row a draft's `$` list highlights: the skill at `path`, in the list
+/// of the `$` word that starts at `start`, with the list's first row shown.
+pub const SkillHighlight = struct {
+    start: usize,
+    path: []const u8,
+    window_start: usize,
+};
+
+/// What the lists of one draft hold: the row the person moved each list's
+/// highlight to, and the replies and files its `/copy` and `@` lists are
+/// bound to. It belongs to the draft, so it moves with the draft wherever
+/// the draft goes (`composer_stash`), as the Esc hide record does
+/// (`editor_state.State.hidden_list`): no other draft's list shows or takes
+/// it. Call `deinit` with the allocator used by `State.highlightModel` and
+/// the file picker.
+pub const DraftLists = struct {
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
-    inline_picker_suppression: ?InlinePickerSuppression = null,
-    model_completion_index: usize = 0,
+    /// The arrows moved the slash list's highlight since the text changed,
+    /// so a list that starts on a row of its own, as `/theme` starts on the
+    /// theme in use, keeps the row the person chose.
+    slash_completion_moved: bool = false,
+    copy_completion_index: usize = 0,
+    copy_completion_window_start: usize = 0,
+    copy_completion_moved: bool = false,
+    copy_snapshot_lengths: [max_copy_replies]usize = @splat(0),
+    copy_snapshot_hashes: [max_copy_replies]u64 = @splat(0),
+    copy_snapshot_count: ?usize = null,
+    copy_snapshot_agent: usize = 0,
+    copy_snapshot_stale: bool = false,
+    /// The model the person moved the `/model` column's highlight to, or
+    /// empty for the model in use (`picker_columns.highlightRow`). Owned.
+    model_highlight: std.ArrayList(u8) = .empty,
     model_completion_window_start: usize = 0,
-    model_completion_anchor_current: bool = false,
-    model_picker_stage: ModelPickerStage = .model,
-    model_picker_pending_model: std.ArrayList(u8) = .empty,
-    model_picker_effort_index: usize = 0,
+    /// The level the person moved the effort column's highlight to, or null
+    /// for the level in use.
+    effort_highlight: ?types.ReasoningEffort = null,
     model_picker_effort_window_start: usize = 0,
-    model_picker_fast_index: usize = 0,
+    /// The speed, one of `model_picker_speed_options`, the person moved the
+    /// speed column's highlight to, or null for the speed in use.
+    speed_highlight: ?[]const u8 = null,
     model_picker_fast_window_start: usize = 0,
-    provider_picker_stage: ProviderPickerStage = .provider,
-    provider_picker_pending_provider: std.ArrayList(u8) = .empty,
-    provider_picker_pending_method: std.ArrayList(u8) = .empty,
+    /// The level an Enter in the effort column wrote while nothing was moved
+    /// or typed there: the level in use. A pick that still holds it keeps
+    /// the saved effort, which this model may not offer. An edit of the text
+    /// it was written in forgets it.
+    untouched_effort: ?UntouchedEffort = null,
     provider_column_index: usize = 0,
     provider_column_window_start: usize = 0,
     method_column_index: usize = 0,
@@ -162,121 +206,255 @@ pub const State = struct {
     team_column_window_start: usize = 0,
     key_source_column_index: usize = 0,
     key_source_column_window_start: usize = 0,
+    /// The skill the draft's `$` list highlights, by its path, which names one
+    /// row even when two sources hold skills of the same name; empty while
+    /// no `$` list shows. A list that opens again on the same `$` word finds
+    /// it among the rows the catalog lists then. Owned.
+    skill_highlight_path: std.ArrayList(u8) = .empty,
+    /// Where the `$` word starts whose list highlights `skill_highlight_path`.
+    skill_highlight_start: usize = 0,
+    skill_window_start: usize = 0,
     file_completion: file_completion_state.State = .{},
     // The ordinal is meaningful only within file_completion's presented rows.
     file_completion_index: usize = 0,
     file_completion_window_start: usize = 0,
-    file_picker_episode_seen: bool = false,
-    file_listing_wait: FileListingWait = .{},
+    /// The files the open `@` picker lists first, taken when it opened. Held
+    /// behind a pointer so this state's default value stays small. Owned.
+    recent_files: ?*recent_files.RecentFiles = null,
 
-    pub fn initInto(self: *State) void {
-        const state_info = @typeInfo(State).@"struct";
-        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+    pub fn initInto(self: *DraftLists) void {
+        const lists_info = @typeInfo(DraftLists).@"struct";
+        inline for (lists_info.field_names, lists_info.field_types, lists_info.field_attrs) |field_name, field_type, field_attrs| {
             if (comptime std.mem.eql(u8, field_name, "file_completion")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
         self.file_completion.initInto();
     }
 
-    pub fn deinit(self: *State, alloc: Allocator) void {
+    pub fn deinit(self: *DraftLists, alloc: Allocator) void {
         self.file_completion.deinit(alloc);
-        self.model_picker_pending_model.deinit(alloc);
-        self.provider_picker_pending_provider.deinit(alloc);
-        self.provider_picker_pending_method.deinit(alloc);
-        const state_info = @typeInfo(State).@"struct";
-        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+        if (self.recent_files) |storage| alloc.destroy(storage);
+        self.model_highlight.deinit(alloc);
+        self.skill_highlight_path.deinit(alloc);
+        const lists_info = @typeInfo(DraftLists).@"struct";
+        inline for (lists_info.field_names, lists_info.field_types, lists_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
             if (comptime std.mem.eql(u8, field_name, "file_completion")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
     }
+};
+
+/// Owns layout-independent composer picker state. Call `deinit` with the
+/// allocator used by `highlightModel`.
+pub const State = struct {
+    /// The lists of the draft the composer shows.
+    draft: DraftLists = .{},
+    /// Labels built from the replies `draft` is bound to, for the `/copy`
+    /// list, until the binding changes.
+    copy_completion_storage: std.ArrayList(u8) = .empty,
+    copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
+    copy_completion_labels: std.ArrayList([]const u8) = .empty,
+    copy_completion_cached: bool = false,
+    /// The person opened the masked key field from the `/provider` picker,
+    /// so the field is its column. The auth runtime owns the field's bytes
+    /// and their save; this holds until both end or the column's line leaves
+    /// the composer (`provider_picker_runtime.closeKeyColumn`).
+    key_field_open: bool = false,
+    /// The provider whose method column asked for the team list that is
+    /// loading. The text can name another provider by the time the list
+    /// arrives, and the list applies only to this one.
+    team_list_provider: ?model_provider.ProviderId = null,
+    file_picker_episode_seen: bool = false,
+    file_listing_wait: FileListingWait = .{},
+
+    pub fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.draft.initInto();
+    }
+
+    pub fn deinit(self: *State, alloc: Allocator) void {
+        self.draft.deinit(alloc);
+        self.copy_completion_storage.deinit(alloc);
+        self.copy_completion_all_labels.deinit(alloc);
+        self.copy_completion_labels.deinit(alloc);
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            // The child's owner already restored its defaults.
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
+    /// Moves the lists of the draft that leaves the composer out, and leaves
+    /// the lists of an empty draft. The `@` list's folder request ends with
+    /// the draft, so it lists again when the draft comes back (`putDraft`).
+    /// Never fails, so a draft never parts from its lists.
+    pub fn takeDraft(self: *State) DraftLists {
+        var lists = self.draft;
+        lists.file_completion.park();
+        self.draft.initInto();
+        self.copy_completion_cached = false;
+        return lists;
+    }
+
+    /// Gives the composer the lists of the draft that comes back, and frees
+    /// the ones it held. Leaves `lists` empty.
+    pub fn putDraft(self: *State, alloc: Allocator, lists: *DraftLists) void {
+        self.draft.deinit(alloc);
+        self.draft = lists.*;
+        lists.initInto();
+        self.copy_completion_cached = false;
+    }
 
     pub fn resetInlinePickerEpisode(self: *State) void {
-        self.file_completion.invalidate();
-        self.slash_completion_index = 0;
-        self.slash_completion_window_start = 0;
-        self.inline_picker_suppression = null;
+        self.draft.file_completion.invalidate();
+        self.draft.slash_completion_index = 0;
+        self.draft.slash_completion_window_start = 0;
+        self.draft.slash_completion_moved = false;
+        self.draft.copy_completion_index = 0;
+        self.draft.copy_completion_window_start = 0;
+        self.draft.copy_completion_moved = false;
+        self.copy_completion_cached = false;
+        self.draft.copy_snapshot_count = null;
+        self.draft.copy_snapshot_stale = false;
     }
 
-    pub fn resetInlinePickerForHistoryRecall(self: *State, editor: *const editor_state.State) void {
+    /// Recalled text shows no picker list until the person edits it.
+    pub fn resetInlinePickerForHistoryRecall(self: *State, editor: *editor_state.State) void {
         self.resetInlinePickerEpisode();
-        self.inline_picker_suppression = suppressionForHistoryRecall(
-            self.inlinePickerTriggerKind(editor),
-        );
+        editor.hideListUntilEdit(.history_recall);
     }
 
-    pub fn dismissInlinePicker(self: *State, kind: InlinePickerKind) void {
-        if (kind == .file) self.file_completion.invalidate();
-        self.inline_picker_suppression = .{ .dismissed_until_trigger_change = kind };
+    /// Esc hides the list the text shows, `kind`, until the next edit of the
+    /// text, whatever the edit is. The editor keeps the record, so it holds
+    /// only for this text, whichever agent's composer shows it.
+    pub fn dismissInlinePicker(self: *State, editor: *editor_state.State, kind: InlinePickerKind) void {
+        if (kind == .file) self.draft.file_completion.invalidate();
+        editor.hideListUntilEdit(.escape);
     }
 
-    pub fn isInlinePickerDismissed(self: *const State, kind: InlinePickerKind) bool {
-        const suppression = self.inline_picker_suppression orelse return false;
-        return switch (suppression) {
-            .dismissed_until_trigger_change => |dismissed| dismissed == kind,
-            .history_slash_recall_until_edit => false,
-        };
+    /// No picker list shows: Esc or a history recall hid it, and the text has
+    /// not changed since.
+    pub fn isInlinePickerHidden(_: *const State, editor: *const editor_state.State) bool {
+        return editor.hiddenListReason() != null;
     }
 
-    pub fn isInlinePickerSuppressed(self: *const State, kind: InlinePickerKind) bool {
-        const suppression = self.inline_picker_suppression orelse return false;
-        return suppression.kind() == kind;
+    /// The person pressed Esc on the list for this text, so Enter sends the
+    /// text as typed.
+    pub fn isInlinePickerDismissed(_: *const State, editor: *const editor_state.State) bool {
+        return editor.hiddenListReason() == .escape;
     }
 
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
-        self.slash_completion_index = 0;
-        self.slash_completion_window_start = 0;
-        self.reconcileProviderPickerAfterEdit(editor);
-        self.inline_picker_suppression = suppressionAfterEdit(
-            self.inline_picker_suppression,
-            self.inlinePickerTriggerKind(editor),
-        );
+        self.draft.slash_completion_index = 0;
+        self.draft.slash_completion_window_start = 0;
+        self.draft.slash_completion_moved = false;
+        // The highlights belong to the `/model` or `/effort ` command they
+        // were made in, so a text that is no longer one forgets them.
+        if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
+        if (self.draft.untouched_effort) |untouched| {
+            if (!untouched.holds(editor.input.items)) self.draft.untouched_effort = null;
+        }
     }
 
-    /// An edit that breaks the committed provider or method token orphans the
-    /// later columns: the text no longer names the choice they refine. Degrade
-    /// to the provider column so the picker follows the text instead of dying.
-    fn reconcileProviderPickerAfterEdit(self: *State, editor: *const editor_state.State) void {
-        if (self.provider_picker_stage == .provider) return;
-        if (self.rawProviderPickerQuery(editor) != null) return;
-        const trimmed = editor.input.items[leadingWhitespaceLen(editor.input.items)..];
-        if (providerPickerPrefixLen(trimmed) == null) return;
-        self.clearProviderPickerFlow();
+    /// Keeps `value` as the picker's recent files. Without memory for them the
+    /// picker lists no recent files, which only changes its order.
+    pub fn setRecentFiles(self: *State, alloc: Allocator, value: *const recent_files.RecentFiles) void {
+        const storage = self.draft.recent_files orelse alloc.create(recent_files.RecentFiles) catch return;
+        storage.* = value.*;
+        self.draft.recent_files = storage;
+    }
+
+    /// The picker's recent files as slices that borrow this state.
+    pub fn recentFilePaths(self: *const State, out: *[recent_files.max_recent_files][]const u8) []const []const u8 {
+        const storage = self.draft.recent_files orelse return &.{};
+        return storage.paths(out);
     }
 
     pub fn resetFilePickerIndex(self: *State) void {
-        self.file_completion_index = 0;
-        self.file_completion_window_start = 0;
+        self.draft.file_completion_index = 0;
+        self.draft.file_completion_window_start = 0;
     }
 
     pub fn activeFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {
-        if (self.isInlinePickerSuppressed(.file)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return self.rawFilePickerQuery(editor);
     }
 
-    pub fn activeModelPickerQuery(self: *const State, editor: *const editor_state.State) ?ModelPickerQuery {
-        if (self.isInlinePickerSuppressed(.model)) return null;
-        return self.rawModelPickerQuery(editor);
+    pub fn activeCopyPickerQuery(self: *const State, editor: *const editor_state.State) ?ModelPickerQuery {
+        if (self.isInlinePickerHidden(editor)) return null;
+        return self.rawCopyPickerQuery(editor);
     }
 
-    pub fn activeProviderPickerQuery(self: *const State, editor: *const editor_state.State) ?ProviderPickerQuery {
-        if (self.isInlinePickerDismissed(.provider)) return null;
-        return self.rawProviderPickerQuery(editor);
+    pub fn rawCopyPickerQuery(_: *const State, editor: *const editor_state.State) ?ModelPickerQuery {
+        const items = editor.input.items;
+        const start = leadingWhitespaceLen(items);
+        const trimmed = items[start..];
+        // The router runs only the lowercase command, so only it opens the picker.
+        if (!std.mem.startsWith(u8, trimmed, "/copy")) return null;
+        if (trimmed.len > 5 and trimmed[5] != ' ') return null;
+        const token_start = start + @min(trimmed.len, 6);
+        return .{ .stage = .model, .query = items[token_start..], .token_start = token_start };
+    }
+
+    /// Bind the picker to its replies until the composer is edited or cleared.
+    /// It keeps each reply's length and hash, not its bytes, so its memory does
+    /// not grow with the replies (RULES.md R3.7). The hash only tells a changed
+    /// reply apart and guards no secret: a collision copies another target of
+    /// the same replies.
+    pub fn reconcileCopySnapshot(self: *State, agent: usize, replies: []const []const u8) bool {
+        std.debug.assert(replies.len <= self.draft.copy_snapshot_lengths.len);
+        if (self.draft.copy_snapshot_count == null) {
+            for (replies, 0..) |reply, i| {
+                self.draft.copy_snapshot_lengths[i] = reply.len;
+                self.draft.copy_snapshot_hashes[i] = std.hash.Wyhash.hash(0, reply);
+            }
+            self.draft.copy_snapshot_count = replies.len;
+            self.draft.copy_snapshot_agent = agent;
+            self.draft.copy_snapshot_stale = false;
+            return true;
+        }
+        if (self.draft.copy_snapshot_stale) return false;
+        const same = self.draft.copy_snapshot_agent == agent and self.draft.copy_snapshot_count.? == replies.len and for (replies, 0..) |reply, i| {
+            if (reply.len != self.draft.copy_snapshot_lengths[i] or std.hash.Wyhash.hash(0, reply) != self.draft.copy_snapshot_hashes[i]) break false;
+        } else true;
+        if (!same) self.draft.copy_snapshot_stale = true;
+        return same;
+    }
+
+    pub fn revealStaleCopyPicker(_: *State, editor: *editor_state.State) void {
+        editor.showHiddenList();
+    }
+
+    pub fn activeModelCommand(self: *const State, editor: *const editor_state.State) ?ModelCommand {
+        if (self.isInlinePickerHidden(editor)) return null;
+        return rawModelCommand(editor);
+    }
+
+    pub fn activeProviderCommand(self: *const State, editor: *const editor_state.State) ?ProviderCommand {
+        if (self.isInlinePickerHidden(editor)) return null;
+        return rawProviderCommand(editor);
     }
 
     pub fn activeInlineSkillQuery(self: *const State, editor: *const editor_state.State) ?InlineSkillQuery {
-        if (self.isInlinePickerSuppressed(.skill)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return findInlineSkillQuery(editor.input.items, editor.cursor);
     }
 
     pub fn activeInlineSlashQuery(self: *const State, editor: *const editor_state.State) ?InlineSlashQuery {
-        if (self.isInlinePickerSuppressed(.slash)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return findInlineSlashQuery(editor.input.items, editor.cursor);
     }
 
     fn rawFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {
-        if (self.rawModelPickerQuery(editor) != null) return null;
-        if (self.rawProviderPickerQuery(editor) != null) return null;
+        if (rawModelCommand(editor) != null) return null;
+        if (self.rawCopyPickerQuery(editor) != null) return null;
+        if (rawProviderCommand(editor) != null) return null;
         const command_text = std.mem.trimStart(u8, editor.input.items, " \t\r\n");
         if (tokenMatchesAt(command_text, 0, "/mcp")) return null;
         if (tokenMatchesAt(command_text, 0, "/hook")) return null;
@@ -285,8 +463,9 @@ pub const State = struct {
     }
 
     pub fn inlinePickerTriggerKind(self: *const State, editor: *const editor_state.State) ?InlinePickerKind {
-        if (self.rawModelPickerQuery(editor) != null) return .model;
-        if (self.rawProviderPickerQuery(editor) != null) return .provider;
+        if (rawModelCommand(editor) != null) return .model;
+        if (self.rawCopyPickerQuery(editor) != null) return .copy;
+        if (rawProviderCommand(editor) != null) return .provider;
         if (self.rawFilePickerQuery(editor) != null) return .file;
         if (findInlineSkillQuery(editor.input.items, editor.cursor) != null) return .skill;
         if (findInlineSlashQuery(editor.input.items, editor.cursor) != null) return .slash;
@@ -295,252 +474,141 @@ pub const State = struct {
         return null;
     }
 
-    fn rawModelPickerQuery(self: *const State, editor: *const editor_state.State) ?ModelPickerQuery {
-        const items = editor.input.items;
-        const trim_start = leadingWhitespaceLen(items);
-        const trimmed = items[trim_start..];
-        if (trimmed.len >= effort_prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..effort_prefix.len], effort_prefix)) return .{
-            .stage = .effort,
-            .command = .effort,
-            .query = trimmed[effort_prefix.len..],
-            .token_start = trim_start + effort_prefix.len,
-        };
-        const prefix = "/model ";
-        if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
-
-        switch (self.model_picker_stage) {
-            .model => return .{
-                .stage = .model,
-                .query = trimmed[prefix.len..],
-                .token_start = trim_start + prefix.len,
-            },
-            .effort => {
-                const token_start = modelPickerTokenStart(trimmed, self.model_picker_pending_model.items, .effort) orelse return null;
-                return .{
-                    .stage = .effort,
-                    .query = trimmed[token_start..],
-                    .token_start = trim_start + token_start,
-                };
-            },
-            .fast => {
-                const token_start = modelPickerTokenStart(trimmed, self.model_picker_pending_model.items, .fast) orelse return null;
-                return .{
-                    .stage = .fast,
-                    .query = trimmed[token_start..],
-                    .token_start = trim_start + token_start,
-                };
-            },
-        }
-    }
-
-    fn rawProviderPickerQuery(self: *const State, editor: *const editor_state.State) ?ProviderPickerQuery {
-        const items = editor.input.items;
-        const trim_start = leadingWhitespaceLen(items);
-        const trimmed = items[trim_start..];
-        const prefix_len = providerPickerPrefixLen(trimmed) orelse return null;
-
-        const stage = self.provider_picker_stage;
-        if (stage == .provider) return .{
-            .stage = .provider,
-            .prefix = trimmed[0..prefix_len],
-            .query = trimmed[prefix_len..],
-            .token_start = trim_start + prefix_len,
-        };
-
-        const method: ?[]const u8 = switch (stage) {
-            .team, .key_source, .api_key => self.provider_picker_pending_method.items,
-            .provider, .method => null,
-        };
-        const token_start = providerPickerTokenStart(
-            trimmed,
-            prefix_len,
-            self.provider_picker_pending_provider.items,
-            method,
-        ) orelse return null;
-        return .{
-            .stage = stage,
-            .prefix = trimmed[0..prefix_len],
-            .query = trimmed[token_start..],
-            .token_start = trim_start + token_start,
-        };
-    }
-
     /// The composer text changed, so whichever column is open no longer has a
     /// trustworthy highlighted row.
     pub fn resetActiveCompletionIndex(self: *State) void {
+        self.draft.copy_completion_index = 0;
+        self.draft.copy_completion_window_start = 0;
+        self.draft.copy_completion_moved = false;
+        self.copy_completion_cached = false;
+        self.draft.copy_snapshot_count = null;
+        self.draft.copy_snapshot_stale = false;
         self.resetActiveModelPickerIndex();
-        self.resetActiveProviderPickerIndex();
+        self.resetProviderHighlights();
     }
 
-    fn resetActiveProviderPickerIndex(self: *State) void {
-        switch (self.provider_picker_stage) {
-            .provider => {
-                self.provider_column_index = 0;
-                self.provider_column_window_start = 0;
-            },
-            .method => {
-                self.method_column_index = 0;
-                self.method_column_window_start = 0;
-            },
-            .team => {
-                self.team_column_index = 0;
-                self.team_column_window_start = 0;
-            },
-            .key_source => {
-                self.key_source_column_index = 0;
-                self.key_source_column_window_start = 0;
-            },
-            .api_key => {},
-        }
+    /// Every `/provider` column highlights its first row again. The text
+    /// says which column shows, so an edit may show any of them next.
+    pub fn resetProviderHighlights(self: *State) void {
+        self.draft.provider_column_index = 0;
+        self.draft.provider_column_window_start = 0;
+        self.draft.method_column_index = 0;
+        self.draft.method_column_window_start = 0;
+        self.draft.team_column_index = 0;
+        self.draft.team_column_window_start = 0;
+        self.draft.key_source_column_index = 0;
+        self.draft.key_source_column_window_start = 0;
     }
 
-    /// Records the tokens already committed to the composer so the later
-    /// columns can anchor under their own argument. Leaves prior state intact
-    /// when the copy fails.
-    pub fn beginProviderPickerFlow(
-        self: *State,
-        alloc: Allocator,
-        provider: []const u8,
-        method: []const u8,
-        stage: ProviderPickerStage,
-    ) Allocator.Error!void {
-        const stable_provider = try alloc.dupe(u8, provider);
-        defer alloc.free(stable_provider);
-        const stable_method = try alloc.dupe(u8, method);
-        defer alloc.free(stable_method);
-
-        try self.provider_picker_pending_provider.ensureTotalCapacity(alloc, stable_provider.len);
-        try self.provider_picker_pending_method.ensureTotalCapacity(alloc, stable_method.len);
-        self.provider_picker_pending_provider.clearRetainingCapacity();
-        self.provider_picker_pending_provider.appendSliceAssumeCapacity(stable_provider);
-        self.provider_picker_pending_method.clearRetainingCapacity();
-        self.provider_picker_pending_method.appendSliceAssumeCapacity(stable_method);
-        self.provider_picker_stage = stage;
-        // A column is entered with nothing typed, so a highlight left over from
-        // an earlier visit would point at an unrelated row.
-        self.resetActiveProviderPickerIndex();
+    pub fn isModelShapedInput(_: *const State, editor: *const editor_state.State) bool {
+        return isBareModelCommandAtCursor(editor) or rawModelCommand(editor) != null;
     }
 
-    pub fn clearProviderPickerFlow(self: *State) void {
-        self.provider_picker_stage = .provider;
-        self.provider_picker_pending_provider.clearRetainingCapacity();
-        self.provider_picker_pending_method.clearRetainingCapacity();
-        self.provider_column_index = 0;
-        self.provider_column_window_start = 0;
-        self.method_column_index = 0;
-        self.method_column_window_start = 0;
-        self.team_column_index = 0;
-        self.team_column_window_start = 0;
-        self.key_source_column_index = 0;
-        self.key_source_column_window_start = 0;
-    }
-
-    pub fn isModelShapedInput(self: *const State, editor: *const editor_state.State) bool {
-        return isBareModelCommandAtCursor(editor) or self.rawModelPickerQuery(editor) != null;
-    }
-
+    /// An edit changed the query, so each `/model` and `/effort ` column
+    /// scrolls to its highlighted value again. The values stay: the
+    /// highlight follows a value, not a row.
     fn resetActiveModelPickerIndex(self: *State) void {
-        switch (self.model_picker_stage) {
-            .model => {
-                self.model_completion_index = 0;
-                self.model_completion_window_start = 0;
-                self.model_completion_anchor_current = false;
-                // The `/effort ` column reads the effort highlight with no
-                // `/model` flow open; `/model` sets it again on its effort stage.
-                self.model_picker_effort_index = 0;
-                self.model_picker_effort_window_start = 0;
-            },
-            .effort => {
-                self.model_picker_effort_index = 0;
-                self.model_picker_effort_window_start = 0;
-            },
-            .fast => {
-                self.model_picker_fast_index = 0;
-                self.model_picker_fast_window_start = 0;
-            },
-        }
+        self.draft.model_completion_window_start = 0;
+        self.draft.model_picker_effort_window_start = 0;
+        self.draft.model_picker_fast_window_start = 0;
     }
 
-    pub fn beginModelPickerFlow(
-        self: *State,
-        alloc: Allocator,
-        model: []const u8,
-        effort_index: usize,
-        fast_mode: bool,
-        ultrafast_mode: bool,
-        stage: ModelPickerStage,
-    ) Allocator.Error!void {
-        const stable_model = try alloc.dupe(u8, model);
-        defer alloc.free(stable_model);
-
-        try self.model_picker_pending_model.ensureTotalCapacity(alloc, stable_model.len);
-        self.model_picker_pending_model.clearRetainingCapacity();
-        self.model_picker_pending_model.appendSliceAssumeCapacity(stable_model);
-        self.model_picker_stage = stage;
-        self.model_picker_effort_index = effort_index;
-        self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_index = if (ultrafast_mode) 2 else if (fast_mode) 1 else 0;
-        self.model_picker_fast_window_start = 0;
+    /// The model the person moved the `/model` column's highlight to, or null.
+    pub fn modelHighlight(self: *const State) ?[]const u8 {
+        if (self.draft.model_highlight.items.len == 0) return null;
+        return self.draft.model_highlight.items;
     }
 
+    /// Highlights `model` in the `/model` column, whatever the filter.
+    pub fn highlightModel(self: *State, alloc: Allocator, model: []const u8) Allocator.Error!void {
+        self.draft.model_highlight.clearRetainingCapacity();
+        try self.draft.model_highlight.appendSlice(alloc, model);
+    }
+
+    /// The row the draft's `$` list highlights, or null while none shows.
+    /// `path` borrows this state until the next change of the highlight.
+    pub fn skillHighlight(self: *const State) ?SkillHighlight {
+        if (self.draft.skill_highlight_path.items.len == 0) return null;
+        return .{
+            .start = self.draft.skill_highlight_start,
+            .path = self.draft.skill_highlight_path.items,
+            .window_start = self.draft.skill_window_start,
+        };
+    }
+
+    /// Keeps `highlight` as the row the draft's `$` list highlights.
+    pub fn keepSkillHighlight(self: *State, alloc: Allocator, highlight: SkillHighlight) Allocator.Error!void {
+        self.draft.skill_highlight_path.clearRetainingCapacity();
+        try self.draft.skill_highlight_path.appendSlice(alloc, highlight.path);
+        self.draft.skill_highlight_start = highlight.start;
+        self.draft.skill_window_start = highlight.window_start;
+    }
+
+    pub fn forgetSkillHighlight(self: *State) void {
+        self.draft.skill_highlight_path.clearRetainingCapacity();
+        self.draft.skill_highlight_start = 0;
+        self.draft.skill_window_start = 0;
+    }
+
+    /// The draft's text was replaced or cleared, so no list keeps a
+    /// highlight the person moved on the text before.
+    pub fn forgetMovedHighlights(self: *State) void {
+        self.clearModelPickerFlow();
+        self.resetProviderHighlights();
+        self.forgetSkillHighlight();
+    }
+
+    /// Every `/model` and `/effort ` column highlights the value in use again.
     pub fn clearModelPickerFlow(self: *State) void {
-        self.model_picker_stage = .model;
-        self.model_picker_pending_model.clearRetainingCapacity();
-        self.model_picker_effort_index = 0;
-        self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_index = 0;
-        self.model_picker_fast_window_start = 0;
-        self.model_completion_index = 0;
-        self.model_completion_window_start = 0;
-        self.model_completion_anchor_current = false;
-    }
-
-    pub fn hasPendingModelPickerSelection(self: *const State) bool {
-        return self.model_picker_pending_model.items.len > 0;
-    }
-
-    pub fn selectedModelPickerEffortIndex(self: *const State) usize {
-        return self.model_picker_effort_index;
-    }
-
-    pub fn selectedModelPickerSpeed(self: *const State) []const u8 {
-        return model_picker_speed_options[self.model_picker_fast_index % model_picker_speed_options.len];
-    }
-
-    pub fn selectedModelPickerFast(self: *const State) bool {
-        return std.mem.eql(u8, self.selectedModelPickerSpeed(), "fast");
+        self.draft.model_highlight.clearRetainingCapacity();
+        self.draft.model_completion_window_start = 0;
+        self.draft.effort_highlight = null;
+        self.draft.model_picker_effort_window_start = 0;
+        self.draft.speed_highlight = null;
+        self.draft.model_picker_fast_window_start = 0;
+        self.draft.untouched_effort = null;
     }
 };
 
-fn suppressionForHistoryRecall(trigger: ?InlinePickerKind) ?InlinePickerSuppression {
-    if (trigger != .slash) return null;
-    return .history_slash_recall_until_edit;
+/// The `/model ` or `/effort ` command the composer holds. The router runs
+/// only the lowercase commands, so only they open these pickers.
+fn rawModelCommand(editor: *const editor_state.State) ?ModelCommand {
+    const items = editor.input.items;
+    const trim_start = leadingWhitespaceLen(items);
+    const trimmed = items[trim_start..];
+    if (std.mem.startsWith(u8, trimmed, effort_prefix)) {
+        return .{ .command = .effort, .args_start = trim_start + effort_prefix.len };
+    }
+    if (std.mem.startsWith(u8, trimmed, model_prefix)) {
+        return .{ .command = .model, .args_start = trim_start + model_prefix.len };
+    }
+    return null;
 }
 
-fn suppressionAfterEdit(
-    current: ?InlinePickerSuppression,
-    trigger: ?InlinePickerKind,
-) ?InlinePickerSuppression {
-    const suppression = current orelse return null;
-    return switch (suppression) {
-        .dismissed_until_trigger_change => |dismissed| if (trigger == dismissed)
-            suppression
-        else
-            null,
-        .history_slash_recall_until_edit => null,
-    };
+/// The `/provider ` or `/login ` command the composer holds. The router runs
+/// only the lowercase commands, so only they open the picker.
+pub fn rawProviderCommand(editor: *const editor_state.State) ?ProviderCommand {
+    const items = editor.input.items;
+    const trim_start = leadingWhitespaceLen(items);
+    const trimmed = items[trim_start..];
+    for (provider_picker_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) {
+            return .{ .prefix = trimmed[0..prefix.len], .args_start = trim_start + prefix.len };
+        }
+    }
+    return null;
 }
 
 pub fn isBareModelCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, "/model");
+    return std.mem.eql(u8, trimmed, "/model");
 }
 
 pub fn isBareEffortCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
+    return std.mem.eql(u8, trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
 }
 
 /// Copies the options `query` keeps into `out`, in order, as every fx menu
@@ -579,6 +647,30 @@ pub fn filterAnnotatedLabels(
     return kept;
 }
 
+/// `filterAnnotatedLabels` for a list whose rows say what each label is: a kept
+/// label takes its annotation and its row along, so the two never drift apart.
+pub fn filterAnnotatedLabelRows(
+    comptime Row: type,
+    query: []const u8,
+    labels: [][]const u8,
+    annotations: [][]const u8,
+    rows: []Row,
+    count: usize,
+) usize {
+    // Same walk as `filterAnnotatedLabels`: `init` reads every label before
+    // any moves, and the loop only writes at or below the label it reads next.
+    const keep: fuzzy_match.Filter(fuzzy_match.LabelMatches) = .init(.{ .labels = labels[0..count], .query = query }, count);
+    var kept: usize = 0;
+    for (0..count) |i| {
+        if (!keep.keeps(i)) continue;
+        labels[kept] = labels[i];
+        annotations[kept] = annotations[i];
+        rows[kept] = rows[i];
+        kept += 1;
+    }
+    return kept;
+}
+
 pub fn isFilePickerTerminator(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
@@ -593,8 +685,11 @@ fn findFilePickerQuery(items: []const u8, cursor: usize) ?FilePickerQuery {
     return file_picker_path.query_at(items, cursor);
 }
 
+/// The `$` word at the cursor, found back from the cursor without crossing
+/// whitespace, as `file_picker_path.query_at` finds an `@` path anywhere in
+/// the text.
 fn findInlineSkillQuery(items: []const u8, cursor: usize) ?InlineSkillQuery {
-    if (cursor != items.len) return null;
+    if (cursor > items.len) return null;
 
     var index = cursor;
     while (index > 0) {
@@ -625,53 +720,6 @@ fn findInlineSlashQuery(items: []const u8, cursor: usize) ?InlineSlashQuery {
     return .{ .prefix = items[token_start..cursor] };
 }
 
-fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPickerStage) ?usize {
-    const prefix = "/model ";
-    if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
-    if (model.len == 0) return null;
-
-    const after_prefix = trimmed[prefix.len..];
-    if (after_prefix.len < model.len or !std.mem.eql(u8, after_prefix[0..model.len], model)) return null;
-
-    const after_model = prefix.len + model.len;
-    if (stage == .effort) return skipPickerSpaces(trimmed, after_model);
-
-    const effort_start = skipPickerSpaces(trimmed, after_model);
-    if (effort_start >= trimmed.len) return null;
-
-    var effort_end = effort_start;
-    while (effort_end < trimmed.len and trimmed[effort_end] != ' ' and trimmed[effort_end] != '\t') : (effort_end += 1) {}
-    return skipPickerSpaces(trimmed, effort_end);
-}
-
-fn providerPickerPrefixLen(trimmed: []const u8) ?usize {
-    for (provider_picker_prefixes) |prefix| {
-        if (trimmed.len < prefix.len) continue;
-        if (std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return prefix.len;
-    }
-    return null;
-}
-
-/// Walks past the tokens the picker already committed. Matching them verbatim
-/// rather than scanning for whitespace keeps the anchor correct even when an
-/// option label is not a single word.
-fn providerPickerTokenStart(
-    trimmed: []const u8,
-    prefix_len: usize,
-    provider: []const u8,
-    method: ?[]const u8,
-) ?usize {
-    if (provider.len == 0) return null;
-    const after_prefix = trimmed[prefix_len..];
-    if (!tokenMatchesAt(after_prefix, 0, provider)) return null;
-
-    const cursor = skipPickerSpaces(trimmed, prefix_len + provider.len);
-    const wanted_method = method orelse return cursor;
-    if (wanted_method.len == 0) return null;
-    if (!tokenMatchesAt(trimmed, cursor, wanted_method)) return null;
-    return skipPickerSpaces(trimmed, cursor + wanted_method.len);
-}
-
 /// True when `token` sits at `start` as a whole word. Without the boundary
 /// check a committed `vercel` would also claim `vercelfoo`, re-anchoring the
 /// picker mid-token in text that no longer names the choice.
@@ -682,39 +730,87 @@ fn tokenMatchesAt(bytes: []const u8, start: usize, token: []const u8) bool {
     return end == bytes.len or bytes[end] == ' ' or bytes[end] == '\t';
 }
 
-fn skipPickerSpaces(bytes: []const u8, start: usize) usize {
-    var index = start;
-    while (index < bytes.len and (bytes[index] == ' ' or bytes[index] == '\t')) : (index += 1) {}
-    return index;
-}
-
 test "picker deinit releases owned text and restores declared defaults" {
     const alloc = std.testing.allocator;
     var state: State = .{};
     defer state.deinit(alloc);
-    try state.model_picker_pending_model.appendSlice(alloc, "model");
-    try state.provider_picker_pending_provider.appendSlice(alloc, "provider");
-    try state.provider_picker_pending_method.appendSlice(alloc, "method");
-    state.model_picker_stage = .fast;
-    state.provider_picker_stage = .api_key;
-    state.slash_completion_index = 7;
-    state.inline_picker_suppression = .history_slash_recall_until_edit;
-    state.file_completion.active = true;
-    state.file_completion.episode = 51;
+    try state.highlightModel(alloc, "a/model");
+    state.draft.effort_highlight = .auto;
+    state.draft.speed_highlight = "fast";
+    state.key_field_open = true;
+    state.draft.slash_completion_index = 7;
+    state.draft.file_completion.active = true;
+    state.draft.file_completion.episode = 51;
     state.deinit(alloc);
-    const state_info = @typeInfo(State).@"struct";
-    inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
-        if (comptime std.mem.eql(u8, field_name, "file_completion")) {
-            const child_info = @typeInfo(file_completion_state.State).@"struct";
-            inline for (child_info.field_names, child_info.field_types, child_info.field_attrs) |child_name, child_type, child_attrs| {
-                if (comptime std.mem.eql(u8, child_name, "raw_query") or std.mem.eql(u8, child_name, "lookup_query")) continue;
-                try std.testing.expectEqualDeep(child_attrs.defaultValue(child_type).?, @field(state.file_completion, child_name));
-            }
+    try expectDeclaredDefaults(State, &state);
+    state.deinit(alloc);
+}
+
+/// Every field of `value` holds its declared default, the nested states'
+/// fields included, but the file binding's query buffers, which have none.
+fn expectDeclaredDefaults(comptime T: type, value: *const T) !void {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+        if (comptime T == file_completion_state.State and
+            (std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query"))) continue;
+        if (comptime field_type == DraftLists or field_type == file_completion_state.State) {
+            try expectDeclaredDefaults(field_type, &@field(value.*, field_name));
         } else {
-            try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(state, field_name));
+            try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(value.*, field_name));
         }
     }
-    state.deinit(alloc);
+}
+
+test "a slash list forgets the person's move when its text changes or a new list opens" {
+    var state: State = .{};
+    var editor: editor_state.State = .{};
+    state.draft.slash_completion_index = 3;
+    state.draft.slash_completion_moved = true;
+    state.reconcileInlinePickerAfterEdit(&editor);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.slash_completion_index);
+    try std.testing.expect(!state.draft.slash_completion_moved);
+
+    state.draft.slash_completion_moved = true;
+    state.resetInlinePickerEpisode();
+    try std.testing.expect(!state.draft.slash_completion_moved);
+}
+
+test "a draft's lists leave the composer with it and come back with it" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    try state.highlightModel(alloc, "a/model");
+    state.draft.slash_completion_index = 3;
+    state.draft.provider_column_index = 2;
+    state.draft.file_completion.active = true;
+    state.draft.file_completion.trusted = true;
+    state.draft.file_completion.directory_request = 9;
+    state.draft.file_completion.lookup_dirty = false;
+    state.copy_completion_cached = true;
+
+    var lists = state.takeDraft();
+    defer lists.deinit(alloc);
+    // The composer's next draft starts on every list's first row, and the
+    // `/copy` labels of the replies the draft was bound to are not reused.
+    try expectDeclaredDefaults(DraftLists, &state.draft);
+    try std.testing.expect(!state.copy_completion_cached);
+    try std.testing.expectEqual(@as(usize, 3), lists.slash_completion_index);
+    try std.testing.expectEqualStrings("a/model", lists.model_highlight.items);
+    // The `@` binding ends its folder request and lists again on return.
+    try std.testing.expect(lists.file_completion.active);
+    try std.testing.expectEqual(@as(?u64, null), lists.file_completion.directory_request);
+    try std.testing.expect(lists.file_completion.lookup_dirty);
+    try std.testing.expect(!lists.file_completion.trusted);
+
+    // The other draft's own highlight is freed when the first comes back.
+    try state.highlightModel(alloc, "b/other");
+    state.copy_completion_cached = true;
+    state.putDraft(alloc, &lists);
+    try std.testing.expectEqual(@as(usize, 3), state.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), state.draft.provider_column_index);
+    try std.testing.expectEqualStrings("a/model", state.modelHighlight().?);
+    try std.testing.expect(!state.copy_completion_cached);
+    try expectDeclaredDefaults(DraftLists, &lists);
 }
 
 test "picker state resolves model file skill and slash queries" {
@@ -725,9 +821,9 @@ test "picker state resolves model file skill and slash queries" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "/model gpt");
-    const model_query = state.activeModelPickerQuery(&editor).?;
-    try std.testing.expectEqual(ModelPickerStage.model, model_query.stage);
-    try std.testing.expectEqualStrings("gpt", model_query.query);
+    const model_command = state.activeModelCommand(&editor).?;
+    try std.testing.expectEqual(ModelPickerCommand.model, model_command.command);
+    try std.testing.expectEqualStrings("gpt", editor.input.items[model_command.args_start..]);
 
     try editor.setText(alloc, "open (@src/main.zig");
     const file_query = state.activeFilePickerQuery(&editor).?;
@@ -771,8 +867,98 @@ test "skill query binds the nearest dollar anywhere at the cursor" {
 
     try editor.setText(alloc, "price$100 tail");
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    // A cursor inside the word reads it up to the cursor, as `@` does.
     _ = editor.setCursor("price$10".len);
-    try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    const inside = state.activeInlineSkillQuery(&editor).?;
+    try std.testing.expectEqualStrings("10", inside.query);
+    try std.testing.expectEqual("price".len, inside.dollar_offset);
+}
+
+test "copy picker opens only for the lowercase command that runs" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/COPY", "/COPY ", "/Copy all", "/cOpY code" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.rawCopyPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+    }
+    try editor.setText(alloc, "/copy all");
+    try std.testing.expectEqualStrings("all", state.activeCopyPickerQuery(&editor).?.query);
+}
+
+test "model, effort, and provider pickers open only for the lowercase commands that run" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/MODEL ", "/Model gpt", "/EFFORT ", "/Effort high", "/PROVIDER ", "/Login " }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.activeModelCommand(&editor) == null);
+        try std.testing.expect(state.activeProviderCommand(&editor) == null);
+        try std.testing.expect(!state.isModelShapedInput(&editor));
+    }
+    for ([_][]const u8{ "/MODEL", "/Model", "/EFFORT", "/Effort" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(!isBareModelCommandAtCursor(&editor));
+        try std.testing.expect(!isBareEffortCommandAtCursor(&editor));
+    }
+    try editor.setText(alloc, "/model");
+    try std.testing.expect(isBareModelCommandAtCursor(&editor));
+    try editor.setText(alloc, "/effort");
+    try std.testing.expect(isBareEffortCommandAtCursor(&editor));
+    try editor.setText(alloc, "/login ");
+    try std.testing.expect(state.activeProviderCommand(&editor) != null);
+
+    try editor.setText(alloc, "/MODEL openai/gpt-5 ");
+    try std.testing.expect(state.activeModelCommand(&editor) == null);
+    try editor.setText(alloc, "/model openai/gpt-5 ");
+    try std.testing.expect(state.activeModelCommand(&editor) != null);
+}
+
+test "copy history recall suppresses its picker until edit" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/copy", "/copy target" }) |text| {
+        try editor.setText(alloc, text);
+        state.resetInlinePickerForHistoryRecall(&editor);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+        try std.testing.expect(!state.isInlinePickerDismissed(&editor));
+        try editor.insertSlice(alloc, " ");
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) != null);
+    }
+}
+
+test "copy picker recognizes bare and filtered input and Esc hides it until the next edit" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+
+    try editor.setText(alloc, "/copy");
+    try std.testing.expectEqualStrings("", state.activeCopyPickerQuery(&editor).?.query);
+    try std.testing.expectEqual(InlinePickerKind.copy, state.inlinePickerTriggerKind(&editor).?);
+    try editor.setText(alloc, "/copy code");
+    try std.testing.expectEqualStrings("code", state.activeCopyPickerQuery(&editor).?.query);
+    state.dismissInlinePicker(&editor, .copy);
+    try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+    try editor.insertSlice(alloc, "s");
+    try std.testing.expectEqualStrings("codes", state.activeCopyPickerQuery(&editor).?.query);
+    try editor.setText(alloc, "/cop");
+    state.reconcileInlinePickerAfterEdit(&editor);
+    try editor.setText(alloc, "/copy @file");
+    state.reconcileInlinePickerAfterEdit(&editor);
+    try std.testing.expect(state.activeCopyPickerQuery(&editor) != null);
+    try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
+    try editor.setText(alloc, "/copying");
+    try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
 }
 
 test "model picker query takes precedence over file syntax" {
@@ -783,7 +969,7 @@ test "model picker query takes precedence over file syntax" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "/model @provider");
-    try std.testing.expect(state.activeModelPickerQuery(&editor) != null);
+    try std.testing.expect(state.activeModelCommand(&editor) != null);
     try std.testing.expectEqual(@as(?FilePickerQuery, null), state.activeFilePickerQuery(&editor));
 }
 
@@ -828,10 +1014,10 @@ test "MCP argument edits and history do not retain file picker ownership" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "read @scope/package");
-    state.dismissInlinePicker(.file);
+    state.dismissInlinePicker(&editor, .file);
     try editor.setText(alloc, "/mcp add memory npx @scope/package");
     state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerSuppressed(.file));
+    try std.testing.expect(!state.isInlinePickerHidden(&editor));
     state.resetInlinePickerForHistoryRecall(&editor);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
     try std.testing.expect(state.inlinePickerTriggerKind(&editor) != .file);
@@ -841,7 +1027,7 @@ test "MCP argument edits and history do not retain file picker ownership" {
     try std.testing.expectEqualStrings("scope/package", state.activeFilePickerQuery(&editor).?.query);
 }
 
-test "picker dismissal lasts for one trigger episode" {
+test "Esc hides a picker list until the next edit, whatever the edit" {
     const alloc = std.testing.allocator;
     var editor: editor_state.State = .{};
     defer editor.deinit(alloc);
@@ -849,16 +1035,34 @@ test "picker dismissal lasts for one trigger episode" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "use $blueprint");
-    state.dismissInlinePicker(.skill);
+    state.dismissInlinePicker(&editor, .skill);
+    try std.testing.expect(state.isInlinePickerDismissed(&editor));
+    try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    // Moving the cursor is not an edit.
+    _ = editor.setCursor(2);
+    _ = editor.setCursor(editor.input.items.len);
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
 
-    try editor.setText(alloc, "use $blueprintx");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(state.isInlinePickerDismissed(.skill));
+    // Each kind of edit shows the list again, also one that keeps the
+    // picker kind.
+    try editor.insertSlice(alloc, "x");
+    try std.testing.expectEqualStrings("blueprintx", state.activeInlineSkillQuery(&editor).?.query);
+    state.dismissInlinePicker(&editor, .skill);
+    try std.testing.expect(editor.deleteTextRange(editor.input.items.len - 1, editor.input.items.len));
+    try std.testing.expectEqualStrings("blueprint", state.activeInlineSkillQuery(&editor).?.query);
 
-    try editor.setText(alloc, "use blueprint ");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerDismissed(.skill));
+    for ([_][]const u8{ "/mo", "/model gp", "/copy co", "read @src", "/provider ver" }) |text| {
+        try editor.setText(alloc, text);
+        state.dismissInlinePicker(&editor, state.inlinePickerTriggerKind(&editor).?);
+        try std.testing.expect(state.inlinePickerTriggerKind(&editor) != null);
+        try std.testing.expect(state.activeInlineSlashQuery(&editor) == null);
+        try std.testing.expect(state.activeModelCommand(&editor) == null);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
+        try std.testing.expect(state.activeProviderCommand(&editor) == null);
+        try editor.insertSlice(alloc, "e");
+        try std.testing.expect(!state.isInlinePickerHidden(&editor));
+    }
 }
 
 test "file picker state transitions activation dismissal and recovery" {
@@ -882,70 +1086,20 @@ test "file picker state transitions activation dismissal and recovery" {
     try std.testing.expect(quoted.quoted);
     try std.testing.expectEqualStrings("./space dir/item", quoted.query);
 
-    state.dismissInlinePicker(.file);
+    state.dismissInlinePicker(&editor, .file);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
 
     try editor.setText(alloc, "@\"./space dir/item.txt");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(state.isInlinePickerDismissed(.file));
+    try std.testing.expectEqualStrings("./space dir/item.txt", state.activeFilePickerQuery(&editor).?.query);
 
     try editor.setText(alloc, "plain text");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerDismissed(.file));
+    try std.testing.expect(!state.isInlinePickerDismissed(&editor));
 
     try editor.setText(alloc, "@~/Downloads");
     try std.testing.expectEqualStrings("~/Downloads", state.activeFilePickerQuery(&editor).?.query);
 
     try editor.setText(alloc, "@~/Downloads/file.txt ");
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
-}
-
-test "model picker flow accepts aliased pending model input" {
-    const alloc = std.testing.allocator;
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.beginModelPickerFlow(alloc, "openai/gpt-5", 2, false, false, .effort);
-    const aliased_model = state.model_picker_pending_model.items;
-    try state.beginModelPickerFlow(alloc, aliased_model, 3, true, false, .fast);
-
-    try std.testing.expectEqual(ModelPickerStage.fast, state.model_picker_stage);
-    try std.testing.expectEqualStrings("openai/gpt-5", state.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 3), state.selectedModelPickerEffortIndex());
-    try std.testing.expectEqualStrings("fast", state.selectedModelPickerSpeed());
-    try state.beginModelPickerFlow(alloc, aliased_model, 3, false, true, .fast);
-    try std.testing.expectEqualStrings("ultrafast", state.selectedModelPickerSpeed());
-}
-
-test "model picker flow preserves state when allocation fails" {
-    const alloc = testing_allocator.no_resize;
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.beginModelPickerFlow(alloc, "old", 2, false, false, .effort);
-
-    var failing = std.testing.FailingAllocator.init(alloc, .{
-        .fail_index = 1,
-        .resize_fail_index = 0,
-    });
-    var large_model: [4096]u8 = undefined;
-    @memset(&large_model, 'x');
-    try std.testing.expectError(
-        error.OutOfMemory,
-        state.beginModelPickerFlow(
-            failing.allocator(),
-            &large_model,
-            5,
-            true,
-            false,
-            .fast,
-        ),
-    );
-
-    try std.testing.expectEqual(ModelPickerStage.effort, state.model_picker_stage);
-    try std.testing.expectEqualStrings("old", state.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 2), state.model_picker_effort_index);
-    try std.testing.expect(!state.selectedModelPickerFast());
 }
 
 test "completion label filtering is trimmed and case insensitive" {
@@ -967,43 +1121,16 @@ test "provider picker opens on both command aliases and keeps the typed one" {
 
     for (provider_picker_prefixes) |prefix| {
         try editor.setText(alloc, prefix);
-        const query = state.activeProviderPickerQuery(&editor).?;
-        try std.testing.expectEqual(ProviderPickerStage.provider, query.stage);
-        try std.testing.expectEqualStrings(prefix, query.prefix);
-        try std.testing.expectEqualStrings("", query.query);
-        try std.testing.expectEqual(prefix.len, query.token_start);
+        const command = state.activeProviderCommand(&editor).?;
+        try std.testing.expectEqualStrings(prefix, command.prefix);
+        try std.testing.expectEqual(prefix.len, command.args_start);
         try std.testing.expectEqual(InlinePickerKind.provider, state.inlinePickerTriggerKind(&editor).?);
     }
 
-    try editor.setText(alloc, "/provider gro");
-    try std.testing.expectEqualStrings("gro", state.activeProviderPickerQuery(&editor).?.query);
-}
-
-test "provider picker columns anchor under the argument they belong to" {
-    const alloc = std.testing.allocator;
-    var editor: editor_state.State = .{};
-    defer editor.deinit(alloc);
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.beginProviderPickerFlow(alloc, "vercel", "", .method);
-    try editor.setText(alloc, "/provider vercel ");
-    const method = state.activeProviderPickerQuery(&editor).?;
-    try std.testing.expectEqual(ProviderPickerStage.method, method.stage);
-    try std.testing.expectEqual("/provider vercel ".len, method.token_start);
-    try std.testing.expectEqualStrings("", method.query);
-
-    try state.beginProviderPickerFlow(alloc, "vercel", "account", .team);
-    try editor.setText(alloc, "/provider vercel account acme");
-    const team = state.activeProviderPickerQuery(&editor).?;
-    try std.testing.expectEqual(ProviderPickerStage.team, team.stage);
-    try std.testing.expectEqual("/provider vercel account ".len, team.token_start);
-    try std.testing.expectEqualStrings("acme", team.query);
-
-    // Editing away the committed token retires the column instead of anchoring
-    // the list under text that no longer names the choice.
-    try editor.setText(alloc, "/provider codex account acme");
-    try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+    try editor.setText(alloc, "  /provider gro");
+    const command = state.activeProviderCommand(&editor).?;
+    try std.testing.expectEqualStrings("/provider ", command.prefix);
+    try std.testing.expectEqualStrings("gro", editor.input.items[command.args_start..]);
 }
 
 test "provider picker takes the composer back from the file and slash pickers" {
@@ -1014,26 +1141,29 @@ test "provider picker takes the composer back from the file and slash pickers" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "/provider @vercel");
-    try std.testing.expect(state.activeProviderPickerQuery(&editor) != null);
+    try std.testing.expect(state.activeProviderCommand(&editor) != null);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
 
-    state.dismissInlinePicker(.provider);
-    try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+    state.dismissInlinePicker(&editor, .provider);
+    try std.testing.expect(state.activeProviderCommand(&editor) == null);
 }
 
-test "clearing the provider picker flow returns the picker to the provider column" {
+test "an edit returns every provider column to its first row" {
     const alloc = std.testing.allocator;
     var state: State = .{};
     defer state.deinit(alloc);
 
-    try state.beginProviderPickerFlow(alloc, "vercel", "account", .team);
-    state.team_column_index = 3;
-    try std.testing.expect(state.provider_picker_pending_provider.items.len > 0);
-
-    state.clearProviderPickerFlow();
-    try std.testing.expectEqual(ProviderPickerStage.provider, state.provider_picker_stage);
-    try std.testing.expectEqual(@as(usize, 0), state.team_column_index);
-    try std.testing.expect(state.provider_picker_pending_provider.items.len == 0);
+    state.draft.provider_column_index = 1;
+    state.draft.method_column_index = 1;
+    state.draft.team_column_index = 3;
+    state.draft.team_column_window_start = 2;
+    state.draft.key_source_column_index = 2;
+    state.resetActiveCompletionIndex();
+    try std.testing.expectEqual(@as(usize, 0), state.draft.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.method_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.team_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.team_column_window_start);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.key_source_column_index);
 }
 
 test "annotation filtering keeps labels and annotations aligned" {
@@ -1046,44 +1176,6 @@ test "annotation filtering keeps labels and annotations aligned" {
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqualStrings("grok", labels[0]);
     try std.testing.expectEqualStrings("", annotations[0]);
-}
-
-test "editing a committed token degrades the provider picker to the provider column" {
-    const alloc = std.testing.allocator;
-    var editor: editor_state.State = .{};
-    defer editor.deinit(alloc);
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.beginProviderPickerFlow(alloc, "vercel", "", .method);
-    try editor.setText(alloc, "/provider verc");
-    state.reconcileInlinePickerAfterEdit(&editor);
-
-    const query = state.activeProviderPickerQuery(&editor).?;
-    try std.testing.expectEqual(ProviderPickerStage.provider, query.stage);
-    try std.testing.expectEqualStrings("verc", query.query);
-
-    // Unrelated text leaves the flow alone; clearing the composer resets it
-    // through clearCurrent instead.
-    try state.beginProviderPickerFlow(alloc, "vercel", "", .method);
-    try editor.setText(alloc, "hello world");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expectEqual(ProviderPickerStage.method, state.provider_picker_stage);
-}
-
-test "committed tokens only match at word boundaries" {
-    const alloc = std.testing.allocator;
-    var editor: editor_state.State = .{};
-    defer editor.deinit(alloc);
-    var state: State = .{};
-    defer state.deinit(alloc);
-
-    try state.beginProviderPickerFlow(alloc, "vercel", "", .method);
-    try editor.setText(alloc, "/provider vercelfoo bar");
-    try std.testing.expect(state.rawProviderPickerQuery(&editor) == null);
-
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expectEqual(ProviderPickerStage.provider, state.provider_picker_stage);
 }
 
 test "folder listing wait spans one tick and is skipped after a slow listing" {

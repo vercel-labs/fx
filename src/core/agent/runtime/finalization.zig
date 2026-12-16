@@ -2,11 +2,15 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const session_event = @import("../../session/session_event.zig");
 const deps_mod = @import("deps.zig");
 const execution_memory = @import("execution_memory.zig");
 const lifecycle_runtime = @import("lifecycle.zig");
 const telemetry = @import("telemetry.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
+const recovery_prompt = @import("../../shared/recovery_prompt.zig");
+const continuation = @import("../../continuation/continuation.zig");
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -41,6 +45,11 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
+    /// Every message the turn answers is a monitor's event: the prompt that
+    /// opened it (`noteOpeningPrompt`) and each message that joined it
+    /// (`noteJoined`). One message from the person or another agent makes
+    /// the turn theirs, so it ends with its turn-end sound.
+    monitor_events_only: bool = false,
     /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
     /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
     ended_by_user: bool = false,
@@ -54,6 +63,15 @@ pub const TurnFinalizationGuard = struct {
     /// them (D103). Borrowed from the turn's arena.
     saved_toolbox_menu: ?types.SavedToolboxMenu = null,
     toolbox_noted: ?types.ToolboxNoted = null,
+    /// The effort this turn asked for, for a model that takes effort changes
+    /// as messages, and the update it sends before its message. Every save of
+    /// the turn carries them, from the first (D106).
+    turn_effort: ?types.ReasoningEffort = null,
+    effort_update: ?types.ReasoningEffort = null,
+    /// The rules this turn gathered for the conversation's instructions, if
+    /// it did. Every save of the turn carries them (D93). Borrowed from the
+    /// turn's arena.
+    saved_sent_rules: ?types.SavedSentRules = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -63,6 +81,52 @@ pub const TurnFinalizationGuard = struct {
     /// `lease_allocator`.
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     stamped_model_calls: usize = 0,
+    /// Some of the turn reached the session log, which keeps it open until
+    /// its end is written, so a failure that ends it must end it there too
+    /// (`AgentRuntimeDeps.session_log_turns`).
+    turn_saved: bool = false,
+    /// The prompt's write at the turn's start failed, and no write of the
+    /// turn has landed since, so the next send writes it first.
+    prompt_unsaved: bool = false,
+    /// The step an error ended had its request closed for a closed window,
+    /// whose clean record keeps the turn open for the next launch
+    /// (`tests/tla/recovery/Resume.tla` Close).
+    request_closed: bool = false,
+    /// Shows the Ctrl+O lines of the running step's calls that still wait,
+    /// so every line of the turn comes before its end, where a resume shows
+    /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
+    /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
+    waiting_rows: ?WaitingRows = null,
+
+    pub const WaitingRows = struct {
+        ctx: *anyopaque,
+        show: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// Shows the running step's Ctrl+O lines that still wait, if a step
+    /// runs (`waiting_rows`).
+    pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
+        const rows = self.waiting_rows orelse return;
+        rows.show(rows.ctx);
+    }
+
+    /// Notes whether a monitor's event opened the turn, from the prompt
+    /// that begins it, and, for a resumed turn, whether every message that
+    /// joined it before the stop was a monitor's event too.
+    pub fn noteOpeningPrompt(self: *TurnFinalizationGuard, job: QueuedPrompt) void {
+        self.monitor_events_only = isMonitorEvent(job.author, job.prompt);
+        const checkpoint = job.resumed.checkpoint orelse return;
+        for (checkpoint.execution.steering) |saved| {
+            if (joinedFromSomeoneElse(saved.text)) self.monitor_events_only = false;
+        }
+    }
+
+    /// Notes the messages that joined the turn at a boundary.
+    pub fn noteJoined(self: *TurnFinalizationGuard, guidance: []const worker_runtime.SteeringMessage) void {
+        for (guidance) |message| {
+            if (!isMonitorEvent(message.author, message.text)) self.monitor_events_only = false;
+        }
+    }
 
     pub fn init(
         deps: *const AgentRuntimeDeps,
@@ -79,7 +143,8 @@ pub const TurnFinalizationGuard = struct {
 
     /// The execution memory fx's history and the recovery checkpoint keep of
     /// this turn: the part after any in-turn compaction cut, with the runtime
-    /// context the turn captured and the model calls it made. `execution`
+    /// context the turn captured, the effort it asked for and the model calls
+    /// it made. `execution`
     /// holds the whole turn; a call settled since the last save is placed
     /// after the steps it holds. Borrows `execution`, the captured texts and
     /// the call records.
@@ -108,12 +173,24 @@ pub const TurnFinalizationGuard = struct {
         with_records.runtime_context = self.captured_runtime_context;
         with_records.toolbox_menu = self.saved_toolbox_menu;
         with_records.toolbox_noted = self.toolbox_noted;
+        with_records.turn_effort = self.turn_effort;
+        with_records.effort_update = self.effort_update;
+        with_records.sent_rules = self.saved_sent_rules;
         return with_records;
     }
 
     /// Keeps a settled call's record for every later save of the turn. One
-    /// that can't be kept is traced and dropped: it only shows in Ctrl+O.
-    pub fn recordModelCall(self: *TurnFinalizationGuard, record: types.ModelCallRecord) void {
+    /// that can't be kept is traced and dropped: it only shows in Ctrl+O. A
+    /// record the session would not read back (a model ID it refuses) is one
+    /// of those, so the save never fails on it. A retry cause the session
+    /// would refuse is left out instead, as a read leaves it out, so the
+    /// record and its tries are saved (`types.withShowableRetryCauses`).
+    pub fn recordModelCall(self: *TurnFinalizationGuard, settled: types.ModelCallRecord) void {
+        const record = types.withShowableRetryCauses(settled);
+        if (!session_event.modelCallRecordReadable(record)) {
+            debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
+            return;
+        }
         const owned = types.dupeModelCallRecord(self.lease_allocator, record) catch |err| {
             debug_trace.logf("agent", "model call record dropped turn={d} err={s} dropped=saved_call_record", .{ self.turn_id, @errorName(err) });
             return;
@@ -228,7 +305,15 @@ pub const TurnFinalizationGuard = struct {
             return;
         }
 
+        self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
+        // The turn's last reply ends here, failed or not, so the answer of a
+        // turn after it, such as one for a subagent's report, starts a new
+        // answer. Only a host's display reads it, so a failed send ends no
+        // turn.
+        self.deps.push_text(self.deps.ctx, .answer_break) catch |err| {
+            debug_trace.logf("agent", "dropped the answer break at the end of turn_id={d}: {s}", .{ self.turn_id, @errorName(err) });
+        };
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after
         // it and run in the background: a command that ignores SIGTERM takes
@@ -238,7 +323,8 @@ pub const TurnFinalizationGuard = struct {
         self.ended_by_user = ended_by_user;
         const stop_detached = self.stops_steering_detached_commands(ended_by_user);
 
-        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, disposition) catch |err| {
+        const settled = settledDisposition(outcome, disposition, finished_prompt != null);
+        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, settled) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
             if (finished_prompt) |finished| {
@@ -254,16 +340,83 @@ pub const TurnFinalizationGuard = struct {
         defer lifecycle_runtime.dispatchPostTurnEndCheckpoint(self.lifecycle, .{
             .turn_id = self.turn_id,
             .outcome = outcome,
-            .provider_disposition = disposition,
+            .provider_disposition = settled,
+            .monitor_events_only = self.monitor_events_only,
         });
 
         if (finished_prompt) |finished| {
             var qualified_finished = finished;
             qualified_finished.terminal_outcome = outcome;
-            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = qualified_finished });
+            qualified_finished.turn_id = self.turn_id;
+            const boxed = worker_runtime.box(std.heap.c_allocator, qualified_finished) catch |err| {
+                types.freeFinishedPrompt(std.heap.c_allocator, qualified_finished);
+                return err;
+            };
+            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = boxed });
         }
     }
 };
+
+/// A monitor's event reaches the agent as another agent's message in a
+/// monitor's frame, which fx writes itself.
+fn isMonitorEvent(author: types.MessageAuthor, prompt: []const u8) bool {
+    return author == .child and agent_frame.monitorHeaderLen(prompt) != null;
+}
+
+/// Whether saved steering `text` is a message from the person or another
+/// agent. A saved turn keeps no author, so a monitor's event is known by its
+/// frame alone, as the restored turn shows it to the model. An empty boundary
+/// mark, fx's prompt to a stalled turn, and its resume notice are fx's own.
+fn joinedFromSomeoneElse(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (recovery_prompt.fromSaved(text) != null) return false;
+    if (std.mem.eql(u8, text, continuation.resume_notice)) return false;
+    return agent_frame.monitorHeaderLen(text) == null;
+}
+
+test "only a message in a monitor's frame from fx counts as a monitor's event" {
+    const event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    try std.testing.expect(isMonitorEvent(.child, event));
+    try std.testing.expect(isMonitorEvent(.child, agent_frame.legacy_monitor_header ++ "{}\n"));
+    // The person typing the frame's words is still the person.
+    try std.testing.expect(!isMonitorEvent(.user, event));
+    try std.testing.expect(!isMonitorEvent(.child, agent_frame.message_header ++ "{}\n"));
+    try std.testing.expect(!isMonitorEvent(.parent, event));
+}
+
+/// What a finish tells its host about the turn's place in the history. A
+/// disposition the caller passed stays. A failed finish that carries a
+/// finished prompt and no disposition is a kept failure: fx attaches a finished
+/// prompt exactly where it saves the turn in the history, so the next request
+/// holds this turn and the host must not report it as left out
+/// (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut, DroppedTurnRefuses).
+fn settledDisposition(
+    outcome: types.TurnPresentationOutcome,
+    disposition: ?types.ProviderCompletionDisposition,
+    finished_prompt_attached: bool,
+) ?types.ProviderCompletionDisposition {
+    if (disposition != null) return disposition;
+    if (outcome == .failed and finished_prompt_attached) return .kept_failure;
+    return null;
+}
+
+test "settledDisposition fills a null disposition only for a failed finish with a finished prompt" {
+    const Disposition = types.ProviderCompletionDisposition;
+    // The rule.
+    try std.testing.expectEqual(@as(?Disposition, .kept_failure), settledDisposition(.failed, null, true));
+    // A failed turn fx did not save has no finished prompt.
+    try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(.failed, null, false));
+    // No other outcome is a failure.
+    for ([_]types.TurnPresentationOutcome{ .completed, .interrupted, .paused }) |outcome| {
+        try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(outcome, null, true));
+    }
+    // A disposition the caller passed always stays.
+    for ([_]Disposition{ .completed, .length_limited, .step_limited, .kept_failure }) |explicit| {
+        for ([_]bool{ false, true }) |attached| {
+            try std.testing.expectEqual(@as(?Disposition, explicit), settledDisposition(.failed, explicit, attached));
+        }
+    }
+}
 
 pub const TerminalText = struct {
     history: []const u8,
@@ -345,6 +498,41 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     );
     if (execution.isEmpty()) return false;
 
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+    return true;
+}
+
+/// A turn that a hook stopped before its first request is saved as a failed
+/// turn with its prompt even when it did nothing else, so each stopped turn
+/// keeps its prompt, not only one that happened to hold a turn note.
+pub fn finishFailureKeepingPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
+    const execution = try execution_memory.buildExecutionMemory(
+        arena,
+        current_turn_messages,
+    );
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+}
+
+fn finishFailedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    execution: types.ExecutionMemory,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
     terminal_materializing.* = true;
     try finishAssistantTerminalWithExecution(
         deps,
@@ -360,7 +548,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
         null,
         null,
     );
-    return true;
 }
 
 pub fn finalizeRetainedCandidateFailure(
@@ -432,6 +619,40 @@ test "a save that fails keeps the turn's call records, and the next save places 
     try std.testing.expectEqual(@as(usize, 1), saved.model_calls[0].after_tool_step_count);
 }
 
+test "a call record the session would not read back is not kept for a save" {
+    const alloc = std.testing.allocator;
+    var guard: TurnFinalizationGuard = .{
+        .deps = undefined,
+        .turn_id = 1,
+        .lifecycle = undefined,
+        .lease_allocator = alloc,
+        .compacted_execution = .{ .tool_steps = 1 },
+    };
+    defer guard.deinit();
+    guard.recordModelCall(.{ .at_ms = 1_000, .provider = "gateway", .model = "bad\x1b[2J" });
+    guard.recordModelCall(.{ .at_ms = 2_000, .provider = "gateway", .model = "m" });
+    try std.testing.expectEqual(@as(usize, 1), guard.model_calls.items.len);
+    try std.testing.expectEqualStrings("m", guard.model_calls.items[0].model);
+}
+
+test "a call record whose retry cause the session would refuse is kept without it, with its tries" {
+    const alloc = std.testing.allocator;
+    var guard: TurnFinalizationGuard = .{
+        .deps = undefined,
+        .turn_id = 1,
+        .lifecycle = undefined,
+        .lease_allocator = alloc,
+        .compacted_execution = .{ .tool_steps = 1 },
+    };
+    defer guard.deinit();
+    guard.recordModelCall(.{ .at_ms = 1_000, .provider = "gateway", .model = "m", .recovered_on_try = 2, .resent_as_try = 2, .resent_cause = "x\x1b[2J" });
+    try std.testing.expectEqual(@as(usize, 1), guard.model_calls.items.len);
+    const kept = guard.model_calls.items[0];
+    try std.testing.expectEqual(@as(?[]const u8, null), kept.resent_cause);
+    try std.testing.expectEqual(@as(?u32, 2), kept.resent_as_try);
+    try std.testing.expectEqual(@as(?u32, 2), kept.recovered_on_try);
+}
+
 test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTurn.input_id" {
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;
@@ -444,6 +665,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };
     const job: QueuedPrompt = .{
+        .author = .user,
         .turn_id = 7,
         .input_id = 88,
         .prompt = @constCast("hello"),

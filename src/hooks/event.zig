@@ -168,6 +168,13 @@ pub const Surface = enum { interactive, ask, acp, libfx, subagent };
 pub const Scope = struct {
     surface: Surface,
     session_id: ?[]const u8 = null,
+    /// The chat at the top of a subagent's tree, or the empty id when that
+    /// chat is not saved. Null when `session_id` is the chat, as it is for
+    /// the agent at the top.
+    chat_session_id: ?[]const u8 = null,
+    /// A subagent's names below the chat, joined by `/`, such as
+    /// `reviewer/helper`. Null for the agent at the top.
+    agent: ?[]const u8 = null,
     turn_id: ?u64 = null,
     subagent_id: ?u64 = null,
     /// The directory hook processes start in.
@@ -198,8 +205,30 @@ pub const Event = struct {
     scope: Scope,
     /// What matchers test, such as the tool name; null when the event has no matcher.
     match_value: ?[]const u8 = null,
+    /// A second name matchers test, such as an MCP tool's permission name
+    /// beside its alias; null when the event has one name.
+    alt_match_value: ?[]const u8 = null,
+    /// Whether a name a hook spells out whole, such as one of `A|B`, is one an
+    /// older fx gave the tool whose permission name is the second argument
+    /// (`alt_match_value`, or `match_value` when that is null): an MCP alias
+    /// cut at 64 bytes or numbered. A hook that matches only that way runs
+    /// every action but an allow: it can deny or ask, change the input or the
+    /// output, or add context, but its allow counts as no decision. It runs
+    /// whatever tools the MCP servers list now, so a server's list never stops
+    /// it. Null when the event's tool never had such a name.
+    older_name: ?*const fn (name: []const u8, permission_name: []const u8) bool = null,
+    /// Whether an allow from a hook stands, for an MCP tool: given whether
+    /// the hook matched `match_value` (the alias), whether it matched the
+    /// permission name (`alt_match_value`, or `match_value` when that is
+    /// null), and whether its matcher names values one by one. An allow that
+    /// does not stand counts as no decision; a deny or ask still stands.
+    /// Null for any other event, where every allow stands.
+    allow_stands: ?*const fn (on_name: bool, on_alt: bool, exact: bool) bool = null,
     /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},
+    /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that
+    /// another tool carries, such as `toolbox`, wraps the input one level deeper, so its caller passes one less.
+    updated_input_max_depth: usize = 256,
 };
 
 test "every user event round-trips through its file name" {

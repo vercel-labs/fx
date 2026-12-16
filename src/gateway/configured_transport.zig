@@ -5,6 +5,7 @@
 //! and the request for the server's model list. Each protocol's adapter
 //! builds the body and reads the reply.
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
@@ -33,7 +34,9 @@ const max_secret_bytes = 16 * 1024;
 pub const max_models_bytes = 4 * 1024 * 1024;
 
 /// Reads a successful streamed reply. `progress` is told about each event.
-pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) anyerror!streams.Result;
+/// `secrets` are the token and header values the request sent, borrowed for
+/// the call, which a failure detail masks before it is cut.
+pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8) anyerror!streams.Result;
 
 /// The connection's extra headers with their values read from the
 /// environment (and any helper headers), plus the header its protocol needs.
@@ -102,13 +105,29 @@ pub const Headers = struct {
     }
 
     /// `detail` with the bearer token and every header value replaced by
-    /// asterisks, in the forms a server may quote them. Takes `detail` and
-    /// returns owned text.
+    /// asterisks, in the forms a server may quote them, all in one pass, so
+    /// a value inside another is masked with it. Takes `detail`, which goes
+    /// back wiped, and returns owned text.
     fn mask(self: *const Headers, alloc: Allocator, detail: []u8, token: ?[]const u8) Allocator.Error![]u8 {
-        var masked = detail;
-        if (token) |value| masked = try maskOne(alloc, masked, value);
-        for (self.list[0..self.owned]) |header| masked = try maskOne(alloc, masked, header.value);
-        return masked;
+        defer secret.zeroAndFree(alloc, detail);
+        const secret_list = try alloc.alloc([]const u8, self.owned + 1);
+        defer alloc.free(secret_list);
+        return chat_codec.redact_error_detail(alloc, detail, self.secretsInto(secret_list, token));
+    }
+
+    /// The values `mask` replaces, borrowed: the bearer token and every
+    /// header value. `out` holds at least `owned + 1` entries.
+    fn secretsInto(self: *const Headers, out: [][]const u8, token: ?[]const u8) []const []const u8 {
+        var count: usize = 0;
+        if (token) |value| {
+            out[count] = value;
+            count += 1;
+        }
+        for (self.list[0..self.owned]) |header| {
+            out[count] = header.value;
+            count += 1;
+        }
+        return out[0..count];
     }
 };
 
@@ -119,9 +138,41 @@ fn headerNamed(headers: []const std.http.Header, name: []const u8) bool {
     return false;
 }
 
-fn maskOne(alloc: Allocator, detail: []u8, value: []const u8) Allocator.Error![]u8 {
-    defer alloc.free(detail);
-    return chat_codec.redact_error_detail(alloc, detail, value);
+test "a custom connection's error mask wipes the detail it replaces, echoed credential included" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var list = [_]std.http.Header{.{ .name = "x-tenant", .value = "tenant-value" }};
+    const headers: Headers = .{ .list = &list, .owned = 1, .settings_owned = 1 };
+    const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad SECRET_MARK\"}}");
+    alloc.free(try headers.mask(alloc, echoed, "SECRET_MARK"));
+    const escaped = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad \\u0053ECRET_MARK\"}}");
+    alloc.free(try headers.mask(alloc, escaped, "SECRET_MARK"));
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"bad SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    alloc.free(try headers.mask(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK"));
+    try scan.expectWiped();
+}
+
+test "a custom connection's error masks a secret whole when another sits inside it or overlaps it, whichever comes first" {
+    const alloc = std.testing.allocator;
+    const quoted = "tenantA-inner-key-suffix";
+    const stars: [quoted.len]u8 = @splat('*');
+    const cases = [_]struct { token: []const u8, header: []const u8 }{
+        .{ .token = "inner-key", .header = quoted },
+        .{ .token = quoted, .header = "inner-key" },
+        .{ .token = "tenantA-inner", .header = "inner-key-suffix" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: token {s}, header {s}\n", .{ case.token, case.header });
+        var list = [_]std.http.Header{.{ .name = "x-tenant", .value = case.header }};
+        const headers: Headers = .{ .list = &list, .owned = 1, .settings_owned = 1 };
+        const detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused " ++ quoted ++ "\"}}");
+        const masked = try headers.mask(alloc, detail, case.token);
+        defer alloc.free(masked);
+        try std.testing.expectEqualStrings("{\"error\":{\"message\":\"refused " ++ &stars ++ "\"}}", masked);
+    }
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {
@@ -234,7 +285,7 @@ fn post(
 ) !streams.Result {
     const url = try definition.request_url(alloc);
     defer alloc.free(url);
-    const authorization = if (token) |value| try alloc.print("Bearer {s}", .{value}) else null;
+    const authorization = if (token) |value| try secret.allocPrint(alloc, "Bearer {s}", .{value}) else null;
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;
@@ -263,12 +314,13 @@ fn post(
     http.transfer_encoding = .{ .content_length = payload.len };
     var buffer: [8192]u8 = undefined;
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     var body = try http.sendBodyUnflushed(&buffer);
     try body.writer.writeAll(payload);
     try body.end();
     if (http.connection) |connection| try connection.flush();
     var response = http.receiveHead(&.{}) catch |err| return watch.failure(err);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
     if (response.head.status != .ok) {
@@ -283,27 +335,43 @@ fn post(
         retry_after = std.fmt.parseUnsigned(u64, std.mem.trim(u8, header.value, " \t"), 10) catch null;
         break;
     };
+    // The frames and an error body can quote the key.
     var transfer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer);
     const reader = response.reader(&transfer);
     if (response.head.status != .ok) {
-        var detail = reader.allocRemaining(alloc, .limited(max_error_bytes)) catch |err| switch (err) {
+        var detail = secret.allocRemaining(alloc, reader, .limited(max_error_bytes)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "Provider error response exceeded the local limit"),
             else => return err,
         };
         detail = try headers.mask(alloc, detail, token);
         return .{ .failed = .{ .kind = client_mod.httpFailureKind(alloc, .fromHttpStatus(response.head.status), detail), .http_status = response.head.status, .detail = detail, .retry_after_seconds = retry_after, .ownership = .owned } };
     }
-    var result = consume(alloc, reader, request, watch.progress()) catch |err| return watch.failure(err);
+    // A reply's own failure detail masks these before it is cut.
+    const secret_list = try alloc.alloc([]const u8, headers.owned + 1);
+    defer alloc.free(secret_list);
+    const secrets = headers.secretsInto(secret_list, token);
+    var result = consume(alloc, reader, request, watch.progress(), secrets) catch |err| return watch.failure(err);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
     }
     // A reply that reports its own failure may quote a secret, as an error
-    // body may.
+    // body may: a failed reply in its detail, and a completed one, which an
+    // error event ended, in its provider failure detail.
     if (result == .failed and result.failed.ownership == .owned) {
         if (result.failed.detail) |detail| {
             result.failed.detail = null;
             result.failed.detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
+                result.deinit(alloc);
+                return err;
+            };
+        }
+    }
+    if (result == .completed and result.completed.ownership == .owned) {
+        if (result.completed.completion.provider_failure_detail) |detail| {
+            result.completed.completion.provider_failure_detail = null;
+            result.completed.completion.provider_failure_detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
                 result.deinit(alloc);
                 return err;
             };
@@ -346,10 +414,11 @@ pub fn freeIds(alloc: Allocator, ids: *std.ArrayList([]u8)) void {
 
 const ModelsResponse = struct {
     status: std.http.Status,
+    /// A refusal's body can quote the key the request sent, so it is freed wiped.
     body: []u8,
 
     pub fn deinit(self: *ModelsResponse, alloc: Allocator) void {
-        alloc.free(self.body);
+        secret.zeroAndFree(alloc, self.body);
         self.* = undefined;
     }
 };
@@ -369,6 +438,8 @@ const ModelsOperation = struct {
         const body_buffer = try self.alloc.alloc(u8, max_models_bytes + 1);
         defer self.alloc.free(body_buffer);
         var response_writer = std.Io.Writer.fixed(body_buffer);
+        // A refusal's body can quote the key; wipe what was written before the free.
+        defer std.crypto.secureZero(u8, response_writer.buffered());
         const extra = try std.mem.concat(self.alloc, std.http.Header, &.{ &.{.{ .name = "accept", .value = "application/json" }}, self.headers });
         defer self.alloc.free(extra);
         const result = client_mod.fetchWholeBodyOnOpenJob(.{
@@ -419,7 +490,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             else => return .{ .failure = .credential },
         };
         defer headers.deinit(alloc);
-        const authorization = try alloc.print("Bearer {s}", .{lease.token});
+        const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{lease.token});
         defer secret.zeroAndFree(alloc, authorization);
         var status: ?std.http.Status = null;
         const result = try fetchModelsWithAuth(alloc, definition, cancel, deadline, bound_ms, authorization, headers.list, &status);
@@ -441,7 +512,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             const token = io.getenv(env) orelse return .{ .failure = .credential };
             if (token.len == 0 or token.len > max_secret_bytes) return .{ .failure = .credential };
             for (token) |byte| if (byte <= 0x20 or byte >= 0x7f) return .{ .failure = .credential };
-            authorization = try alloc.print("Bearer {s}", .{token});
+            authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
         },
         .command => return .{ .failure = .credential },
     }
@@ -483,7 +554,10 @@ fn fetchModelsWithAuth(
 /// servers send it, or a bare array of the same entries. An entry with no
 /// usable id is skipped; a body of another shape is malformed.
 pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+    // The list can quote the key the request sent, and the parse copies its
+    // strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = .malformed },
     };
@@ -498,7 +572,7 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
     };
     var ids: std.ArrayList([]u8) = .empty;
     errdefer freeIds(alloc, &ids);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(alloc);
     for (list.items) |entry| {
         if (entry != .object) continue;
@@ -542,6 +616,7 @@ test "model list ids keep the server's order, drop repeats, and skip entries wit
     try std.testing.expectEqual(@as(usize, 0), empty.ids.items.len);
 
     for ([_][]const u8{ "", "{", "{\"object\":\"list\",\"data\":", "null", "\"models\"", "7", "{}", "{\"data\":{}}", "{\"data\":\"a\"}", "{\"models\":[{\"id\":\"a\"}]}" }) |body| {
+        errdefer std.debug.print("failed case: \"{s}\"\n", .{body});
         try std.testing.expectEqual(ModelsFailure.malformed, (try parseModelIds(alloc, body)).failure);
     }
 }
@@ -555,6 +630,19 @@ fn testParseAllocations(alloc: Allocator) !void {
         },
         .failure => return error.TestUnexpectedResult,
     }
+}
+
+test "FXC-4281: a model list that quotes a secret gives back wiped every block of its parse" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes.
+    const body =
+        \\{"note":"refused SECRET\u005fMARK","data":[{"id":"one"},{"id":"two"}]}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try parseModelIds(scan.allocator(), body);
+    try std.testing.expectEqual(@as(usize, 2), result.ids.items.len);
+    freeIds(scan.allocator(), &result.ids);
+    try scan.expectWiped();
 }
 
 test "model list parsing releases its ids on any allocation failure" {
@@ -711,7 +799,7 @@ const CaptureServer = struct {
     }
 };
 
-fn testConsume(alloc: Allocator, reader: *std.Io.Reader, _: streams.ModelRequest, _: ?sse.Progress) anyerror!streams.Result {
+fn testConsume(alloc: Allocator, reader: *std.Io.Reader, _: streams.ModelRequest, _: ?sse.Progress, _: []const []const u8) anyerror!streams.Result {
     const body = try reader.allocRemaining(alloc, .limited(1024));
     defer alloc.free(body);
     return .{ .completed = .{
@@ -737,12 +825,31 @@ fn sendTestCommandRequest(
     definition: *const definitions.Definition,
     cancel: *std.atomic.Value(bool),
 ) !streams.Result {
+    return sendTestRequest(alloc, definition, cancel, "");
+}
+
+fn sendTestRequest(
+    alloc: Allocator,
+    definition: *const definitions.Definition,
+    cancel: *std.atomic.Value(bool),
+    key: []const u8,
+) !streams.Result {
+    return sendTestRequestWith(alloc, definition, cancel, key, testConsume);
+}
+
+fn sendTestRequestWith(
+    alloc: Allocator,
+    definition: *const definitions.Definition,
+    cancel: *std.atomic.Value(bool),
+    key: []const u8,
+    consume: ConsumeFn,
+) !streams.Result {
     var delivery = streams.DeliveryCertainty.init();
     var evidence = streams.AttemptEvidence{};
     var admission = TestAdmission{};
     var ctx: u8 = 0;
     const request: streams.ModelRequest = .{
-        .credential = .{ .direct = .{ .secret_bytes = "", .source = .configured } },
+        .credential = .{ .direct = .{ .secret_bytes = key, .source = .configured } },
         .model = "m",
         .retry_count = 1,
         .messages = &.{},
@@ -756,9 +863,150 @@ fn sendTestCommandRequest(
         .events = .{ .context = &ctx, .emit_fn = ignoreTestEvent },
         .cancel_flag = cancel,
     };
-    const res = try send(alloc, definition, request, "{}", testConsume);
+    const res = try send(alloc, definition, request, "{}", consume);
     try std.testing.expectEqual(@as(usize, 1), admission.calls);
     return res;
+}
+
+/// A reply that the reducer finished as a failure quoting the key, and a
+/// cancel that the watch sees before `post` masks the detail.
+fn LateCancelConsume(comptime completed: bool) type {
+    return struct {
+        fn consume(alloc: Allocator, _: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) anyerror!streams.Result {
+            const detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK");
+            errdefer alloc.free(detail);
+            request.cancel_flag.store(true, .seq_cst);
+            // The watch's own state is the signal that it ended the request.
+            const WatchState = @FieldType(client_mod.ConnectionWatch, "state");
+            const watch: *WatchState = @ptrCast(@alignCast(progress.?.context));
+            const zio = io.getIo();
+            const started = std.Io.Clock.Timestamp.now(zio, .awake);
+            while (watch.phase.load(.seq_cst) != .cancelled) {
+                if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= 10_000) return error.TestWatchNeverCancelled;
+                // A failed yield only reads the phase once more.
+                std.Thread.yield() catch {};
+            }
+            if (completed) return .{ .completed = .{
+                .completion = .{ .finish_reason = .provider_error, .provider_failure_detail = detail },
+                .ownership = .owned,
+            } };
+            return .{ .failed = .{ .kind = .unauthorized, .detail = detail, .ownership = .owned } };
+        }
+    };
+}
+
+test "a configured connection wipes the unmasked failure detail that a late cancel drops" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    inline for (.{ false, true }) |completed| {
+        errdefer std.debug.print("failed case: completed {}\n", .{completed});
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "data: {}\n\n");
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        try std.testing.expectError(error.Cancelled, sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", LateCancelConsume(completed).consume));
+        try server.finish();
+        try scan.expectWiped();
+    }
+}
+
+test "a configured connection masks the key and a header value that a reply's error event quotes" {
+    const configured_responses = @import("configured_responses.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", "HEADER_MARK" }});
+    defer env.deinit();
+    for ([_][]const u8{
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}",
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}}}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}}}",
+    }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-responses\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"headers\":{{\"X-Org\":{{\"env\":\"LOCAL_MODEL_HEADER\"}}}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", configured_responses.consume);
+        try server.finish();
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and
+            std.mem.find(u8, detail, "SECRET_MARK") == null and
+            std.mem.find(u8, detail, "HEADER_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "a configured connection's detail shows none of the bytes of a key or a header value that its cut splits" {
+    const configured_responses = @import("configured_responses.zig");
+    const types = @import("../core/shared/types.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const header = "HEADER_MARK_9876543210";
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", header }});
+    defer env.deinit();
+    const stars: [token.len]u8 = @splat('*');
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
+    const before_cut = 9;
+    for ([_][]const u8{ token, header }) |quoted| for ([_]bool{ false, true }) |escaped| {
+        errdefer std.debug.print("failed case: {s}, escaped {}\n", .{ quoted, escaped });
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, quoted, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-responses\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"headers\":{{\"X-Org\":{{\"env\":\"LOCAL_MODEL_HEADER\"}}}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequestWith(alloc, registry.get("local").?, &cancel, token, configured_responses.consume);
+        defer result.deinit(alloc);
+        try server.finish();
+        const detail = result.completed.completion.provider_failure_detail.?;
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
 }
 
 fn readTmpCounter(dir: std.Io.Dir) ![]u8 {
@@ -977,6 +1225,65 @@ test "configured command auth fetchModelIds sends token and drops cached token o
     try std.testing.expect(std.mem.find(u8, server.headAt(1), "Bearer tok-2\r\n") != null);
 }
 
+const test_models_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"m1\"}]}";
+
+/// Asks `json`'s `local` connection for its model list through a scan for
+/// `SECRET_MARK`, and checks that the request sent it as the Bearer token.
+fn expectModelListSendsWipedBearer(alloc: Allocator, server: *CaptureServer, json: []const u8) !void {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var registry = try definitions.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try fetchModelIds(scan.allocator(), registry.get("local").?, null);
+    try server.finish();
+    const listed = result == .ids;
+    switch (result) {
+        .ids => |*ids| freeIds(scan.allocator(), ids),
+        .failure => {},
+    }
+    try std.testing.expect(listed);
+    try std.testing.expect(std.mem.find(u8, server.headAt(0), "Bearer SECRET_MARK\r\n") != null);
+    try scan.expectWiped();
+}
+
+test "a configured model list request gives back wiped every block that held its Bearer header" {
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_KEY", "SECRET_MARK" }});
+    defer env.deinit();
+    var server = try CaptureServer.start(alloc, &.{test_models_answer});
+    defer server.deinit();
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"fetch_models\":true}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    try expectModelListSendsWipedBearer(alloc, &server, json);
+}
+
+test "a configured model list request with command auth gives back wiped every block that held its Bearer header" {
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit();
+    var server = try CaptureServer.start(alloc, &.{test_models_answer});
+    defer server.deinit();
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"command\",\"command\":[\"/bin/sh\",\"-c\",\"printf '{{\\\"token\\\":\\\"SECRET_MARK\\\"}}'\"]}},\"fetch_models\":true}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    try expectModelListSendsWipedBearer(alloc, &server, json);
+}
+
 test "configured command auth masks token and helper header values in error detail" {
     command_auth.resetForTest();
     defer command_auth.resetForTest();
@@ -1017,6 +1324,66 @@ test "configured command auth masks token and helper header values in error deta
     const detail = result.failed.detail.?;
     try std.testing.expect(std.mem.find(u8, detail, "tok-secret-123") == null);
     try std.testing.expect(std.mem.find(u8, detail, "hdr-secret-456") == null);
+}
+
+test "a configured connection wipes the error body that echoes its key, over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 16 * 1024, max_error_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
+        const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
+        defer alloc.free(body);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "429 Too Many Requests", body);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequest(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK");
+        try server.finish();
+        try std.testing.expect(result == .failed);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "SECRET_MARK") == null);
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    }
+}
+
+test "a configured model list request wipes the error body it reads" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 16 * 1024);
+    defer alloc.free(body);
+    const answer = try raw_answer_testing.httpAnswer(alloc, "401 Unauthorized", body);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"none\"}},\"fetch_models\":true}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    var registry = try definitions.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const result = fetchModelIds(scan.allocator(), registry.get("local").?, null) catch |err| {
+        server.abandon();
+        return err;
+    };
+    try server.finish();
+    try std.testing.expectEqual(ModelsFailure.http_status, result.failure);
+    try scan.expectWiped();
 }
 
 test "commandConnection uses definition working_dir when set and falls back to homeDir" {

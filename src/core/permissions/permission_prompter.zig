@@ -12,6 +12,22 @@ const Allocator = std.mem.Allocator;
 pub const Prompter = struct {
     observer: ?*observation.Observer = null,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    /// A person answers this prompter, as in the terminal or an ACP client.
+    /// False when no one may be watching, as in `fx ask`.
+    person_answers: bool = false,
+    /// The subagent's parent answers this prompter, and only through its own
+    /// permission check: its approval runs the exact call through that check,
+    /// which a fresh review or a person must pass, and a refusal is always
+    /// final (`tests/tla/subagent/ParentApproval.tla`). Only a person or a
+    /// fresh check may let an action whose safety review gave no decision
+    /// run, so `person_answers` or this lets fx ask about it, and otherwise
+    /// the review's hold stands
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonOrParentAsked).
+    parent_checks: bool = false,
+    /// With `parent_checks`: a person answers the prompts at the root of the
+    /// subagent tree, as in the terminal or an ACP client, so the parents'
+    /// checks can ask one. False under `fx ask`, where no one may be watching.
+    person_at_root: bool = false,
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,
@@ -45,6 +61,19 @@ pub const Prompter = struct {
         };
         if (wait) |value| value.end(if (self.cancel_flag != null and self.cancel_flag.?.load(.seq_cst)) .cancelled else if (response.decision.isDenied()) .denied else .accepted, if (response.feedback) |feedback| &.{feedback} else &.{}, null);
         return response;
+    }
+
+    /// Whether a person or a parent's own check answers this prompt: who may
+    /// let an action whose safety review gave no decision run.
+    pub fn reachesCheck(self: Prompter) bool {
+        return self.person_answers or self.parent_checks;
+    }
+
+    /// Whether a person answers this prompt, at once or through the parents'
+    /// checks. Only a person allows a change to fx's control files
+    /// (`control_file_targets.zig`).
+    pub fn reachesPerson(self: Prompter) bool {
+        return self.person_answers or (self.parent_checks and self.person_at_root);
     }
 
     pub fn retainGrant(self: Prompter, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!bool {

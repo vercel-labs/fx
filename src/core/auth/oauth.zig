@@ -87,6 +87,27 @@ pub const TokenSet = struct {
     }
 };
 
+/// A token endpoint's answer to a refresh. Unlike `TokenSet`, its lifetime is
+/// as the reply gave it, unchecked, or null when the reply gave none that is
+/// an integer. The caller checks it with `expiryTimestampMs` after it holds
+/// the rotated refresh token, so a reply that rotated the token reaches the
+/// caller's plan whatever lifetime it gave (`plan.afterFailedRefresh`).
+pub const RefreshedTokenSet = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8 = null,
+    expires_in: ?i64,
+    scope: []u8,
+    token_type: []u8,
+
+    pub fn deinit(self: *RefreshedTokenSet, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.access_token);
+        if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.scope.len > 0) alloc.free(self.scope);
+        if (self.token_type.len > 0) alloc.free(self.token_type);
+        self.* = undefined;
+    }
+};
+
 pub const BrowserTokenSet = struct {
     access_token: []u8,
     refresh_token: []u8,
@@ -141,9 +162,13 @@ pub fn rejectedLoginRotates(saved_access_token: []const u8, rejected_token: []co
     return saved_expired or std.mem.eql(u8, saved_access_token, rejected_token);
 }
 
-pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
-    if (expires_in_seconds <= 0) return OAuthError.InvalidOAuthResponse;
-    const duration_ms = std.math.mul(i64, expires_in_seconds, std.time.ms_per_s) catch
+/// When a token that lives `expires_in_seconds` from `now_ms` expires, or
+/// `InvalidOAuthResponse` for no lifetime, one of zero or less, or one that
+/// overflows an i64 in milliseconds from now.
+pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: ?i64) OAuthError!i64 {
+    const seconds = expires_in_seconds orelse return OAuthError.InvalidOAuthResponse;
+    if (seconds <= 0) return OAuthError.InvalidOAuthResponse;
+    const duration_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
         return OAuthError.InvalidOAuthResponse;
     return std.math.add(i64, now_ms, duration_ms) catch OAuthError.InvalidOAuthResponse;
 }
@@ -151,23 +176,25 @@ pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
 pub fn randomUrlSafeSecret(alloc: Allocator) ![]u8 {
     var entropy: [32]u8 = undefined;
     try io_mod.getIo().randomSecure(&entropy);
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(entropy.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(entropy.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &entropy);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &entropy);
     return encoded;
 }
 
 pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(digest.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(digest.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &digest);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &digest);
     return encoded;
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -204,7 +231,7 @@ pub fn discover(
 ) !Metadata {
     const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
-    const bytes = try fetchJson(alloc, transport, .get, url, null, .{});
+    const bytes = try fetchMetadata(alloc, transport, url);
     defer alloc.free(bytes);
     var metadata = try parseMetadata(alloc, bytes);
     errdefer metadata.deinit(alloc);
@@ -277,7 +304,7 @@ pub fn refreshToken(
     metadata: Metadata,
     client_id: []const u8,
     refresh_token: []const u8,
-) !TokenSet {
+) !RefreshedTokenSet {
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
@@ -285,16 +312,18 @@ pub fn refreshToken(
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        metadata.token_endpoint,
-        writer.written(),
-        .{ .outlives_cancel = true },
-    );
-    defer secret.zeroAndFree(alloc, bytes);
-    return parseTokenSet(alloc, bytes);
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = metadata.token_endpoint,
+        .payload = writer.written(),
+        .outlives_cancel = true,
+    });
+    defer response.deinit(alloc);
+    if (response.disposition == .accepted) return parseRefreshedTokenSet(alloc, response.body);
+    // The error a refusal names can end the saved login, so it is read only
+    // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
+    if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
+    return OAuthError.OAuthRequestFailed;
 }
 
 /// Runs once just before a logout asks the issuer to revoke its login, so the
@@ -388,6 +417,21 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
 }
 
 pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+    var reply = try parseRefreshedTokenSet(alloc, bytes);
+    const expires_in = reply.expires_in orelse {
+        reply.deinit(alloc);
+        return OAuthError.InvalidOAuthResponse;
+    };
+    return .{
+        .access_token = reply.access_token,
+        .refresh_token = reply.refresh_token,
+        .expires_in = expires_in,
+        .scope = reply.scope,
+        .token_type = reply.token_type,
+    };
+}
+
+fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSet {
     var wiping: secret.Wiping = .init(alloc);
     var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
@@ -402,8 +446,10 @@ pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     const access_token = try dupeRequiredString(alloc, object, "access_token");
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = try dupeOptionalString(alloc, object, "refresh_token");
-    errdefer if (refresh_token) |value| secret.zeroAndFree(alloc, value);
-    const expires_in = try requiredInteger(object, "expires_in");
+    const expires_in: ?i64 = if (object.get("expires_in")) |value| switch (value) {
+        .integer => |seconds| seconds,
+        else => null,
+    } else null;
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
@@ -443,7 +489,6 @@ fn fetchJson(
     bounds: struct {
         cancel_flag: ?*std.atomic.Value(bool) = null,
         deadline: ?std.Io.Clock.Timestamp = null,
-        outlives_cancel: bool = false,
     },
 ) ![]u8 {
     var response = try transport.execute(alloc, .{
@@ -452,17 +497,33 @@ fn fetchJson(
         .url = url,
         .cancel_flag = bounds.cancel_flag,
         .deadline = bounds.deadline,
-        .outlives_cancel = bounds.outlives_cancel,
     });
     defer response.deinit(alloc);
 
+    // A redirect's body, such as `authorization_pending`, must not keep a
+    // device code poll going (RULES.md R4.8).
+    if (response.redirected()) return OAuthError.OAuthRequestFailed;
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
     return OAuthError.OAuthRequestFailed;
 }
 
+/// Fetches the discovery document at `url`; the caller owns the bytes.
+/// Discovery answers only with metadata, never with an OAuth error, so any
+/// answer but a 200 is a failed request whatever its body says. A 429 or a
+/// 5xx proxy page that quotes `invalid_grant` must not refuse a login.
+fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []const u8) ![]u8 {
+    var response = try transport.execute(alloc, .{ .method = .get, .url = url });
+    defer response.deinit(alloc);
+    if (response.redirected() or response.disposition != .accepted) return OAuthError.OAuthRequestFailed;
+    return response.takeBody();
+}
+
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return OAuthError.OAuthRequestFailed;
+    // A refused reply can quote the device code or token it refused, so
+    // every block the parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
     defer parsed.deinit();
     if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
     const object = parsed.value.object;
@@ -719,6 +780,22 @@ test "a loopback endpoint override refuses a bracketed host with text after it, 
     }
 }
 
+test "a loopback endpoint override refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/to\nken",
+        "http://127.0.0.1:43123/to ken",
+        "http://localhost:43123/to\tken",
+        "http://[::1]:43123/to\x7fken",
+    }) |url| {
+        std.testing.expect(!isLoopbackHttpUrl(url)) catch |err| {
+            std.debug.print("url {f}\n", .{std.zig.fmtString(url)});
+            return err;
+        };
+    }
+    try std.testing.expect(isLoopbackHttpUrl("http://127.0.0.1:43123/to%20ken"));
+}
+
 test "OAuth form codec preserves encoding and first-value query semantics" {
     const alloc = std.testing.allocator;
     var encoded: std.Io.Writer.Allocating = .init(alloc);
@@ -957,6 +1034,80 @@ test "oauth polling forwards bounds and preserves pending responses" {
     try std.testing.expectEqual(PollResult.pending, result);
 }
 
+/// An issuer that answers every request with a refusal, such as a redirect,
+/// of status `status` and body `body`, and counts the requests it gets.
+const RedirectingIssuer = struct {
+    status: u16,
+    body: []const u8,
+    requests: usize = 0,
+
+    fn provider(self: *RedirectingIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RedirectingIssuer = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+const redirect_test_metadata = Metadata{
+    .issuer = @constCast("https://vercel.test"),
+    .device_authorization_endpoint = @constCast("https://vercel.test/device"),
+    .token_endpoint = @constCast("https://vercel.test/token"),
+};
+
+test "a device code poll that gets a redirect fails at once, whatever its body says" {
+    for ([_][]const u8{ "{\"error\":\"authorization_pending\"}", "{\"error\":\"slow_down\"}" }) |body| {
+        var issuer: RedirectingIssuer = .{ .status = 307, .body = body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(30_000) });
+        try std.testing.expectError(OAuthError.OAuthRequestFailed, pollDeviceTokenBounded(
+            std.testing.allocator,
+            issuer.provider(),
+            redirect_test_metadata,
+            "client",
+            "device",
+            &cancel_flag,
+            deadline,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+    }
+}
+
+test "a device code start or a refresh that gets a redirect fails without reading its body" {
+    // As an issuer's answer, invalid_client would make the sign-in ask again
+    // with the default client, and invalid_grant would end the saved login.
+    var start: RedirectingIssuer = .{ .status = 308, .body = "{\"error\":\"invalid_client\"}" };
+    try std.testing.expectError(OAuthError.OAuthRequestFailed, requestDeviceAuthorization(std.testing.allocator, start.provider(), redirect_test_metadata, "client"));
+    try std.testing.expectEqual(@as(usize, 1), start.requests);
+
+    var refresh: RedirectingIssuer = .{ .status = 302, .body = "{\"error\":\"invalid_grant\"}" };
+    try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(std.testing.allocator, refresh.provider(), redirect_test_metadata, "client", "refresh"));
+    try std.testing.expectEqual(@as(usize, 1), refresh.requests);
+}
+
+test "a discovery that is not answered with a 200 is a failed request, whatever its body says" {
+    // A 429 or a 5xx proxy page that quotes invalid_grant used to make an fx
+    // login refresh say the login was refused. Discovery never answers an
+    // OAuth error.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_client\"}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"expired_token\"}",
+        "{\"error\":\"slow_down\"}",
+    };
+    for ([_]u16{ 307, 400, 401, 404, 429, 500, 502, 503 }) |status| {
+        for (bodies) |body| {
+            var issuer: RedirectingIssuer = .{ .status = status, .body = body };
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, discover(std.testing.allocator, issuer.provider(), "https://vercel.test"));
+            try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+        }
+    }
+}
+
 test "a reduced grant names the scope the issuer withheld" {
     try std.testing.expect(missingGrantedScope("openid offline_access", "openid offline_access") == null);
     try std.testing.expect(missingGrantedScope("openid", "openid email profile") == null);
@@ -991,6 +1142,36 @@ test "oauth maps provider errors" {
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "{\"error\":42}"));
     try std.testing.expectError(OAuthError.InvalidClient, mapOAuthHttpError(std.testing.allocator, "{\"error\":\"invalid_client\"}"));
     try std.testing.expectError(OAuthError.InvalidGrant, mapOAuthHttpError(std.testing.allocator, "{\"error\":\"invalid_grant\"}"));
+}
+
+const quoted_device_code = "SECRET_MARK_device_code";
+const escaped_device_code = "\\u0053" ++ quoted_device_code[1..];
+
+test "an OAuth error reply that quotes a device code plain gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.AuthorizationPending,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"authorization_pending\",\"device_code\":\"" ++ quoted_device_code ++ "\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that quotes a device code as a JSON escape gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.InvalidGrant,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"invalid_grant\",\"error_description\":\"code " ++ escaped_device_code ++ " expired\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that fails its parse after a device code gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.OAuthRequestFailed,
+        mapOAuthHttpError(scan.allocator(), "{\"device_code\":\"" ++ escaped_device_code ++ "\",\"error\":"),
+    );
+    try scan.expectWiped();
 }
 
 test "oauth parses token set" {
@@ -1158,6 +1339,14 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
     });
 }
 
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").oauth_reply_secrets, oauth_reply_secrets_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzReplySecrets` reads. A saved input past it
+/// reads as empty.
+const oauth_reply_secrets_buffer_bytes = 96;
+
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only
 /// the secret fields carry the marker; one byte left over cuts the reply
 /// short. Then parses it every way fx parses a reply. Whether a parse
@@ -1170,7 +1359,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         "access_token", "refresh_token", "device_code", "token_type",       "scope",
         "expires_in",   "interval",      "user_code",   "verification_uri",
     };
-    var recipe_buf: [96]u8 = undefined;
+    var recipe_buf: [oauth_reply_secrets_buffer_bytes]u8 = undefined;
     const recipe = recipe_buf[0..@intCast(smith.slice(&recipe_buf))];
     var reply: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer reply.deinit();
@@ -1198,7 +1387,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
@@ -1207,4 +1396,9 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         } else |_| {}
         try std.testing.expectEqual(@as(usize, 0), scan.holding);
     }
+    var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
+    // The same bytes as a refused reply. Every reply maps to some error, and
+    // only the blocks its parse gives back count here, so the error is dropped.
+    mapOAuthHttpError(scan.allocator(), bytes) catch {};
+    try std.testing.expectEqual(@as(usize, 0), scan.holding);
 }

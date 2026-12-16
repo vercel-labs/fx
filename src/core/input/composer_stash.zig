@@ -2,6 +2,7 @@ const std = @import("std");
 const composer_history = @import("composer_history.zig");
 const edit_history = @import("edit_history.zig");
 const editor_state = @import("editor_state.zig");
+const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
@@ -18,6 +19,9 @@ pub const State = struct {
     edit_history: edit_history.State = .{},
     vertical_navigation: vertical_navigation.State = .{},
     history_nav: composer_history.State.NavigationSnapshot = .{},
+    /// The draft's own list highlights, so the lists another draft shows
+    /// meanwhile never show or take them.
+    lists: picker_state.DraftLists = .{},
 
     /// Non-owning view of the live composer state the stash moves in and out.
     /// Callers retain ownership of every referenced state value.
@@ -27,6 +31,7 @@ pub const State = struct {
         edit_history: *edit_history.State,
         vertical_navigation: *vertical_navigation.State,
         composer_history: *composer_history.State,
+        picker: *picker_state.State,
     };
 
     pub fn capture(view: ComposerView) State {
@@ -36,6 +41,7 @@ pub const State = struct {
             .edit_history = view.edit_history.*,
             .vertical_navigation = view.vertical_navigation.*,
             .history_nav = view.composer_history.takeNavigation(),
+            .lists = view.picker.takeDraft(),
         };
         view.edit.* = .{};
         view.entities.* = .{};
@@ -55,6 +61,7 @@ pub const State = struct {
         view.edit_history.* = self.edit_history;
         view.vertical_navigation.* = self.vertical_navigation;
         view.composer_history.restoreNavigation(alloc, &self.history_nav);
+        view.picker.putDraft(alloc, &self.lists);
         self.* = .{};
     }
 
@@ -85,7 +92,9 @@ pub const State = struct {
             entities.skill_tokens.items.len > 0) return true;
         const browsed = browsed_draft orelse return false;
         return browsed.text.len > 0 or
+            browsed.pasted_blocks.len > 0 or
             browsed.images.len > 0 or
+            browsed.image_tokens.len > 0 or
             browsed.skill_tokens.len > 0;
     }
 
@@ -104,6 +113,7 @@ pub const State = struct {
         self.entities.deinit(alloc);
         self.edit_history.deinit(alloc);
         self.history_nav.deinit(alloc);
+        self.lists.deinit(alloc);
         self.* = .{};
     }
 };
@@ -119,6 +129,8 @@ test "composer stash round trip preserves draft text, cursor, and selection" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -126,6 +138,7 @@ test "composer stash round trip preserves draft text, cursor, and selection" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "draft with cursor");
@@ -164,6 +177,8 @@ test "composer stash round trip preserves registered entities" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -171,6 +186,7 @@ test "composer stash round trip preserves registered entities" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "draft text");
@@ -231,6 +247,8 @@ test "composer stash round trip preserves undo history and drops flow edits" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -238,6 +256,7 @@ test "composer stash round trip preserves undo history and drops flow edits" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "ab");
@@ -336,6 +355,39 @@ test "composer stash holds a draft that history browsing set aside behind an emp
         .path = try alloc.dupe(u8, "/tmp/s.md"),
     });
     try std.testing.expect(browsed_skill.holdsInput());
+}
+
+test "composer stash and live composer hold a browsed draft's pasted blocks and image tokens" {
+    const alloc = std.testing.allocator;
+
+    var browsed_paste: State = .{};
+    defer browsed_paste.deinit(alloc);
+    browsed_paste.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_paste.history_nav.draft.?.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "block"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+    });
+    try std.testing.expect(browsed_paste.holdsInput());
+
+    var browsed_image_token: State = .{};
+    defer browsed_image_token.deinit(alloc);
+    browsed_image_token.history_nav = .{ .draft = .{}, .index = 0 };
+    try browsed_image_token.history_nav.draft.?.image_tokens.append(alloc, .{
+        .span = .{ .raw_start = 0, .raw_end = 5 },
+        .id = 7,
+    });
+    try std.testing.expect(browsed_image_token.holdsInput());
+
+    // The live composer reads the same rule through its history.
+    const edit: editor_state.State = .{};
+    const entities: registered_entities.State = .{};
+    var history: composer_history.State = .{};
+    defer history.deinit(alloc);
+    try std.testing.expect(!State.composerHoldsInput(&edit, &entities, &history));
+    history.restoreNavigation(alloc, &browsed_paste.history_nav);
+    try std.testing.expect(State.composerHoldsInput(&edit, &entities, &history));
 }
 
 test "filling an empty composer stash clears column intent, a pending separator, history browsing, and undo" {

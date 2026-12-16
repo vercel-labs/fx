@@ -11,6 +11,7 @@
 //! module standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
 
@@ -286,8 +287,12 @@ pub fn collectUninstalled(alloc: std.mem.Allocator, store: Store) !void {
     }
 
     for (candidates.items) |mod_name| {
-        // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
-        _ = collect(store, mod_name) catch {};
+        _ = collect(store, mod_name) catch |err| switch (err) {
+            // A cancel of the sweep's task ends it; the next sweep collects the rest.
+            error.Canceled => return error.Canceled,
+            // Best-effort sweep: a concurrent reader or lock holder keeps the folder.
+            else => {},
+        };
     }
 }
 
@@ -422,16 +427,59 @@ pub fn readRecord(alloc: std.mem.Allocator, store: Store, name: []const u8) !?[]
     return try readBoundedRecord(alloc, io, &record_file);
 }
 
+fn openWrittenTestFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !std.Io.File {
+    var written = try dir.createFile(std.testing.io, name, .{});
+    try written.writeStreamingAll(std.testing.io, bytes);
+    written.close(std.testing.io);
+    return dir.openFile(std.testing.io, name, .{});
+}
+
+test "FXC-2444: readBoundedRecord reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
+    defer file.close(std.testing.io);
+    const bytes = try readBoundedRecord(std.testing.allocator, std.testing.io, &file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
+}
+
+test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects one more" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exact = try std.testing.allocator.alloc(u8, max_record_bytes);
+    defer std.testing.allocator.free(exact);
+    @memset(exact, 'r');
+    var exact_file = try openWrittenTestFile(tmp.dir, "exact.json", exact);
+    defer exact_file.close(std.testing.io);
+    const bytes = try readBoundedRecord(std.testing.allocator, std.testing.io, &exact_file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(max_record_bytes, bytes.len);
+
+    const over = try std.testing.allocator.alloc(u8, max_record_bytes + 1);
+    defer std.testing.allocator.free(over);
+    @memset(over, 'r');
+    var over_file = try openWrittenTestFile(tmp.dir, "over.json", over);
+    defer over_file.close(std.testing.io);
+    try std.testing.expectError(
+        error.RecordTooLarge,
+        readBoundedRecord(std.testing.allocator, std.testing.io, &over_file),
+    );
+}
+
+test "FXC-2444: readBoundedManifest reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
+    defer file.close(std.testing.io);
+    const bytes = try readBoundedManifest(std.testing.allocator, std.testing.io, &file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
+}
+
 fn readBoundedRecord(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
-    var read_buf: [8192]u8 = undefined;
-    var r = file.reader(io, &read_buf);
-    var content: std.ArrayList(u8) = .empty;
-    defer content.deinit(alloc);
-    r.interface.appendRemaining(alloc, &content, .limited(max_record_bytes + 1)) catch |err| switch (err) {
+    return readBoundedFile(alloc, io, file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.RecordTooLarge,
         else => return err,
     };
-    return content.toOwnedSlice(alloc);
 }
 
 pub fn load(alloc: std.mem.Allocator, store: Store, name: []const u8) !Loaded {
@@ -629,8 +677,12 @@ fn runChange(
         // so two mod locks are never held at once.
         var sweep_store = store;
         sweep_store.ops.lock_deadline_ms = 0;
-        // The change is done; leftovers a failed sweep leaves go with the next one.
-        collectUninstalled(alloc, sweep_store) catch {};
+        // The change is done; leftovers a failed sweep leaves go with the next one, and a cancel of it stays
+        // requested for the caller.
+        collectUninstalled(alloc, sweep_store) catch |err| switch (err) {
+            error.Canceled => store.ops.io.recancel(),
+            else => {},
+        };
     }
     return outcome;
 }
@@ -680,18 +732,49 @@ fn runChangeLocked(
 
     store.ops.step(store.ops.ctx, .locked);
 
+    var copy: VersionCopy = .{};
+    const outcome = switchToNewVersion(alloc, store, kind, name, off_name, source_dir, record, root_dir, seen, &copy) catch |err| {
+        // A cancelled change does no more disk work: it leaves its copy to `collectForMod`, as a crash there would
+        // (`tests/tla/mods/ModStore.tla` Crash).
+        if (err != error.Canceled) copy.dropUnlinked(root_dir, io);
+        return err;
+    };
+    copy.dropUnlinked(root_dir, io);
+    return outcome;
+}
+
+/// The version folder a change copies into, while no link names it yet.
+const VersionCopy = struct {
+    rel_buf: [store_dir_name.len + 1 + manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined,
+    rel: []const u8 = "",
+    linked: bool = false,
+
+    /// Deletes the copy unless a link names it. `collectForMod` deletes what this cannot, at the next change of the mod.
+    fn dropUnlinked(self: *const VersionCopy, root_dir: std.Io.Dir, io: std.Io) void {
+        if (self.linked or self.rel.len == 0) return;
+        root_dir.deleteTree(io, self.rel) catch |err| keepCancel(io, err);
+    }
+};
+
+/// The steps of a change once it holds its lock, from its copy to its switch (`runChangeLocked`). Notes the copy
+/// in `copy`, and that a link names it once the switch is done.
+fn switchToNewVersion(
+    alloc: std.mem.Allocator,
+    store: Store,
+    kind: ChangeKind,
+    name: []const u8,
+    off_name: []const u8,
+    source_dir: []const u8,
+    record: ?[]const u8,
+    root_dir: std.Io.Dir,
+    seen: SeenLink,
+    copy: *VersionCopy,
+) !Outcome {
+    const io = store.ops.io;
     var token_hex: [token_hex_bytes]u8 = undefined;
     var folder_name_buf: [manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined;
     var folder_name: []const u8 = "";
-    var target_rel_buf: [store_dir_name.len + 1 + manifest.max_name_bytes + 1 + token_hex_bytes]u8 = undefined;
     var target_rel: []const u8 = "";
-
-    var keep_copy = false;
-    var store_rel: []const u8 = "";
-    defer if (!keep_copy and store_rel.len > 0) {
-        // The copy is not linked, so `collectForMod` deletes it at the next change of this mod.
-        root_dir.deleteTree(io, store_rel) catch {};
-    };
 
     if (kind == .add or kind == .update) {
         var store_dir = try root_dir.createDirPathOpen(io, store_dir_name, .{
@@ -702,8 +785,8 @@ fn runChangeLocked(
         var dest_dir = try createVersionFolder(store, store_dir, name, &token_hex, &folder_name_buf);
         defer dest_dir.close(io);
         folder_name = formatVersionFolder(&folder_name_buf, name, &token_hex);
-        target_rel = std.mem.print(&target_rel_buf, "{s}/{s}", .{ store_dir_name, folder_name }) catch unreachable;
-        store_rel = target_rel;
+        target_rel = std.mem.print(&copy.rel_buf, "{s}/{s}", .{ store_dir_name, folder_name }) catch unreachable;
+        copy.rel = target_rel;
 
         store.ops.step(store.ops.ctx, .copy_started);
 
@@ -730,11 +813,12 @@ fn runChangeLocked(
                 else => return err,
             };
             // A temp link left here has its own token, so it blocks no later
-            // change, and `collectForMod` deletes it.
-            errdefer root_dir.deleteFile(io, temp_name) catch {};
-
+            // change, and `collectForMod` deletes it. A cancelled change leaves it there.
             const live_link = if (seen == .on) name else off_name;
-            try root_dir.rename(temp_name, root_dir, live_link, io);
+            root_dir.rename(temp_name, root_dir, live_link, io) catch |err| {
+                if (err != error.Canceled) root_dir.deleteFile(io, temp_name) catch |e| keepCancel(io, e);
+                return err;
+            };
         },
         .enable => {
             if (seen == .off) {
@@ -752,13 +836,13 @@ fn runChangeLocked(
         },
     }
 
-    keep_copy = true;
+    copy.linked = true;
     store.ops.step(store.ops.ctx, .switched);
 
     // The change is done once the link switched.
     if (store.ops.collect_after_switch) {
         // What collect cannot delete now is never read, and the next change of this mod collects it.
-        collectForMod(root_dir, io, name, off_name) catch {};
+        collectForMod(root_dir, io, name, off_name) catch |err| keepCancel(io, err);
     }
     return .ok;
 }
@@ -792,9 +876,11 @@ fn createVersionFolder(
             error.PathAlreadyExists => continue,
             else => return err,
         };
-        // An unlinked version folder left here is deleted by `collectForMod`.
-        errdefer store_dir.deleteTree(io, folder_name) catch {};
-        return try store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false });
+        // An unlinked version folder left here is deleted by `collectForMod`. A cancelled change leaves it there.
+        return store_dir.openDir(io, folder_name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+            if (err != error.Canceled) store_dir.deleteTree(io, folder_name) catch |e| keepCancel(io, e);
+            return err;
+        };
     }
     return error.VersionTokenCollision;
 }
@@ -863,14 +949,17 @@ fn isStoreAddedEntry(depth: usize, name: []const u8) bool {
 /// and never following links inside `dir_path`. Returns null on links, special
 /// files, read errors, or copy limits.
 pub fn treeDigest(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) ?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    return treeDigestInner(alloc, io, dir_path) catch null;
+    return treeDigestInner(alloc, io, dir_path) catch |err| {
+        keepCancel(io, err);
+        return null;
+    };
 }
 
 fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var root_dir = std.Io.Dir.cwd().openDir(io, dir_path, .{
+    var root_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{
         .iterate = true,
         .follow_symlinks = true,
-    }) catch return null;
+    });
     defer root_dir.close(io);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -893,10 +982,10 @@ fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !
     var transfer_buf: [copy_chunk_bytes]u8 = undefined;
 
     for (files.items) |rel| {
-        var file = (openRelFileNoFollow(root_dir, io, rel) catch return null) orelse return null;
+        var file = (try openRelFileNoFollow(root_dir, io, rel)) orelse return null;
         defer file.close(io);
 
-        const st = file.stat(io) catch return null;
+        const st = try file.stat(io);
         if (st.kind != .file) return null;
 
         const exec_bit: u8 = if ((st.permissions.toMode() & 0o111) != 0) 1 else 0;
@@ -908,12 +997,12 @@ fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !
         var reader = file.readerStreaming(io, &read_buf);
         var file_bytes: u64 = 0;
         while (true) {
-            const n = reader.interface.readSliceShort(&transfer_buf) catch return null;
-            if (n == 0) break;
+            const n = reader.interface.readSliceShort(&transfer_buf) catch return reader.err orelse error.ReadFailed;
             total_bytes += n;
             if (total_bytes > max_copy_bytes) return null;
             file_bytes += n;
             hasher.update(transfer_buf[0..n]);
+            if (n < transfer_buf.len) break;
         }
         if (file_bytes != size_u64) return null;
     }
@@ -934,9 +1023,9 @@ fn collectDigestFiles(
 ) !bool {
     if (depth >= max_copy_depth) return false;
     var it = dir.iterate();
-    while (it.next(io) catch return false) |entry| {
+    while (try it.next(io)) |entry| {
         if (isSkippedSourceEntry(depth, entry.name) or isStoreAddedEntry(depth, entry.name)) continue;
-        const kind = resolveEntryKind(dir, io, entry.name, entry.kind) catch return false;
+        const kind = try resolveEntryKind(dir, io, entry.name, entry.kind);
         const rel = if (prefix.len == 0)
             try arena.dupe(u8, entry.name)
         else
@@ -944,10 +1033,10 @@ fn collectDigestFiles(
         switch (kind) {
             .sym_link => return false,
             .directory => {
-                var child = dir.openDir(io, entry.name, .{
+                var child = try dir.openDir(io, entry.name, .{
                     .iterate = true,
                     .follow_symlinks = false,
-                }) catch return false;
+                });
                 defer child.close(io);
                 if (!(try collectDigestFiles(arena, io, child, rel, files, file_count, depth + 1))) return false;
             },
@@ -970,16 +1059,16 @@ fn openRelFileNoFollow(root_dir: std.Io.Dir, io: std.Io, rel: []const u8) !?std.
     var parts = std.mem.splitScalar(u8, rel, '/');
     var seg = parts.next() orelse return null;
     while (parts.next()) |next_seg| {
-        const next_dir = cur.openDir(io, seg, .{ .follow_symlinks = false }) catch return null;
+        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
         if (close_cur) cur.close(io);
         cur = next_dir;
         close_cur = true;
         seg = next_seg;
     }
-    return cur.openFile(io, seg, .{
+    return try cur.openFile(io, seg, .{
         .mode = .read_only,
         .follow_symlinks = false,
-    }) catch null;
+    });
 }
 
 fn copyDirTree(
@@ -1061,11 +1150,11 @@ fn copySingleFile(
     var reader = src_file.readerStreaming(io, &read_buf);
     var transfer_buf: [copy_chunk_bytes]u8 = undefined;
     while (true) {
-        const n = try reader.interface.readSliceShort(&transfer_buf);
-        if (n == 0) break;
+        const n = reader.interface.readSliceShort(&transfer_buf) catch return reader.err orelse error.ReadFailed;
         counters.bytes += n;
         if (counters.bytes > max_copy_bytes) return .too_large;
         try dest_file.writeStreamingAll(io, transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
     }
     return null;
 }
@@ -1219,7 +1308,10 @@ pub fn readManifestAt(
         .follow_symlinks = true,
     }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{ .problem = .dangling },
-        else => return .{ .problem = .{ .open_dir_failed = err } },
+        else => {
+            keepCancel(io, err);
+            return .{ .problem = .{ .open_dir_failed = err } };
+        },
     };
     defer mod_dir.close(io);
 
@@ -1240,7 +1332,10 @@ pub fn readManifestFromDir(
     const pre_stat = mod_dir.statFile(io, manifest_file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .problem = .no_manifest },
         error.IsDir, error.NotDir, error.SymLinkLoop => return .{ .problem = .not_regular_file },
-        else => return .{ .problem = .{ .open_file_failed = err } },
+        else => {
+            keepCancel(io, err);
+            return .{ .problem = .{ .open_file_failed = err } };
+        },
     };
     if (pre_stat.kind != .file) return .{ .problem = .not_regular_file };
 
@@ -1250,17 +1345,26 @@ pub fn readManifestFromDir(
     }) catch |err| switch (err) {
         error.FileNotFound => return .{ .problem = .no_manifest },
         error.IsDir, error.NotDir, error.SymLinkLoop => return .{ .problem = .unreadable_manifest },
-        else => return .{ .problem = .{ .open_file_failed = err } },
+        else => {
+            keepCancel(io, err);
+            return .{ .problem = .{ .open_file_failed = err } };
+        },
     };
     defer mf_file.close(io);
 
-    const mf_stat = mf_file.stat(io) catch return .{ .problem = .unreadable_manifest };
+    const mf_stat = mf_file.stat(io) catch |err| {
+        keepCancel(io, err);
+        return .{ .problem = .unreadable_manifest };
+    };
     if (mf_stat.kind != .file) return .{ .problem = .not_regular_file };
 
     const bytes = readBoundedManifest(arena, io, &mf_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .problem = .too_large },
-        else => return .{ .problem = .unreadable_manifest },
+        else => {
+            keepCancel(io, err);
+            return .{ .problem = .unreadable_manifest };
+        },
     };
     const decoded = manifest.decode(arena, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1318,11 +1422,36 @@ fn inspectLinkedMod(
 }
 
 fn readBoundedManifest(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
-    var read_buf: [8192]u8 = undefined;
+    return readBoundedFile(alloc, io, file, manifest.max_bytes + 1);
+}
+
+/// Bytes that `readBoundedFile` asks for in one step, which is also the size
+/// of its file reader's buffer.
+const bounded_read_chunk_bytes: usize = 8192;
+
+/// Reads all of `file` into memory, owned by `alloc`. A file of `max_bytes` or
+/// more bytes is `error.StreamTooLong`. This is `readFileToEnd` from
+/// `src/core/shared/io.zig`, kept here because this module imports only `std`
+/// and its own folder's `pins.zig` and `manifest.zig`, so the TLA+ labs can
+/// build it standalone (`scripts/check-mods-store-boundary.sh`). It reads with
+/// `readSliceShort`, not `appendRemaining`, which overflows when the file
+/// grows during the read, and it reads a Linux /proc file that reports size 0.
+/// A short step means the stream ended, so the loop stops there.
+fn readBoundedFile(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var read_buf: [bounded_read_chunk_bytes]u8 = undefined;
     var r = file.reader(io, &read_buf);
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
-    try r.interface.appendRemaining(alloc, &content, .limited(manifest.max_bytes + 1));
+    while (true) {
+        const remaining = max_bytes - content.items.len;
+        if (remaining == 0) return error.StreamTooLong;
+        const grow_by = @min(remaining, bounded_read_chunk_bytes);
+        try content.ensureUnusedCapacity(alloc, grow_by);
+        const dest = content.unusedCapacitySlice()[0..grow_by];
+        const n = r.interface.readSliceShort(dest) catch return r.err orelse error.ReadFailed;
+        content.items.len += n;
+        if (n < grow_by) break;
+    }
     return content.toOwnedSlice(alloc);
 }
 
@@ -1340,6 +1469,12 @@ fn resolveEntryKind(dir: std.Io.Dir, io: std.Io, name: []const u8, hint: std.Io.
     return (try entryKindNoFollow(dir, io, name)) orelse .unknown;
 }
 
+/// For a catch that goes on after an `std.Io` call: a cancel stays requested, so the task's next wait ends at
+/// it. Zig reports a cancel once, so whoever catches `error.Canceled` and goes on must ask for it again.
+pub fn keepCancel(io: std.Io, err: anyerror) void {
+    if (err == error.Canceled) io.recancel();
+}
+
 fn formatOffName(buf: *[manifest.max_name_bytes + off_suffix.len]u8, name: []const u8) []const u8 {
     return std.mem.print(buf, "{s}{s}", .{ name, off_suffix }) catch unreachable;
 }
@@ -1351,6 +1486,164 @@ fn formatTempLink(
 ) []const u8 {
     return std.mem.print(buf, ".{s}{s}{s}", .{ name, temp_link_infix, token_hex }) catch unreachable;
 }
+
+/// Test only: an `std.Io` that answers one chosen call with `error.Canceled`, or with a plain error when the plan
+/// says `.denied`, and, if asked, another with `error.AccessDenied`, and counts `recancel`. A test shows with it that
+/// a catch keeps a cancel at a call that no real cancel can be timed to, since every call before it is a cancel point
+/// too, and that it asks for no cancel after any other error.
+pub const testing_cancel = if (builtin.is_test) struct {
+    /// `file_read` answers both a positional read and a streaming one.
+    pub const Call = enum { open_dir, stat_file, open_file, delete_file, rename, read_link, dir_read, real_path, file_stat, file_read };
+
+    pub const Plan = struct {
+        /// The first call of this kind whose path contains `cancel_path`, or is `cancel_path` when `exact`, reports
+        /// `error.Canceled`, or with `answer` `.denied` a plain error.
+        cancel: Call,
+        cancel_path: []const u8 = "",
+        exact: bool = false,
+        answer: enum { canceled, denied } = .canceled,
+        /// The first call of this kind whose path contains `fail_path` fails with `error.AccessDenied`.
+        fail: ?Call = null,
+        fail_path: []const u8 = "",
+        canceled: bool = false,
+        failed: bool = false,
+        recancels: u32 = 0,
+        /// The calls this Io answered after it reported the cancel or the plain error.
+        calls_after_cancel: u32 = 0,
+    };
+
+    var plan: *Plan = undefined;
+    var vtable: std.Io.VTable = undefined;
+
+    /// The plan stays in use until the next call.
+    pub fn io(p: *Plan) std.Io {
+        plan = p;
+        vtable = std.testing.io.vtable.*;
+        vtable.recancel = recancel;
+        vtable.dirOpenDir = dirOpenDir;
+        vtable.dirStatFile = dirStatFile;
+        vtable.dirOpenFile = dirOpenFile;
+        vtable.dirDeleteFile = dirDeleteFile;
+        vtable.dirRename = dirRename;
+        vtable.dirReadLink = dirReadLink;
+        vtable.dirRead = dirRead;
+        vtable.fileStat = fileStat;
+        vtable.fileReadPositional = fileReadPositional;
+        vtable.dirRealPathFile = dirRealPathFile;
+        vtable.operate = operate;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    const Answer = enum { pass, cancel, fail };
+
+    fn answer(call: Call, path: []const u8) Answer {
+        if (plan.canceled) plan.calls_after_cancel += 1;
+        const matches = if (plan.exact) std.mem.eql(u8, path, plan.cancel_path) else std.mem.find(u8, path, plan.cancel_path) != null;
+        if (!plan.canceled and call == plan.cancel and matches) {
+            plan.canceled = true;
+            return if (plan.answer == .canceled) .cancel else .fail;
+        }
+        if (!plan.failed and plan.fail == call and std.mem.find(u8, path, plan.fail_path) != null) {
+            plan.failed = true;
+            return .fail;
+        }
+        return .pass;
+    }
+
+    const base = std.testing.io;
+
+    /// The plan's answer for a stat of `path` where the stat skips the Io's own `dirStatFile`
+    /// (`io_mod.stat_check_for_test`, as on macOS), as `dirStatFile` gives it.
+    pub fn statCheck(path: []const u8) std.Io.Dir.StatFileError!void {
+        return switch (answer(.stat_file, path)) {
+            .pass => {},
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
+    fn recancel(_: ?*anyopaque) void {
+        plan.recancels += 1;
+    }
+    fn dirOpenDir(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        return switch (answer(.open_dir, sub_path)) {
+            .pass => base.vtable.dirOpenDir(u, dir, sub_path, options),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirStatFile(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        return switch (answer(.stat_file, sub_path)) {
+            .pass => base.vtable.dirStatFile(u, dir, sub_path, options),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirOpenFile(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        return switch (answer(.open_file, sub_path)) {
+            .pass => base.vtable.dirOpenFile(u, dir, sub_path, options),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirDeleteFile(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteFileError!void {
+        return switch (answer(.delete_file, sub_path)) {
+            .pass => base.vtable.dirDeleteFile(u, dir, sub_path),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirRename(u: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8) std.Io.Dir.RenameError!void {
+        return switch (answer(.rename, old_sub_path)) {
+            .pass => base.vtable.dirRename(u, old_dir, old_sub_path, new_dir, new_sub_path),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirReadLink(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, buffer: []u8) std.Io.Dir.ReadLinkError!usize {
+        return switch (answer(.read_link, sub_path)) {
+            .pass => base.vtable.dirReadLink(u, dir, sub_path, buffer),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirRead(u: ?*anyopaque, reader: *std.Io.Dir.Reader, entries: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+        return switch (answer(.dir_read, "")) {
+            .pass => base.vtable.dirRead(u, reader, entries),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn fileStat(u: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+        return switch (answer(.file_stat, "")) {
+            .pass => base.vtable.fileStat(u, file),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn fileReadPositional(u: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        return switch (answer(.file_read, "")) {
+            .pass => base.vtable.fileReadPositional(u, file, data, offset),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn dirRealPathFile(u: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8, out_buffer: []u8) std.Io.Dir.RealPathFileError!usize {
+        return switch (answer(.real_path, path_name)) {
+            .pass => base.vtable.dirRealPathFile(u, dir, path_name, out_buffer),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+    fn operate(u: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .file_read_streaming) switch (answer(.file_read, "")) {
+            .pass => {},
+            .cancel => return error.Canceled,
+            .fail => return .{ .file_read_streaming = error.InputOutput },
+        };
+        return base.vtable.operate(u, operation);
+    }
+} else struct {};
 
 const TestLockState = struct {
     busy: bool = false,
@@ -2170,4 +2463,289 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     const pins_path = try std.Io.Dir.path.join(alloc, &.{ root, ".locks", "pins" });
     defer alloc.free(pins_path);
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(pins_path));
+}
+
+test "a cancel during the sweep after a change leaves the change done and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src_alpha = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+    defer alloc.free(src_alpha);
+    // A version folder of a removed mod: the sweep after the change collects it under that mod's lock.
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.createDirPath(io, ".store/delta-0123456789abcdef");
+
+    const Change = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+        var state: TestLockState = .{};
+
+        /// Alpha's lock is free. Another fx holds delta's: the sweep waits for it until a cancel ends the wait.
+        fn acquire(ctx: ?*anyopaque, lock_io: std.Io, root_path: []const u8, name: []const u8, deadline_ms: u64) anyerror!LockAttempt {
+            if (!std.mem.eql(u8, name, "delta")) return testAcquireLock(ctx, lock_io, root_path, name, deadline_ms);
+            waiting.set(lock_io);
+            released.wait(lock_io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+            return .busy;
+        }
+
+        const Result = struct {
+            outcome: anyerror!Outcome,
+            /// Whether a cancel of this task is still requested once the change returns.
+            still_requested: bool,
+        };
+
+        fn run(change_root: []const u8, source: []const u8) Result {
+            var s = testStore(change_root, &state);
+            s.ops.acquire_lock = acquire;
+            const outcome = add(std.testing.allocator, s, "alpha", source, null);
+            const still_requested = if (std.testing.io.checkCancel()) |_| false else |_| true;
+            return .{ .outcome = outcome, .still_requested = still_requested };
+        }
+    };
+    Change.waiting = .unset;
+    Change.released = .unset;
+    Change.state = .{};
+    defer Change.state.steps.deinit(alloc);
+    var changing = try io.concurrent(Change.run, .{ root, src_alpha });
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = changing.cancel(io);
+    };
+    try Change.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const result = changing.cancel(io);
+    cancelled = true;
+    // The change itself completed before its sweep; only the sweep ended at the cancel.
+    try std.testing.expectEqual(Outcome.ok, try result.outcome);
+    try std.testing.expect(result.still_requested);
+}
+
+test "a cancel during the collect right after a change's switch leaves the change done and stays requested for its task" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src_alpha = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+    defer alloc.free(src_alpha);
+
+    const Change = struct {
+        var waiting: std.Io.Event = .unset;
+        /// Never set: only a cancel ends a wait on it.
+        var released: std.Io.Event = .unset;
+        var state: TestLockState = .{};
+
+        /// Holds the change right after its switch until the cancel comes, then asks for the cancel again, so the
+        /// collect that follows is the first to see it.
+        fn step(ctx: ?*anyopaque, at: Step) void {
+            testRecordStep(ctx, at);
+            if (at != .switched) return;
+            waiting.set(std.testing.io);
+            released.wait(std.testing.io) catch |err| switch (err) {
+                error.Canceled => std.testing.io.recancel(),
+            };
+        }
+
+        const Result = struct {
+            outcome: anyerror!Outcome,
+            /// Whether a cancel of this task is still requested once the change returns.
+            still_requested: bool,
+        };
+
+        fn run(change_root: []const u8, source: []const u8) Result {
+            var s = testStore(change_root, &state);
+            s.ops.step = step;
+            const outcome = add(std.testing.allocator, s, "alpha", source, null);
+            const still_requested = if (std.testing.io.checkCancel()) |_| false else |_| true;
+            return .{ .outcome = outcome, .still_requested = still_requested };
+        }
+    };
+    Change.waiting = .unset;
+    Change.released = .unset;
+    Change.state = .{};
+    defer Change.state.steps.deinit(alloc);
+    var changing = try io.concurrent(Change.run, .{ root, src_alpha });
+    var cancelled = false;
+    defer if (!cancelled) {
+        _ = changing.cancel(io);
+    };
+    try Change.waiting.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    const result = changing.cancel(io);
+    cancelled = true;
+    // The link switched before the cancel: the change is done, and only the collect after it saw the cancel.
+    try std.testing.expectEqual(Outcome.ok, try result.outcome);
+    try std.testing.expect(result.still_requested);
+}
+
+test "a cleanup inside a change keeps a cancel that reaches it" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        kind: ChangeKind,
+        manifest: bool = true,
+        plan: testing_cancel.Plan,
+        expect: anyerror!Outcome,
+    };
+    const cases = [_]Case{
+        // The copy a change does not link (`runChangeLocked`'s `deleteTree`).
+        .{ .name = "unlinked copy", .kind = .add, .manifest = false, .plan = .{ .cancel = .delete_file, .cancel_path = store_dir_name ++ "/alpha-" }, .expect = Outcome{ .invalid = .no_manifest } },
+        // The temp link of an update whose switch failed.
+        .{ .name = "temp link", .kind = .update, .plan = .{ .cancel = .delete_file, .cancel_path = temp_link_infix, .fail = .rename, .fail_path = temp_link_infix }, .expect = error.AccessDenied },
+        // A version folder that could not be opened once made (`createVersionFolder`).
+        .{ .name = "version folder", .kind = .add, .plan = .{ .cancel = .delete_file, .cancel_path = "alpha-", .fail = .open_dir, .fail_path = "alpha-" }, .expect = error.AccessDenied },
+        // The collect right after the switch, at its open of the store folder (`collectForMod`).
+        .{ .name = "collect after switch", .kind = .add, .plan = .{ .cancel = .open_dir, .cancel_path = store_dir_name, .exact = true }, .expect = Outcome.ok },
+    };
+    for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try makeTempDirPath(alloc, &tmp, "mods");
+        defer alloc.free(root);
+        const src = if (case.manifest)
+            try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0")
+        else
+            try makeTempDirPath(alloc, &tmp, "alpha");
+        defer alloc.free(src);
+
+        var state: TestLockState = .{};
+        defer state.steps.deinit(alloc);
+        var s = testStore(root, &state);
+        if (case.kind == .update) try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "alpha", src, null));
+
+        var plan = case.plan;
+        plan.answer = answer;
+        s.ops.io = testing_cancel.io(&plan);
+        const outcome = switch (case.kind) {
+            .add => add(alloc, s, "alpha", src, null),
+            .update => update(alloc, s, "alpha", src, null),
+            else => unreachable,
+        };
+        if (case.expect) |want| {
+            try std.testing.expectEqualDeep(want, try outcome);
+        } else |want| {
+            try std.testing.expectError(want, outcome);
+        }
+        try std.testing.expect(plan.canceled);
+        // Only a cancel is asked for again; another error is not one.
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
+}
+
+test "a cancel inside a change ends it as cancelled with no more disk work, and the next change collects what it left" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        name: []const u8,
+        kind: ChangeKind,
+        plan: testing_cancel.Plan,
+        /// The version folders the store holds after a cancel, and after another error.
+        left_cancelled: usize,
+        left_failed: usize,
+    };
+    const cases = [_]Case{
+        // An add's first file read is its copy's streaming read (`copySingleFile`).
+        .{ .name = "copy read", .kind = .add, .plan = .{ .cancel = .file_read }, .left_cancelled = 1, .left_failed = 0 },
+        // The open of the version folder an add just made (`createVersionFolder`).
+        .{ .name = "version folder open", .kind = .add, .plan = .{ .cancel = .open_dir, .cancel_path = "alpha-" }, .left_cancelled = 1, .left_failed = 0 },
+        // An update's switch of its temp link onto the live link; its copy is the second version folder.
+        .{ .name = "temp link switch", .kind = .update, .plan = .{ .cancel = .rename, .cancel_path = temp_link_infix }, .left_cancelled = 2, .left_failed = 1 },
+    };
+    for (cases) |case| for ([_]@FieldType(testing_cancel.Plan, "answer"){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try makeTempDirPath(alloc, &tmp, "mods");
+        defer alloc.free(root);
+        const src = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+        defer alloc.free(src);
+        const store_path = try std.Io.Dir.path.join(alloc, &.{ root, store_dir_name });
+        defer alloc.free(store_path);
+        var state: TestLockState = .{};
+        defer state.steps.deinit(alloc);
+        var s = testStore(root, &state);
+        if (case.kind == .update) try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "alpha", src, null));
+
+        var plan = case.plan;
+        plan.answer = answer;
+        s.ops.io = testing_cancel.io(&plan);
+        const outcome = switch (case.kind) {
+            .add => add(alloc, s, "alpha", src, null),
+            .update => update(alloc, s, "alpha", src, null),
+            else => unreachable,
+        };
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(state.acquires, state.releases);
+        if (answer == .canceled) {
+            // The cancel is the change's own error, passed up, and the change touches the disk no more: it leaves
+            // what it made, as a crash there would.
+            try std.testing.expectError(error.Canceled, outcome);
+            try std.testing.expectEqual(@as(u32, 0), plan.calls_after_cancel);
+            try std.testing.expectEqual(case.left_cancelled, try countEntriesInDir(store_path));
+        } else {
+            // Another error fails the change, which deletes what it made at once.
+            if (outcome) |_| return error.TestExpectedError else |err| try std.testing.expect(err != error.Canceled);
+            try std.testing.expectEqual(case.left_failed, try countEntriesInDir(store_path));
+        }
+
+        // The next change of the mod collects what the first one left.
+        s.ops.io = std.testing.io;
+        const next = if (case.kind == .add) try add(alloc, s, "alpha", src, null) else try update(alloc, s, "alpha", src, null);
+        try std.testing.expectEqual(Outcome.ok, next);
+        try std.testing.expectEqual(@as(usize, 1), try countEntriesInDir(store_path));
+    };
+}
+
+test "a manifest read or a tree digest keeps a cancel that reaches it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src = try writeModSource(alloc, &tmp, "alpha", "alpha", "1.0.0");
+    defer alloc.free(src);
+    var state: TestLockState = .{};
+    defer state.steps.deinit(alloc);
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, testStore(root, &state), "alpha", src, null));
+    var root_dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
+    defer root_dir.close(std.testing.io);
+
+    const reads = [_]testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = "alpha" },
+        .{ .cancel = .stat_file, .cancel_path = manifest_file_name },
+        .{ .cancel = .open_file, .cancel_path = manifest_file_name },
+        .{ .cancel = .file_stat },
+        .{ .cancel = .file_read },
+    };
+    for (reads) |read| for ([_]@TypeOf(read.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("manifest read, at: {t}, answer: {t}\n", .{ read.cancel, answer });
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var plan = read;
+        plan.answer = answer;
+        const res = try readManifestAt(arena_state.allocator(), root_dir, testing_cancel.io(&plan), "alpha", "alpha");
+        try std.testing.expect(res == .problem);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
+
+    const digests = [_]testing_cancel.Plan{
+        .{ .cancel = .open_dir, .cancel_path = src },
+        // The digest reads each file as a stream.
+        .{ .cancel = .file_read },
+    };
+    for (digests) |digest| for ([_]@TypeOf(digest.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("digest, at: {t}, answer: {t}\n", .{ digest.cancel, answer });
+        var plan = digest;
+        plan.answer = answer;
+        try std.testing.expect(treeDigest(alloc, testing_cancel.io(&plan), src) == null);
+        try std.testing.expect(plan.canceled);
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled) 1 else 0), plan.recancels);
+    };
 }

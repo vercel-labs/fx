@@ -64,6 +64,20 @@ fn terminalColumns(fd: std.posix.fd_t) ?usize {
     return @intCast(ws.col);
 }
 
+/// The terminal's mode that `COLORFGBG` ("fg;bg", palette numbers) gives:
+/// true for a light background (8 or more), false for a dark one, and null
+/// when the value names no background.
+pub fn colorFgBgLight(value: []const u8) ?bool {
+    const last_semicolon = std.mem.findScalarLast(u8, value, ';') orelse return null;
+    const background = std.fmt.parseUnsigned(u8, value[last_semicolon + 1 ..], 10) catch return null;
+    return background >= 8;
+}
+
+/// `colorFgBgLight` of the `COLORFGBG` this process got, or null.
+pub fn colorFgBgLightFromEnv() ?bool {
+    return colorFgBgLight(io_mod.getenv("COLORFGBG") orelse return null);
+}
+
 /// Whether fx runs over SSH, so the user's terminal and clipboard are on
 /// another machine.
 pub fn sshSession() bool {
@@ -73,6 +87,18 @@ pub fn sshSession() bool {
 fn nonEmpty(value: ?[]const u8) bool {
     const set = value orelse return false;
     return set.len > 0;
+}
+
+test "COLORFGBG gives the mode of the background it names" {
+    try std.testing.expectEqual(@as(?bool, true), colorFgBgLight("0;15"));
+    try std.testing.expectEqual(@as(?bool, true), colorFgBgLight("0;8"));
+    try std.testing.expectEqual(@as(?bool, true), colorFgBgLight("1;3;15"));
+    try std.testing.expectEqual(@as(?bool, false), colorFgBgLight("15;0"));
+    try std.testing.expectEqual(@as(?bool, false), colorFgBgLight("0;7"));
+    try std.testing.expectEqual(@as(?bool, null), colorFgBgLight(""));
+    try std.testing.expectEqual(@as(?bool, null), colorFgBgLight("garbage"));
+    try std.testing.expectEqual(@as(?bool, null), colorFgBgLight("15;"));
+    try std.testing.expectEqual(@as(?bool, null), colorFgBgLight("15;300"));
 }
 
 test "NO_COLOR counts only when it is set to something" {

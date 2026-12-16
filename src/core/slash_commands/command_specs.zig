@@ -1,9 +1,15 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
 const mod_registry = @import("../mods/registry.zig");
+
+/// The release that stops taking the older spellings that still work with a
+/// warning: `toolbox` and `direct` for `tool_placement` values typed on the
+/// command line, in `--tool-placement`, `fx config set`, and `fx ask
+/// --config`. A settings file keeps them forever (RULES.md R3.5).
+/// `scripts/check_cli_shape.py` fails once fx's version reaches it.
+pub const old_spelling_removal = "0.0.24";
 
 const Allocator = std.mem.Allocator;
 
@@ -32,6 +38,7 @@ pub const TopLevelKind = enum {
     replay,
     workspace,
     config,
+    theme,
     completion,
     hook,
     mod,
@@ -78,9 +85,11 @@ pub const SlashKind = enum {
     ultrafast,
     statusline,
     notifications,
+    theme,
     workspace,
     shell,
     sandbox,
+    monitor,
     version,
 };
 
@@ -114,11 +123,23 @@ pub const SubcommandDoc = struct {
     /// The `<key>` is one `fx config set` changes, so completion offers only
     /// those keys.
     settable_key: bool = false,
+    /// Short words that run the same job, such as `ls` for `list`. Help and
+    /// completion show only the full word.
+    aliases: []const []const u8 = &.{},
 
     /// The word itself: `set` in `set <key> <value>`.
     pub fn name(self: SubcommandDoc) []const u8 {
         const end = std.mem.findScalar(u8, self.usage, ' ') orelse self.usage.len;
         return self.usage[0..end];
+    }
+
+    /// Whether `word` names this subcommand, by its word or an alias.
+    pub fn matches(self: SubcommandDoc, word: []const u8) bool {
+        if (std.mem.eql(u8, word, self.name())) return true;
+        for (self.aliases) |alias| {
+            if (std.mem.eql(u8, word, alias)) return true;
+        }
+        return false;
     }
 
     /// Whether the argument after the word is a setting key.
@@ -170,7 +191,284 @@ pub const TopLevelResource = struct {
     link: bool = false,
 };
 
-pub const TopLevelRegistry = struct {
+pub const PackedSpan = struct {
+    off: u16 = null_offset,
+    len: u16 = 0,
+
+    pub const null_offset: u16 = std.math.maxInt(u16);
+
+    pub fn isNull(self: PackedSpan) bool {
+        return self.off == null_offset;
+    }
+
+    pub fn slice(self: PackedSpan, blob: []const u8) []const u8 {
+        if (self.len == 0) return "";
+        return blob[self.off..][0..self.len];
+    }
+
+    pub fn optional(self: PackedSpan, blob: []const u8) ?[]const u8 {
+        if (self.off == null_offset) return null;
+        return self.slice(blob);
+    }
+};
+
+pub const PackedWordIter = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *PackedWordIter) ?[]const u8 {
+        if (self.offset >= self.bytes.len) return null;
+        const len = self.bytes[self.offset];
+        self.offset += 1;
+        const word = self.bytes[self.offset..][0..len];
+        self.offset += len;
+        return word;
+    }
+};
+
+pub const PackedLineIter = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *PackedLineIter) ?[]const u8 {
+        if (self.offset >= self.bytes.len) return null;
+        const len: usize = @as(usize, self.bytes[self.offset]) | (@as(usize, self.bytes[self.offset + 1]) << 8);
+        self.offset += 2;
+        const line = self.bytes[self.offset..][0..len];
+        self.offset += len;
+        return line;
+    }
+};
+
+fn packedWordsLen(comptime words: anytype) usize {
+    @setEvalBranchQuota(50_000);
+    comptime var total: usize = 0;
+    inline for (words) |word| {
+        if (word.len > std.math.maxInt(u8)) @compileError("packed word exceeds u8");
+        total += 1 + word.len;
+    }
+    return total;
+}
+
+fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
+    @setEvalBranchQuota(100_000);
+    var result: [packedWordsLen(words)]u8 = undefined;
+    comptime var offset: usize = 0;
+    inline for (words) |word| {
+        result[offset] = word.len;
+        offset += 1;
+        @memcpy(result[offset..][0..word.len], word);
+        offset += word.len;
+    }
+    return result;
+}
+
+fn internBytes(buf: []u8, len: *usize, bytes: []const u8) PackedSpan {
+    if (bytes.len == 0) return .{ .off = 0, .len = 0 };
+    if (bytes.len > std.math.maxInt(u16)) @compileError("packed span exceeds u16");
+    if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
+        return .{ .off = @intCast(existing), .len = @intCast(bytes.len) };
+    }
+    const off = len.*;
+    if (off + bytes.len >= PackedSpan.null_offset) @compileError("packed command pool exceeds u16");
+    @memcpy(buf[off..][0..bytes.len], bytes);
+    len.* = off + bytes.len;
+    return .{ .off = @intCast(off), .len = @intCast(bytes.len) };
+}
+
+fn internOptionalBytes(buf: []u8, len: *usize, maybe: ?[]const u8) PackedSpan {
+    const bytes = maybe orelse return .{};
+    return internBytes(buf, len, bytes);
+}
+
+fn internWordSlice(buf: []u8, len: *usize, words: []const []const u8) PackedSpan {
+    if (words.len == 0) return .{ .off = 0, .len = 0 };
+    var total: usize = 0;
+    for (words) |w| {
+        if (w.len > std.math.maxInt(u8)) @compileError("packed word exceeds u8");
+        total += 1 + w.len;
+    }
+    var tmp: [4096]u8 = undefined;
+    if (total > tmp.len) @compileError("packed word slice exceeds staging buffer");
+    var pos: usize = 0;
+    for (words) |w| {
+        tmp[pos] = @intCast(w.len);
+        pos += 1;
+        @memcpy(tmp[pos..][0..w.len], w);
+        pos += w.len;
+    }
+    return internBytes(buf, len, tmp[0..total]);
+}
+
+fn internLineSlice(buf: []u8, len: *usize, lines: []const []const u8) PackedSpan {
+    if (lines.len == 0) return .{ .off = 0, .len = 0 };
+    var total: usize = 0;
+    for (lines) |line| {
+        if (line.len > std.math.maxInt(u16)) @compileError("packed line exceeds u16");
+        total += 2 + line.len;
+    }
+    var tmp: [16384]u8 = undefined;
+    if (total > tmp.len) @compileError("packed line slice exceeds staging buffer");
+    var pos: usize = 0;
+    for (lines) |line| {
+        tmp[pos] = @intCast(line.len & 0xff);
+        tmp[pos + 1] = @intCast((line.len >> 8) & 0xff);
+        pos += 2;
+        @memcpy(tmp[pos..][0..line.len], line);
+        pos += line.len;
+    }
+    return internBytes(buf, len, tmp[0..total]);
+}
+
+pub const PackedOption = struct {
+    flag: PackedSpan,
+    description: PackedSpan,
+    replacement: PackedSpan,
+    values: PackedSpan,
+    hidden: bool,
+
+    pub fn eql(a: PackedOption, b: PackedOption) bool {
+        return a.flag.off == b.flag.off and a.flag.len == b.flag.len and
+            a.description.off == b.description.off and a.description.len == b.description.len and
+            a.replacement.off == b.replacement.off and a.replacement.len == b.replacement.len and
+            a.values.off == b.values.off and a.values.len == b.values.len and
+            a.hidden == b.hidden;
+    }
+};
+
+pub const PackedOptionList = struct {
+    blob: []const u8 = "",
+    items: []const PackedOption = &.{},
+
+    pub const empty: PackedOptionList = .{};
+
+    pub fn len(self: PackedOptionList) usize {
+        return self.items.len;
+    }
+
+    pub fn flag(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].flag.slice(self.blob);
+    }
+
+    pub fn description(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].description.slice(self.blob);
+    }
+
+    pub fn replacement(self: PackedOptionList, index: usize) ?[]const u8 {
+        return self.items[index].replacement.optional(self.blob);
+    }
+
+    pub fn valuesBytes(self: PackedOptionList, index: usize) []const u8 {
+        return self.items[index].values.slice(self.blob);
+    }
+
+    pub fn hidden(self: PackedOptionList, index: usize) bool {
+        return self.items[index].hidden;
+    }
+};
+
+fn rawOptionsBytes(comptime docs: []const OptionDoc) usize {
+    var total: usize = 0;
+    for (docs) |doc| {
+        total += doc.flag.len + doc.description.len;
+        if (doc.replacement) |r| total += r.len;
+        for (doc.values) |v| total += 1 + v.len;
+    }
+    return total;
+}
+
+pub fn packOptions(comptime docs: []const OptionDoc) PackedOptionList {
+    if (docs.len == 0) return .empty;
+    const Storage = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        const cap = @max(rawOptionsBytes(docs), 1);
+        var buf: [cap]u8 = undefined;
+        var used: usize = 0;
+        var items: [docs.len]PackedOption = undefined;
+        for (docs, 0..) |doc, i| {
+            items[i] = .{
+                .flag = internBytes(&buf, &used, doc.flag),
+                .description = internBytes(&buf, &used, doc.description),
+                .replacement = internOptionalBytes(&buf, &used, doc.replacement),
+                .values = internWordSlice(&buf, &used, doc.values),
+                .hidden = doc.hidden,
+            };
+        }
+        const final_blob = buf[0..used].*;
+        const final_items = items;
+        break :blk struct {
+            const blob = final_blob;
+            const list = final_items;
+        };
+    };
+    return .{ .blob = &Storage.blob, .items = &Storage.list };
+}
+
+pub const PackedSubcommand = struct {
+    usage: PackedSpan,
+    description: PackedSpan,
+    subcommands_start: u16,
+    options_start: u16,
+    subcommands_len: u8,
+    options_len: u8,
+    settable_key: bool,
+
+    pub fn name(self: PackedSubcommand, blob: []const u8) []const u8 {
+        const usage = self.usage.slice(blob);
+        const end = std.mem.findScalar(u8, usage, ' ') orelse usage.len;
+        return usage[0..end];
+    }
+
+    pub fn takesSettingKey(self: PackedSubcommand, blob: []const u8) bool {
+        const usage = self.usage.slice(blob);
+        const rest = usage[self.name(blob).len..];
+        return std.mem.startsWith(u8, rest, " <key>");
+    }
+};
+
+pub const PackedTopLevelSpec = struct {
+    token: PackedSpan,
+    aliases: PackedSpan,
+    usage: PackedSpan,
+    summary: PackedSpan,
+    help_title: PackedSpan,
+    details: PackedSpan,
+    options_start: u16,
+    subcommands_start: u16,
+    options_len: u8,
+    subcommands_len: u8,
+    kind: TopLevelKind,
+    hidden_from_top_level_help: bool,
+};
+
+pub const PackedHelpEntry = struct {
+    usage: PackedSpan,
+    summary: PackedSpan,
+    kind: ?TopLevelKind,
+};
+
+pub const PackedHelpGroup = struct {
+    entries_start: u16,
+    entries_len: u8,
+};
+
+pub const PackedFlag = struct {
+    usage: PackedSpan,
+    description: PackedSpan,
+};
+
+pub const PackedExample = struct {
+    command: PackedSpan,
+    description: PackedSpan,
+};
+
+pub const PackedResource = struct {
+    label: PackedSpan,
+    value: PackedSpan,
+    link: bool,
+};
+
+pub const TopLevelRegistrySpec = struct {
     specs: []const TopLevelSpec = &.{},
     description: []const u8,
     interactive_hint: []const u8,
@@ -180,6 +478,360 @@ pub const TopLevelRegistry = struct {
     notes: []const []const u8 = &.{},
     resources: []const TopLevelResource = &.{},
 };
+
+pub const PackedRange = struct {
+    start: u16,
+    len: u8,
+};
+
+pub const TopLevelRegistry = struct {
+    blob: []const u8 = "",
+    specs: []const PackedTopLevelSpec = &.{},
+    options: []const PackedOption = &.{},
+    subcommands: []const PackedSubcommand = &.{},
+    help_entries: []const PackedHelpEntry = &.{},
+    help_groups: []const PackedHelpGroup = &.{},
+    flags: []const PackedFlag = &.{},
+    examples: []const PackedExample = &.{},
+    resources: []const PackedResource = &.{},
+    description: PackedSpan = .{ .off = 0, .len = 0 },
+    interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
+    notes: PackedSpan = .{ .off = 0, .len = 0 },
+    exclude_mods: bool = false,
+    exclude_child_cooperation: bool = false,
+
+    pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
+        return packCatalog(spec, .{}).registry;
+    }
+
+    pub fn withoutMods(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_mods = true;
+        return copy;
+    }
+
+    /// The registry without `fx session current` and `fx session info`, as
+    /// help and completion show it while the `child_cooperation` experiment is
+    /// off.
+    pub fn withoutChildCooperation(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_child_cooperation = true;
+        return copy;
+    }
+
+    pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
+        return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
+    }
+
+    pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
+        var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        // `current`, `info`, and `status` are the session command's last
+        // subcommands, so leaving them out takes no copy.
+        if (self.exclude_child_cooperation and spec.kind == .session) {
+            while (subcommands.len > 0) {
+                const last = subcommands[subcommands.len - 1].name(self.blob);
+                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
+                subcommands = subcommands[0 .. subcommands.len - 1];
+            }
+        }
+        return subcommands;
+    }
+
+    pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {
+        return .{ .blob = self.blob, .items = self.options[sub.options_start..][0..sub.options_len] };
+    }
+
+    pub fn subcommandChildren(self: TopLevelRegistry, sub: PackedSubcommand) []const PackedSubcommand {
+        return self.subcommands[sub.subcommands_start..][0..sub.subcommands_len];
+    }
+
+    pub fn helpGroupEntries(self: TopLevelRegistry, group: PackedHelpGroup) []const PackedHelpEntry {
+        return self.help_entries[group.entries_start..][0..group.entries_len];
+    }
+
+    pub fn optionRange(self: TopLevelRegistry, range: PackedRange) PackedOptionList {
+        return .{ .blob = self.blob, .items = self.options[range.start..][0..range.len] };
+    }
+
+    pub fn skipsKind(self: TopLevelRegistry, kind: TopLevelKind) bool {
+        return self.exclude_mods and kind == .mod;
+    }
+};
+
+fn countSubcommandsRecursive(comptime subs: []const SubcommandDoc) struct { subcommands: usize, options: usize, bytes: usize } {
+    var s: usize = subs.len;
+    var o: usize = 0;
+    var b: usize = 0;
+    for (subs) |sub| {
+        b += sub.usage.len + sub.description.len;
+        o += sub.options.len;
+        b += rawOptionsBytes(sub.options);
+        const child = countSubcommandsRecursive(sub.subcommands);
+        s += child.subcommands;
+        o += child.options;
+        b += child.bytes;
+    }
+    return .{ .subcommands = s, .options = o, .bytes = b };
+}
+
+fn catalogCapacity(comptime spec: TopLevelRegistrySpec, comptime extra_options: anytype) struct {
+    bytes: usize,
+    options: usize,
+    subcommands: usize,
+    help_entries: usize,
+} {
+    var bytes: usize = spec.description.len + spec.interactive_hint.len;
+    var options: usize = 0;
+    var subcommands: usize = 0;
+    var help_entries: usize = 0;
+
+    for (spec.specs) |item| {
+        bytes += item.token.len + item.usage.len + item.summary.len;
+        if (item.help_title) |t| bytes += t.len;
+        for (item.aliases) |a| bytes += 1 + a.len;
+        for (item.details) |d| bytes += 2 + d.len;
+        options += item.options.len;
+        bytes += rawOptionsBytes(item.options);
+        const sub = countSubcommandsRecursive(item.subcommands);
+        subcommands += sub.subcommands;
+        options += sub.options;
+        bytes += sub.bytes;
+    }
+    for (spec.help_groups) |g| {
+        help_entries += g.entries.len;
+        for (g.entries) |e| {
+            bytes += e.usage.len;
+            if (e.summary) |s| bytes += s.len;
+        }
+    }
+    for (spec.flags) |f| bytes += f.usage.len + f.description.len;
+    for (spec.examples) |e| bytes += e.command.len + e.description.len;
+    for (spec.notes) |n| bytes += 2 + n.len;
+    for (spec.resources) |r| bytes += r.label.len + r.value.len;
+    inline for (@typeInfo(@TypeOf(extra_options)).@"struct".field_names) |field_name| {
+        const list: []const OptionDoc = @field(extra_options, field_name);
+        options += list.len;
+        bytes += rawOptionsBytes(list);
+    }
+    return .{
+        .bytes = @max(bytes, 1),
+        .options = @max(options, 1),
+        .subcommands = @max(subcommands, 1),
+        .help_entries = @max(help_entries, 1),
+    };
+}
+
+fn ExtraRangesType(comptime Extra: type) type {
+    const names = @typeInfo(Extra).@"struct".field_names;
+    const types: [names.len]type = @splat(PackedRange);
+    return @Struct(.auto, null, names, &types, &@splat(.{}));
+}
+
+pub fn packCatalog(
+    comptime spec: TopLevelRegistrySpec,
+    comptime extra_options: anytype,
+) struct { registry: TopLevelRegistry, extra: ExtraRangesType(@TypeOf(extra_options)) } {
+    const Extra = @TypeOf(extra_options);
+    const ExtraRanges = ExtraRangesType(Extra);
+    const built = comptime blk: {
+        @setEvalBranchQuota(10_000_000);
+        const cap = catalogCapacity(spec, extra_options);
+        var blob_buf: [cap.bytes]u8 = undefined;
+        var blob_len: usize = 0;
+        var opt_buf: [cap.options]PackedOption = undefined;
+        var opt_len: usize = 0;
+        var sub_buf: [cap.subcommands]PackedSubcommand = undefined;
+        var sub_len: usize = 0;
+        var he_buf: [cap.help_entries]PackedHelpEntry = undefined;
+        var he_len: usize = 0;
+
+        const helper = struct {
+            fn internOptionList(
+                b: []u8,
+                bl: *usize,
+                o: []PackedOption,
+                ol: *usize,
+                docs: []const OptionDoc,
+            ) PackedRange {
+                if (docs.len == 0) return .{ .start = 0, .len = 0 };
+                if (docs.len > std.math.maxInt(u8)) @compileError("option list exceeds u8");
+                var packed_tmp: [255]PackedOption = undefined;
+                for (docs, 0..) |doc, i| {
+                    packed_tmp[i] = .{
+                        .flag = internBytes(b, bl, doc.flag),
+                        .description = internBytes(b, bl, doc.description),
+                        .replacement = internOptionalBytes(b, bl, doc.replacement),
+                        .values = internWordSlice(b, bl, doc.values),
+                        .hidden = doc.hidden,
+                    };
+                }
+                // Deduplicate identical contiguous option ranges.
+                if (ol.* >= docs.len) {
+                    var start: usize = 0;
+                    while (start + docs.len <= ol.*) : (start += 1) {
+                        var all_eq = true;
+                        for (0..docs.len) |j| {
+                            if (!o[start + j].eql(packed_tmp[j])) {
+                                all_eq = false;
+                                break;
+                            }
+                        }
+                        if (all_eq) return .{ .start = @intCast(start), .len = @intCast(docs.len) };
+                    }
+                }
+                const start = ol.*;
+                if (start + docs.len > std.math.maxInt(u16)) @compileError("packed options exceed u16");
+                for (0..docs.len) |j| o[start + j] = packed_tmp[j];
+                ol.* = start + docs.len;
+                return .{ .start = @intCast(start), .len = @intCast(docs.len) };
+            }
+
+            fn internSubcommands(
+                b: []u8,
+                bl: *usize,
+                o: []PackedOption,
+                ol: *usize,
+                s: []PackedSubcommand,
+                sl: *usize,
+                subs: []const SubcommandDoc,
+            ) PackedRange {
+                if (subs.len == 0) return .{ .start = 0, .len = 0 };
+                if (subs.len > std.math.maxInt(u8)) @compileError("subcommand list exceeds u8");
+                const start = sl.*;
+                if (start + subs.len > std.math.maxInt(u16)) @compileError("packed subcommands exceed u16");
+                sl.* = start + subs.len;
+                for (subs, 0..) |sub, i| {
+                    const child_range = internSubcommands(b, bl, o, ol, s, sl, sub.subcommands);
+                    const opt_range = internOptionList(b, bl, o, ol, sub.options);
+                    s[start + i] = .{
+                        .usage = internBytes(b, bl, sub.usage),
+                        .description = internBytes(b, bl, sub.description),
+                        .subcommands_start = child_range.start,
+                        .options_start = opt_range.start,
+                        .subcommands_len = child_range.len,
+                        .options_len = opt_range.len,
+                        .settable_key = sub.settable_key,
+                    };
+                }
+                return .{ .start = @intCast(start), .len = @intCast(subs.len) };
+            }
+        };
+
+        var specs_arr: [spec.specs.len]PackedTopLevelSpec = undefined;
+        for (spec.specs, 0..) |item, i| {
+            const opt_range = helper.internOptionList(&blob_buf, &blob_len, &opt_buf, &opt_len, item.options);
+            const sub_range = helper.internSubcommands(&blob_buf, &blob_len, &opt_buf, &opt_len, &sub_buf, &sub_len, item.subcommands);
+            specs_arr[i] = .{
+                .token = internBytes(&blob_buf, &blob_len, item.token),
+                .aliases = internWordSlice(&blob_buf, &blob_len, item.aliases),
+                .usage = internBytes(&blob_buf, &blob_len, item.usage),
+                .summary = internBytes(&blob_buf, &blob_len, item.summary),
+                .help_title = internOptionalBytes(&blob_buf, &blob_len, item.help_title),
+                .details = internLineSlice(&blob_buf, &blob_len, item.details),
+                .options_start = opt_range.start,
+                .subcommands_start = sub_range.start,
+                .options_len = opt_range.len,
+                .subcommands_len = sub_range.len,
+                .kind = item.kind,
+                .hidden_from_top_level_help = item.hidden_from_top_level_help,
+            };
+        }
+
+        var hg_arr: [spec.help_groups.len]PackedHelpGroup = undefined;
+        for (spec.help_groups, 0..) |group, i| {
+            const start = he_len;
+            if (group.entries.len > std.math.maxInt(u8)) @compileError("help group exceeds u8");
+            for (group.entries) |entry| {
+                he_buf[he_len] = .{
+                    .usage = internBytes(&blob_buf, &blob_len, entry.usage),
+                    .summary = internOptionalBytes(&blob_buf, &blob_len, entry.summary),
+                    .kind = entry.kind,
+                };
+                he_len += 1;
+            }
+            hg_arr[i] = .{ .entries_start = @intCast(start), .entries_len = @intCast(group.entries.len) };
+        }
+
+        var flags_arr: [spec.flags.len]PackedFlag = undefined;
+        for (spec.flags, 0..) |f, i| {
+            flags_arr[i] = .{
+                .usage = internBytes(&blob_buf, &blob_len, f.usage),
+                .description = internBytes(&blob_buf, &blob_len, f.description),
+            };
+        }
+
+        var examples_arr: [spec.examples.len]PackedExample = undefined;
+        for (spec.examples, 0..) |e, i| {
+            examples_arr[i] = .{
+                .command = internBytes(&blob_buf, &blob_len, e.command),
+                .description = internBytes(&blob_buf, &blob_len, e.description),
+            };
+        }
+
+        var resources_arr: [spec.resources.len]PackedResource = undefined;
+        for (spec.resources, 0..) |r, i| {
+            resources_arr[i] = .{
+                .label = internBytes(&blob_buf, &blob_len, r.label),
+                .value = internBytes(&blob_buf, &blob_len, r.value),
+                .link = r.link,
+            };
+        }
+
+        const desc_span = internBytes(&blob_buf, &blob_len, spec.description);
+        const hint_span = internBytes(&blob_buf, &blob_len, spec.interactive_hint);
+        const notes_span = internLineSlice(&blob_buf, &blob_len, spec.notes);
+
+        var extra_ranges: ExtraRanges = undefined;
+        for (@typeInfo(Extra).@"struct".field_names) |field_name| {
+            const list: []const OptionDoc = @field(extra_options, field_name);
+            @field(extra_ranges, field_name) = helper.internOptionList(&blob_buf, &blob_len, &opt_buf, &opt_len, list);
+        }
+
+        const final_blob = blob_buf[0..blob_len].*;
+        const final_opts = opt_buf[0..opt_len].*;
+        const final_subs = sub_buf[0..sub_len].*;
+        const final_he = he_buf[0..he_len].*;
+        const final_specs = specs_arr;
+        const final_hg = hg_arr;
+        const final_flags = flags_arr;
+        const final_examples = examples_arr;
+        const final_resources = resources_arr;
+        const final_extra = extra_ranges;
+        break :blk struct {
+            const blob = final_blob;
+            const specs = final_specs;
+            const options = final_opts;
+            const subcommands = final_subs;
+            const help_entries = final_he;
+            const help_groups = final_hg;
+            const flags = final_flags;
+            const examples = final_examples;
+            const resources = final_resources;
+            const description = desc_span;
+            const interactive_hint = hint_span;
+            const notes = notes_span;
+            const extra = final_extra;
+        };
+    };
+
+    return .{
+        .registry = .{
+            .blob = &built.blob,
+            .specs = &built.specs,
+            .options = &built.options,
+            .subcommands = &built.subcommands,
+            .help_entries = &built.help_entries,
+            .help_groups = &built.help_groups,
+            .flags = &built.flags,
+            .examples = &built.examples,
+            .resources = &built.resources,
+            .description = built.description,
+            .interactive_hint = built.interactive_hint,
+            .notes = built.notes,
+        },
+        .extra = built.extra,
+    };
+}
 
 pub const SlashPresentationCategory = enum {
     general,
@@ -211,6 +863,12 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
+/// What `/compact` and `/rename` do, as the slash command menu says it. ACP
+/// clients and `fx status --json` show them with a capital letter
+/// (`output_contracts.StatusSnapshot.native_acp_commands`).
+pub const compact_description = "summarize context into a fresh window";
+pub const rename_description = "rename the session, or name it again from recent messages";
+
 pub const SlashSpec = struct {
     kind: SlashKind,
     command: []const u8,
@@ -229,15 +887,178 @@ pub const SlashSpec = struct {
     requires_prompt_credential: bool = false,
 };
 
-pub const SlashRegistry = mod_registry.CommandRegistry(SlashSpec);
+pub const PackedSlashSpec = struct {
+    command: PackedSpan,
+    aliases: PackedSpan,
+    help_entry: PackedSpan,
+    completion_description: PackedSpan,
+    kind: SlashKind,
+    presentation_category: ?SlashPresentationCategory,
+    show_aliases_in_completion: bool,
+    show_in_welcome: bool,
+    has_args: bool,
+    requires_args: bool,
+    accepts_payload: bool,
+    requires_prompt_credential: bool,
+};
+
+fn rawSlashBytes(comptime specs: []const SlashSpec) usize {
+    var total: usize = 0;
+    for (specs) |spec| {
+        total += spec.command.len;
+        for (spec.aliases) |a| total += 1 + a.len;
+        if (spec.help_entry) |h| total += h.len;
+        if (spec.completion_description) |d| total += d.len;
+    }
+    return total;
+}
+
+const max_argument_groups = 3;
+
+pub const SlashRegistry = struct {
+    pub const Match = struct {
+        command: *const PackedSlashSpec,
+        token: []const u8,
+    };
+
+    blob: []const u8 = "",
+    commands: []const PackedSlashSpec = &.{},
+    exclude_mods: bool = false,
+    hide_monitor: bool = false,
+    /// Argument completions the app supplies at run time, one group per
+    /// command, such as `/mcp`'s and `/launch`'s. An empty group is unused.
+    argument_groups: [max_argument_groups][]const mod_registry.ArgumentCompletion = @splat(&.{}),
+
+    pub fn fromSpecs(comptime specs: []const SlashSpec) SlashRegistry {
+        if (specs.len == 0) return .{};
+        const Storage = comptime blk: {
+            @setEvalBranchQuota(2_000_000);
+            const cap = @max(rawSlashBytes(specs), 1);
+            var buf: [cap]u8 = undefined;
+            var used: usize = 0;
+            var items: [specs.len]PackedSlashSpec = undefined;
+            for (specs, 0..) |spec, i| {
+                items[i] = .{
+                    .command = internBytes(&buf, &used, spec.command),
+                    .aliases = internWordSlice(&buf, &used, spec.aliases),
+                    .help_entry = internOptionalBytes(&buf, &used, spec.help_entry),
+                    .completion_description = internOptionalBytes(&buf, &used, spec.completion_description),
+                    .kind = spec.kind,
+                    .presentation_category = spec.presentation_category,
+                    .show_aliases_in_completion = spec.show_aliases_in_completion,
+                    .show_in_welcome = spec.show_in_welcome,
+                    .has_args = spec.has_args,
+                    .requires_args = spec.requires_args,
+                    .accepts_payload = spec.accepts_payload,
+                    .requires_prompt_credential = spec.requires_prompt_credential,
+                };
+            }
+            const final_blob = buf[0..used].*;
+            const final_items = items;
+            break :blk struct {
+                const blob = final_blob;
+                const list = final_items;
+            };
+        };
+        return .{ .blob = &Storage.blob, .commands = &Storage.list };
+    }
+
+    pub fn withoutMods(self: SlashRegistry) SlashRegistry {
+        var copy = self;
+        copy.exclude_mods = true;
+        return copy;
+    }
+
+    pub fn withoutMonitorInMenu(self: SlashRegistry) SlashRegistry {
+        var copy = self;
+        copy.hide_monitor = true;
+        return copy;
+    }
+
+    pub fn skips(self: SlashRegistry, spec: PackedSlashSpec) bool {
+        return self.exclude_mods and spec.kind == .mods;
+    }
+
+    /// Commands omitted from discovery (`/help`, slash menu, completion) while
+    /// still remaining routable when typed directly (such as `/monitor` when
+    /// `experimental.monitor` is off, which prints the enable hint).
+    pub fn hidesFromMenu(self: SlashRegistry, spec: PackedSlashSpec) bool {
+        return self.skips(spec) or (self.hide_monitor and spec.kind == .monitor);
+    }
+
+    pub fn commandText(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
+        return spec.command.slice(self.blob);
+    }
+
+    pub fn aliasesBytes(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
+        return spec.aliases.slice(self.blob);
+    }
+
+    pub fn helpEntry(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        return spec.help_entry.optional(self.blob);
+    }
+
+    pub fn completionDescription(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        return spec.completion_description.optional(self.blob);
+    }
+
+    pub fn lookup(self: SlashRegistry, command: []const u8) ?*const PackedSlashSpec {
+        const matched = self.matchExact(command) orelse return null;
+        return matched.command;
+    }
+
+    pub fn matchExact(self: SlashRegistry, command: []const u8) ?Match {
+        for (self.commands) |*entry| {
+            if (self.skips(entry.*)) continue;
+            const primary = self.commandText(entry.*);
+            if (matchesSlashToken(command, primary)) return .{ .command = entry, .token = primary };
+            var aliases: PackedWordIter = .{ .bytes = self.aliasesBytes(entry.*) };
+            while (aliases.next()) |alias| {
+                if (matchesSlashToken(command, alias)) return .{ .command = entry, .token = alias };
+            }
+        }
+        return null;
+    }
+
+    pub fn matchEntryPrefix(self: SlashRegistry, command: []const u8, entry: *const PackedSlashSpec) ?[]const u8 {
+        for (self.commands) |*candidate| {
+            if (candidate != entry) continue;
+            if (self.skips(candidate.*)) return null;
+            const primary = self.commandText(candidate.*);
+            if (startsWithSlashPrefix(command, primary)) return primary;
+            var aliases: PackedWordIter = .{ .bytes = self.aliasesBytes(candidate.*) };
+            while (aliases.next()) |alias| {
+                if (startsWithSlashPrefix(command, alias)) return alias;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    fn matchesSlashToken(input: []const u8, command: []const u8) bool {
+        if (std.mem.eql(u8, input, command)) return true;
+        if (input.len == 0) return false;
+        const last = input[input.len - 1];
+        if (last != ' ' and last != '\t') return false;
+        const trimmed = std.mem.trimEnd(u8, input, " \t");
+        return std.mem.eql(u8, trimmed, command);
+    }
+
+    fn startsWithSlashPrefix(input: []const u8, command: []const u8) bool {
+        if (!std.mem.startsWith(u8, input, command)) return false;
+        return input.len == command.len or input[command.len] == ' ' or input[command.len] == '\t';
+    }
+};
+
 pub const child_chat_slash_command_count: usize = 3;
 
 pub fn childChatSlashRegistry(
     registry: SlashRegistry,
-    storage: *[child_chat_slash_command_count]SlashSpec,
+    storage: *[child_chat_slash_command_count]PackedSlashSpec,
 ) SlashRegistry {
     var count: usize = 0;
     for (registry.commands) |spec| {
+        if (registry.skips(spec)) continue;
         switch (spec.kind) {
             .quit, .model, .skills => {
                 std.debug.assert(count < storage.len);
@@ -247,7 +1068,7 @@ pub fn childChatSlashRegistry(
             else => {},
         }
     }
-    return .{ .commands = storage[0..count] };
+    return .{ .blob = registry.blob, .commands = storage[0..count] };
 }
 
 pub const HelpMenu = struct {
@@ -290,22 +1111,11 @@ pub const HelpMenu = struct {
     pub fn move(self: *HelpMenu, registry: SlashRegistry, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = helpCatalogCountForCategory(registry, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
-    pub fn selectedSpec(self: *const HelpMenu, registry: SlashRegistry, query: []const u8) ?*const SlashSpec {
+    pub fn selectedSpec(self: *const HelpMenu, registry: SlashRegistry, query: []const u8) ?*const PackedSlashSpec {
         const item_count = helpCatalogCountForCategory(registry, self.category, query);
         if (!self.active or item_count == 0) return null;
         return helpCatalogSpecAtForCategory(registry, self.category, query, self.selected_index % item_count);
@@ -328,9 +1138,13 @@ const HelpRole = enum {
     link,
 };
 
+/// False when `registry` leaves `kind` out, as the registry without mods does.
 pub fn matchesTopLevel(registry: TopLevelRegistry, token: []const u8, kind: TopLevelKind) bool {
-    const spec = topLevelSpec(registry, kind);
-    return matchesCommandToken(token, spec.token, spec.aliases);
+    if (registry.skipsKind(kind)) return false;
+    for (registry.specs) |spec| {
+        if (spec.kind == kind) return matchesPackedCommandToken(token, spec.token.slice(registry.blob), spec.aliases.slice(registry.blob));
+    }
+    return false;
 }
 
 pub fn matchesSlashExact(registry: SlashRegistry, cmd: []const u8, kind: SlashKind) bool {
@@ -362,9 +1176,9 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
     try out.writer.writeAll(version);
     try writeStyleEnd(&out.writer, style);
     try out.writer.writeByte('\n');
-    try writeWrappedStyledLine(&out.writer, "", "", registry.description, width, style, .muted);
+    try writeWrappedStyledLine(&out.writer, "", "", registry.description.slice(registry.blob), width, style, .muted);
     try out.writer.writeByte('\n');
-    try writeWrappedStyledLine(&out.writer, "", "", registry.interactive_hint, width, style, .muted);
+    try writeWrappedStyledLine(&out.writer, "", "", registry.interactive_hint.slice(registry.blob), width, style, .muted);
 
     try writeSectionHeading(&out.writer, style, "Usage:");
     try writeWrappedStyledLine(&out.writer, "  ", "  ", "fx [flags]", width, style, .syntax);
@@ -374,30 +1188,31 @@ pub fn renderTopLevelHelpWithStyle(alloc: Allocator, registry: TopLevelRegistry,
     try writeSectionHeading(&out.writer, style, "Commands:");
     for (registry.help_groups, 0..) |group, group_index| {
         if (group_index > 0) try out.writer.writeByte('\n');
-        for (group.entries) |entry| {
+        for (registry.helpGroupEntries(group)) |entry| {
             try writeTopLevelHelpEntry(&out.writer, registry, entry, command_usage_width, width, style);
         }
     }
 
     try writeSectionHeading(&out.writer, style, "Flags:");
     for (registry.flags) |flag| {
-        try writeTopLevelFlag(&out.writer, flag, flag_usage_width, width, style);
+        try writeTopLevelFlag(&out.writer, registry.blob, flag, flag_usage_width, width, style);
     }
     try out.writer.writeByte('\n');
 
     try writeStyled(&out.writer, style, .heading, "Examples:");
     try out.writer.writeByte('\n');
     for (registry.examples) |example| {
-        try writeTopLevelExample(&out.writer, example, width, style);
+        try writeTopLevelExample(&out.writer, registry.blob, example, width, style);
     }
 
-    for (registry.notes) |note| {
+    var notes_iter: PackedLineIter = .{ .bytes = registry.notes.slice(registry.blob) };
+    while (notes_iter.next()) |note| {
         try writeWrappedStyledLine(&out.writer, "", "", note, width, style, .muted);
     }
 
     try out.writer.writeByte('\n');
     for (registry.resources) |resource| {
-        try writeTopLevelResource(&out.writer, resource, resource_label_width, width, style);
+        try writeTopLevelResource(&out.writer, registry.blob, resource, resource_label_width, width, style);
     }
 
     return try out.toOwnedSlice();
@@ -409,39 +1224,44 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
     defer out.deinit();
 
     try out.writer.writeAll("fx ");
-    try out.writer.writeAll(spec.help_title orelse spec.token);
+    try out.writer.writeAll(spec.help_title.optional(registry.blob) orelse spec.token.slice(registry.blob));
     try out.writer.writeAll("\n\n");
-    try out.writer.writeAll(spec.summary);
+    try out.writer.writeAll(spec.summary.slice(registry.blob));
     try out.writer.writeAll("\n\nUsage:\n");
     try out.writer.writeAll("  fx ");
-    try out.writer.writeAll(spec.usage);
+    try out.writer.writeAll(spec.usage.slice(registry.blob));
     try out.writer.writeByte('\n');
 
-    if (spec.subcommands.len > 0) {
+    const subs = registry.specSubcommands(spec);
+    if (subs.len > 0) {
         try out.writer.writeAll("\nCommands:\n");
-        try writeSubcommandRows(&out.writer, spec.subcommands, "", subcommandUsageWidth(spec.subcommands, 0));
+        try writeSubcommandRows(&out.writer, registry, subs, "", subcommandUsageWidth(registry, subs, 0));
     }
 
-    if (spec.options.len > 0) {
+    const opts = registry.specOptions(spec);
+    if (opts.len() > 0) {
         var flag_width: usize = 0;
-        for (spec.options) |opt| {
-            if (opt.replacement == null and !opt.hidden) flag_width = @max(flag_width, opt.flag.len);
+        for (0..opts.len()) |i| {
+            if (opts.replacement(i) == null and !opts.hidden(i)) flag_width = @max(flag_width, opts.flag(i).len);
         }
 
         try out.writer.writeAll("\nOptions:\n");
-        for (spec.options) |opt| {
-            if (opt.replacement != null or opt.hidden) continue;
+        for (0..opts.len()) |i| {
+            if (opts.replacement(i) != null or opts.hidden(i)) continue;
+            const flag = opts.flag(i);
             try out.writer.writeAll("  ");
-            try out.writer.writeAll(opt.flag);
-            try writePadding(&out.writer, flag_width - opt.flag.len + 2);
-            try out.writer.writeAll(opt.description);
+            try out.writer.writeAll(flag);
+            try writePadding(&out.writer, flag_width - flag.len + 2);
+            try out.writer.writeAll(opts.description(i));
             try out.writer.writeByte('\n');
         }
     }
 
-    if (spec.details.len > 0) {
+    const details_bytes = spec.details.slice(registry.blob);
+    if (details_bytes.len > 0) {
         try out.writer.writeByte('\n');
-        for (spec.details) |line| {
+        var lines: PackedLineIter = .{ .bytes = details_bytes };
+        while (lines.next()) |line| {
             try out.writer.writeAll(line);
             try out.writer.writeByte('\n');
         }
@@ -451,38 +1271,42 @@ pub fn renderTopLevelCommandHelp(alloc: Allocator, registry: TopLevelRegistry, k
 }
 
 /// The widest `prefix usage` among the rows `writeSubcommandRows` prints.
-fn subcommandUsageWidth(subcommands: []const SubcommandDoc, prefix_len: usize) usize {
+fn subcommandUsageWidth(registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix_len: usize) usize {
     var width: usize = 0;
     for (subcommands) |sub| {
-        if (sub.description.len > 0) width = @max(width, prefix_len + sub.usage.len);
-        width = @max(width, subcommandUsageWidth(sub.subcommands, prefix_len + sub.name().len + 1));
+        const usage = sub.usage.slice(registry.blob);
+        if (sub.description.len > 0) width = @max(width, prefix_len + usage.len);
+        width = @max(width, subcommandUsageWidth(registry, registry.subcommandChildren(sub), prefix_len + sub.name(registry.blob).len + 1));
     }
     return width;
 }
 
 /// One row per word that has a description, then its own words prefixed
 /// with it, so `trust` lists `trust approve NAME`.
-fn writeSubcommandRows(writer: *std.Io.Writer, subcommands: []const SubcommandDoc, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
+fn writeSubcommandRows(writer: *std.Io.Writer, registry: TopLevelRegistry, subcommands: []const PackedSubcommand, prefix: []const u8, width: usize) std.Io.Writer.Error!void {
     for (subcommands) |sub| {
+        const usage = sub.usage.slice(registry.blob);
         if (sub.description.len > 0) {
             try writer.writeAll("  ");
             try writer.writeAll(prefix);
-            try writer.writeAll(sub.usage);
-            try writePadding(writer, width - prefix.len - sub.usage.len + 2);
-            try writer.writeAll(sub.description);
+            try writer.writeAll(usage);
+            try writePadding(writer, width - prefix.len - usage.len + 2);
+            try writer.writeAll(sub.description.slice(registry.blob));
             try writer.writeByte('\n');
         }
-        if (sub.subcommands.len > 0) {
+        const children = registry.subcommandChildren(sub);
+        if (children.len > 0) {
             var buffer: [128]u8 = undefined;
-            const nested = std.mem.print(&buffer, "{s}{s} ", .{ prefix, sub.name() }) catch prefix;
-            try writeSubcommandRows(writer, sub.subcommands, nested, width);
+            const nested = std.mem.print(&buffer, "{s}{s} ", .{ prefix, sub.name(registry.blob) }) catch prefix;
+            try writeSubcommandRows(writer, registry, children, nested, width);
         }
     }
 }
 
 pub fn topLevelKindFromToken(registry: TopLevelRegistry, token: []const u8) ?TopLevelKind {
     for (registry.specs) |spec| {
-        if (matchesCommandToken(token, spec.token, spec.aliases)) return spec.kind;
+        if (registry.skipsKind(spec.kind)) continue;
+        if (matchesPackedCommandToken(token, spec.token.slice(registry.blob), spec.aliases.slice(registry.blob))) return spec.kind;
     }
     return null;
 }
@@ -511,7 +1335,7 @@ pub fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, cate
     return helpCatalogCountForCategory(registry, category, query);
 }
 
-pub fn helpCatalogSpecAt(registry: SlashRegistry, query: []const u8, display_index: usize) ?*const SlashSpec {
+pub fn helpCatalogSpecAt(registry: SlashRegistry, query: []const u8, display_index: usize) ?*const PackedSlashSpec {
     return helpCatalogSpecAtForCategory(registry, null, query, display_index);
 }
 
@@ -520,7 +1344,7 @@ pub fn helpCatalogSpecAtForCategory(
     category: ?SlashPresentationCategory,
     query: []const u8,
     display_index: usize,
-) ?*const SlashSpec {
+) ?*const PackedSlashSpec {
     const position = helpCatalogFilter(registry, category, query).at(display_index) orelse return null;
     return &registry.commands[position % registry.commands.len];
 }
@@ -532,36 +1356,42 @@ const help_categories = std.meta.tags(SlashPresentationCategory);
 /// `i` only when it is in the `c`th category, and only that category's
 /// commands when the menu shows one.
 const HelpCatalogMatches = struct {
-    commands: []const SlashSpec,
+    registry: SlashRegistry,
     category: ?SlashPresentationCategory,
     query: []const u8,
 
     pub fn matchAt(self: HelpCatalogMatches, position: usize) ?fuzzy_match.Match {
-        const spec = self.commands[position % self.commands.len];
-        const category = help_categories[position / self.commands.len];
+        const spec = self.registry.commands[position % self.registry.commands.len];
+        if (self.registry.hidesFromMenu(spec)) return null;
+        const category = help_categories[position / self.registry.commands.len];
         if (spec.presentation_category != category) return null;
         if (self.category) |shown| {
             if (shown != category) return null;
         }
-        return helpCatalogSpecMatch(spec, self.query);
+        return helpCatalogSpecMatch(self.registry, spec, self.query);
     }
 };
 
 fn helpCatalogFilter(registry: SlashRegistry, category: ?SlashPresentationCategory, query: []const u8) fuzzy_match.Filter(HelpCatalogMatches) {
-    return .init(.{ .commands = registry.commands, .category = category, .query = query }, registry.commands.len * help_categories.len);
+    return .init(.{ .registry = registry, .category = category, .query = query }, registry.commands.len * help_categories.len);
 }
 
 /// The `/help` menu matches a command by its name and every alias, and by
 /// the words of its help entry, description, and category.
-fn helpCatalogSpecMatch(spec: SlashSpec, query: []const u8) ?fuzzy_match.Match {
-    const help_entry = spec.help_entry orelse return null;
-    const description = spec.completion_description orelse return null;
+fn helpCatalogSpecMatch(registry: SlashRegistry, spec: PackedSlashSpec, query: []const u8) ?fuzzy_match.Match {
+    const help_entry = registry.helpEntry(spec) orelse return null;
+    const description = registry.completionDescription(spec) orelse return null;
     const category = spec.presentation_category orelse return null;
 
     var fields: [help_field_limit]fuzzy_match.Field = undefined;
-    fields[0] = .{ .text = spec.command };
-    const alias_count = @min(spec.aliases.len, help_field_limit - 4);
-    for (spec.aliases[0..alias_count], fields[1..][0..alias_count]) |alias, *field| field.* = .{ .text = alias };
+    fields[0] = .{ .text = registry.commandText(spec) };
+    var alias_count: usize = 0;
+    var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+    while (aliases.next()) |alias| {
+        if (alias_count >= help_field_limit - 4) break;
+        fields[1 + alias_count] = .{ .text = alias };
+        alias_count += 1;
+    }
     const text_start = 1 + alias_count;
     fields[text_start] = .{ .text = help_entry, .kind = .text };
     fields[text_start + 1] = .{ .text = description, .kind = .text };
@@ -574,18 +1404,21 @@ fn helpCatalogSpecMatch(spec: SlashSpec, query: []const u8) ?fuzzy_match.Match {
 const help_field_limit = 16;
 
 pub fn topLevelUsage(registry: TopLevelRegistry, kind: TopLevelKind) []const u8 {
-    return topLevelSpec(registry, kind).usage;
+    return topLevelSpec(registry, kind).usage.slice(registry.blob);
 }
 
 pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]const u8 {
     if (prefix.len == 0 or prefix[0] != '/') return null;
     for (registry.commands) |spec| {
-        if (spec.help_entry == null) continue;
-        if (std.mem.startsWith(u8, spec.command, prefix) and spec.command.len > prefix.len) {
-            return spec.command;
+        if (registry.hidesFromMenu(spec)) continue;
+        if (spec.help_entry.isNull()) continue;
+        const command = registry.commandText(spec);
+        if (std.mem.startsWith(u8, command, prefix) and command.len > prefix.len) {
+            return command;
         }
         if (spec.show_aliases_in_completion) {
-            for (spec.aliases) |alias| {
+            var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+            while (aliases.next()) |alias| {
                 if (std.mem.startsWith(u8, alias, prefix) and alias.len > prefix.len) {
                     return alias;
                 }
@@ -596,7 +1429,7 @@ pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]cons
 }
 
 const SlashCompletionMatch = struct {
-    spec: *const SlashSpec,
+    spec: *const PackedSlashSpec,
     command: []const u8,
 };
 
@@ -607,11 +1440,16 @@ const completion_field_limit = fuzzy_match.ranked_field_limit;
 
 /// The names the `/` menu matches a command by: the command, then the
 /// aliases it shows in completion. The matched one is the one shown.
-fn completionFields(spec: SlashSpec, buf: *[completion_field_limit]fuzzy_match.Field) []const fuzzy_match.Field {
-    buf[0] = .{ .text = spec.command };
+fn completionFields(registry: SlashRegistry, spec: PackedSlashSpec, buf: *[completion_field_limit]fuzzy_match.Field) []const fuzzy_match.Field {
+    buf[0] = .{ .text = registry.commandText(spec) };
     if (!spec.show_aliases_in_completion) return buf[0..1];
-    const alias_count = @min(spec.aliases.len, completion_field_limit - 1);
-    for (spec.aliases[0..alias_count], buf[1..][0..alias_count]) |alias, *field| field.* = .{ .text = alias };
+    var alias_count: usize = 0;
+    var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+    while (aliases.next()) |alias| {
+        if (alias_count >= completion_field_limit - 1) break;
+        buf[1 + alias_count] = .{ .text = alias };
+        alias_count += 1;
+    }
     return buf[0 .. 1 + alias_count];
 }
 
@@ -619,26 +1457,27 @@ fn completionFields(spec: SlashSpec, buf: *[completion_field_limit]fuzzy_match.F
 /// The prefix keeps its `/`, which matches every command's leading `/` and
 /// is ignored between words.
 const SlashCommandMatches = struct {
-    commands: []const SlashSpec,
+    registry: SlashRegistry,
     prefix: []const u8,
 
     pub fn matchAt(self: SlashCommandMatches, position: usize) ?fuzzy_match.Match {
-        const spec = self.commands[position];
-        if (spec.help_entry == null) return null;
+        const spec = self.registry.commands[position];
+        if (self.registry.hidesFromMenu(spec)) return null;
+        if (spec.help_entry.isNull()) return null;
         var buf: [completion_field_limit]fuzzy_match.Field = undefined;
-        return fuzzy_match.match(self.prefix, completionFields(spec, &buf));
+        return fuzzy_match.match(self.prefix, completionFields(self.registry, spec, &buf));
     }
 };
 
 fn slashCommandRanking(registry: SlashRegistry, prefix: []const u8) fuzzy_match.Ranking(SlashCommandMatches) {
-    return .{ .context = .{ .commands = registry.commands, .prefix = prefix }, .len = registry.commands.len };
+    return .{ .context = .{ .registry = registry, .prefix = prefix }, .len = registry.commands.len };
 }
 
 /// The command or alias the `/` menu shows for `spec`, or null when it
 /// does not match.
-pub fn matchedCompletionCommand(spec: SlashSpec, prefix: []const u8) ?[]const u8 {
+pub fn matchedCompletionCommand(registry: SlashRegistry, spec: PackedSlashSpec, prefix: []const u8) ?[]const u8 {
     var buf: [completion_field_limit]fuzzy_match.Field = undefined;
-    const fields = completionFields(spec, &buf);
+    const fields = completionFields(registry, spec, &buf);
     const found = fuzzy_match.match(prefix, fields) orelse return null;
     return fields[found.field].text;
 }
@@ -646,7 +1485,7 @@ pub fn matchedCompletionCommand(spec: SlashSpec, prefix: []const u8) ?[]const u8
 fn nthSlashCommandCompletionMatch(registry: SlashRegistry, prefix: []const u8, n: usize) ?SlashCompletionMatch {
     const position = slashCommandRanking(registry, prefix).at(n) orelse return null;
     const spec = &registry.commands[position];
-    return .{ .spec = spec, .command = matchedCompletionCommand(spec.*, prefix) orelse return null };
+    return .{ .spec = spec, .command = matchedCompletionCommand(registry, spec.*, prefix) orelse return null };
 }
 
 pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]const u8 {
@@ -657,6 +1496,34 @@ pub fn slashCompletionPrefix(registry: SlashRegistry, input: []const u8) ?[]cons
     const spec = registry.lookup(prefix[0..command_end]) orelse return prefix;
     if (!spec.has_args) return null;
     return prefix;
+}
+
+/// What Enter sends for `text` while the `/` menu shows completions: the
+/// `selected_index`th completion, or `text` itself when none matches. Words
+/// after a command that `text` names exactly are that command's own, so a
+/// completion that names a command alone never replaces them: `/rename
+/// name` stays a title even though every word of it matches `/rename`.
+/// Borrows `text` or the registry.
+pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selected_index: usize) []const u8 {
+    const count = slashCompletionCount(registry, text);
+    if (count == 0) return text;
+    const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
+    if (keepsTypedArguments(registry, text, completion)) return text;
+    return completion;
+}
+
+/// Whether `completion`, which names a command alone, would drop the words
+/// typed after the command that `text` names exactly. Enter and Tab keep
+/// them then.
+pub fn keepsTypedArguments(registry: SlashRegistry, text: []const u8, completion: []const u8) bool {
+    return namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null;
+}
+
+fn namesCommandWithArguments(registry: SlashRegistry, text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const command_end = std.mem.findAny(u8, trimmed, " \t\r\n") orelse return false;
+    if (registry.lookup(trimmed[0..command_end]) == null) return false;
+    return std.mem.trim(u8, trimmed[command_end..], " \t\r\n").len > 0;
 }
 
 pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
@@ -713,6 +1580,7 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
+    if (themeArgCompletionPrefix(prefix) != null) return "/theme ".len;
     if (permissionsArgCompletionPrefix(prefix) != null) return "/permissions ".len;
     if (workspaceArgCompletionPrefix(prefix) != null) return "/workspace ".len;
     if (allowlistArgCompletionAnchor(prefix)) |anchor| return anchor;
@@ -762,7 +1630,8 @@ pub fn nthSlashCompletionDescription(registry: SlashRegistry, prefix: []const u8
     if (permissionsArgCompletionPrefix(prefix) != null) return null;
     if (workspaceArgCompletionPrefix(prefix) != null) return null;
     if (prefix.len == 0 or prefix[0] != '/') return null;
-    return (nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null).spec.completion_description;
+    const matched = nthSlashCommandCompletionMatch(registry, prefix, n) orelse return null;
+    return registry.completionDescription(matched.spec.*);
 }
 
 pub fn nthSlashCompletionCategory(registry: SlashRegistry, prefix: []const u8, n: usize) ?SlashPresentationCategory {
@@ -776,8 +1645,10 @@ pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool
     if (std.mem.eql(u8, command, "/workspace add") or
         std.mem.eql(u8, command, "/workspace remove")) return true;
     for (registry.commands) |spec| {
-        if (std.mem.eql(u8, spec.command, command)) return spec.has_args;
-        for (spec.aliases) |alias| {
+        if (registry.hidesFromMenu(spec)) continue;
+        if (std.mem.eql(u8, registry.commandText(spec), command)) return spec.has_args;
+        var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
             if (std.mem.eql(u8, alias, command)) return spec.has_args;
         }
     }
@@ -785,7 +1656,7 @@ pub fn slashCompletionHasArgs(registry: SlashRegistry, command: []const u8) bool
 }
 
 fn allowlistCompletionHasArgs(command: []const u8) bool {
-    const completions_with_more_args = [_][]const u8{
+    const completions_with_more_args = packWords(.{
         "/allowlist add",
         "/allowlist remove",
         "/allowlist reset",
@@ -822,55 +1693,56 @@ fn allowlistCompletionHasArgs(command: []const u8) bool {
         "/allowlist global remove tool",
         "/allowlist global remove url",
         "/allowlist global remove web-fetch-domain",
-    };
-    for (completions_with_more_args) |completion| {
+    });
+    var iter: PackedWordIter = .{ .bytes = &completions_with_more_args };
+    while (iter.next()) |completion| {
         if (std.mem.eql(u8, command, completion)) return true;
     }
     return false;
 }
 
-const statusline_arg_completions = [_][]const u8{
+const statusline_arg_completions = packWords(.{
     "/statusline context",
     "/statusline session",
     "/statusline workspace",
-};
+});
 
-const notifications_arg_completions = [_][]const u8{
+const notifications_arg_completions = packWords(.{
     "/sound on",
     "/sound off",
     "/sound max",
-};
+});
 
-const permissions_arg_completions = [_][]const u8{
+const permissions_arg_completions = packWords(.{
     "/permissions ask",
     "/permissions auto",
     "/permissions remember",
     "/permissions revoke",
     "/permissions full-access",
     "/permissions reset",
-};
+});
 
-const workspace_arg_completions = [_][]const u8{
+const workspace_arg_completions = packWords(.{
     "/workspace list",
     "/workspace add",
     "/workspace remove",
     "/workspace clear",
-};
+});
 
-const allowlist_action_completions = [_][]const u8{
+const allowlist_action_completions = packWords(.{
     "/allowlist view",
     "/allowlist add",
     "/allowlist remove",
     "/allowlist reset",
     "/allowlist workspace",
     "/allowlist global",
-};
+});
 
-const allowlist_view_completions = [_][]const u8{
+const allowlist_view_completions = packWords(.{
     "/allowlist view effective",
     "/allowlist view workspace",
     "/allowlist view global",
-};
+});
 
 const allowlist_scoped_action_suffixes = [_][]const u8{
     "add",
@@ -878,29 +1750,32 @@ const allowlist_scoped_action_suffixes = [_][]const u8{
     "reset",
 };
 
-const allowlist_add_kind_completions = [_][]const u8{
+const allowlist_add_kind_source = [_][]const u8{
     "/allowlist add command",
     "/allowlist add tool",
     "/allowlist add url",
     "/allowlist add web-fetch-domain",
 };
+const allowlist_add_kind_completions = packWords(allowlist_add_kind_source);
 
-const allowlist_remove_kind_completions = [_][]const u8{
+const allowlist_remove_kind_source = [_][]const u8{
     "/allowlist remove command",
     "/allowlist remove tool",
     "/allowlist remove url",
     "/allowlist remove web-fetch-domain",
 };
+const allowlist_remove_kind_completions = packWords(allowlist_remove_kind_source);
 
-const allowlist_reset_scope_completions = [_][]const u8{
+const allowlist_reset_scope_source = [_][]const u8{
     "/allowlist reset commands",
     "/allowlist reset tools",
     "/allowlist reset urls",
     "/allowlist reset web-fetch-domains",
     "/allowlist reset all",
 };
+const allowlist_reset_scope_completions = packWords(allowlist_reset_scope_source);
 
-const allowlist_add_tool_completions = [_][]const u8{
+const allowlist_add_tool_source = [_][]const u8{
     "/allowlist add tool read_file",
     "/allowlist add tool write_file",
     "/allowlist add tool edit_file",
@@ -910,8 +1785,9 @@ const allowlist_add_tool_completions = [_][]const u8{
     "/allowlist add tool install_skill",
     "/allowlist add tool subagent",
 };
+const allowlist_add_tool_completions = packWords(allowlist_add_tool_source);
 
-const allowlist_remove_tool_completions = [_][]const u8{
+const allowlist_remove_tool_source = [_][]const u8{
     "/allowlist remove tool read_file",
     "/allowlist remove tool write_file",
     "/allowlist remove tool edit_file",
@@ -921,6 +1797,7 @@ const allowlist_remove_tool_completions = [_][]const u8{
     "/allowlist remove tool install_skill",
     "/allowlist remove tool subagent",
 };
+const allowlist_remove_tool_completions = packWords(allowlist_remove_tool_source);
 
 fn scopedAllowlistCompletions(
     comptime scope: []const u8,
@@ -937,18 +1814,18 @@ fn scopedAllowlistCompletions(
     return result;
 }
 
-const allowlist_workspace_action_completions = scopedAllowlistCompletions("workspace", allowlist_scoped_action_suffixes);
-const allowlist_global_action_completions = scopedAllowlistCompletions("global", allowlist_scoped_action_suffixes);
-const allowlist_workspace_add_kind_completions = scopedAllowlistCompletions("workspace", allowlist_add_kind_completions);
-const allowlist_global_add_kind_completions = scopedAllowlistCompletions("global", allowlist_add_kind_completions);
-const allowlist_workspace_remove_kind_completions = scopedAllowlistCompletions("workspace", allowlist_remove_kind_completions);
-const allowlist_global_remove_kind_completions = scopedAllowlistCompletions("global", allowlist_remove_kind_completions);
-const allowlist_workspace_reset_scope_completions = scopedAllowlistCompletions("workspace", allowlist_reset_scope_completions);
-const allowlist_global_reset_scope_completions = scopedAllowlistCompletions("global", allowlist_reset_scope_completions);
-const allowlist_workspace_add_tool_completions = scopedAllowlistCompletions("workspace", allowlist_add_tool_completions);
-const allowlist_global_add_tool_completions = scopedAllowlistCompletions("global", allowlist_add_tool_completions);
-const allowlist_workspace_remove_tool_completions = scopedAllowlistCompletions("workspace", allowlist_remove_tool_completions);
-const allowlist_global_remove_tool_completions = scopedAllowlistCompletions("global", allowlist_remove_tool_completions);
+const allowlist_workspace_action_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_scoped_action_suffixes));
+const allowlist_global_action_completions = packWords(scopedAllowlistCompletions("global", allowlist_scoped_action_suffixes));
+const allowlist_workspace_add_kind_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_add_kind_source));
+const allowlist_global_add_kind_completions = packWords(scopedAllowlistCompletions("global", allowlist_add_kind_source));
+const allowlist_workspace_remove_kind_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_remove_kind_source));
+const allowlist_global_remove_kind_completions = packWords(scopedAllowlistCompletions("global", allowlist_remove_kind_source));
+const allowlist_workspace_reset_scope_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_reset_scope_source));
+const allowlist_global_reset_scope_completions = packWords(scopedAllowlistCompletions("global", allowlist_reset_scope_source));
+const allowlist_workspace_add_tool_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_add_tool_source));
+const allowlist_global_add_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_add_tool_source));
+const allowlist_workspace_remove_tool_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_remove_tool_source));
+const allowlist_global_remove_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_remove_tool_source));
 
 /// `/mcp` completes the MCP verbs and server names.
 fn mcpVerbsOn() bool {
@@ -1035,6 +1912,10 @@ pub fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/sound");
 }
 
+pub fn themeArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+    return argCompletionPrefix(prefix, "/theme");
+}
+
 pub fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/permissions");
 }
@@ -1043,9 +1924,10 @@ pub fn workspaceArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/workspace");
 }
 
-fn argCompletionCount(completions: []const []const u8, command_with_space_len: usize, query: []const u8) usize {
+fn argCompletionCount(completions: []const u8, command_with_space_len: usize, query: []const u8) usize {
     var count: usize = 0;
-    for (completions) |completion| {
+    var iter: PackedWordIter = .{ .bytes = completions };
+    while (iter.next()) |completion| {
         if (argCompletionMatches(completion, command_with_space_len, query)) count += 1;
     }
     return count;
@@ -1072,9 +1954,10 @@ fn allowlistArgCompletionCount(query: []const u8) usize {
     return argCompletionCount(state.completions, state.label_offset, state.query);
 }
 
-fn nthArgCompletion(completions: []const []const u8, command_with_space_len: usize, query: []const u8, n: usize) ?[]const u8 {
+fn nthArgCompletion(completions: []const u8, command_with_space_len: usize, query: []const u8, n: usize) ?[]const u8 {
     var idx: usize = 0;
-    for (completions) |completion| {
+    var iter: PackedWordIter = .{ .bytes = completions };
+    while (iter.next()) |completion| {
         if (!argCompletionMatches(completion, command_with_space_len, query)) continue;
         if (idx == n) return completion;
         idx += 1;
@@ -1135,7 +2018,7 @@ fn argCompletionMatches(completion: []const u8, command_with_space_len: usize, q
 }
 
 const AllowlistArgCompletionState = struct {
-    completions: []const []const u8,
+    completions: []const u8,
     label_offset: usize,
     query: []const u8,
 };
@@ -1382,15 +2265,16 @@ fn renderSlashEntries(alloc: Allocator, registry: SlashRegistry, welcome_only: b
 
     var first = true;
     for (registry.commands) |spec| {
+        if (registry.hidesFromMenu(spec)) continue;
         if (welcome_only) {
             if (!spec.show_in_welcome) continue;
             if (!first) try out.writer.writeAll("  ");
             first = false;
-            try out.writer.writeAll(spec.command);
+            try out.writer.writeAll(registry.commandText(spec));
             continue;
         }
 
-        const entry = spec.help_entry orelse continue;
+        const entry = registry.helpEntry(spec) orelse continue;
         if (!first) try out.writer.writeByte(' ');
         first = false;
         try out.writer.writeAll(entry);
@@ -1399,27 +2283,24 @@ fn renderSlashEntries(alloc: Allocator, registry: SlashRegistry, welcome_only: b
     return try out.toOwnedSlice();
 }
 
-fn topLevelSpec(registry: TopLevelRegistry, kind: TopLevelKind) TopLevelSpec {
+fn topLevelSpec(registry: TopLevelRegistry, kind: TopLevelKind) PackedTopLevelSpec {
     for (registry.specs) |spec| {
         if (spec.kind == kind) return spec;
     }
     unreachable;
 }
 
-fn slashSpec(registry: SlashRegistry, kind: SlashKind) SlashSpec {
-    return slashSpecPtr(registry, kind).*;
-}
-
-fn slashSpecPtr(registry: SlashRegistry, kind: SlashKind) *const SlashSpec {
+fn slashSpecPtr(registry: SlashRegistry, kind: SlashKind) *const PackedSlashSpec {
     for (registry.commands) |*spec| {
         if (spec.kind == kind) return spec;
     }
     unreachable;
 }
 
-fn matchesCommandToken(input: []const u8, primary: []const u8, aliases: []const []const u8) bool {
+fn matchesPackedCommandToken(input: []const u8, primary: []const u8, aliases_bytes: []const u8) bool {
     if (std.mem.eql(u8, input, primary)) return true;
-    for (aliases) |alias| {
+    var aliases: PackedWordIter = .{ .bytes = aliases_bytes };
+    while (aliases.next()) |alias| {
         if (std.mem.eql(u8, input, alias)) return true;
     }
 
@@ -1429,7 +2310,8 @@ fn matchesCommandToken(input: []const u8, primary: []const u8, aliases: []const 
 
     const trimmed = std.mem.trimEnd(u8, input, " \t");
     if (std.mem.eql(u8, trimmed, primary)) return true;
-    for (aliases) |alias| {
+    var trimmed_aliases: PackedWordIter = .{ .bytes = aliases_bytes };
+    while (trimmed_aliases.next()) |alias| {
         if (std.mem.eql(u8, trimmed, alias)) return true;
     }
     return false;
@@ -1442,9 +2324,9 @@ fn normalizedTopLevelHelpWidth(columns: usize) usize {
 fn maxTopLevelHelpUsageWidth(registry: TopLevelRegistry) usize {
     var width: usize = 0;
     for (registry.help_groups) |group| {
-        for (group.entries) |entry| {
+        for (registry.helpGroupEntries(group)) |entry| {
             if (entry.kind) |kind| {
-                if (topLevelSpec(registry, kind).hidden_from_top_level_help) continue;
+                if (registry.skipsKind(kind) or topLevelSpec(registry, kind).hidden_from_top_level_help) continue;
             }
             width = @max(width, entry.usage.len);
         }
@@ -1463,48 +2345,51 @@ fn maxTopLevelFlagUsageWidth(registry: TopLevelRegistry) usize {
 fn maxTopLevelResourceLabelWidth(registry: TopLevelRegistry) usize {
     var width: usize = 0;
     for (registry.resources) |resource| {
-        width = @max(width, display_width.visibleWidth(resource.label));
+        width = @max(width, display_width.visibleWidth(resource.label.slice(registry.blob)));
     }
     return width;
 }
 
-fn writeTopLevelHelpEntry(writer: *std.Io.Writer, registry: TopLevelRegistry, entry: TopLevelHelpEntry, usage_width: usize, columns: usize, style: HelpStyle) !void {
+fn writeTopLevelHelpEntry(writer: *std.Io.Writer, registry: TopLevelRegistry, entry: PackedHelpEntry, usage_width: usize, columns: usize, style: HelpStyle) !void {
     const spaces = "                                                                ";
-    const summary = entry.summary orelse topLevelSpec(registry, entry.kind.?).summary;
     if (entry.kind) |kind| {
-        if (topLevelSpec(registry, kind).hidden_from_top_level_help) return;
+        if (registry.skipsKind(kind) or topLevelSpec(registry, kind).hidden_from_top_level_help) return;
     }
-    const padding = usage_width - entry.usage.len + 2;
+    const usage = entry.usage.slice(registry.blob);
+    const summary = entry.summary.optional(registry.blob) orelse topLevelSpec(registry, entry.kind.?).summary.slice(registry.blob);
+    const padding = usage_width - usage.len + 2;
     var prefix_buf: [128]u8 = undefined;
     var continuation_buf: [96]u8 = undefined;
-    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), entry.usage, styleEnd(style), spaces[0..padding] });
+    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), usage, styleEnd(style), spaces[0..padding] });
     const continuation = try std.mem.print(&continuation_buf, "  {s}", .{spaces[0 .. usage_width + 2]});
     try writeWrappedLine(writer, prefix, continuation, summary, columns);
 }
 
-fn writeTopLevelFlag(writer: *std.Io.Writer, flag: TopLevelFlag, usage_width: usize, columns: usize, style: HelpStyle) !void {
+fn writeTopLevelFlag(writer: *std.Io.Writer, blob: []const u8, flag: PackedFlag, usage_width: usize, columns: usize, style: HelpStyle) !void {
     const spaces = "                                                                ";
-    const padding = usage_width - flag.usage.len + 2;
+    const usage = flag.usage.slice(blob);
+    const padding = usage_width - usage.len + 2;
     var prefix_buf: [160]u8 = undefined;
     var continuation_buf: [96]u8 = undefined;
-    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), flag.usage, styleEnd(style), spaces[0..padding] });
+    const prefix = try std.mem.print(&prefix_buf, "  {s}{s}{s}{s}", .{ styleStart(style, .syntax), usage, styleEnd(style), spaces[0..padding] });
     const continuation = try std.mem.print(&continuation_buf, "  {s}", .{spaces[0 .. usage_width + 2]});
-    try writeWrappedLine(writer, prefix, continuation, flag.description, columns);
+    try writeWrappedLine(writer, prefix, continuation, flag.description.slice(blob), columns);
 }
 
-fn writeTopLevelExample(writer: *std.Io.Writer, example: TopLevelExample, columns: usize, style: HelpStyle) !void {
-    try writeWrappedStyledLine(writer, "  ", "  ", example.command, columns, style, .syntax);
-    try writeWrappedStyledLine(writer, "      ", "      ", example.description, columns, style, .muted);
+fn writeTopLevelExample(writer: *std.Io.Writer, blob: []const u8, example: PackedExample, columns: usize, style: HelpStyle) !void {
+    try writeWrappedStyledLine(writer, "  ", "  ", example.command.slice(blob), columns, style, .syntax);
+    try writeWrappedStyledLine(writer, "      ", "      ", example.description.slice(blob), columns, style, .muted);
     try writer.writeByte('\n');
 }
 
-fn writeTopLevelResource(writer: *std.Io.Writer, resource: TopLevelResource, label_width: usize, columns: usize, style: HelpStyle) !void {
+fn writeTopLevelResource(writer: *std.Io.Writer, blob: []const u8, resource: PackedResource, label_width: usize, columns: usize, style: HelpStyle) !void {
     const spaces = "                                                                ";
-    const padding = label_width - display_width.visibleWidth(resource.label) + 2;
+    const label = resource.label.slice(blob);
+    const padding = label_width - display_width.visibleWidth(label) + 2;
     var prefix_buf: [128]u8 = undefined;
-    const prefix = try std.mem.print(&prefix_buf, "{s}{s}{s}{s}", .{ styleStart(style, .label), resource.label, styleEnd(style), spaces[0..padding] });
+    const prefix = try std.mem.print(&prefix_buf, "{s}{s}{s}{s}", .{ styleStart(style, .label), label, styleEnd(style), spaces[0..padding] });
     const value_role: HelpRole = if (resource.link) .link else .syntax;
-    try writeWrappedStyledLine(writer, prefix, "  ", resource.value, columns, style, value_role);
+    try writeWrappedStyledLine(writer, prefix, "  ", resource.value.slice(blob), columns, style, value_role);
 }
 
 fn writeSectionHeading(writer: *std.Io.Writer, style: HelpStyle, heading: []const u8) !void {
@@ -1596,8 +2481,9 @@ fn writePadding(writer: *std.Io.Writer, count: usize) !void {
 fn topLevelTokenOccurrences(registry: TopLevelRegistry, token: []const u8) usize {
     var count: usize = 0;
     for (registry.specs) |spec| {
-        if (std.mem.eql(u8, token, spec.token)) count += 1;
-        for (spec.aliases) |alias| {
+        if (std.mem.eql(u8, token, spec.token.slice(registry.blob))) count += 1;
+        var aliases: PackedWordIter = .{ .bytes = spec.aliases.slice(registry.blob) };
+        while (aliases.next()) |alias| {
             if (std.mem.eql(u8, token, alias)) count += 1;
         }
     }
@@ -1607,8 +2493,9 @@ fn topLevelTokenOccurrences(registry: TopLevelRegistry, token: []const u8) usize
 fn slashTokenOccurrences(registry: SlashRegistry, token: []const u8) usize {
     var count: usize = 0;
     for (registry.commands) |spec| {
-        if (std.mem.eql(u8, token, spec.command)) count += 1;
-        for (spec.aliases) |alias| {
+        if (std.mem.eql(u8, token, registry.commandText(spec))) count += 1;
+        var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
             if (std.mem.eql(u8, token, alias)) count += 1;
         }
     }
@@ -1618,7 +2505,7 @@ fn slashTokenOccurrences(registry: SlashRegistry, token: []const u8) usize {
 fn topLevelIndexOccurrences(registry: TopLevelRegistry, kind: TopLevelKind) usize {
     var count: usize = 0;
     for (registry.help_groups) |group| {
-        for (group.entries) |entry| {
+        for (registry.helpGroupEntries(group)) |entry| {
             if (entry.kind == kind) count += 1;
         }
     }
@@ -1816,7 +2703,7 @@ test "command help lists subcommands under Commands, nested words with their par
             } },
         },
     }};
-    const registry: TopLevelRegistry = .{ .specs = &specs, .description = "", .interactive_hint = "" };
+    const registry = TopLevelRegistry.fromSpec(.{ .specs = &specs, .description = "", .interactive_hint = "" });
     const text = try renderTopLevelCommandHelp(std.testing.allocator, registry, .mcp);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text,
@@ -1878,10 +2765,12 @@ test "ACP help documents accepted options" {
     defer std.testing.allocator.free(text);
 
     try std.testing.expect(std.mem.find(u8, text, "fx acp\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Usage:\n  fx acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>] [login]") != null);
     try std.testing.expect(std.mem.find(u8, text, "--model <id>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--effort <level>") != null);
     try std.testing.expect(std.mem.find(u8, text, "--log-file <path>") != null);
+    // The login a client's terminal auth method runs.
+    try std.testing.expect(std.mem.find(u8, text, "With login, fx runs the sign-in an ACP client's terminal auth method starts, then exits.") != null);
     // ACP sessions don't apply gateway provider routing.
     try std.testing.expect(std.mem.find(u8, text, "--provider-order") == null);
 }
@@ -1891,7 +2780,7 @@ test "hidden top-level commands do not reserve help usage width" {
     var visible_width: usize = 0;
     var all_width: usize = 0;
     for (registry.help_groups) |group| {
-        for (group.entries) |entry| {
+        for (registry.helpGroupEntries(group)) |entry| {
             all_width = @max(all_width, entry.usage.len);
             if (entry.kind) |kind| {
                 if (topLevelSpec(registry, kind).hidden_from_top_level_help) continue;
@@ -1917,7 +2806,7 @@ test "slash completion ranks exact prefix and substring command matches" {
         .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename session", .presentation_category = .session },
         .{ .kind = .model, .command = "/model", .help_entry = "/model <id>", .completion_description = "choose model", .presentation_category = .model },
     };
-    const registry = SlashRegistry{ .commands = specs[0..] };
+    const registry = SlashRegistry.fromSpecs(&specs);
 
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/model"));
     try std.testing.expectEqualStrings("/model", nthSlashCompletion(registry, "/model", 0).?);
@@ -1934,6 +2823,24 @@ test "slash completion ranks exact prefix and substring command matches" {
     try std.testing.expect(nthSlashCompletion(registry, "/missing", 0) == null);
 }
 
+test "Enter keeps the words typed after a command a completion would drop" {
+    const specs = [_]SlashSpec{
+        .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = "rename session", .presentation_category = .session, .has_args = true, .accepts_payload = true },
+        .{ .kind = .model, .command = "/model", .help_entry = "/model <id>", .completion_description = "choose model", .presentation_category = .model },
+    };
+    const registry = SlashRegistry.fromSpecs(&specs);
+
+    // Every word of `name` matches `/rename`, so the menu still offers it.
+    try std.testing.expect(slashCompletionCount(registry, "/rename name") > 0);
+    for ([_][]const u8{ "/rename name", "/rename \"\"", "/rename re a e", "  /rename me" }) |typed| {
+        try std.testing.expectEqualStrings(typed, resolveSlashSubmission(registry, typed, 0));
+    }
+    // A prefix still becomes the command it completes, and so do spaces alone.
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/ren", 0));
+    try std.testing.expectEqualStrings("/rename", resolveSlashSubmission(registry, "/rename ", 0));
+    try std.testing.expectEqualStrings("/missing title", resolveSlashSubmission(registry, "/missing title", 0));
+}
+
 test "slash completion exposes interactive resume" {
     try std.testing.expectEqualStrings("/resume", nthSlashCompletion(testSlashRegistry(), "/resume", 0).?);
 }
@@ -1941,9 +2848,10 @@ test "slash completion exposes interactive resume" {
 test "top-level slash completion metadata is complete" {
     const registry = testSlashRegistry();
     for (registry.commands) |spec| {
-        if (spec.help_entry == null) continue;
-        try std.testing.expect(spec.completion_description != null);
-        try std.testing.expect(spec.completion_description.?.len > 0);
+        if (spec.help_entry.isNull()) continue;
+        const desc = registry.completionDescription(spec);
+        try std.testing.expect(desc != null);
+        try std.testing.expect(desc.?.len > 0);
         try std.testing.expect(spec.presentation_category != null);
     }
 }
@@ -1956,14 +2864,63 @@ test "slash completion categories follow canonical entries" {
     try std.testing.expect(nthSlashCompletionCategory(registry, "/permissions ", 0) == null);
 }
 
+test "/theme completes the app's theme list with its descriptions" {
+    const themes = [_]mod_registry.ArgumentCompletion{
+        .{ .full = "/theme off", .description = "the terminal's own colors" },
+        .{ .full = "/theme geist", .description = "grays and teal" },
+        .{ .full = "/theme dotmatrix", .description = "olive greens" },
+    };
+    var registry = testSlashRegistry();
+    registry.argument_groups = .{ &.{}, &.{}, &themes };
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(registry, "/theme "));
+    try std.testing.expectEqualStrings("/theme off", nthSlashCompletion(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("off", nthSlashCompletionLabel(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("grays and teal", nthSlashCompletionDescription(registry, "/theme ", 1).?);
+    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/theme do"));
+    try std.testing.expectEqualStrings("dotmatrix", nthSlashCompletionLabel(registry, "/theme do", 0).?);
+    try std.testing.expectEqual("/theme ".len, argCompletionAnchor("/theme be"));
+    try std.testing.expect(nthSlashCompletionCategory(registry, "/theme ", 0) == null);
+}
+
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 44), helpCatalogCount(registry, ""));
-    try std.testing.expectEqualStrings("/help", helpCatalogSpecAt(registry, "", 0).?.command);
+    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
+    try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
-    try std.testing.expectEqual(@as(usize, 3), helpCatalogCount(registry, "appearance"));
-    try std.testing.expectEqualStrings("/paste", helpCatalogSpecAt(registry, "clipboard", 0).?.command);
+    try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
+    try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAt(registry, "clipboard", 0).?.*));
+}
+
+test "withoutMonitorInMenu hides /monitor from /help and completion while still routing /monitor" {
+    const full = testSlashRegistry();
+    const hidden = full.withoutMonitorInMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(full, "monitor"));
+    try std.testing.expectEqual(@as(usize, 0), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(hidden, "/mon"));
+    try std.testing.expect(firstSlashCompletion(hidden, "/mon") == null);
+    try std.testing.expect(!slashCompletionHasArgs(hidden, "/monitor"));
+
+    // Direct typing still matches so /monitor can print the enable hint.
+    const exact = hidden.matchExact("/monitor") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.monitor, exact.command.kind);
+    try std.testing.expect(matchedSlashPrefix(hidden, "/monitor stop mon-1", .monitor) != null);
+}
+
+test "a help menu move starts from the rows a short terminal draws" {
+    const registry = testSlashRegistry();
+    var menu: HelpMenu = .{};
+    menu.open();
+    try std.testing.expect(helpCatalogCountForCategory(registry, menu.category, "") >= 6);
+
+    // Opened on the fifth command with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(registry, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "help menu selection follows the filtered catalog without executing commands" {
@@ -1985,10 +2942,11 @@ test "help menu selection follows the filtered catalog without executing command
 }
 
 test "completion command matcher returns primary or alias" {
-    const help_spec = testSlashRegistry().commands[0];
-    try std.testing.expectEqualStrings("/help", matchedCompletionCommand(help_spec, "/").?);
-    try std.testing.expectEqualStrings("/help", matchedCompletionCommand(help_spec, "/he").?);
-    try std.testing.expect(matchedCompletionCommand(help_spec, "/cl") == null);
+    const registry = testSlashRegistry();
+    const help_spec = registry.commands[0];
+    try std.testing.expectEqualStrings("/help", matchedCompletionCommand(registry, help_spec, "/").?);
+    try std.testing.expectEqualStrings("/help", matchedCompletionCommand(registry, help_spec, "/he").?);
+    try std.testing.expect(matchedCompletionCommand(registry, help_spec, "/cl") == null);
 }
 
 test "rendered slash summaries include aliases and welcome entries" {
@@ -2027,12 +2985,12 @@ test "slash specs cover every SlashKind" {
     inline for (@typeInfo(SlashKind).@"enum".field_values) |field_value| {
         const kind: SlashKind = @fromBackingInt(@intCast(field_value));
         try std.testing.expect(seen[@backingInt(kind)]);
-        _ = slashSpec(registry, kind);
+        _ = slashSpecPtr(registry, kind);
     }
 }
 
 test "child chat slash registry exposes only locally handled commands" {
-    var storage: [child_chat_slash_command_count]SlashSpec = undefined;
+    var storage: [child_chat_slash_command_count]PackedSlashSpec = undefined;
     const child = childChatSlashRegistry(testSlashRegistry(), &storage);
 
     try std.testing.expectEqual(@as(usize, 3), child.commands.len);
@@ -2067,8 +3025,9 @@ test "default slash registry resolves primary commands and aliases" {
 test "top-level specs keep unique tokens and aliases" {
     const registry = testTopLevelRegistry();
     for (registry.specs) |spec| {
-        try std.testing.expectEqual(@as(usize, 1), topLevelTokenOccurrences(registry, spec.token));
-        for (spec.aliases) |alias| {
+        try std.testing.expectEqual(@as(usize, 1), topLevelTokenOccurrences(registry, spec.token.slice(registry.blob)));
+        var aliases: PackedWordIter = .{ .bytes = spec.aliases.slice(registry.blob) };
+        while (aliases.next()) |alias| {
             try std.testing.expectEqual(@as(usize, 1), topLevelTokenOccurrences(registry, alias));
         }
     }
@@ -2085,8 +3044,9 @@ test "top-level help index covers visible commands once" {
 test "slash specs keep unique commands and aliases" {
     const registry = testSlashRegistry();
     for (registry.commands) |spec| {
-        try std.testing.expectEqual(@as(usize, 1), slashTokenOccurrences(registry, spec.command));
-        for (spec.aliases) |alias| {
+        try std.testing.expectEqual(@as(usize, 1), slashTokenOccurrences(registry, registry.commandText(spec)));
+        var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
             try std.testing.expectEqual(@as(usize, 1), slashTokenOccurrences(registry, alias));
         }
     }
@@ -2138,7 +3098,7 @@ test "slash completions include allowlist staged arguments" {
     try std.testing.expectEqualStrings("/allowlist add web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist add ", 3).?);
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist add u"));
     try std.testing.expectEqualStrings("/allowlist add url", nthSlashCompletion(testSlashRegistry(), "/allowlist add u", 0).?);
-    try std.testing.expectEqual(@as(usize, allowlist_add_tool_completions.len), slashCompletionCount(testSlashRegistry(), "/allowlist add tool "));
+    try std.testing.expectEqual(@as(usize, allowlist_add_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist add tool "));
     try std.testing.expectEqualStrings("/allowlist add tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist add tool ", 0).?);
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist add tool write"));
     try std.testing.expectEqualStrings("/allowlist add tool write_file", nthSlashCompletion(testSlashRegistry(), "/allowlist add tool write", 0).?);
@@ -2148,7 +3108,7 @@ test "slash completions include allowlist staged arguments" {
     try std.testing.expectEqualStrings("/allowlist remove tool", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 1).?);
     try std.testing.expectEqualStrings("/allowlist remove url", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 2).?);
     try std.testing.expectEqualStrings("/allowlist remove web-fetch-domain", nthSlashCompletion(testSlashRegistry(), "/allowlist remove ", 3).?);
-    try std.testing.expectEqual(@as(usize, allowlist_remove_tool_completions.len), slashCompletionCount(testSlashRegistry(), "/allowlist remove tool "));
+    try std.testing.expectEqual(@as(usize, allowlist_remove_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist remove tool "));
     try std.testing.expectEqualStrings("/allowlist remove tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist remove tool ", 0).?);
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(testSlashRegistry(), "/allowlist remove tool skill"));
     try std.testing.expectEqualStrings("/allowlist remove tool skill", nthSlashCompletion(testSlashRegistry(), "/allowlist remove tool skill", 0).?);
@@ -2173,7 +3133,7 @@ test "slash completions include allowlist staged arguments" {
     try std.testing.expectEqualStrings("/allowlist global reset", nthSlashCompletion(testSlashRegistry(), "/allowlist global ", 2).?);
     try std.testing.expectEqual(@as(usize, 4), slashCompletionCount(testSlashRegistry(), "/allowlist global add "));
     try std.testing.expectEqualStrings("/allowlist global add command", nthSlashCompletion(testSlashRegistry(), "/allowlist global add ", 0).?);
-    try std.testing.expectEqual(@as(usize, allowlist_global_add_tool_completions.len), slashCompletionCount(testSlashRegistry(), "/allowlist global add tool "));
+    try std.testing.expectEqual(@as(usize, allowlist_add_tool_source.len), slashCompletionCount(testSlashRegistry(), "/allowlist global add tool "));
     try std.testing.expectEqualStrings("/allowlist global add tool read_file", nthSlashCompletion(testSlashRegistry(), "/allowlist global add tool ", 0).?);
     try std.testing.expectEqual(@as(usize, 5), slashCompletionCount(testSlashRegistry(), "/allowlist workspace reset "));
     try std.testing.expectEqualStrings("/allowlist workspace reset all", nthSlashCompletion(testSlashRegistry(), "/allowlist workspace reset ", 4).?);
@@ -2269,7 +3229,8 @@ test "slash completion labels strip argument prefixes" {
 }
 
 test "slash completion descriptions follow completion matches" {
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/mo"));
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/mo"));
+    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry().withoutMonitorInMenu(), "/mo"));
     try std.testing.expectEqualStrings("/model", nthSlashCompletion(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("choose what model and reasoning effort to use", nthSlashCompletionDescription(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("start a fresh conversation while keeping managed processes", nthSlashCompletionDescription(testSlashRegistry(), "/cl", 0).?);
@@ -2312,9 +3273,10 @@ test "top-level help renders every visible command token" {
 
     for (registry.specs) |spec| {
         if (spec.hidden_from_top_level_help) continue;
-        try std.testing.expect(topLevelHelpContainsCommandToken(text, spec.token));
+        try std.testing.expect(topLevelHelpContainsCommandToken(text, spec.token.slice(registry.blob)));
     }
-    for (registry.notes) |note| {
+    var notes: PackedLineIter = .{ .bytes = registry.notes.slice(registry.blob) };
+    while (notes.next()) |note| {
         try std.testing.expect(std.mem.find(u8, text, note) != null);
     }
 }
@@ -2330,6 +3292,7 @@ test "top-level help lines fit representative terminal widths" {
 }
 
 pub const slack_options = [_]OptionDoc{.{ .flag = "--json", .description = "Emit installation metadata without credentials" }};
+pub const packed_slack_options = packOptions(&slack_options);
 
 pub const slack_install_spec: TopLevelSpec = .{
     .kind = .slack,
@@ -2358,7 +3321,7 @@ test "app argument completions route each command to its own group" {
         .{ .full = "/launch scout", .description = "haiku 4-5", .select_description = true },
     };
     var registry: SlashRegistry = .{};
-    registry.argument_groups = .{ &mcp, &launch };
+    registry.argument_groups = .{ &mcp, &launch, &.{} };
 
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(registry, "/launch "));
     try std.testing.expectEqualStrings("main", nthSlashCompletionLabel(registry, "/launch ", 0).?);
@@ -2371,4 +3334,30 @@ test "app argument completions route each command to its own group" {
     try std.testing.expect(!nthSlashCompletionSelectsDescription(registry, "/mcp ", 0));
     // A command without a group, or without its space, completes nothing from the app.
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/launchx "));
+}
+
+fn typeContainsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |opt| typeContainsPointer(opt.child),
+        .@"struct" => |info| inline for (info.field_types) |field_type| {
+            if (typeContainsPointer(field_type)) break true;
+        } else false,
+        .array => |arr| typeContainsPointer(arr.child),
+        else => false,
+    };
+}
+
+test "command registries store pointer-free packed entries" {
+    const SlashElem = @typeInfo(@FieldType(SlashRegistry, "commands")).pointer.child;
+    const TopLevelElem = @typeInfo(@FieldType(TopLevelRegistry, "specs")).pointer.child;
+    try std.testing.expect(!typeContainsPointer(SlashElem));
+    try std.testing.expect(!typeContainsPointer(TopLevelElem));
+    try std.testing.expect(!typeContainsPointer(PackedOption));
+    try std.testing.expect(!typeContainsPointer(PackedSubcommand));
+    try std.testing.expect(!typeContainsPointer(PackedHelpEntry));
+    try std.testing.expect(!typeContainsPointer(PackedHelpGroup));
+    try std.testing.expect(!typeContainsPointer(PackedFlag));
+    try std.testing.expect(!typeContainsPointer(PackedExample));
+    try std.testing.expect(!typeContainsPointer(PackedResource));
 }

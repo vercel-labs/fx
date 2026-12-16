@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createConfiguredProviderFixture as fixture } from "../../../e2e/fixtures/chat-completions";
-import { TmuxSession, tmuxAvailable } from "../../../e2e/tmux-helpers";
+import { TmuxSession, tmuxAvailable, answeredToolRun, processRuns } from "../../../e2e/tmux-helpers";
 import { fxChildEnv } from "../../../evals/eval-helpers";
 import { fxBin, outDir, runTlc, TLA_ROOT } from "../lib/tlc";
 
@@ -55,15 +55,9 @@ const cases: Case[] = [
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
-  const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  // pgrep exits 1 for no child; any other failure throws.
+  const out = answeredToolRun(spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${pid}`).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
-}
-
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
-function processRuns(pid: number): boolean {
-  const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-  const stat = (ps.stdout ?? "").trim();
-  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 async function waitFor(check: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -89,8 +83,8 @@ function installHelper(home: string, answers: boolean): { path: string; helperFi
   writeFileSync(path, [
     "#!/bin/sh",
     "sleep 61 >/dev/null 2>&1 &",
-    `echo $! > "${childFile}.part" && mv "${childFile}.part" "${childFile}"`,
-    `echo $$ > "${helperFile}.part" && mv "${helperFile}.part" "${helperFile}"`,
+    `echo $! > "${childFile}.$$.part" && mv "${childFile}.$$.part" "${childFile}"`,
+    `echo $$ > "${helperFile}.$$.part" && mv "${helperFile}.$$.part" "${helperFile}"`,
     answers ? "sleep 3\nprintf '{\"token\":\"tok-driver\"}\\n'" : "exec sleep 60",
     "",
   ].join("\n"));
@@ -115,6 +109,8 @@ async function drive(c: Case): Promise<Observation> {
     Object.assign(connection, { auth: { type: "command", command: [helper.path] } });
     // The terminal UI runs the helper after its first frame to list models.
     if (c.mode === "tui") Object.assign(connection, { fetch_models: true });
+    // Mods ship dark; `fx mod add` needs them on (`src/core/config/experiments.zig`).
+    if (c.mode === "mod-add") Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     const env = Object.fromEntries(
       Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
@@ -134,6 +130,12 @@ async function drive(c: Case): Promise<Observation> {
       if (c.send === "close") session.killPane();
       else process.kill(fxPid, c.send);
       if (!(await waitFor(() => !processRuns(fxPid), 10000))) throw new Error(`${c.name}: fx did not end`);
+      // fx stops running before the pane's shell reaps it and writes its
+      // status, so a signal case also waits for that status.
+      const pane = session;
+      if (c.send !== "close" && !(await waitFor(() => pane.recordedExitStatus() !== null, 10000))) {
+        throw new Error(`${c.name}: the pane recorded no exit status for fx`);
+      }
       const status = c.send === "close" ? null : session.recordedExitStatus();
       // A closed window ends the pane's shell too, so nothing records fx's
       // status; fx ended by the hang-up.
@@ -195,7 +197,7 @@ async function reachable(c: Case, observed: Observation): Promise<boolean> {
     "CONSTANTS",
     '    Runs = {"r1", "r2"}',
     '    Sigs = {"int", "hup"}',
-    ...["UseForwarder", "UseStopAll", "UseQuietForwarder", "UseListCheck", "UseLeaveCheck", "UseKillFirst", "UseWait", "KeepIgnored", "RestoreOwn"]
+    ...["UseForwarder", "UseStopAll", "UseQuietForwarder", "UseListCheck", "UseLeaveCheck", "UseKillFirst", "UseWait", "KeepIgnored", "RestoreOwn", "UseHangupDoor"]
       .map(name => `    ${name} = TRUE`),
     "INVARIANT NotObserved",
     "CHECK_DEADLOCK FALSE",

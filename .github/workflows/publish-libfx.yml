@@ -14,6 +14,11 @@ on:
         options:
           - dev
           - stable
+      tag:
+        description: Release tag to publish from, such as v0.0.19 (stable only; empty uses main)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       channel: ${{ steps.metadata.outputs.channel }}
       npm_tag: ${{ steps.metadata.outputs.npm_tag }}
@@ -50,13 +56,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || 'main') || github.event.workflow_run.head_sha }}
 
       - name: Resolve channel and version
         id: metadata
         env:
           EVENT_NAME: ${{ github.event_name }}
           REQUESTED_CHANNEL: ${{ inputs.channel }}
+          REQUESTED_TAG: ${{ inputs.tag }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -74,10 +81,22 @@ jobs:
             fi
           fi
 
-          BASE_VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          # A tag from before src/version.zig existed, such as v0.0.19, keeps the version in src/main.zig.
+          if [ -f src/version.zig ]; then VERSION_FILE=src/version.zig; else VERSION_FILE=src/main.zig; fi
+          BASE_VERSION=$(grep 'pub const version' "$VERSION_FILE" | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$BASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::src/main.zig version is not strict SemVer"
+            echo "::error::${VERSION_FILE} version is not strict SemVer"
             exit 1
+          fi
+          if [ -n "${REQUESTED_TAG:-}" ]; then
+            if [ "$CHANNEL" != "stable" ]; then
+              echo "::error::The tag input is only for the stable channel"
+              exit 1
+            fi
+            if [ "$REQUESTED_TAG" != "v${BASE_VERSION}" ]; then
+              echo "::error::Tag ${REQUESTED_TAG} does not match ${VERSION_FILE} version ${BASE_VERSION}"
+              exit 1
+            fi
           fi
           SHOULD_PUBLISH=true
           if [ "$CHANNEL" = "stable" ]; then
@@ -120,6 +139,8 @@ jobs:
     if: needs.metadata.outputs.should_publish == 'true'
     name: Native (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
+    # Training and the speed check take up to about 30 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -127,32 +148,67 @@ jobs:
           - runner: ubuntu-24.04
             package_platform: linux-x64
             target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+            profile: true
             runtime_image: public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b
           - runner: ubuntu-24.04-arm
             package_platform: linux-arm64
             target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+            profile: true
             runtime_image: public.ecr.aws/lambda/nodejs@sha256:104527dd19c1907b4aaf328b5b3af1ac0c5db6bb9c76be8cb73fb295ec58b0fe
+          # The macOS addons ship the ReleaseSafe build (scripts/pgso/README.md).
+          # Profile use left the Intel addon's 16 x 64 KiB stream about 17%
+          # slower, and on this Apple silicon runner the speed check measured
+          # two copies of one addon more than 10% apart, so it cannot hold the
+          # limit there.
           - runner: macos-15-intel
             package_platform: darwin-x64
+            profile: false
           - runner: macos-15
             package_platform: darwin-arm64
+            profile: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: publish-libfx-native-${{ matrix.package_platform }}
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
+      - name: Setup LLVM
+        if: matrix.profile
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      # ReleaseSafe, then made smaller with a profile that this runner trains
+      # (scripts/pgso/addon.py).
+      - name: Train and build the addon
+        if: matrix.profile
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --update-channel ${{ needs.metadata.outputs.channel }} --target-flags "${{ matrix.target_flags }}"
+
+      - name: Install the addon
+        if: matrix.profile
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+
       - name: Build ReleaseSafe addon
-        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
+        if: ${{ !matrix.profile }}
+        run: zig build libfx-napi -Dnapi-surface=core -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -175,6 +231,10 @@ jobs:
       - name: Test native addon
         run: npm run --prefix sdk test:node-napi
 
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        if: matrix.profile
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
       - name: Name native addon for package discovery
         shell: bash
         run: |
@@ -188,20 +248,34 @@ jobs:
           path: native-addons/libfx.${{ matrix.package_platform }}.node
           if-no-files-found: error
 
+      - name: Keep the build and speed evidence
+        if: always() && matrix.profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.package_platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          if-no-files-found: ignore
+
   wasm:
     needs: metadata
     if: needs.metadata.outputs.should_publish == 'true'
     name: WebAssembly (ReleaseSmall)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
+          cache-key: publish-libfx-wasm
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -212,6 +286,12 @@ jobs:
         run: |
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
           zig build -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Shrink WebAssembly surfaces with wasm-opt
         run: |
@@ -236,6 +316,7 @@ jobs:
   package:
     needs: [metadata, native, wasm]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -353,6 +434,7 @@ jobs:
   publish:
     needs: [metadata, package]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     # Only a dev publish that a passing CI run on main starts runs in npm-dev, which has no reviewer; manual runs and stable wait for approval in npm.
     environment: ${{ github.event_name == 'workflow_run' && needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}
     permissions:
@@ -398,6 +480,7 @@ jobs:
           # The rule comes from this workflow's own commit, since the build's
           # checkout can be older than the script.
           git show "${GITHUB_SHA}:scripts/dev-channel-forward.sh" > "$RUNNER_TEMP/dev-channel-forward.sh"
+          git show "${GITHUB_SHA}:scripts/clean-git.sh" > "$RUNNER_TEMP/clean-git.sh"
           bash "$RUNNER_TEMP/dev-channel-forward.sh" "$CURRENT_SHA" "$RELEASE_SHA" "$MAIN_SHA"
 
       - name: Publish the verified archive with npm trusted publishing
@@ -444,6 +527,7 @@ jobs:
     needs: [metadata, publish]
     if: needs.publish.outputs.skipped != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

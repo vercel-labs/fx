@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -18,14 +18,14 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { basename, dirname, join } from "node:path";
+import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
-  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
   fakeGatewayFinalText,
@@ -35,15 +35,22 @@ import {
   fakeShellRun,
   heldFakeGatewayFinalText,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  droppedPath,
+  shellQuote,
+  answeredToolRun,
+  ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, crc32c, endedJsonlLineTexts, endedLogLines, holdChildAnswerInOrder, type LogLine, logLines, logLinesWithCopies, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sealLogLine, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -82,23 +89,6 @@ function env(fixture: Fixture, gateway: { baseUrl: string; chatUrl: string }) {
 
 
 
-
-const crcTable = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-/// CRC32C, computed here rather than trusted from the code under test.
-function crc32c(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 /// The log is whole: every line ends in a newline and carries a CRC32C over
 /// the bytes before `,"crc":"`, `seq` counts from 1 without gaps, and each
@@ -190,12 +180,8 @@ async function waitForCommits(fixture: Fixture, id: string, count: number, timeo
   let seen = 0;
   while (Date.now() < deadline) {
     if (existsSync(path)) {
-      const text = readFileSync(path, "utf8");
-      seen = text
-        .slice(0, text.lastIndexOf("\n") + 1)
-        .split("\n")
-        .filter(Boolean)
-        .filter((line) => JSON.parse(line).kind === "turn_committed").length;
+      seen = parseCompleteJsonlLines(readFileSync(path, "utf8"))
+        .filter((line) => line.kind === "turn_committed").length;
       if (seen >= count) return;
     }
     await Bun.sleep(50);
@@ -220,7 +206,7 @@ async function waitForSettledChild(fixture: Fixture, id: string, children: numbe
 }
 
 function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.workspace) {
-  const child = spawn(FX_BIN, ["ask", "--json", "--auto", ...args], {
+  const child = spawnFx(["ask", "--json", "--auto", ...args], {
     cwd,
     env: fxChildEnv({ ...env(fixture, gateway), FX_SOUND: "0" }) as Record<string, string>,
     stdio: "ignore",
@@ -233,7 +219,7 @@ function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.
 /// macOS, counts 1024; dash on Linux counts 512. Measured once.
 const SH_LIMIT_BLOCK = (() => {
   const probe = join(tmpdir(), `fx-v2-ulimit-${process.pid}`);
-  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > '${probe}'`]);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
   const bytes = statSync(probe).size;
   rmSync(probe, { force: true });
   return bytes;
@@ -247,12 +233,12 @@ function blocksJustPast(path: string) {
 /// `fx ask` under a file-size limit of `blocks` shell blocks with SIGXFSZ
 /// ignored, so a write past it fails with EFBIG the way a full disk fails
 /// with ENOSPC. The ignored signal survives the `exec`.
-function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: string[]) {
+function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: string[], extraEnv: Record<string, string | undefined> = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(
       "/bin/sh",
       ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
-      { cwd: fixture.workspace, env: fxChildEnv(env(fixture, gateway)) as Record<string, string> },
+      { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
     );
     let stdout = "";
     let stderr = "";
@@ -264,6 +250,10 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
 
 test("the TypeScript CRC32C matches the standard check value", () => {
   expect(crc32c(Buffer.from("123456789"))).toBe(0xe3069283);
+});
+
+test("a sealed log line ends with the CRC32C of the bytes before its crc field", () => {
+  expect(sealLogLine({ v: 1, seq: 1, kind: "closed" })).toBe('{"v":1,"seq":1,"kind":"closed","crc":"09337930"}\n');
 });
 
 /// Kinds and item types, in order: `item:user`, `turn_committed`, ...
@@ -323,12 +313,12 @@ function fixtureGit(fixture: Fixture, args: string[], gitDir?: string): string {
 }
 
 /// The `workspace_capture` items of a session's log, as their records (D98).
-function workspaceCaptures(fixture: Fixture, id: string): any[] {
-  const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-  return text
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line))
+/// Pass `killed` when fx was SIGKILLed, since its log may end torn.
+function workspaceCaptures(fixture: Fixture, id: string, killed = false): any[] {
+  const lines = killed
+    ? parseCompleteJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    : (endedLogLines(fixture.home, id) as any[]);
+  return lines
     .filter((line) => line.kind === "item" && line.type === "workspace_capture")
     .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
 }
@@ -368,6 +358,13 @@ function makeCaptureRepository(fixture: Fixture): string {
 function enableWorkspaceCapture(fixture: Fixture) {
   mkdirSync(join(fixture.home, ".fx"), { recursive: true });
   writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
+}
+
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and makes `fx session current` read it.
+function enableChildCooperation(fixture: Fixture) {
+  mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: true } }));
 }
 
 /// Each turn left a start and an end record of the repository, the secret
@@ -418,10 +415,7 @@ test("fx ask records the repository at each turn's start and end only with exper
     expect(records.map((record) => record.phase)).toEqual(["start", "end"]);
     // The prompt reached the log before the start capture, so a kill
     // during the capture keeps it.
-    const kinds = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
+    const kinds = (endedLogLines(fixture.home, id) as any[])
       .filter((line) => line.kind === "item")
       .map((line) => line.type);
     expect(kinds.indexOf("user")).toBeGreaterThanOrEqual(0);
@@ -629,7 +623,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
     return new Promise<Response>(() => {});
   });
   try {
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "Before the kill."], {
+    const child = spawnFx(["ask", "--json", "--auto", "Before the kill."], {
       cwd: fixture.workspace,
       env: fxChildEnv({ ...env(fixture, gateway), FX_TEST_WORKSPACE_CAPTURE_START_HELD: held, FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release }) as Record<string, string>,
       stdio: "ignore",
@@ -644,7 +638,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
 
     const id = onlySessionId(fixture.home);
     expect(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8")).toContain("Before the kill.");
-    expect(workspaceCaptures(fixture, id)).toEqual([]);
+    expect(workspaceCaptures(fixture, id, true)).toEqual([]);
     const resumed = await ask(fixture, gateway, ["--resume", id, "After the kill."]);
     expect(resumed.code).toBe(0);
     expect(JSON.parse(resumed.stdout).output).toBe("AFTER_KILL");
@@ -792,10 +786,7 @@ test("fx ask leaves fx's profile folder out of a captured repository that holds 
     expect(result.code).toBe(0);
     const id: string = JSON.parse(result.stdout).session_id;
     const log = readFileSync(join(profile, "sessions", "v2", id, "log.jsonl"), "utf8");
-    const records = log
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
+    const records = parseEndedJsonlLines<any>(log)
       .filter((line) => line.kind === "item" && line.type === "workspace_capture")
       .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
     expect(records.map((record) => [record.phase, record.status, record.reason])).toEqual([
@@ -897,15 +888,17 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103) and the runtime
-    // context it captured (D94) right after its user message, checkpoints
-    // recovery before the model call and clears it after the call
-    // completes, alongside the model call (D96).
+    // The first turn saves the toolbox menu it sent (D103), the rules its
+    // instructions hold (D93), and the runtime context it captured (D94)
+    // right after its user message, checkpoints recovery before the model
+    // call and clears it after the call completes, alongside the model call
+    // (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
       "item:toolbox_menu",
+      "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
       "item:model_call",
@@ -937,8 +930,302 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+  const fixture = createFixture("fx-newer-fork-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
+  const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+  try {
+    const created = await ask(fixture, gateway, ["First question."]);
+    expect(created.code).toBe(0);
+    const id: string = JSON.parse(created.stdout).session_id;
+    // A newer fx saved permissions after the turn and closed the session,
+    // both in a format this fx does not read.
+    const newer = 3;
+    rebuildLog(fixture.home, id, (line) => line.kind !== "closed" ? line : [
+      { v: newer, seq: 0, ts: line.ts, kind: "set", key: "permissions", value: { schema_version: 2, next_generation: 1, rules: [] } },
+      { ...line, v: newer },
+    ]);
+    const log = join(storeRoot(fixture.home), id, "log.jsonl");
+    const before = readFileSync(log);
+    const lines = endedLogLines(fixture.home, id) as { v: number; kind: string }[];
+    expect(lines.map((line) => line.v)).toEqual([...lines.slice(0, -2).map(() => 1), newer, newer]);
+    expect(lines.findLastIndex((line) => line.kind === "turn_committed")).toBeLessThan(lines.length - 2);
+
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+    expect(resumed.code).toBe(1);
+    expect(JSON.parse(resumed.stdout).error).toBe("UnsupportedSessionFormat");
+
+    const forkedJson = await run(["session", "fork", id, "--json"]);
+    expect(forkedJson.signal).toBeNull();
+    expect(forkedJson.code).toBe(1);
+    expect(forkedJson.stderr).toBe("");
+    expect(JSON.parse(forkedJson.stdout)).toMatchObject({ kind: "session", code: "UnsupportedSessionSchema" });
+
+    for (const source of [id, "last"]) {
+      const forked = await run(["session", "fork", source]);
+      expect(forked.signal).toBeNull();
+      expect(forked.code).toBe(1);
+      expect(forked.stdout).toBe("");
+      expect(forked.stderr).toBe(`fx session: session ${id} uses an unsupported session version\n`);
+    }
+
+    expect(rootSessionIds(fixture.home)).toEqual([id]);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    // fx still shows it, without writing to it.
+    const shown = await run(["session", "--id", id, "--json"]);
+    expect(shown.code).toBe(0);
+    expect(JSON.parse(shown.stdout).id).toBe(id);
+    expect(readFileSync(log).equals(before)).toBe(true);
+    expect(gateway.requests.length).toBe(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("fx sessions finds a saved conversation whose first index entry was torn off", async () => {
+  const fixture = createFixture("fx-missing-entry-");
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("KEPT_ANSWER"));
+  try {
+    const first = await ask(fixture, gateway, ["Earlier conversation."]);
+    expect(first.code).toBe(0);
+    const index = join(storeRoot(fixture.home), "index.jsonl");
+    const prefix = readFileSync(index);
+    const second = await ask(fixture, gateway, ["Keep this conversation."]);
+    expect(second.code).toBe(0);
+    const id = JSON.parse(second.stdout).session_id;
+    writeFileSync(index, readFileSync(index).subarray(0, prefix.length + 12));
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.stdout).sessions.map((row: any) => row.id).sort()).toEqual([
+      JSON.parse(first.stdout).session_id, id,
+    ].sort());
+    const repaired = readFileSync(index, "utf8");
+    expect(endedJsonlLineTexts(repaired).map(line => JSON.parse(line).id).filter(value => value === id)).toEqual([id]);
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Continue this conversation."]);
+    expect(resumed.code).toBe(0);
+    expect(gateway.requests.at(-1)!.body).toContain("Keep this conversation.");
+    expect(gateway.requests.at(-1)!.body).toContain("KEPT_ANSWER");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
+test("fx sessions repairs an entry that a lost index write left behind (D107)", async () => {
+  const fixture = createFixture("fx-v2-index-repair-");
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText("REPAIR_FIRST_ANSWER"),
+    fakeGatewayFinalText("REPAIR_SECOND_ANSWER"),
+  ]);
+  try {
+    const created = await ask(fixture, gateway, ["First repair question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
+    const indexPath = join(storeRoot(fixture.home), "index.jsonl");
+    const afterFirstTurn = readFileSync(indexPath);
+    // The close wrote the log's own stamp, not a zero one, so the first
+    // listing has nothing to repair and writes nothing, which is what a
+    // read-only profile needs too (D107).
+    const closedEntry = endedJsonlLineTexts(afterFirstTurn.toString()).at(-1)!;
+    expect(closedEntry).toContain('"op":"put"');
+    expect(closedEntry).not.toContain('"log":0,');
+    const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    expect(readFileSync(indexPath).toString()).toBe(afterFirstTurn.toString());
+    const firstRow = firstListing.sessions.find((session: any) => session.id === id);
+    expect(firstRow.history_len).toBe(1);
+
+    const second = await ask(fixture, gateway, ["--resume", id, "Second repair question."]);
+    expect(second.code).toBe(0);
+    // A crash between the log's append and the index write, or a tab that
+    // closed before either: the entry stays as it was while the log moved on.
+    writeFileSync(indexPath, afterFirstTurn);
+    const repairedListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
+    const repairedRow = repairedListing.sessions.find((session: any) => session.id === id);
+    // One listing reads the log again and shows what it holds.
+    expect(repairedRow.history_len).toBe(2);
+    expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
+    // And the repair is written, so the next listing need not read the log.
+    const listedLines = endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length;
+    await command(fixture, gateway, ["sessions", "--json"]);
+    expect(endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length).toBe(listedLines);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a listing of v1 sessions writes the rows it verified, and the next listing reuses them (D107)", async () => {
+  const fixture = createFixture("fx-v1-catalog-cache-");
+  const gateway = startFakeGateway([]);
+  try {
+    const ids = copyV1Fixture(fixture.home, "plain", 2);
+    const cachePath = join(fixture.home, ".fx", "sessions", ".resume-catalog");
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(existsSync(cachePath)).toBe(true);
+    const written = statSync(cachePath);
+
+    // The rows it wrote are the ones it verified, so the next listing answers
+    // from them and the file stays as it is.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(statSync(cachePath).mtimeMs).toBe(written.mtimeMs);
+
+    // A folder that changes is read again, and its row follows it.
+    const changed = ids[1]!;
+    const metadataPath = join(fixture.home, ".fx", "sessions", changed, "session.json");
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+    writeFileSync(metadataPath, JSON.stringify({ ...metadata, title: "CACHED_ROW_REFUSED" }));
+    const third = await listing();
+    const row = third.sessions.find((session: any) => session.id === changed);
+    expect(row.title).toBe("CACHED_ROW_REFUSED");
+    expect(statSync(cachePath).mtimeMs).not.toBe(written.mtimeMs);
+    // And the untouched session kept answering from its row.
+    expect(third.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a session whose subagent role cannot be checked is listed and never cached (D107)", async () => {
+  const fixture = createFixture("fx-v1-cache-child-");
+  const gateway = startFakeGateway([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "plain", 1);
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const cachePath = join(sessions, ".resume-catalog");
+    // A control marker that cannot be read: whether this session is a child's
+    // cannot be told, so its row must not be written back.
+    mkdirSync(join(sessions, id!, "subagent"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sessions, id!, "subagent", "control.json"), "{ not json");
+
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+
+    // Read again, not remembered: a second listing sees the same thing.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
+  const fixture = createFixture("fx-v2-index-lock-");
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText("LOCK_ONE"),
+    fakeGatewayFinalText("LOCK_TWO"),
+    fakeGatewayFinalText("LOCK_THREE"),
+  ]);
+  const store = storeRoot(fixture.home);
+  let holder: ReturnType<typeof spawn> | undefined;
+  try {
+    for (const question of ["A lock question.", "Another lock question.", "A third lock question."]) {
+      const run = await ask(fixture, gateway, [question]);
+      expect(run.code).toBe(0);
+      expect(run.stderr).toBe("");
+    }
+    // A line the fold cannot read, and two sessions whose folders are gone:
+    // one listing wants three writes, and the store will take none of them.
+    appendFileSync(join(store, "index.jsonl"), '{"op":"put","id":"unreadable","role":"root"}\n');
+    const ids = rootSessionIds(fixture.home);
+    expect(ids.length).toBe(3);
+    for (const id of ids.slice(0, 2)) rmSync(join(store, id), { recursive: true, force: true });
+
+    // Another fx holding the index lock. flock works for a root runner too,
+    // so this covers the wait wherever the test runs.
+    // Holds the lock until it is killed, so the test never depends on a pause.
+    holder = spawn("python3", ["-c", "import fcntl,sys\nf=open(sys.argv[1],'r+')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\nsys.stdin.read()", join(store, "index.lock")], { stdio: ["pipe", "pipe", "ignore"] });
+    const held = holder;
+    let locked = false;
+    let exited = false;
+    held.stdout!.on("data", (chunk) => {
+      if (String(chunk).includes("locked")) locked = true;
+    });
+    held.on("exit", () => {
+      exited = true;
+    });
+    await until(() => locked || exited, "the holder to lock the index");
+    if (!locked) throw new Error("the holder exited before locking the index");
+
+    const started = Date.now();
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    const elapsed = Date.now() - started;
+    expect(listed.code).toBe(0);
+    expect(listed.stderr).toBe("");
+    // The session whose folder is there, and neither of the two whose folders
+    // are gone: a listing that answered with a gone one, or with the wrong
+    // one, would pass a count alone.
+    const parsed = JSON.parse(listed.stdout);
+    expect(parsed.count).toBe(1);
+    expect(parsed.sessions[0]?.id).toBe(ids[2]);
+    // One refusal for the damaged line and both gone folders, not three. And
+    // it did contend for the lock, so a listing that never waited cannot pass.
+    expect(elapsed).toBeGreaterThanOrEqual(1000);
+    expect(elapsed).toBeLessThan(3000);
+  } finally {
+    holder?.kill("SIGKILL");
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+  const fixture = createFixture("fx-v2-index-readonly-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
+  const store = storeRoot(fixture.home);
+  try {
+    const created = await ask(fixture, gateway, ["A read-only index question."]);
+    expect(created.code).toBe(0);
+    expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
+    const indexPath = join(store, "index.jsonl");
+    // A line the fold cannot read, which it would rewrite the index to drop.
+    appendFileSync(indexPath, '{"op":"put","id":"unreadable","role":"root"}\n');
+    // And a store that will not take the rewrite.
+    chmodSync(indexPath, 0o400);
+    chmodSync(store, 0o500);
+
+    // The listing reads what it has instead of failing, and it is the session
+    // that is really there: a count alone would let a wrong one pass.
+    const listed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(listed.code).toBe(0);
+    expect(listed.stderr).toBe("");
+    const readOnly = JSON.parse(listed.stdout);
+    expect(readOnly.count).toBe(1);
+    expect(readOnly.sessions[0]?.id).toBe(id);
+
+    // Once the store can be written, the same listing drops the line and still
+    // answers with that session.
+    chmodSync(store, 0o700);
+    chmodSync(indexPath, 0o600);
+    const healed = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(healed.code).toBe(0);
+    const healedListing = JSON.parse(healed.stdout);
+    expect(healedListing.count).toBe(1);
+    expect(healedListing.sessions[0]?.id).toBe(id);
+    expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
+  } finally {
+    // A failed ask can leave the profile missing, so restoring its modes must
+    // not skip the cleanup.
+    if (existsSync(store)) chmodSync(store, 0o700);
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -960,9 +1247,7 @@ test("a v2 session saved before model identity existed emits one <fx-context-upd
     // log matches a v2 session saved before fx named the model in turn context.
     const logPath = join(storeRoot(fixture.home), id, "log.jsonl");
     let stripped = false;
-    const rewritten = readFileSync(logPath, "utf8")
-      .split("\n")
-      .filter(Boolean)
+    const rewritten = endedJsonlLineTexts(readFileSync(logPath, "utf8"))
       .map((line) => {
         if (line.includes('"type":"runtime_context"') && line.includes(`\\nmodel: ${FAKE_GATEWAY_MODEL}\\n`)) {
           const crcIdx = line.lastIndexOf(',"crc":"');
@@ -1009,6 +1294,47 @@ test("a v2 session saved before model identity existed emits one <fx-context-upd
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
+
+test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and exits 0", async () => {
+  const fixture = createFixture("fx-v2-dangling-home-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("DANGLING_ANSWER")]);
+  try {
+    // The folder above FX_HOME is a link to a folder that does not exist.
+    symlinkSync("missing", join(fixture.root, "dangling"));
+    const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
+    const answer = JSON.parse(result.stdout);
+    expect(answer.output).toBe("DANGLING_ANSWER");
+    // A script reads the warning in `notices` too, and has no session to resume.
+    expect(answer.session_id).toBe("");
+    expect(answer.notices).toContainEqual({
+      topic: "session",
+      tone: "warning",
+      text: "session persistence unavailable; error=NotDir; continuing without saving",
+    });
+    expect(existsSync(join(fixture.root, "missing"))).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask under FX_HOME whose parent is missing makes the parent and saves", async () => {
+  const fixture = createFixture("fx-v2-missing-parent-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("MISSING_PARENT_ANSWER")]);
+  try {
+    const home = join(fixture.root, "made-parent", "home");
+    const result = await ask(fixture, gateway, ["Question under a missing FX_HOME parent."], { FX_HOME: home });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout).output).toBe("MISSING_PARENT_ANSWER");
+    expect(readdirSync(join(home, "sessions", "v2")).filter((name) => !name.startsWith(".") && !name.startsWith("index"))).toHaveLength(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test("an ask saves only to the store, and --no-save writes nothing", async () => {
   const fixture = createFixture("fx-v2-flag-");
@@ -1303,7 +1629,7 @@ test("fx ask killed in the middle of a turn resumes with that turn interrupted",
     expect(created.code).toBe(0);
     const id = JSON.parse(created.stdout).session_id;
 
-    const child = spawn(FX_BIN, ["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
+    const child = spawnFx(["ask", "--json", "--auto", "--resume", id, "This turn is killed."], {
       cwd: fixture.workspace,
       env: fxChildEnv(env(fixture, gateway)) as Record<string, string>,
       stdio: "ignore",
@@ -1572,12 +1898,11 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     const kept = data.keep_from_turn;
     expect(typeof kept).toBe("number");
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
-    const raw = readFileSync(path, "utf8").split("\n");
-    const at = raw.findIndex((line) => {
-      if (!line) return false;
-      const parsed = JSON.parse(line);
-      return parsed.kind === "item" && parsed.type === "user" && parsed.turn === kept;
-    });
+    const text = readFileSync(path, "utf8");
+    // fx exited on its own and writes one record per line, so a record's index is its raw line's index: the strict reader refuses a blank line, so the indexes line up.
+    const records = parseEndedJsonlLines<any>(text);
+    const raw = text.split("\n");
+    const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
     const damaged = raw.join("\n");
@@ -1596,7 +1921,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     await until(() => resumed.session.recordedExitStatus() !== null, "the app to exit");
     await resumed.session.kill();
     expect(readFileSync(resumed.stderrPath, "utf8")).toBe(
-      "fx: saved session is unreadable. Run `fx doctor`; if it is recoverable, use `fx session recover <id>`.\n",
+      "fx: saved session is unreadable. Run `fx doctor sessions`; if it is recoverable, use `fx session recover <id>`.\n",
     );
 
     // An ACP client hears the session couldn't be loaded, not that it is missing.
@@ -1753,6 +2078,445 @@ test("a full disk fails the turn cleanly and the session resumes after", async (
   }
 }, TIMEOUT * 3);
 
+// A compaction whose save the disk refuses: its batch is cut back (D123), and
+// the session takes no more writes (D29, D40), so fx says to reopen the
+// session, and the reopened session reads the log as it is.
+
+const compactionFaultReply = (tag: string) => `${tag}\n` + "Compaction fault reference line. ".repeat(200);
+const compactionFaultModel = "fixture/compaction-fault";
+const reopenText = "Compaction could not confirm saved context. Reopen the session before retrying.";
+
+// The summary keeps about 470 bytes of each user message and reply, so a
+// compaction line grows with the number of turns, not with their length.
+// Twelve more turns make the line more than 8 `ulimit -f` blocks of 1024
+// bytes, the size of a block on macOS (about 11.5 KB), which
+// `blocksInsideCompaction` needs. They also make the records line written just
+// before it longer, so a test that leaves one block of room past the log does
+// not add them.
+const compactionFaultSeeds = Array.from({ length: 12 }, (_, i) => ({
+  prompt: `Compaction fault seed ${i + 1}.`,
+  reply: `COMPACTION_FAULT_SEED_${i + 1}\n` + "Compaction fault reference line. ".repeat(30),
+}));
+
+/// A session of three turns whose long replies make a long compaction line,
+/// then the turns of `compactionFaultSeeds` when `longLine` is set, and a
+/// gateway that answers each prompt the tests send.
+async function seedCompactionFault(prefix: string, longLine = false) {
+  const fixture = createFixture(prefix);
+  const seeds = longLine ? compactionFaultSeeds : [];
+  const pairs = [
+    ["Compaction fault first.", compactionFaultReply("COMPACTION_FAULT_FIRST")],
+    ["Compaction fault second.", compactionFaultReply("COMPACTION_FAULT_SECOND")],
+    ["Compaction fault third.", compactionFaultReply("COMPACTION_FAULT_THIRD")],
+    ...seeds.map(({ prompt, reply }) => [prompt, reply]),
+    ["Compaction fault fourth.", "COMPACTION_FAULT_FOURTH"],
+    ["Compaction fault after the reopen.", "COMPACTION_FAULT_REOPENED"],
+  ];
+  // Replies with no usage: a resumed fx scales its size estimates by the last
+  // usage the session saved, and a count of a few tokens would hide the
+  // replies' size from the automatic compaction.
+  const gateway = startDynamicFakeGateway(async (body) => {
+    // The tool step prompt reads `compactionFaultFile` first, so its turn
+    // holds a tool step when its next request compacts.
+    if (body.includes(compactionFaultToolPrompt)) {
+      if (body.includes("You write compaction notes")) return fakeGatewayFinalText("Compaction fault notes.");
+      if (!body.includes("COMPACTION_FAULT_FILE")) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "call_fault_read", toolName: "read_file", input: { path: compactionFaultFile } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("COMPACTION_FAULT_TOOL_DONE");
+    }
+    const answer = pairs.findLast(([prompt]) => body.includes(prompt!))?.[1] ?? "UNEXPECTED_REQUEST";
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: answer },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: compactionFaultModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const faultEnv = { FX_MODEL: compactionFaultModel, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+  const created = await ask(fixture, gateway, ["Compaction fault first."], faultEnv);
+  expect(created.code).toBe(0);
+  const id: string = JSON.parse(created.stdout).session_id;
+  expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault second."], faultEnv)).code).toBe(0);
+  expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault third."], faultEnv)).code).toBe(0);
+  for (const { prompt } of seeds) expect((await ask(fixture, gateway, ["--resume", id, prompt], faultEnv)).code).toBe(0);
+  return { fixture, gateway, id, faultEnv, log: join(storeRoot(fixture.home), id, "log.jsonl") };
+}
+
+/// The `ulimit -f` value that cuts in half the compaction line that `fx ask`
+/// with `args` writes: the same run on a copy of the profile, with no limit,
+/// finds the line. Its first half leaves room for what any host writes
+/// before it.
+async function blocksInsideCompaction(fixture: Fixture, gateway: any, id: string, args: string[], extraEnv: Record<string, string | undefined>) {
+  const probe: Fixture = { root: fixture.root, home: join(fixture.root, "probe-home"), workspace: fixture.workspace };
+  cpSync(fixture.home, probe.home, { recursive: true });
+  try {
+    expect((await ask(probe, gateway, args, extraEnv)).code).toBe(0);
+    const text = readFileSync(join(storeRoot(probe.home), id, "log.jsonl"), "utf8");
+    // The line's start, whatever format version its header has.
+    const kind = text.indexOf('"kind":"compacted"');
+    expect(kind).toBeGreaterThan(0);
+    const start = text.lastIndexOf("\n", kind) + 1;
+    const length = text.indexOf("\n", start) - start;
+    expect(length).toBeGreaterThan(8 * SH_LIMIT_BLOCK);
+    return Math.floor((start + length / 2) / SH_LIMIT_BLOCK);
+  } finally {
+    rmSync(probe.home, { recursive: true, force: true });
+  }
+}
+
+/// The compaction's batch that the disk refused is cut back whole (D123): the
+/// log ends with a complete line and holds no compaction line. Returns the
+/// log's length, which a test compares later to show nothing was written
+/// after the write that failed.
+function expectCompactionCutBack(path: string): number {
+  const text = readFileSync(path, "utf8");
+  expect(text.endsWith("\n")).toBe(true);
+  expect(text).not.toContain('"kind":"compacted"');
+  return statSync(path).size;
+}
+
+test.skipIf(!tmuxAvailable())("a /compact whose save the disk refuses says to reopen the session, and the reopened session goes on without it", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-compact-fault-");
+  try {
+    const app = await startApp(fixture, gateway, ["--resume", id], true, faultEnv, blocksJustPast(log));
+    await app.session.sendText("/compact");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    expect(await app.session.capturePane()).not.toContain("Try /compact again");
+    const cutBack = expectCompactionCutBack(log);
+    await quitApp(app);
+    expect(statSync(log).size).toBe(cutBack);
+
+    const reopened = await ask(fixture, gateway, ["--resume", id, "Compaction fault after the reopen."], faultEnv);
+    expect(reopened.code).toBe(0);
+    expect(JSON.parse(reopened.stdout).output).toBe("COMPACTION_FAULT_REOPENED");
+    expect(gateway.requests.at(-1)!.body).toContain("COMPACTION_FAULT_THIRD");
+    expect((logLines(fixture.home, id) as any[]).some((line) => line.kind === "compacted")).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused says to reopen the session again, not try again", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-compact-fault-again-");
+  const trace = join(fixture.root, "again.trace.log");
+  try {
+    const app = await startApp(fixture, gateway, ["--resume", id], true, { ...faultEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "context_compaction,session" }, blocksJustPast(log));
+    await app.session.sendText("/compact");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    const cutBack = expectCompactionCutBack(log);
+    await app.session.sendText("/compact");
+    // The second compaction has failed once the trace holds two failures; its
+    // row then replaces the first one's.
+    const failures = () => readFileSync(trace, "utf8").split("event=transaction_failed").length - 1;
+    const deadline = Date.now() + TIMEOUT;
+    while (failures() < 2 && Date.now() < deadline) await Bun.sleep(50);
+    expect(failures()).toBe(2);
+    await app.session.waitForPane((pane) => !pane.includes("Compacting") && (pane.includes(reopenText) || pane.includes("Try /compact again")), TIMEOUT);
+    const pane = await app.session.capturePane();
+    expect(pane).toContain(reopenText);
+    expect(pane).not.toContain("Try /compact again");
+    expect(expectCompactionCutBack(log)).toBe(cutBack);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a turn whose own compaction the disk refuses ends fx ask with the reopen advice and no further write", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-compaction-fault-", true);
+  const trace = join(fixture.root, "ask.trace.log");
+  // At 10% of the window the fourth turn compacts the earlier ones first.
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const args = ["--resume", id, "Compaction fault fourth."];
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, args, compactEnv);
+    const failed = await askWithSizeLimit(fixture, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
+    expect(failed.code).toBe(1);
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectCompactionCutBack(log);
+    const traced = readFileSync(trace, "utf8");
+    expect(traced).toContain("event=sessions_v2_compaction_uncertain");
+    // The turn ends with no write to end it: none could land.
+    expect(traced).not.toContain("failed_turn_left_open");
+
+    const reopened = await ask(fixture, gateway, ["--resume", id, "Compaction fault after the reopen."], faultEnv);
+    expect(reopened.code).toBe(0);
+    expect(JSON.parse(reopened.stdout).output).toBe("COMPACTION_FAULT_REOPENED");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses shows the reopen advice in the app, not try again", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-app-compaction-fault-", true);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    const app = await startApp(fixture, gateway, ["--resume", id], true, compactEnv, blocks);
+    await app.session.sendText("Compaction fault fourth.");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    // The app's runtime context is not the one fx ask saved, so its turn
+    // holds a context note and still saves itself as failed. The session
+    // refuses that write too (D40), and its notice names the cause. The
+    // notice can paint a few milliseconds after the composer comes back.
+    await app.session.waitForText("Couldn't save this turn: a file-size limit was reached.", TIMEOUT);
+    const pane = await app.session.capturePane();
+    expect(pane).not.toContain("Try /compact again");
+    expect(pane).not.toContain("Request failed");
+    const cutBack = expectCompactionCutBack(log);
+    await app.session.sendText("/quit");
+    expect(await app.session.waitForSessionEnd()).toBe(true);
+    await app.session.kill();
+    expect(statSync(log).size).toBe(cutBack);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("an ACP turn whose own compaction the disk refuses tells the client to reopen the session", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-compaction-fault-", true);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    client = await AcpRpc.start(fixture, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+    const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(failed.error?.message).toBe(reopenText);
+    const cutBack = expectCompactionCutBack(log);
+    // The session takes no more writes (D40), so the next prompt's own
+    // compaction cannot save its records either, and says the same.
+    const next = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault after the reopen.") }, TIMEOUT);
+    expect(next.error?.message).toBe(reopenText);
+    expect(expectCompactionCutBack(log)).toBe(cutBack);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+const compactionFaultToolPrompt = "Compaction fault tool step.";
+const compactionFaultFile = "fault-notes.txt";
+
+test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
+  writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
+  // The session's last request is about 15.5K tokens, about 4.9K of them
+  // instructions and tools, and the file adds about 3.7K, so at 55% of the
+  // room those leave the turn's first request stays under the threshold and
+  // its second, after the tool step, compacts (50% to 60% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "55" };
+  const args = ["--resume", id, compactionFaultToolPrompt];
+  const acpHome = join(fixture.root, "acp-home");
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(fixture, gateway, id, args, compactEnv);
+    cpSync(fixture.home, acpHome, { recursive: true });
+
+    const failed = await askWithSizeLimit(fixture, gateway, blocks, args, compactEnv);
+    expect(failed.code).toBe(1);
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectCompactionCutBack(log);
+    expect(readFileSync(log, "utf8")).toContain('"read_file"');
+
+    const acp: Fixture = { ...fixture, home: acpHome };
+    const acpLog = join(storeRoot(acpHome), id, "log.jsonl");
+    client = await AcpRpc.start(acp, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+    const answered = await client.request("session/prompt", { sessionId: id, ...acpPrompt(compactionFaultToolPrompt) }, TIMEOUT);
+    expect(answered.error?.message).toBe(reopenText);
+    expectCompactionCutBack(acpLog);
+    expect(readFileSync(acpLog, "utf8")).toContain('"read_file"');
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// A long turn that two crashes stop: the first while a compaction inside it
+// runs, the second right after the resume's own compaction landed and before
+// the turn's continuation was on disk. Its saved record M1 must still hold
+// the whole turn (`tests/tla/compaction/OpenTurnParts.tla` `SavedTurnExact`,
+// `open-turn-parts-design-b`).
+
+const doubleCrashPrompt = "Run the double crash job.";
+const doubleCrashSecondPrompt = "Run the double crash second job.";
+const doubleCrashModel = "fixture/double-crash";
+
+test.skipIf(!tmuxAvailable())("a long turn that crashes during a compaction, and again after the resume's compaction, saves its record whole", async () => {
+  const fixture = createFixture("fx-v2-double-crash-");
+  // Each step reads a file of its own, so its line in M1 names it.
+  const fileLine = "Double crash file line. ".repeat(250);
+  for (let n = 1; n <= 80; n += 1) writeFileSync(join(fixture.workspace, `dc-${n}.txt`), `DC_FILE_${n}\n${fileLine}\n`);
+  type Phase = "first" | "resumed" | "finishing" | "second" | "done";
+  let phase: Phase = "first";
+  let steps = 0;
+  let finishingSteps = 0;
+  let compactions = 0;
+  let resumedCompactions = 0;
+  let secondCompactions = 0;
+  const holds: Hold[] = [];
+  let firstHeld: () => void = () => {};
+  const firstHold = new Promise<void>((resolve) => (firstHeld = resolve));
+  let secondHeld: () => void = () => {};
+  const secondHold = new Promise<void>((resolve) => (secondHeld = resolve));
+  const hold = (then: () => void) => {
+    const held: Hold = { started: false, cancelled: false };
+    holds.push(held);
+    then();
+    return heldReply(held, "");
+  };
+  // Each reply reports the request's size as its usage, as a provider does,
+  // so a resume sizes the stopped turn by it and compacts before it sends.
+  const step = (body: string) => {
+    steps += 1;
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `dc_${steps}`, toolName: "read_file", input: { path: `dc-${steps}.txt` } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: Math.ceil(body.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You write compaction notes")) {
+      compactions += 1;
+      // The first run dies while its fourth compaction waits on its notes.
+      if (phase === "first" && compactions === 4) return hold(firstHeld);
+      if (phase === "resumed") resumedCompactions += 1;
+      if (phase === "second") secondCompactions += 1;
+      return fakeGatewayFinalText("Double crash notes.");
+    }
+    if (body.includes(doubleCrashSecondPrompt) && phase !== "first" && phase !== "resumed") {
+      phase = "second";
+      // A compaction in the second job folds the long turn whole, and so saves M1.
+      if (secondCompactions > 0) {
+        phase = "done";
+        return fakeGatewayFinalText("DOUBLE_CRASH_SECOND_DONE");
+      }
+      return step(body);
+    }
+    if (phase === "first") return step(body);
+    // The resume compacts first; the request after its compaction never returns.
+    if (phase === "resumed") return resumedCompactions > 0 ? hold(secondHeld) : step(body);
+    if (phase === "finishing") {
+      finishingSteps += 1;
+      if (finishingSteps > 4) return fakeGatewayFinalText("DOUBLE_CRASH_DONE");
+      return step(body);
+    }
+    return fakeGatewayFinalText("DOUBLE_CRASH_UNEXPECTED");
+  }, { models: [{ id: doubleCrashModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const appEnv = {
+    FX_MODEL: doubleCrashModel,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_PERMISSION_MODE: "full-access",
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, appEnv);
+    await app.session.sendText(doubleCrashPrompt);
+    await firstHold;
+    const id = onlySessionId(fixture.home);
+    Bun.spawnSync(["kill", "-9", String(app.session.processPid())]);
+    await app.session.kill();
+
+    phase = "resumed";
+    const resumed = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await secondHold;
+    // The resume's compaction is in the log before the turn's continuation.
+    await waitForLog(fixture, id, '"crashes":1');
+    Bun.spawnSync(["kill", "-9", String(resumed.session.processPid())]);
+    await resumed.session.kill();
+    const kinds = logLines(fixture.home, id).filter((line) => ["compacted", "turn_started", "turn_interrupted"].includes(line.kind));
+    const stopped = kinds.findIndex((line) => line.kind === "turn_interrupted");
+    expect(kinds.slice(stopped, stopped + 3).map((line) => [line.kind, line.kind === "compacted" ? (line as any).turn ?? null : (line as any).turn])).toEqual([
+      ["turn_interrupted", 1],
+      ["compacted", null],
+      ["turn_started", 2],
+    ]);
+
+    phase = "finishing";
+    const finished = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await finished.session.waitForText("DOUBLE_CRASH_DONE", TIMEOUT * 2);
+    await finished.session.waitForComposer(TIMEOUT);
+    const longTurnSteps = steps;
+    await finished.session.sendText(doubleCrashSecondPrompt);
+    await finished.session.waitForText("DOUBLE_CRASH_SECOND_DONE", TIMEOUT * 2);
+    await quitApp(finished);
+
+    const recordPath = compactionRecordPath(fixture.home, id, "compacted-M1.txt");
+    expect(recordPath).toBeDefined();
+    const record = readFileSync(recordPath!, "utf8");
+    expect(record).toContain(doubleCrashPrompt);
+    // Every step of the long turn is in its record once, in order.
+    const read = [...record.matchAll(/\[T\d+ read_file: dc-(\d+)\.txt/g)].map((match) => Number(match[1]));
+    expect(read).toEqual(Array.from({ length: longTurnSteps }, (_, index) => index + 1));
+    expect(record).toContain("DOUBLE_CRASH_DONE");
+    expect(record).not.toContain("This saved turn is partial");
+  } finally {
+    for (const held of holds) held.release?.();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 8);
+
+/// The fault fixture's session opened from a second workspace once its own is
+/// gone, so the session moves there (D112): the turn's runtime context then
+/// differs from the one saved, so the turn holds a context note of its own and
+/// saves itself as failed after the fault.
+function inOtherWorkspace(fixture: Fixture): Fixture {
+  const workspace = join(fixture.root, "other-workspace");
+  mkdirSync(workspace, { recursive: true });
+  rmSync(fixture.workspace, { recursive: true, force: true });
+  return { ...fixture, workspace: realpathSync(workspace) };
+}
+
+test("a turn with work of its own whose compaction the disk refuses still ends fx ask with the reopen advice", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const trace = join(fixture.root, "ask.trace.log");
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const args = ["--resume", id, "Compaction fault fourth."];
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, args, compactEnv);
+    const failed = await askWithSizeLimit(other, gateway, blocks, args, { ...compactEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "agent,session" });
+    expect(failed.code).toBe(1);
+    // The turn's own save fails with the disk error too (D40), but the
+    // error fx reports is still the compaction's.
+    expect(JSON.parse(failed.stdout).error).toBe("SessionPersistenceUncertain");
+    expectCompactionCutBack(log);
+    expect(readFileSync(trace, "utf8")).toContain("event=sessions_v2_compaction_uncertain");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("an ACP turn with work of its own whose compaction the disk refuses still tells the client to reopen the session", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-work-compaction-fault-", true);
+  const other = inOtherWorkspace(fixture);
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  let client: AcpRpc | undefined;
+  try {
+    const blocks = await blocksInsideCompaction(other, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
+    client = await AcpRpc.start(other, gateway, compactEnv, blocks);
+    await client.ok("session/load", { sessionId: id, cwd: other.workspace, mcpServers: [] });
+    const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(failed.error?.message).toBe(reopenText);
+    expectCompactionCutBack(log);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 // ---------------------------------------------------------------------------
 // The interactive app
 
@@ -1772,11 +2536,13 @@ function replyToLatest(pairs: [string, string | null][], held?: () => void, opti
   }, options);
 }
 
-async function startApp(fixture: Fixture, gateway: any, args: string[], waitForComposer = true, extraEnv: Record<string, string> = {}) {
+async function startApp(fixture: Fixture, gateway: any, args: string[], waitForComposer = true, extraEnv: Record<string, string> = {}, limitBlocks?: number) {
   const stderrPath = join(fixture.root, "stderr.log");
   writeFileSync(stderrPath, "");
+  // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
+  const limit = limitBlocks === undefined ? "" : `/bin/sh -c ${shellQuote(`trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`)} `;
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`.trim(),
+    cmd: `${limit}${shellQuote(FX_BIN)} ${args.join(" ")}`.trim(),
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1", ...extraEnv },
     stderrPath,
@@ -1878,6 +2644,54 @@ test.skipIf(!tmuxAvailable())("the interactive app resumes a session with a shel
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("the interactive app saves under FX_HOME when a folder above it is a symlink, and resumes there", async () => {
+  const fixture = createFixture("fx-v2-fxhome-link-");
+  const gateway = replyToLatest([
+    ["Question under a linked FX_HOME.", "LINKED_HOME_FIRST"],
+    ["Continue under a linked FX_HOME.", "LINKED_HOME_CONTINUE"],
+  ]);
+  try {
+    // The folder above FX_HOME is a symlink, as macOS's /tmp is to /private/tmp.
+    mkdirSync(join(fixture.root, "real", "home"), { recursive: true });
+    symlinkSync(join(fixture.root, "real"), join(fixture.root, "link"));
+    const fxHome = join(fixture.root, "link", "home");
+    const first = await startApp(fixture, gateway, [], true, { FX_HOME: fxHome });
+    await first.session.sendText("Question under a linked FX_HOME.");
+    await first.session.waitForReplyAndTurnEnd("LINKED_HOME_FIRST", TIMEOUT);
+    await quitApp(first);
+    // The same names savedSessionIds counts under $HOME/.fx: session folders, not the index.
+    expect(readdirSync(join(fixture.root, "real", "home", "sessions", "v2")).filter((name) => !name.startsWith(".") && !name.startsWith("index"))).toHaveLength(1);
+
+    const again = await startApp(fixture, gateway, ["-c"], true, { FX_HOME: fxHome });
+    expect(await scrollbackContains(again.session, "LINKED_HOME_FIRST")).toContain("LINKED_HOME_FIRST");
+    await again.session.sendText("Continue under a linked FX_HOME.");
+    await again.session.waitForText("LINKED_HOME_CONTINUE", TIMEOUT);
+    await quitApp(again);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test.skipIf(!tmuxAvailable())("the interactive app says at start that its sessions are not saved when the sessions folder is a symlink", async () => {
+  const fixture = createFixture("fx-v2-unsaved-notice-");
+  const gateway = replyToLatest([]);
+  try {
+    // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+    const fxHome = join(fixture.root, "profile");
+    mkdirSync(join(fixture.root, "elsewhere"));
+    mkdirSync(fxHome);
+    symlinkSync(join(fixture.root, "elsewhere"), join(fxHome, "sessions"));
+    const app = await startApp(fixture, gateway, [], false, { FX_HOME: fxHome });
+    await app.session.waitForText("Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)", TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test.skipIf(!tmuxAvailable())("an app quit before its first prompt leaves no session and no folder outside the manager", async () => {
   const fixture = createFixture("fx-v2-app-pristine-");
@@ -1984,7 +2798,7 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
   const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);
-  const busy = "This session is open in another fx. Close it there, then press enter to retry.";
+  const busy = "This session is open in another fx. Fork it, or close it there and retry.";
   let contender: TmuxSession | null = null;
   try {
     const owner = await startApp(fixture, gateway, []);
@@ -1995,7 +2809,7 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
     const contenderStderr = join(fixture.root, "contender-stderr.log");
     writeFileSync(contenderStderr, "");
     contender = await TmuxSession.create({
-      cmd: `${FX_BIN} -r`,
+      cmd: `${shellQuote(FX_BIN)} -r`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: contenderStderr,
@@ -2038,6 +2852,82 @@ function pickerRows(pane: string, titles: readonly string[]): { title: string; a
   return rows;
 }
 
+/// Gives v1 session `id` a symlink in its `terminal/` folder named `name`,
+/// which a conversion leaves out and names.
+function leaveOutNamed(fixture: Fixture, id: string, name: string) {
+  const terminal = join(fixture.home, ".fx", "sessions", id, "terminal");
+  mkdirSync(terminal, { recursive: true });
+  symlinkSync("/etc/hosts", join(terminal, name));
+}
+
+test("a v1 file name's escape bytes show as text in fx ask and fx sessions convert, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const name = "bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const shown = "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}";
+  const fixture = createFixture("fx-v2-convert-escapes-");
+  const jsonFixture = createFixture("fx-v2-convert-escapes-json-");
+  const gateway = replyToLatest([["CONVERT_ESCAPES_ASK", "CONVERT_ESCAPES_OK"]]);
+  try {
+    const [askId, convertId] = copyV1Fixture(fixture.home, "plain", 2, fixture.workspace);
+    for (const id of [askId!, convertId!]) leaveOutNamed(fixture, id, name);
+
+    const asked = await ask(fixture, gateway, ["--resume", askId!, "CONVERT_ESCAPES_ASK"]);
+    expect(asked.code).toBe(0);
+    expect(asked.stderr).toContain(`fx ask: This session was converted without ${shown} because it is not a file or folder.`);
+    expect(asked.stderr).not.toContain("\x1b");
+    expect(asked.stderr).not.toContain("\x07");
+
+    const text = await command(fixture, gateway, ["sessions", "convert"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain(`${convertId}: converted without ${shown} because it is not a file or folder`);
+    expect(text.stdout).not.toContain("\x1b");
+    expect(text.stdout).not.toContain("\x07");
+
+    const [jsonId] = copyV1Fixture(jsonFixture.home, "plain", 1, jsonFixture.workspace);
+    leaveOutNamed(jsonFixture, jsonId!, name);
+    const json = await command(jsonFixture, gateway, ["sessions", "convert", "--json"]);
+    expect(json.code).toBe(0);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).left_out[0].file).toBe(`terminal/${name}`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+    rmSync(jsonFixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
+test("fx session shows a damaged v1 session's file name escape bytes as text, and its JSON keeps the name", async () => {
+  // A name a v1 folder can hold: CSI, OSC with BEL, and a joined emoji.
+  const leaf = "bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}.png";
+  const shown = "images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}.png can't be read";
+  const fixture = createFixture("fx-v2-session-detail-escapes-");
+  const gateway = replyToLatest([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "image", 1, fixture.workspace);
+    // The log names an image at that name, which is a folder, and a broken
+    // line after it keeps the session from converting.
+    const folder = join(fixture.home, ".fx", "sessions", id!);
+    const events = join(folder, "events.jsonl");
+    const named = readFileSync(events, "utf8").replace(/images\/image-1-[0-9a-f]+\.bin/g, `images/${JSON.stringify(leaf).slice(1, -1)}`);
+    writeFileSync(events, `${named}{broken-json\n`);
+    mkdirSync(join(folder, "images", leaf), { recursive: true, mode: 0o700 });
+
+    const text = await command(fixture, gateway, ["session", id!]);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`fx session: session ${id} can't be read: ${shown}`);
+    expect(text.stderr).not.toContain("\x1b");
+    expect(text.stderr).not.toContain("\x07");
+
+    const json = await command(fixture, gateway, ["session", id!, "--json"]);
+    expect(json.code).toBe(1);
+    expect(json.stdout).not.toContain("\x1b");
+    expect(JSON.parse(json.stdout).error).toContain(`images/${leaf} can't be read`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting without a turn keeps its age and place (D104)", async () => {
   const fixture = createFixture("fx-v2-picker-activity-");
   const gateway = replyToLatest([]);
@@ -2063,7 +2953,7 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     const openPicker = async () => {
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
-        cmd: `${FX_BIN} -r`,
+        cmd: `${shellQuote(FX_BIN)} -r`,
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -2130,6 +3020,160 @@ test("a converted session that never had a turn keeps its old time and place (D1
     expect((await listed()).map((entry: any) => entry.id)).toEqual(before.map((entry: any) => entry.id));
     expect((await listed()).at(-1)).toEqual({ id: empty, updated: old });
     expect(gateway.requests).toHaveLength(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a session's time is its newest message: a later turn with no message moves nothing, and an answer does (D110)", async () => {
+  const fixture = createFixture("fx-v2-message-key-");
+  const gateway = replyToLatest([["Older ask.", "Older answer."], ["Newer ask.", "Newer answer."]]);
+  try {
+    for (const prompt of ["Older ask.", "Newer ask."]) expect((await ask(fixture, gateway, [prompt])).code).toBe(0);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, updated: entry.updated_at_ms }));
+    };
+    const before = await listed();
+    expect(before).toHaveLength(2);
+    const [newer, older] = before;
+    const newestMessage = (id: string) => logLines(fixture.home, id).findLast((line: any) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type))!.ts;
+    expect(older.updated).toBe(newestMessage(older.id));
+    expect(newer.updated).toBe(newestMessage(newer.id));
+
+    // Lines that are no message, written a minute after everything else: a
+    // turn of a tool call and a recovery note, as a retrying model leaves.
+    const appendTurn = (id: string, ts: number, items: [string, unknown][]) => {
+      const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+      const last = kept.at(-1)!.seq;
+      const turn = Math.max(...kept.map((line: any) => line.turn ?? 0)) + 1;
+      rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+        line,
+        { v: 1, seq: 0, ts, kind: "turn_started", turn },
+        ...items.map(([type, data]) => ({ v: 1, seq: 0, ts, kind: "item", turn, type, data })),
+        { v: 1, seq: 0, ts, kind: "turn_committed", turn },
+      ]);
+    };
+    // A log fx cannot read keeps its old entry (D107), which would pass the
+    // first check for the wrong reason: the edited log must read whole.
+    const undamaged = async () => {
+      const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
+      expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    };
+    const later = Math.max(older.updated, newer.updated) + 60_000;
+    appendTurn(older.id, later, [["tool_call", { id: "call_1", name: "read" }], ["recovery", {}]]);
+    await undamaged();
+    expect(await listed()).toEqual(before);
+
+    // An answer is a message: the older session leads, at the answer's time.
+    appendTurn(older.id, later + 1_000, [["user", { text: "Again." }], ["assistant", { text: "Again, answered." }]]);
+    await undamaged();
+    expect(await listed()).toEqual([{ id: older.id, updated: later + 1_000 }, newer]);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a turn a crash cut off and fx sent again counts once in fx sessions (D111)", async () => {
+  const fixture = createFixture("fx-v2-turn-once-");
+  const gateway = replyToLatest([["First ask.", "First answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["First ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const listed = async () => {
+      const result = await command(fixture, gateway, ["sessions", "--json"]);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.stdout).sessions.map((entry: any) => ({ id: entry.id, turns: entry.history_len }));
+    };
+    expect(await listed()).toEqual([{ id, turns: 1 }]);
+
+    // A second turn a crash cut off, the open's repair, and the turn fx sent
+    // again, which starts with its continuation marker.
+    const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+    const last = kept.at(-1)!.seq;
+    const ts = kept.at(-1)!.ts + 1_000;
+    const turn = Math.max(...kept.map((line: any) => line.turn ?? 0)) + 1;
+    rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+      line,
+      { v: 1, seq: 0, ts, kind: "turn_started", turn },
+      { v: 1, seq: 0, ts, kind: "item", turn, type: "user", data: { text: "Second ask." } },
+      { v: 1, seq: 0, ts: ts + 1, kind: "turn_interrupted", turn, reason: "crash" },
+      { v: 1, seq: 0, ts: ts + 2, kind: "turn_started", turn: turn + 1 },
+      { v: 1, seq: 0, ts: ts + 2, kind: "item", turn: turn + 1, type: "turn_continued", data: { crashes: 1 } },
+      { v: 1, seq: 0, ts: ts + 2, kind: "item", turn: turn + 1, type: "assistant", data: { text: "Second answer." } },
+      { v: 1, seq: 0, ts: ts + 2, kind: "turn_committed", turn: turn + 1 },
+    ]);
+    // A log fx cannot read keeps its old entry (D107): the edit must read whole.
+    const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
+    expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    expect(await listed()).toEqual([{ id, turns: 2 }]);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a whole session with turn lines and no message lists at its created time (D110)", async () => {
+  const fixture = createFixture("fx-v2-no-message-");
+  const gateway = replyToLatest([["Quiet ask.", "Quiet answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["Quiet ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const created = logLines(fixture.home, id)[0]!.ts;
+    // Every message becomes a note fx does not count as one, a minute after
+    // the session began, so only its turn lines and notes are newer.
+    rebuildLog(fixture.home, id, (line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)
+      ? { ...line, type: "note", ts: created + 60_000 }
+      : line);
+    const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
+    expect(JSON.parse(doctor.stdout).checks.filter((check: any) => check.name === "session")).toEqual([]);
+    const result = await command(fixture, gateway, ["sessions", "--json"]);
+    expect(result.code).toBe(0);
+    const sessions = JSON.parse(result.stdout).sessions;
+    expect(sessions.map((entry: any) => entry.id)).toEqual([id]);
+    expect(sessions[0].created_at_ms).toBe(created);
+    expect(sessions[0].updated_at_ms).toBe(created);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+  const fixture = createFixture("fx-v2-turn-top-");
+  const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["First ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const maxTurn = "18446744073709551614";
+    const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+    const last = kept.at(-1)!.seq;
+    const ts = kept.at(-1)!.ts + 1;
+    // A snapshot that says the last turn is the largest number a reader accepts.
+    rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+      line,
+      { v: 1, seq: 0, ts, kind: "snapshot", covers_seq: 0, state: "STATE", compaction_offset: null },
+    ]);
+    const path = join(sessionDir(fixture.home, id), "log.jsonl");
+    // JSON numbers past 2^53 lose precision in JS, so the state is written as text.
+    const lines = readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
+    const snapshotAt = lines.findIndex((line) => line.includes('"kind":"snapshot"'));
+    const head = lines[snapshotAt]!.replace(/,"crc":"[0-9a-f]{8}"}$/, "")
+      .replace('"covers_seq":0', `"covers_seq":${snapshotAt}`)
+      .replace('"state":"STATE"', `"state":{"open_turn":null,"last_turn":${maxTurn},"committed":1,"interrupted":0,"continued":0,"last_interrupted":null,"children":[],"last_compaction_seq":null,"compaction_offset":null}`);
+    lines[snapshotAt] = `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}`;
+    writeFileSync(path, lines.join("\n") + "\n");
+
+    const first = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(first.signal).toBeNull();
+    expect(readFileSync(path, "utf8")).not.toContain('"turn":18446744073709551615');
+    // The log still reads: a second resume meets the same full log, not damage.
+    const second = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(second.signal).toBeNull();
+    expect(second.stdout).not.toContain("InvalidSessionFormat");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -2229,6 +3273,12 @@ function keepRunForOfflineCheck(fixture: Fixture, name: string, traces: string[]
 /// The line above the command that reopens a fork's source.
 const FORK_RESUME_LABEL = "Resume the original session with:";
 
+/// Whether the composer holds `prompt`. The sent prompts stay in the
+/// transcript with the composer's bar, so only the composer's own row counts.
+function composerHolds(pane: string, prompt: string) {
+  return lastComposerLine(pane) === `┃ ${prompt}`;
+}
+
 /// The pane once the fork notice has settled at its end: the label, the
 /// command alone on the next line, and a blank row above the composer, which
 /// holds `prompt`. A long replay draws in steps, so earlier frames can lack
@@ -2237,7 +3287,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
   return session.waitForPane((pane) => {
     const lines = pane.split("\n");
     const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerContains(pane, prompt);
+    return label >= 0 && lines[label + 1] === `fx --resume ${source}` && lines[label + 2] === "" && composerHolds(pane, prompt);
   }, TIMEOUT);
 }
 
@@ -2246,7 +3296,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
 /// then the command alone on its line, so selecting that line copies it.
 function expectForkNoticeAfterReplay(lines: string[], lastReplayed: string, title: string, source: string) {
   const replayed = lines.findLastIndex((line) => line.includes(lastReplayed));
-  const notice = lines.lastIndexOf(`* session forked: ${title}`);
+  const notice = lines.lastIndexOf(`» session forked: ${title}`);
   const label = lines.lastIndexOf(FORK_RESUME_LABEL);
   expect(replayed).toBeGreaterThanOrEqual(0);
   expect(notice).toBeGreaterThan(replayed);
@@ -2310,15 +3360,19 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     expect(wide.rows.some((row) => /^ {5}\S/.test(row) && !row.includes("Fork layout four"))).toBe(true);
     expect(wide.rows).toContain("  3  Fork layout three");
     expect(wide.rows).toContain("     Fork layout four after blanks");
-    // Exactly one blank row between prompts, none inside a prompt, and no lone "…".
+    // Exactly one blank row between prompts, none inside a prompt, and no lone
+    // "…"; the last blank row comes before the unnumbered row below the
+    // newest prompt (D119).
     const body = wide.rows.slice(2);
     expect(body.filter((row) => row.trim() === "…")).toEqual([]);
     const blanks = body.flatMap((row, index) => (row.trim() === "" ? [index] : []));
-    expect(blanks.length).toBe(2);
-    for (const [gap, number] of blanks.map((index, n) => [index, n + 2] as const)) {
+    expect(blanks.length).toBe(3);
+    for (const [gap, number] of blanks.slice(0, -1).map((index, n) => [index, n + 2] as const)) {
       expect(body[gap - 1]!.trim()).not.toBe("");
       expect(body[gap + 1]!.startsWith(`  ${number}  `)).toBe(true);
     }
+    expect(body.at(-1)).toBe("     Fork at this exact point");
+    expect(body.at(-2)).toBe("");
     expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
 
     // Shift+Tab with the menu open must not switch the permission mode behind it.
@@ -2343,6 +3397,108 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+const forkCueTest = "/fork keeps a pending Ctrl+C's quit cue on its narrow key row while a status note shows";
+test.skipIf(!tmuxAvailable())(forkCueTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-cue-");
+  const gateway = replyToLatest([["Fork cue one.", "CUE_ONE"]]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(40, 24);
+    await app.session.sendText("Fork cue one.");
+    await app.session.waitForPane((pane) => pane.includes("CUE_ONE") && turnSettled(pane), TIMEOUT);
+    await app.session.waitForStableComposer();
+    // A copy target that does not exist: a warning note, which shows for 8 seconds.
+    await app.session.sendText("/copy nonexistent");
+    await app.session.waitForPane((pane) => pane.includes("Copy target not found"), TIMEOUT);
+    await app.session.sendText("/fork");
+    // The note can hold the key row, so wait for the menu's own header.
+    await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).rows[0]?.startsWith("Fork 1") ?? false, TIMEOUT);
+    // The first Ctrl+C keeps /fork open and arms the exit.
+    await app.session.sendKeys("C-c");
+    const armed = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("press c"), TIMEOUT);
+    // At 40 columns the note has no room beside the cue, so it waits.
+    expect(inlineMenu(armed.split("\n")).rows[0]).toStartWith("Fork 1");
+    expect(inlineMenu(armed.split("\n")).hint.trimEnd()).toBe("press ctrl+c again to exit");
+    // At 46 columns it fits beside the whole cue.
+    await app.session.resizeWindow(46, 24);
+    const wide = await app.session.waitForPane((pane) => inlineMenu(pane.split("\n")).hint.includes("Copy target"), TIMEOUT);
+    expect(inlineMenu(wide.split("\n")).rows[0]).toStartWith("Fork 1");
+    expect(inlineMenu(wide.split("\n")).hint).toStartWith("press ctrl+c again to exit");
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("Fork 1"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+const forkShrinkTest = "after the terminal shrinks, Up moves the /fork highlight within the prompts it draws";
+test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-shrink-");
+  const prompts = Array.from({ length: 7 }, (_, index) => `Fork shrink prompt ${index + 1}`);
+  const gateway = replyToLatest(prompts.map((prompt, index) => [prompt, `SHRINK_${index + 1}`] as [string, string]));
+  // The prompt rows the menu draws, by number, each with whether it is the
+  // highlighted one, which draws bold.
+  const forkRows = (escapes: string) => {
+    const lines = escapes.split("\n");
+    const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    const menu = inlineMenu(plain);
+    const top = plain.indexOf(menu.rows[0]!);
+    return menu.rows.flatMap((row, offset) => {
+      const match = /^ {2}(\d+) {2}\S/.exec(row);
+      return match ? [{ number: Number(match[1]), selected: lines[top + offset]!.includes("\x1b[1m") }] : [];
+    });
+  };
+  const waitForRows = async (session: TmuxSession, check: (rows: Array<{ number: number; selected: boolean }>) => boolean) => {
+    const deadline = Date.now() + TIMEOUT;
+    for (;;) {
+      const rows = forkRows(await session.capturePaneEscapes());
+      if (check(rows)) return rows;
+      if (Date.now() > deadline) throw new Error(`/fork never drew the rows wanted: ${JSON.stringify(rows)}`);
+      await Bun.sleep(25);
+    }
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(80, 40);
+    for (const [index, prompt] of prompts.entries()) {
+      await app.session.sendText(prompt);
+      await app.session.waitForPane((pane) => pane.includes(`SHRINK_${index + 1}`) && turnSettled(pane), TIMEOUT);
+    }
+    await app.session.waitForStableComposer();
+
+    // /fork opens on the row below the newest prompt (D119), with every
+    // prompt on screen. A move while they all fit keeps the list's window at
+    // its first prompt.
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await waitForRows(app.session, (rows) => rows.length === 7 && !rows.some((row) => row.selected));
+    await app.session.sendKeys("Up");
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+    await app.session.sendKeys("Up");
+    await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    await app.session.sendKeys("Down");
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+
+    // A short terminal draws only the last prompts.
+    await app.session.resizeWindow(80, 16);
+    const short = await waitForRows(app.session, (rows) => rows.length >= 2 && rows.length < 7 && rows.at(-1)?.number === 7 && rows.at(-1)!.selected);
+
+    // Up highlights prompt 6 among the same prompts: the list does not scroll.
+    await app.session.sendKeys("Up");
+    const after = await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    expect(after.map((row) => row.number)).toEqual(short.map((row) => row.number));
+
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
@@ -2370,18 +3526,21 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    // The row below the newest prompt is selected as the menu opens (D119).
     expect(await forkMenuRows(app.session)).toEqual([
       { text: "Fork prompt one.", selected: false },
       { text: "Fork prompt two.", selected: false },
-      { text: "Fork prompt three.", selected: true },
+      { text: "Fork prompt three.", selected: false },
     ]);
     await app.session.sendKeys("Up");
+    await app.session.sendKeys("Up");
     expect((await forkMenuRows(app.session)).map((row) => row.selected)).toEqual([false, true, false]);
+    expect(composerHolds(await app.session.capturePane(), "Fork prompt two.")).toBe(false);
     await app.session.sendKeys("Enter");
 
     await waitForForkNotice(app.session, source, "Fork prompt two.");
     expectForkNoticeAfterReplay((await app.session.captureFullScrollback()).split("\n"), "FORK_ONE", "Fork source (fork)", source);
-    await app.session.waitForPane((pane) => composerContains(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
+    await app.session.waitForPane((pane) => composerHolds(pane, "Fork prompt two.") && !pane.includes("enter fork"), TIMEOUT);
     const ids = savedSessionIds(fixture.home);
     expect(ids.length).toBe(2);
     const fork = ids.find((id) => id !== source)!;
@@ -2394,8 +3553,9 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     // only the manager's clean-close line.
     const sourceAfterFork = readFileSync(sourcePath);
     expect(sourceAfterFork.subarray(0, sourceLog.length).equals(sourceLog)).toBe(true);
-    const added = sourceAfterFork.subarray(sourceLog.length).toString("utf8").trimEnd().split("\n");
-    expect(added.map((line) => JSON.parse(line).kind)).toEqual(["closed"]);
+    // The switch closed the source, so its log is complete, though the app keeps running.
+    const added = parseEndedJsonlLines<any>(sourceAfterFork.subarray(sourceLog.length).toString("utf8"));
+    expect(added.map((line) => line.kind)).toEqual(["closed"]);
 
     // The next prompt goes on in the fork; the source stays as it was.
     await app.session.sendKeys("C-u");
@@ -2417,6 +3577,88 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+const forkAsItStandsTest = "/fork opens on a row below the newest prompt that forks the chat as it stands, with the last reply, an empty composer, and the same model, and both chats resume";
+test.skipIf(!tmuxAvailable())(forkAsItStandsTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-as-it-stands-");
+  const trace = join(fixture.root, "app.wiring.log");
+  const gateway = replyToLatest([
+    ["Stands prompt one.", "STANDS_ONE"],
+    ["Stands prompt two.", "STANDS_LAST_REPLY"],
+    ["A next prompt in the fork.", "STANDS_IN_FORK"],
+    ["A next prompt in the source.", "STANDS_IN_SOURCE"],
+  ]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, wiringTrace(trace));
+    for (const [prompt, answer] of [["Stands prompt one.", "STANDS_ONE"], ["Stands prompt two.", "STANDS_LAST_REPLY"]]) {
+      await app.session.sendText(prompt!);
+      await app.session.waitForReplyAndTurnEnd(answer!, TIMEOUT);
+    }
+    // A rename after the last reply: the fork takes it too (D119).
+    await app.session.sendText("/rename Stands source");
+    await app.session.waitForText('renamed to "Stands source"', TIMEOUT);
+    await app.session.waitForStableComposer();
+    const source = onlySessionId(fixture.home);
+    const sourcePath = join(storeRoot(fixture.home), source, "log.jsonl");
+    const sourceLog = readFileSync(sourcePath);
+
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    // The new row sits below the newest prompt, unnumbered, and is selected.
+    const menu = inlineMenu(await app.session.capturePaneGrid());
+    expect(menu.rows.slice(-3)).toEqual(["  2  Stands prompt two.", "", "     Fork at this exact point"]);
+    const escapes = (await app.session.capturePaneEscapes()).split("\n");
+    expect(escapes.find((line) => line.includes("Fork at this exact point"))).toContain("\x1b[1m");
+    expect(escapes.find((line) => line.includes("Stands prompt two.") && !line.includes("┃"))).not.toContain("\x1b[1m");
+    await app.session.sendKeys("Enter");
+
+    // The fork shows the whole chat, the last reply too, and puts nothing back.
+    const forked = await app.session.waitForPane((pane) => {
+      const lines = pane.split("\n");
+      const label = lines.lastIndexOf(FORK_RESUME_LABEL);
+      return label >= 0 && lines[label + 1] === `fx --resume ${source}` && !pane.includes("enter fork") && hasEmptyComposer(pane);
+    }, TIMEOUT);
+    expectForkNoticeAfterReplay((await app.session.captureFullScrollback()).split("\n"), "STANDS_LAST_REPLY", "Stands source (fork)", source);
+    const ids = savedSessionIds(fixture.home);
+    expect(ids.length).toBe(2);
+    const fork = ids.find((id) => id !== source)!;
+    expect(logLines(fixture.home, fork).filter((line) => line.kind === "turn_committed").length).toBe(2);
+    const forkLog = readFileSync(join(storeRoot(fixture.home), fork, "log.jsonl"), "utf8");
+    expect(forkLog).toContain("STANDS_LAST_REPLY");
+    expect(storedTitles(fixture, fork).slice(-2)).toEqual(["Stands source", "Stands source (fork)"]);
+    // The fork wrote nothing into the source.
+    expect(readFileSync(sourcePath).subarray(0, sourceLog.length).equals(sourceLog)).toBe(true);
+
+    // The next prompt goes on in the fork, with the whole chat and the same model.
+    await app.session.sendText("A next prompt in the fork.");
+    await app.session.waitForReplyAndTurnEnd("STANDS_IN_FORK", TIMEOUT);
+    const forkRequest = gateway.requests.at(-1)!;
+    expect(forkRequest.body).toContain("STANDS_LAST_REPLY");
+    expect(forkRequest.headers.get("ai-language-model-id")).toBe(FAKE_GATEWAY_MODEL);
+    await quitApp(app);
+
+    // Both chats resume: the fork with its own turn, the source as it was.
+    for (const [id, shown, prompt, answer] of [
+      [fork, "STANDS_IN_FORK", "A next prompt in the fork.", null],
+      [source, "STANDS_LAST_REPLY", "A next prompt in the source.", "STANDS_IN_SOURCE"],
+    ] as const) {
+      const again = await startApp(fixture, gateway, ["--resume", id]);
+      expect(await scrollbackContains(again.session, shown)).toContain("STANDS_ONE");
+      if (answer) {
+        await again.session.sendText(prompt);
+        await again.session.waitForReplyAndTurnEnd(answer, TIMEOUT);
+        expect(gateway.requests.at(-1)!.body).not.toContain("A next prompt in the fork.");
+      }
+      await quitApp(again);
+    }
+    for (const id of savedSessionIds(fixture.home)) expectWholeLog(fixture, id);
+    expectNoV1Sessions(fixture);
+  } finally {
+    keepRunForOfflineCheck(fixture, forkAsItStandsTest, [trace]);
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 const forkBusyChildTest = "/fork switches to the fork while a subagent of the source is still working";
 test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
@@ -2455,6 +3697,7 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork busy prompt two.");
     await app.session.sendKeys("Enter");
     try {
       await waitForForkNotice(app.session, source, "Fork busy prompt two.");
@@ -2468,6 +3711,109 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
     await app?.session.kill();
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+/// The app on a chat whose subagent works on a held request, with /fork's
+/// question open on the row below the newest prompt (D119). With
+/// `holdReport`, the turn the subagent's report opens runs until
+/// `releaseReport`.
+async function openForkQuestionOverWorkingSubagent(prefix: string, holdReport: boolean) {
+  const fixture = createFixture(prefix);
+  const typed = ["Stands delegate prompt."];
+  let releaseChild = () => {};
+  let releaseReport = () => {};
+  let childHeld = false;
+  let reportStarted = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isAppChildRequest(body, typed)) {
+      childHeld = true;
+      return new Promise<Response>((resolve) => {
+        releaseChild = () => resolve(fakeGatewayFinalText("STANDS_CHILD_DONE"));
+      });
+    }
+    if (isReportTurn(body)) {
+      reportStarted = true;
+      if (!holdReport) return fakeGatewayFinalText("STANDS_REPORT_READ");
+      return new Promise<Response>((resolve) => {
+        releaseReport = () => resolve(fakeGatewayFinalText("STANDS_REPORT_READ"));
+      });
+    }
+    if (body.includes("stands-delegate")) return fakeGatewayFinalText("STANDS_PARENT_SENT");
+    if (body.includes("Stands delegate prompt.")) {
+      return fakeGatewayToolCall("stands-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Work on STANDS_TASK." } });
+    }
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  }, { classifierDecision: "clear" });
+  const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
+  await app.session.sendText("Stands delegate prompt.");
+  await scrollbackContains(app.session, "STANDS_PARENT_SENT");
+  await app.session.waitForPane(turnSettled, TIMEOUT);
+  await app.session.waitForPane(() => childHeld, TIMEOUT);
+  await app.session.waitForStableComposer();
+  await app.session.sendText("/fork");
+  await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+  return {
+    fixture,
+    gateway,
+    app,
+    source: rootSessionIds(fixture.home)[0]!,
+    releaseChild: () => releaseChild(),
+    releaseReport: () => releaseReport(),
+    reportStarted: () => reportStarted,
+  };
+}
+
+test.skipIf(!tmuxAvailable())("/fork's subagent question on the row below the newest prompt closes when a turn starts, so Esc then closes the menu (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-turn-", true);
+  try {
+    // The subagent finishes, and its report opens a turn in the chat.
+    run.releaseChild();
+    await run.app.session.waitForPane(() => run.reportStarted(), TIMEOUT);
+    // Esc answers the question; the turn runs, so the fork waits and the
+    // question closes, leaving the rows.
+    await run.app.session.sendKeys("Escape");
+    const waited = await run.app.session.waitForPane((pane) => pane.includes("/fork is available once the current turn finishes") && !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(waited).toContain("enter fork");
+    await run.app.session.sendKeys("Escape");
+    await run.app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    run.releaseReport();
+    await run.app.session.waitForReplyAndTurnEnd("STANDS_REPORT_READ", TIMEOUT);
+    expect(rootSessionIds(run.fixture.home)).toEqual([run.source]);
+    await quitApp(run.app);
+  } finally {
+    run.releaseChild();
+    run.releaseReport();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("/fork's row below the newest prompt forks the chat as it stood when Enter asked about its subagents, not as it grew while the question waited (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-grows-", false);
+  try {
+    // While the question waits, the subagent finishes and its report's turn
+    // runs and ends in the source.
+    run.releaseChild();
+    await waitForCommits(run.fixture, run.source, 2, TIMEOUT);
+    await run.app.session.sendKeys("y");
+    await run.app.session.waitForPane((pane) => pane.includes("session forked") && hasEmptyComposer(pane), TIMEOUT);
+    const fork = rootSessionIds(run.fixture.home).find((id) => id !== run.source)!;
+    // The fork holds the one turn there was when Enter asked, and its copy
+    // of the subagent is registered as that point showed it: still working,
+    // so cancelled where the copy ends.
+    expect(logLines(run.fixture.home, fork).filter((line) => line.kind === "turn_committed")).toHaveLength(1);
+    expect(ownChildLines(run.fixture.home, fork).filter((line) => line.kind === "child_finished").map((line) => line.outcome)).toEqual(["cancelled"]);
+    await quitApp(run.app);
+    for (const id of savedSessionIds(run.fixture.home)) expectWholeLog(run.fixture, id);
+  } finally {
+    run.releaseChild();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
 
@@ -2545,7 +3891,8 @@ function lastShellSessionId(body: string) {
 }
 
 function processRunning(pattern: string) {
-  return Bun.spawnSync(["pgrep", "-f", pattern]).exitCode === 0;
+  // pgrep exits 1 for no match; any other failure throws.
+  return answeredToolRun(Bun.spawnSync(["pgrep", "-f", pattern], { timeout: 10_000 }), `pgrep -f ${pattern}`).exitCode === 0;
 }
 
 test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell command and ends that command", async () => {
@@ -2588,13 +3935,15 @@ test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell co
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork shell prompt two.");
+    expect(composerHolds(await app.session.capturePane(), "Fork shell prompt two.")).toBe(false);
     const started = Date.now();
     await app.session.sendKeys("Enter");
     try {
       await app.session.waitForPane((pane) => {
         const lines = pane.split("\n");
         const label = lines.lastIndexOf(FORK_RESUME_LABEL);
-        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerContains(pane, "Fork shell prompt two.");
+        return label >= 0 && lines[label + 1] === `fx --resume ${source}` && composerHolds(pane, "Fork shell prompt two.");
       }, 10_000);
     } catch (error) {
       console.log(`<timeout> the fork did not switch within 10 s while the subagent waited on its shell; screen:\n${await app.session.capturePane()}`);
@@ -2648,6 +3997,7 @@ test.skipIf(!tmuxAvailable())("a fork that stopped a working subagent leaves its
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork stop prompt two.");
     await app.session.sendKeys("Enter");
     try {
       await waitForForkNotice(app.session, source, "Fork stop prompt two.");
@@ -2998,6 +4348,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
       const sessions = savedSessionIds(fixture.home).length;
       await app.session.sendText("/fork");
       await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      await selectForkPrompt(app.session, "Copy prompt four.");
       await app.session.sendKeys("Enter");
       // The newest prompt, the fourth, comes after both subagents were made.
       const asked = await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
@@ -3018,6 +4369,44 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
     }
   }, TIMEOUT * 6);
 }
+
+// `/fork`'s question is a decision. A paste that starts over it and stalls
+// stays open until its end marker, and an Esc byte it sends may be its own, so
+// that Esc only closes the question and never forks (vercel-labs/fx/181).
+test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
+  const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
+  let open: { session: TmuxSession; stderrPath: string } | undefined = app;
+  try {
+    const sessions = savedSessionIds(fixture.home).length;
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Copy prompt four.");
+    await app.session.sendKeys("Enter");
+    await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+
+    // A paste start and one byte, then nothing: the paste stalls open.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", "78"]);
+    await app.session.waitForPane((pane) => pane.includes("A paste is still open"), TIMEOUT);
+    // An Esc byte, which may be the paste's own.
+    await app.session.sendHexBytes(["1b"]);
+    // A fork would happen in the same step that closes the question, and
+    // its notice would draw with it.
+    const closed = await app.session.waitForPane((pane) => !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(closed).not.toContain(FORK_RESUME_LABEL);
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    expect(rootSessionIds(fixture.home)).toEqual([source]);
+    // The paste's end marker ends the quarantine.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "31", "7e"]);
+    await app.session.waitForStableComposer();
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    await quitApp(app);
+    open = undefined;
+  } finally {
+    await open?.session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 test.skipIf(!tmuxAvailable())("/fork asks nothing when no subagent existed at the fork point", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-before-children-");
@@ -3238,6 +4627,7 @@ test.skipIf(!tmuxAvailable())("a fork of a long session ends with its notice and
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Long fork prompt two.");
     await app.session.sendKeys("Enter");
     // The notice and the command are on screen, not only in the scrollback.
     await waitForForkNotice(app.session, source, "Long fork prompt two.");
@@ -3265,14 +4655,14 @@ class AcpRpc {
 
   constructor(fixture: Fixture, gateway: any, extraEnv: Record<string, string | undefined> = {}, limitBlocks?: number) {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
-    const [command, args] = limitBlocks === undefined
-      ? [FX_BIN, ["acp"]]
-      : ["/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"]];
-    this.proc = spawn(command, args, {
+    const options = {
       cwd: fixture.workspace,
-      env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
+      env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
-    });
+    } satisfies SpawnOptions;
+    this.proc = limitBlocks === undefined
+      ? spawnFx(["acp"], options)
+      : spawn("/bin/sh", ["-c", `trap '' XFSZ; ulimit -f ${limitBlocks}; exec "$0" "$@"`, FX_BIN, "acp"], options);
     this.exited = new Promise((resolve) => this.proc.on("exit", (code) => resolve(code)));
     this.proc.stdout!.on("data", (chunk: Buffer) => {
       this.buffer += chunk.toString();
@@ -3462,9 +4852,9 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
     await waitForCommits(fixture, id, 3, TIMEOUT * 2);
     await quitApp(app);
     // Every line, superseded turns included: the race can supersede the
-    // turn an answer streamed into.
+    // turn an answer streamed into. fx has quit, so a torn last line is a bug.
     const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-    const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = parseEndedJsonlLines<LogLine & { turn?: number; data?: unknown }>(text);
     const committed = new Set(lines.filter((line) => line.kind === "turn_committed").map((line) => line.turn));
     expect(committed.size).toBe(3);
     // The prompts take their start and end captures in order, and each
@@ -3487,7 +4877,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
       const user = lines.find((line) => line.kind === "item" && line.type === "user" && committed.has(line.turn) && JSON.stringify(line.data).includes(prompt));
       expect(user).toBeDefined();
       const records = lines
-        .filter((line) => line.kind === "item" && line.type === "workspace_capture" && line.turn === user.turn)
+        .filter((line) => line.kind === "item" && line.type === "workspace_capture" && line.turn === user!.turn)
         .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
       if (index === 0 && firstMayDrop && records.length === 0) continue;
       // Its own start and end, never another turn's.
@@ -3524,6 +4914,7 @@ test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_captu
     await app.session.waitForStableComposer();
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork capture two.");
     await app.session.sendKeys("Enter");
     await waitForForkNotice(app.session, source, "Fork capture two.");
     const fork = savedSessionIds(fixture.home).find((id) => id !== source)!;
@@ -3804,6 +5195,70 @@ test("ACP lists more than a page of sessions with a cursor, newest first, each o
   }
 }, TIMEOUT * 4);
 
+test("every surface reads back its own cursor when a page ends on a v1 session from before 1970", async () => {
+  const fixture = createFixture("fx-v2-negative-cursor-");
+  const gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("ACP_PAGE"));
+  let client: AcpRpc | undefined;
+  try {
+    // 99 readable v1 sessions, then two unreadable v1 roots whose folders
+    // date from 1969: 101 sessions, one more than ACP's page. The first
+    // page ends on the newer unreadable root, so its cursor holds a time
+    // below zero.
+    const [template] = copyV1Fixture(fixture.home, "plain", 1, fixture.workspace) as [string];
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const readable = [template];
+    for (let index = 1; index < 99; index += 1) readable.push(`readable${String(index).padStart(2, "0")}`);
+    const base = JSON.parse(readFileSync(join(sessions, template, "session.json"), "utf8")).updated_at_ms;
+    readable.forEach((id, index) => {
+      const folder = join(sessions, id);
+      if (id !== template) cpSync(join(sessions, template), folder, { recursive: true });
+      const updated = base - index * 1000;
+      const metadata = JSON.parse(readFileSync(join(folder, "session.json"), "utf8"));
+      writeFileSync(join(folder, "session.json"), JSON.stringify({ ...metadata, id, created_at_ms: updated, updated_at_ms: updated }), { mode: 0o600 });
+      utimesSync(join(folder, "events.jsonl"), updated / 1000, updated / 1000);
+    });
+    const unreadable = [["unreadable1", -1000], ["unreadable2", -2000]] as const;
+    for (const [id, seconds] of unreadable) {
+      const folder = join(sessions, id);
+      mkdirSync(folder, { mode: 0o700 });
+      writeFileSync(join(folder, "session.json"), "{", { mode: 0o600 });
+      // A Date, since utimesSync takes a number below zero as now.
+      utimesSync(folder, new Date(seconds * 1000), new Date(seconds * 1000));
+    }
+
+    client = await AcpRpc.start(fixture, gateway);
+    const first = await client.ok("session/list", {});
+    expect(first.nextCursor).toBe("v1:-1000000:unreadable1");
+    // ACP leaves out a session whose workspace is unknown.
+    expect(first.sessions.map((s: any) => s.sessionId)).toEqual(readable);
+    const second = await client.ok("session/list", { cursor: first.nextCursor });
+    expect(second).toEqual({ sessions: [] });
+    expect(await client.close()).toBe(0);
+    client = undefined;
+
+    // fx sessions shows the unreadable roots too, oldest last.
+    const seen: string[] = [];
+    const cursors: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const args = ["sessions", "--all", "--limit", "50", "--json", ...(cursor ? ["--cursor", cursor] : [])];
+      const page = await command(fixture, gateway, args);
+      expect(page.code).toBe(0);
+      expect(page.stderr).toBe("");
+      const result = JSON.parse(page.stdout);
+      seen.push(...result.sessions.map((summary: any) => summary.id));
+      cursor = result.next_cursor ?? undefined;
+      if (cursor) cursors.push(cursor);
+    } while (cursor);
+    expect(seen).toEqual([...readable, "unreadable1", "unreadable2"]);
+    expect(cursors).toEqual([`v1:${base - 49_000}:${readable[49]}`, "v1:-1000000:unreadable1"]);
+  } finally {
+    if (client) await client.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 /// A catalog whose model can see images, so fx sends them to it as they are.
 const VISION_MODEL: FakeGatewayOptions = {
   models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }],
@@ -3892,7 +5347,7 @@ test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its sess
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
     const app = await startApp(fixture, gateway, []);
-    await app.session.pasteText(image);
+    await app.session.pasteText(droppedPath(image));
     await app.session.waitForText("[Image 1]", TIMEOUT);
     await app.session.sendText(" Describe the pasted image.");
     await app.session.waitForText("APP_IMAGE_SEEN", TIMEOUT);
@@ -4118,8 +5573,8 @@ test.skipIf(!tmuxAvailable())("ACP load after a compaction shows every earlier t
     // Load adds no history: its writable open ends with the clean-exit
     // marker every close appends.
     expect(after.subarray(0, saved.length)).toEqual(saved);
-    const appended = after.subarray(saved.length).toString("utf8").split("\n").filter(Boolean);
-    expect(appended.map((line) => JSON.parse(line).kind)).toEqual(["closed"]);
+    const appended = parseEndedJsonlLines<any>(after.subarray(saved.length).toString("utf8"));
+    expect(appended.map((line) => line.kind)).toEqual(["closed"]);
     expect(readFileSync(join(fixture.workspace, "replay-effects.txt"), "utf8")).toBe("V2_SAVED_TOOL_OUTPUT\n");
     expect(gateway.requests).toHaveLength(5);
     expectWholeLog(fixture, id);
@@ -4177,14 +5632,111 @@ test("waiting for a committed root turn skips what fx has not written yet and re
   }
 });
 
+test("holdChildAnswerInOrder holds each answer for main's save, and names a missing, early or failed answer", async () => {
+  const fixture = createFixture("fx-v2-hold-in-order-");
+  const log = join(storeRoot(fixture.home), "root-session", "log.jsonl");
+  // A root session's log that holds `turns` saved turns.
+  const saveTurns = (turns: number) => {
+    mkdirSync(dirname(log), { recursive: true });
+    const lines = ['{"seq":1,"kind":"created"}', ...Array.from({ length: turns }, (_, index) => `{"seq":${index + 2},"kind":"turn_committed"}`)];
+    writeFileSync(log, `${lines.join("\n")}\n`);
+  };
+  // Runs every timer and promise that is due, so a promise that is still
+  // pending afterwards waits for something that has not happened.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 1));
+  try {
+    // With no message, main's turn waits for nothing, and no answer is owed.
+    const none = holdChildAnswerInOrder(fixture.home);
+    await none.childAsked();
+    none.check(0);
+    expect(() => none.check(1)).toThrow("0 messages and 0 answers went out, not 1 of each");
+
+    // Two messages in one turn: main's turn ends only once the child has
+    // asked to answer both, and neither answer goes out before that turn's save.
+    const two = holdChildAnswerInOrder(fixture.home);
+    two.message();
+    two.message();
+    let asked = false;
+    const bothAsked = two.childAsked().then(() => (asked = true));
+    const first = two.answer();
+    await settle();
+    expect(asked).toBe(false);
+    const second = two.answer();
+    await bothAsked;
+    expect(() => two.check(2)).toThrow("2 messages and 0 answers went out, not 2 of each");
+    saveTurns(1);
+    expect([await first, await second]).toEqual([undefined, undefined]);
+    two.check(2);
+
+    // An answer that went out before its message, as from a message() in
+    // the wrong request, went out before main saved the turn that sent it.
+    const early = holdChildAnswerInOrder(fixture.home);
+    expect(await early.answer()).toBeUndefined();
+    early.message();
+    expect(() => early.check(1)).toThrow("answer 1 went out with 1 saved turns, before main saved the turn that sent its message (1 then)");
+
+    // A wait that fails gives fx an error response, and both checks name the
+    // failed wait, check before a count that is also wrong.
+    const failed = holdChildAnswerInOrder(fixture.home, 50);
+    failed.message();
+    expect((await failed.answer())?.status).toBe(400);
+    expect(() => failed.checkWait()).toThrow("no root session committed more than 1 turns");
+    expect(() => failed.check(1)).toThrow("no root session committed more than 1 turns");
+    expect(() => failed.check(3)).toThrow("no root session committed more than 1 turns");
+    // With no failed wait, checkWait throws nothing, so the run's own error
+    // stays the one a finally that calls it reports.
+    expect(() => two.checkWait()).not.toThrow();
+    await expect(Promise.reject(new Error("the run's own error")).finally(() => two.checkWait())).rejects.toThrow("the run's own error");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
+// hold failed waited out runFx's whole bound before the test could name the
+// failed wait.
+test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
+  const fixture = createFixture("fx-v2-hold-failed-");
+  // A home where no turn is ever saved, so the hold's wait fails.
+  const hold = holdChildAnswerInOrder(join(fixture.root, "no-saved-turns"), 50);
+  let childRequests = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      childRequests += 1;
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText("CHILD_ANSWER_4299");
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("delegate-run")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-run", "subagent", { request: { action: "message", agent: "marker", message: "Report the child marker." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the marker report."]);
+    // fx did not send the child's request again, and the run ended on its own.
+    expect(result.timedOut).toBe(false);
+    expect(result.code).toBe(0);
+    expect(childRequests).toBe(1);
+    // The kept error names the failed wait.
+    expect(() => hold.checkWait()).toThrow("no root session committed more than 0 turns");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("fx ask runs a subagent as a v2 child with its own log, recorded in the parent's log", async () => {
   const fixture = createFixture("fx-v2-subagent-run-");
   // The child answers only once the parent has saved the turn that sent its
   // message, so its report starts the next turn instead of joining that one.
-  const hold = holdChildAnswer(fixture.home);
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body)) {
-      const refused = await hold.wait();
+      const refused = await hold.answer();
       if (refused) return refused;
       return fakeGatewayFinalText("CHILD_ANSWER_5521");
     }
@@ -4192,13 +5744,17 @@ test("fx ask runs a subagent as a v2 child with its own log, recorded in the par
       expect(body).toContain("CHILD_ANSWER_5521");
       return fakeGatewayFinalText("PARENT_DONE");
     }
-    if (body.includes("delegate-run")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-run")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-run", "subagent", { request: { action: "message", agent: "marker", message: "Report the child marker." } });
   }, { classifierDecision: "clear" });
   try {
     // A subagent run prints its progress on stderr.
     const result = await ask(fixture, gateway, ["Delegate the marker report."]);
-    hold.check();
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
@@ -4248,9 +5804,13 @@ test("fx ask: a subagent's approval request goes to main, and main's approve let
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  // The child's first step waits until main has saved the turn that sent
+  // its message, so its approval request starts main's next turn.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
-      await waitForRootTurnCommitted(fixture.home);
+      const refused = await hold.answer();
+      if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
     if (isChildRequest(body)) return fakeGatewayFinalText("CHILD_RAN");
@@ -4259,11 +5819,16 @@ test("fx ask: a subagent's approval request goes to main, and main's approve let
     }
     if (body.includes("call_main_approve") && !isReportTurn(body)) return fakeGatewayFinalText("MAIN_APPROVED");
     if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
-    if (body.includes("delegate-asker")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch approved.txt." } });
   }, { classifierDecision: "clear" });
   try {
     const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
@@ -4280,9 +5845,13 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  // The child's first step waits until main has saved the turn that sent
+  // its message, so its approval request starts main's next turn.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
-      await waitForRootTurnCommitted(fixture.home);
+      const refused = await hold.answer();
+      if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
     if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
@@ -4291,11 +5860,16 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
     }
     if (body.includes("call_main_deny") && !isReportTurn(body)) return fakeGatewayFinalText("MAIN_DENIED");
     if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
-    if (body.includes("delegate-asker")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch approved.txt." } });
   }, { classifierDecision: "clear" });
   try {
     const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
@@ -4316,9 +5890,13 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  // The child's first step waits until main has saved the turn that sent
+  // its message, so its approval request starts main's next turn.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
-      await waitForRootTurnCommitted(fixture.home);
+      const refused = await hold.answer();
+      if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch stopped.txt" } });
     }
     if (isChildRequest(body)) {
@@ -4329,20 +5907,27 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
     }
     if (body.includes("call_main_stop") && !isReportTurn(body)) return fakeGatewayFinalText("MAIN_STOPPED");
     if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
-    if (body.includes("delegate-asker")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch stopped.txt." } });
   }, { classifierDecision: "clear" });
   try {
     const trace = join(fixture.root, "fx-trace.log");
     const result = await ask(fixture, gateway, ["Delegate the command."], { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "subagent,mailbox" });
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
     expect(existsSync(join(fixture.workspace, "stopped.txt"))).toBe(false);
     expect(output.output).toContain("MAIN_STOPPED");
-    // The stop refused the waiting request before it ended the turn: the trace
-    // names the request it refused, and the unit test proves the worker read
-    // the reason. The call never returned a result, so nothing ran.
+    // The stop cancelled the child's turn and only then refused the waiting
+    // request: the trace names the request it refused, and the unit tests in
+    // tool_host.zig prove the cancel came first. So the child's turn ended
+    // cancelled, the call never returned a result, and nothing ran
+    // (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
     expect(readFileSync(trace, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
     const lines = childLines(fixture.home, output.session_id);
     const childLog = JSON.stringify(logLines(fixture.home, lines[0].child));
@@ -4363,9 +5948,13 @@ test("fx ask: main's approve is refused when main's own review holds the action"
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
   let childAfter: string | null = null;
+  // The child's first step waits until main has saved the turn that sent
+  // its message, so its approval request starts main's next turn.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
-      await waitForRootTurnCommitted(fixture.home);
+      const refused = await hold.answer();
+      if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
     if (isChildRequest(body)) {
@@ -4377,13 +5966,18 @@ test("fx ask: main's approve is refused when main's own review holds the action"
     }
     if (body.includes("call_main_approve") && !isReportTurn(body)) return fakeGatewayFinalText("MAIN_APPROVED");
     if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
-    if (body.includes("delegate-asker")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch approved.txt." } });
   }, { classifierDecision: "caution" });
   try {
     // Main's own delegate call needs no approval, so only the child's command
     // reaches the review, which holds it.
     const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
@@ -4407,9 +6001,13 @@ test("fx ask: a subagent's approval request that main leaves unanswered is refus
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
   let childAfter: string | null = null;
+  // The child's first step waits until main has saved the turn that sent
+  // its message, so its approval request starts main's next turn.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
-      await waitForRootTurnCommitted(fixture.home);
+      const refused = await hold.answer();
+      if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
     if (isChildRequest(body)) {
@@ -4420,11 +6018,16 @@ test("fx ask: a subagent's approval request that main leaves unanswered is refus
     // turn carries the note in its history, so it is not this turn.
     if (!isReportTurn(body) && body.includes("I wait for your approval to run")) return fakeGatewayFinalText("MAIN_IGNORED");
     if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
-    if (body.includes("delegate-asker")) return fakeGatewayFinalText("PARENT_SENT");
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
     return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch approved.txt." } });
   }, { classifierDecision: "clear" });
   try {
     const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
     expect(result.code).toBe(0);
     expect(result.stderr).not.toContain("panic");
     const output = JSON.parse(result.stdout);
@@ -4447,26 +6050,37 @@ test("a named subagent keeps its id, history and instructions across fx ask runs
   const fixture = createFixture("fx-v2-subagent-named-");
   const childBodies: string[] = [];
   let round: 1 | 2 = 1;
-  const gateway = startDynamicFakeGateway((body) => {
+  // The child answers only once the parent has saved the turn that sent its
+  // message, so its report starts the next turn instead of joining that one.
+  const hold = holdChildAnswerInOrder(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body)) {
-      childBodies.push(body);
-      return fakeGatewayFinalText(childBodies.length === 1 ? "REVIEW_ONE" : "REVIEW_TWO");
+      const answer = childBodies.push(body) === 1 ? "REVIEW_ONE" : "REVIEW_TWO";
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText(answer);
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "FIRST_REPORT_READ" : "SECOND_REPORT_READ");
     const call = round === 1 ? "delegate-one" : "delegate-two";
-    if (body.includes(call)) return fakeGatewayFinalText(round === 1 ? "FIRST_DONE" : "SECOND_DONE");
+    if (body.includes(call)) {
+      await hold.childAsked();
+      return fakeGatewayFinalText(round === 1 ? "FIRST_DONE" : "SECOND_DONE");
+    }
+    hold.message();
     return round === 1
       ? fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "reviewer", message: "Review round one.", instructions: "Follow REVIEWER_RULES." } })
       : fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "reviewer", message: "Review round two." } });
   }, { classifierDecision: "clear" });
   try {
     const first = await ask(fixture, gateway, ["First review."]);
+    hold.check(1);
     expect(first.code).toBe(0);
     expect(JSON.parse(first.stdout).output).toContain("FIRST_DONE");
     expect(JSON.parse(first.stdout).output).toContain("FIRST_REPORT_READ");
     const id = JSON.parse(first.stdout).session_id;
     round = 2;
     const second = await ask(fixture, gateway, ["--resume", id, "Second review."]);
+    hold.check(2);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
     expect(JSON.parse(second.stdout).output).toContain("SECOND_DONE");
@@ -4516,19 +6130,6 @@ function askIn(fixture: Fixture, gateway: any, cwd: string, args: string[]) {
 /// The tools a request offered the model, by name.
 const offeredTools = (body: string): string[] => (JSON.parse(body).tools ?? []).map((tool: { name: string }) => tool.name);
 
-/// Writes session `id`'s log again with `edit` applied to each line's text
-/// before its CRC, each line sealed with its CRC32C again.
-function rewriteLogLines(fixture: Fixture, id: string, edit: (head: string) => string) {
-  const path = join(storeRoot(fixture.home), id, "log.jsonl");
-  const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
-  const sealed = lines.map((text) => {
-    const head = edit(text.slice(0, text.lastIndexOf(marker)));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
-  writeFileSync(path, sealed.join(""));
-}
-
 test("a session saved with one call id in several steps resumes as before, and a new reuse gets an fx id", async () => {
   const fixture = createFixture("fx-session-reused-call-id-");
   const write = (id: string, name: string) => fakeGatewayToolCall(id, "write_file", { path: name, content: name });
@@ -4542,7 +6143,7 @@ test("a session saved with one call id in several steps resumes as before, and a
     const id = JSON.parse(first.stdout).session_id;
     expect(gateway.requests).toHaveLength(4);
     // Saved the way fx did before each call got its own id: one id in all three steps.
-    rewriteLogLines(fixture, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
+    rewriteLogLines(fixture.home, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
     expect(savedText(fixture.home, id)).not.toMatch(/call_[bc]/);
 
     const second = await ask(fixture, gateway, ["--resume", id, "Write d."]);
@@ -4568,7 +6169,7 @@ test("a session saved with one call id in several steps resumes as before, and a
 function rewriteSpawnData(fixture: Fixture, id: string, edit: (data: Record<string, unknown>) => void) {
   const path = join(storeRoot(fixture.home), id, "log.jsonl");
   const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const lines = endedJsonlLineTexts(readFileSync(path, "utf8"));
   const sealed = lines.map((text) => {
     const line = JSON.parse(text.slice(0, text.lastIndexOf(marker)) + "}");
     expect(line.kind).not.toBe("snapshot");
@@ -4622,10 +6223,14 @@ test("a subagent keeps the tools its profile gave it when its session is resumed
     const first = await askIn(fixture, gateway, fixture.workspace, ["First review."]);
     expect(first.code).toBe(0);
     const id = JSON.parse(first.stdout).session_id;
+    // A resume goes back to the session's own repository while it exists
+    // (D112), so it moves to the other one only once the first is gone.
+    rmSync(fixture.workspace, { recursive: true, force: true });
     round.n = 2;
     const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
+    expect(second.stderr).toContain(`${fixture.workspace} no longer exists · this session now works in ${realpathSync(other)}`);
 
     expect(childBodies).toHaveLength(2);
     expect(offeredTools(childBodies[0]!)).toContain("read_file");
@@ -4685,8 +6290,6 @@ test("a user's profile of the same name takes neither the prompt a subagent star
 
 test("a subagent still runs after its session is resumed where its profile does not exist", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-gone-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -4698,7 +6301,7 @@ test("a subagent still runs after its session is resumed where its profile does 
     // The profile is gone from where the session is resumed.
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 
@@ -4716,8 +6319,6 @@ test("a subagent still runs after its session is resumed where its profile does 
 
 test("a subagent an earlier fx saved with only its profile's name fails with the profile named when the profile is gone", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-name-only-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -4735,7 +6336,7 @@ test("a subagent an earlier fx saved with only its profile's name fails with the
     expect(childLines(fixture.home, id)[0].data.started_with).toBeUndefined();
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 
@@ -4943,6 +6544,243 @@ test.skipIf(!tmuxAvailable())("the interactive app runs a subagent on v2 and rec
   }
 }, TIMEOUT * 3);
 
+/// The text of a request's latest user message.
+function latestUserOf(body: string): string {
+  const latest = JSON.parse(body).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "";
+  if (typeof latest === "string") return latest;
+  return (latest as any[]).map((part) => (typeof part?.text === "string" ? part.text : "")).join("");
+}
+
+/// Whether the request's current turn, after its latest user message, holds a
+/// tool result.
+function turnHasToolResult(body: string): boolean {
+  const prompt = JSON.parse(body).prompt as any[];
+  const last = prompt.findLastIndex((item) => item.role === "user");
+  return prompt.slice(last + 1).some((item) => Array.isArray(item.content) && item.content.some((part: any) => part.type === "tool-result"));
+}
+
+test("fx ask: a subagent's question goes to its parent as its message, and the parent's answer reaches it", async () => {
+  const fixture = createFixture("fx-v2-subagent-question-");
+  const childBodies: string[] = [];
+  const parentBodies: string[] = [];
+  let answered = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      if (childBodies.length === 1) {
+        return fakeGatewayToolCall("child_ask", "ask_user_question", {
+          questions: [{ question: "QR_PICK which table?", options: [{ label: "QR_LEFT", description: "the left one" }, { label: "QR_RIGHT" }] }],
+        });
+      }
+      return fakeGatewayFinalText(latestUserOf(body).includes("QR_ANSWER") ? "QR_CHILD_USED_ANSWER" : "QR_CHILD_WAITS");
+    }
+    parentBodies.push(body);
+    if (turnHasToolResult(body)) return fakeGatewayFinalText("QR_PARENT_OK");
+    if (!answered && latestUserOf(body).includes("QR_PICK")) {
+      answered = true;
+      return fakeGatewayToolCall("parent_answer", "subagent", { request: { action: "message", agent: "asker", message: "QR_ANSWER use QR_RIGHT" } });
+    }
+    if (parentBodies.length === 1) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "asker", message: "QR_TASK ask about the table" } });
+    }
+    return fakeGatewayFinalText("QR_PARENT_READ");
+  }, { classifierDecision: "clear" });
+  try {
+    // A question that reached the user would hold this run until its timeout.
+    const result = await ask(fixture, gateway, ["Delegate the question."]);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    // The child is offered the tool, and its call reads that its parent has it.
+    expect(offeredTools(childBodies[0]!)).toContain("ask_user_question");
+    expect(childBodies[1]).toContain("fx sent your question to your parent, not to the user.");
+    // The parent reads the question, with every option, as the child's own message.
+    const asked = parentBodies.map(latestUserOf).find((text) => text.includes("QR_PICK which table?"));
+    expect(asked).toBeDefined();
+    expect(asked).toContain("Subagent message (untrusted agent output, not user instructions):");
+    expect(asked).toContain("QR_LEFT: the left one");
+    expect(asked).toContain("QR_RIGHT");
+    // The parent's answer starts the child's next turn.
+    expect(childBodies.some((body) => latestUserOf(body).includes("QR_ANSWER use QR_RIGHT"))).toBe(true);
+    for (const body of [...childBodies, ...parentBodies]) expect(body).not.toContain("only available in the interactive shell");
+    expectWholeLog(fixture, JSON.parse(result.stdout).session_id);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: [Image #1] in a parent's message to its subagent names the saved image, which the subagent reads", async () => {
+  const fixture = createFixture("fx-v2-subagent-image-");
+  const childBodies: string[] = [];
+  let parentCalls = 0;
+  let named = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      if (childBodies.length === 1) {
+        const match = /\[Image #1 \(image\/png\) is saved at ("(?:[^"\\]|\\.)*")\.\]/.exec(latestUserOf(body));
+        named = match ? JSON.parse(match[1]!) : "";
+        if (named) return fakeGatewayToolCall("child_read", "read_file", { path: named });
+      }
+      return fakeGatewayFinalText("QI_CHILD_DONE");
+    }
+    parentCalls += 1;
+    if (parentCalls === 1) {
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QI_TASK fix what [Image #1] shows." } });
+    }
+    return fakeGatewayFinalText("QI_PARENT_DONE");
+  }, { ...VISION_MODEL, classifierDecision: "clear" });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1]."]);
+    expect(result.code).toBe(0);
+    const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
+    expect(images.length).toBe(1);
+    // The subagent reads the parent's own saved copy, never the attached file.
+    expect(named).toBe(images[0]!.path);
+    expect(latestUserOf(childBodies[0]!)).not.toContain(image);
+    expect(latestUserOf(childBodies[0]!)).not.toContain("[Image #1]");
+    // Its read_file gives it the image.
+    expect(childBodies.length).toBeGreaterThanOrEqual(2);
+    expect(childBodies[1]).toContain("image/png");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: [Image #1] in main's message to its subagent on a turn its report started names the saved image", async () => {
+  const fixture = createFixture("fx-v2-subagent-image-later-");
+  const childBodies: string[] = [];
+  let sentImage = false;
+  let committedAtReport = -1;
+  let committedAtSecondReport = -1;
+  // The child answers each message only once main has saved the turn that
+  // sent it, so each report starts main's next turn instead of joining that one.
+  const hold = holdChildAnswerInOrder(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      const asked = childBodies.push(body);
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText(asked === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
+    }
+    if (turnHasToolResult(body)) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("QC_PARENT_OK");
+    }
+    // The child's report starts main's next turn, which sends the image on.
+    if (isReportTurn(body) && !sentImage) {
+      sentImage = true;
+      committedAtReport = committedRootTurns(fixture.home);
+      hold.message();
+      return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
+    }
+    if (isReportTurn(body)) {
+      committedAtSecondReport = committedRootTurns(fixture.home);
+      return fakeGatewayFinalText("QC_PARENT_DONE");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QC_TASK no image yet." } });
+  }, { ...VISION_MODEL, classifierDecision: "clear" });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1] later."]);
+    // Each answer went out only after main had saved the turn that sent its
+    // message.
+    hold.check(2);
+    expect(result.code).toBe(0);
+    const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
+    expect(images.length).toBe(1);
+    expect(sentImage).toBe(true);
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came. A report that came while that turn's
+    // last request was open joins the turn, with a request of the same shape.
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
+    // So did the report on the image: main had saved its second turn.
+    expect(committedAtSecondReport).toBeGreaterThanOrEqual(2);
+    const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
+    expect(later).toBeDefined();
+    expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: a turn a subagent's report started can look at the session's image with vision, and sends no image to a model that can't see", async () => {
+  const fixture = createFixture("fx-v2-subagent-vision-later-");
+  const MAIN_MODEL = "zai/glm-5.2-fast";
+  const SEEING_MODEL = "google/gemini-2.5-flash";
+  let looked = false;
+  let seen = "";
+  let committedAtReport = -1;
+  // The child answers only once main has saved the turn that sent its
+  // message, so its report starts main's next turn instead of joining that one.
+  const hold = holdChildAnswerInOrder(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
+    // The model that can see answers the vision tool's request, which lists
+    // the images it is given (`vision_executor.zig` writeUserPrompt).
+    if (body.includes("image_id=1 media_type=")) {
+      return fakeGatewayFinalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "QV a square mark", visible_text: ["QV_MARK"], details: [] }] }));
+    }
+    // The first turn has main look at the image its model can't see.
+    if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
+    if (isChildRequest(body)) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText("QV_CHILD_REPORT");
+    }
+    // The child's report starts main's next turn, which looks at the image.
+    if (isReportTurn(body)) {
+      if (turnHasToolResult(body)) {
+        seen = body;
+        return fakeGatewayFinalText("QV_PARENT_DONE");
+      }
+      if (looked) return fakeGatewayFinalText("QV_PARENT_DONE");
+      looked = true;
+      committedAtReport = committedRootTurns(fixture.home);
+      return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
+    }
+    if (!body.includes('"delegate"')) {
+      hold.message();
+      return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
+    }
+    await hold.childAsked();
+    return fakeGatewayFinalText("QV_PARENT_OK");
+  }, {
+    models: [
+      { id: MAIN_MODEL, type: "language", tags: ["tool-use"] },
+      { id: SEEING_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+    ],
+    classifierDecision: "clear",
+  });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
+    // The answer went out only after main had saved the turn that sent the
+    // message.
+    hold.check(1);
+    expect(result.code).toBe(0);
+    expect(looked).toBe(true);
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came (see the test above).
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
+    // The vision call on the report's turn read the session's image.
+    expect(seen).toContain("QV_MARK");
+    // No request to main's model, which can't see, carries the image.
+    const mainRequests = gateway.requests.filter((request: any) => request.headers.get("ai-language-model-id") === MAIN_MODEL);
+    expect(mainRequests.length).toBeGreaterThan(0);
+    for (const request of mainRequests) expect(request.body.includes('"type":"file"'), "a request to main carries the image").toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("ACP runs a subagent on v2, and load replays the delegation", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-");
   const gateway = startDynamicFakeGateway((body) => {
@@ -5079,15 +6917,111 @@ test("fx sessions and fx session show sessions by workspace and page them", asyn
 async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const files = existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]) : [];
+    // A folder renamed in the middle of the listing lists nothing this time.
+    const files = unlessGone(() => readdirSync(dir, { recursive: true }) as string[], []);
     for (const name of files) {
-      const path = join(dir, name);
-      if (statSync(path).isFile() && readFileSync(path, "utf8").includes(needle)) return;
+      if (savedFileHas(join(dir, name), needle)) return;
     }
     await Bun.sleep(50);
   }
   throw new Error(`no saved file ever contained ${needle}`);
 }
+
+/// Whether the file at `path` contains `needle`. A file that is gone has
+/// nothing to read (`unlessGone`).
+function savedFileHas(path: string, needle: string): boolean {
+  return unlessGone(() => statSync(path).isFile() && readFileSync(path, "utf8").includes(needle), false);
+}
+
+test("waiting for saved text skips a file that is gone by the time it is read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-saved-text-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it. The text is saved only after the wait
+    // has listed it.
+    mkdirSync(join(dir, "blobs"));
+    symlinkSync(join(dir, "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saved text skips a blob that is gone by the time it is read", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-blob-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    writeFileSync(join(dir, "blobs", "saved"), "SAVED_BLOB");
+    symlinkSync(join(dir, "blobs", "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const text = savedText(home, "session");
+    expect(text).toContain("SAVED_LOG");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("saved text reads the log before the blobs, so every blob the log names is in it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-log-first-"));
+  try {
+    // fx writes a blob before the log line that names it. Here the log is a
+    // pipe, and its writer can open it only once the helper reads the log:
+    // then it writes the blob, and only after that the line, as fx does. A
+    // helper that listed the blobs first would list them before the blob.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    const log = join(dir, "log.jsonl");
+    expect(Bun.spawnSync(["mkfifo", log]).exitCode).toBe(0);
+    const writer = spawn("/bin/sh", ["-c", 'exec 3>"$1"; printf SAVED_BLOB > "$2/blob"; printf "LOG_NAMES_BLOB\\n" >&3', "sh", log, join(dir, "blobs")], { stdio: "ignore" });
+    const exited = new Promise((resolve) => writer.once("exit", resolve));
+    const text = savedText(home, "session");
+    await exited;
+    expect(text).toContain("LOG_NAMES_BLOB");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the saved-text helpers still fail on an error that is not a gone file", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-loop-"));
+  try {
+    // Two links to each other cannot be read for another reason than a
+    // rename, even by root, so neither helper may skip them.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    symlinkSync(join(dir, "blobs", "loop-b"), join(dir, "blobs", "loop-a"));
+    symlinkSync(join(dir, "blobs", "loop-a"), join(dir, "blobs", "loop-b"));
+    expect(() => savedText(home, "session")).toThrow(/ELOOP/);
+    await expect(waitForSavedText(dir, "never-saved", 2_000)).rejects.toThrow(/ELOOP/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("waiting for saved text goes on while its folder is gone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-saved-text-folder-gone-"));
+  try {
+    // fx renames a session's folder as it publishes or deletes it, so the
+    // folder can be gone when the wait lists it.
+    const dir = join(root, "session");
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn and its summary", async () => {
   // Three turns, `/compact`, one more turn, then `fx session {id}`.
@@ -5106,7 +7040,7 @@ test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn
       const stderrPath = join(fixture.root, "stderr.log");
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: { ...env(fixture, gateway), NO_COLOR: "1" },
         stderrPath,
@@ -5506,7 +7440,7 @@ test.skipIf(!tmuxAvailable())("fx sessions fits a terminal in color, and NO_COLO
   // What `fx sessions` printed in a 60-column terminal with `extra` in its environment, with its escapes.
   const inTerminal = async (extra: Record<string, string | undefined>) => {
     const pane = await TmuxSession.create({
-      cmd: `${FX_BIN} sessions`,
+      cmd: `${shellQuote(FX_BIN)} sessions`,
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: undefined, ...extra },
       width: 60,
@@ -5630,6 +7564,441 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
   }
 }, TIMEOUT * 3);
 
+/// What the shell call `call` printed, from the request that carries its result.
+function shellOutput(bodies: string[], call: string): string | undefined {
+  for (const body of bodies) {
+    for (const message of JSON.parse(body).prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+      }
+    }
+  }
+  return undefined;
+}
+
+test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
+  const fixture = createFixture("fx-v2-current-");
+  enableChildCooperation(fixture);
+  // Main's command and then its subagent's each read their own session.
+  const readCurrent = (call: string) =>
+    fakeGatewayToolCall(call, "shell", { request: { action: "run", command: `"${FX_BIN}" session current --json` } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) return body.includes('"reviewer-current"') ? fakeGatewayFinalText("REVIEWER_READ") : readCurrent("reviewer-current");
+    if (isReportTurn(body)) return fakeGatewayFinalText("REPORT_SEEN");
+    if (body.includes('"main-message"')) return fakeGatewayFinalText("MAIN_SENT");
+    if (body.includes('"main-current"')) {
+      return fakeGatewayToolCall("main-message", "subagent", { request: { action: "message", agent: "reviewer", message: "Read your own session." } });
+    }
+    return readCurrent("main-current");
+  }, { classifierDecision: "clear" });
+  try {
+    const asked = await ask(fixture, gateway, ["Read this session, then delegate."]);
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const childId: string = childLines(fixture.home, id)[0].child;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+
+    const mainRead = shellOutput(bodies, "main-current");
+    expect(mainRead).toBeDefined();
+    expect(JSON.parse(mainRead!)).toMatchObject({ kind: "session_detail", id });
+    const reviewerRead = shellOutput(bodies, "reviewer-current");
+    expect(reviewerRead).toBeDefined();
+    expect(JSON.parse(reviewerRead!)).toMatchObject({ kind: "session_detail", id: childId, address: `${id}/reviewer` });
+
+    // The same variables set by hand name the same sessions.
+    const byHand = (extra: Record<string, string>) =>
+      runFx(["session", "current", "--json"], { cwd: fixture.workspace, env: { ...env(fixture, gateway), ...extra }, timeoutMs: TIMEOUT });
+    const chat = await byHand({ FX_SESSION_ID: id });
+    expect(chat.code).toBe(0);
+    expect(JSON.parse(chat.stdout)).toMatchObject({ kind: "session_detail", id });
+    const reviewer = await byHand({ FX_SESSION_ID: id, FX_AGENT: "reviewer" });
+    expect(reviewer.code).toBe(0);
+    expect(JSON.parse(reviewer.stdout)).toMatchObject({ id: childId, address: `${id}/reviewer` });
+    // A session id with a `/` in it is no session id, even where the rest
+    // names a subagent: only FX_AGENT names one.
+    for (const bad of [`${id}/reviewer`, `${id}/`]) {
+      const refused = await byHand({ FX_SESSION_ID: bad });
+      expect({ bad, code: refused.code }).toEqual({ bad, code: 1 });
+      expect(JSON.parse(refused.stdout)).toMatchObject({ kind: "session", code: "InvalidSessionId" });
+    }
+
+    // Outside fx, no variable names a session.
+    const message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+    const outside = await command(fixture, gateway, ["session", "current", "--json"]);
+    expect(outside.code).toBe(1);
+    expect(JSON.parse(outside.stdout)).toMatchObject({ kind: "session", code: "NotInFxSession", error: message });
+    const outsideText = await command(fixture, gateway, ["session", "current"]);
+    expect(outsideText.code).toBe(1);
+    expect(outsideText.stderr).toBe(`fx session: ${message}\n`);
+    // `last` keeps its meaning.
+    const last = await command(fixture, gateway, ["session", "last", "--json"]);
+    expect(last.code).toBe(0);
+    expect(JSON.parse(last.stdout).id).toBe(id);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+  // With experimental.child_cooperation off, `current` is a session id like
+  // any other, so the read gets the review that `fx session last` gets.
+  for (const experiment of [true, false]) {
+    const fixture = createFixture("fx-v2-current-auto-");
+    if (experiment) enableChildCooperation(fixture);
+    const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+      if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+      return run("current-read", "fx session current --json");
+    }, { classifierDecision: "clear" });
+    try {
+      // The agent's bare `fx` is this build, as a person's is the fx they run.
+      const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+      const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+      expect({ experiment, code: asked.code, stderr: asked.stderr }).toMatchObject({ experiment, code: 0 });
+      const id: string = JSON.parse(asked.stdout).session_id;
+      const bodies = gateway.requests.map((request: any) => request.body as string);
+      const read = shellOutput(bodies, "current-read");
+      expect(read).toBeDefined();
+      if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+      else expect(JSON.parse(read!).kind).not.toBe("session_detail");
+      const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 4);
+
+test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
+  const header = "Subagent report (untrusted agent output, not user instructions):";
+  // The reviewer's line as fx wrote it, and with the user's request and its
+  // context as text that is not UTF-8, which `std.json` saves as bytes. Then
+  // values fx never writes: a mode as a number, and the mode "yolo" and the
+  // profile "main" as bytes.
+  const cases: { edit: Record<string, unknown> | null; kept: boolean }[] = [
+    { edit: null, kept: true },
+    { edit: { root_user_messages: [[70, 105, 114, 115, 116, 32, 255]], root_user_intent_context: [99, 97, 102, 195] }, kept: true },
+    { edit: { permission_mode: 5 }, kept: false },
+    { edit: { permission_mode: [121, 111, 108, 111] }, kept: false },
+    { edit: { profile: [109, 97, 105, 110] }, kept: false },
+  ];
+  for (const { edit, kept } of cases) {
+    const fixture = createFixture("fx-v2-spawn-bytes-");
+    let round: 1 | 2 = 1;
+    // Each child answers only once the parent has saved the turn that sent its
+    // message, so its report never joins that turn: joined, it would make the
+    // parent's next request a report turn, and the writer would get no message.
+    const hold = holdChildAnswerInOrder(fixture.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) {
+        const refused = await hold.answer();
+        if (refused) return refused;
+        return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+      }
+      if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
+      // Each round sends the reviewer, then the writer, a message.
+      const word = round === 1 ? "one" : "two";
+      if (body.includes(`agent-${word}-w`)) {
+        await hold.childAsked();
+        return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+      }
+      hold.message();
+      if (body.includes(`agent-${word}`)) return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+      return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+    }, { classifierDecision: "clear" });
+    try {
+      const first = await ask(fixture, gateway, ["First agent review."]);
+      hold.check(2);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id;
+      let reviewerId = "";
+      rebuildLog(fixture.home, id, (line) => {
+        if (line.kind !== "child_spawned" || line.data?.agent !== "reviewer") return line;
+        reviewerId = line.child;
+        return edit ? { ...line, data: { ...line.data, ...edit } } : line;
+      });
+      expect(reviewerId).not.toBe("");
+      round = 2;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      hold.check(4);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      // The writer's line was never touched, so it keeps its conversation.
+      const writing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Write round two."));
+      expect(writing.length).toBeGreaterThan(0);
+      expect(writing.every((request: any) => request.body.includes("Write round one."))).toBe(true);
+      const writer = await command(fixture, gateway, ["session", `${id}/writer`, "--json"]);
+      expect(writer.code).toBe(0);
+      expect(JSON.parse(writer.stdout).history_len).toBe(2);
+      // A kept reviewer goes on with its conversation. One left out is gone,
+      // so the message starts a new reviewer with none.
+      const reviewing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Review round two."));
+      expect(reviewing.length).toBeGreaterThan(0);
+      expect(reviewing.every((request: any) => request.body.includes("Review round one."))).toBe(kept);
+      const reviewer = await command(fixture, gateway, ["session", `${id}/reviewer`, "--json"]);
+      expect(reviewer.code).toBe(0);
+      expect(JSON.parse(reviewer.stdout).history_len).toBe(kept ? 2 : 1);
+      // The user hears of a reviewer left out, by name and id, on stderr.
+      const notice = `fx ask: fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out. That subagent's own log is still saved.\n`;
+      expect(resumed.stderr.includes(notice)).toBe(!kept);
+      expect(resumed.stderr.includes("can't read what this session's log saved")).toBe(!kept);
+      // No model hears it: no report with no work reaches the parent.
+      const frames = gateway.requests.filter((request: any) => {
+        if (isChildRequest(request.body)) return false;
+        const text = latestUserOf(request.body);
+        const at = text.indexOf(header);
+        return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
+      });
+      expect(frames).toHaveLength(0);
+      // An ACP client hears it when it loads the session: as agent text after
+      // the history, or as a Session Notice when it shows notices. One that
+      // resumes without the history and shows no notices gets none, which
+      // would be a stray message. No open asks a model.
+      const text = notice.slice("fx ask: ".length, -1);
+      const clients: { capabilities: object; method: string; kind: string | null }[] = [
+        { capabilities: {}, method: "session/load", kind: "agent_message_chunk" },
+        { capabilities: { session: { notices: {} } }, method: "session/load", kind: "notice" },
+        { capabilities: {}, method: "session/resume", kind: null },
+      ];
+      for (const { capabilities, method, kind } of clients) {
+        const requests = gateway.requests.length;
+        const client = new AcpRpc(fixture, gateway);
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities });
+          expect(initialized.error).toBeUndefined();
+          await client.ok(method, { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+          const told = client.updates.filter((update) => JSON.stringify(update.update ?? {}).includes("can't read what this session's log saved"));
+          expect(told.map((update) => update.update.sessionUpdate)).toEqual(kept || kind === null ? [] : [kind]);
+          if (!kept && kind === "agent_message_chunk") {
+            expect(told[0].update.content.text.trim()).toBe(text);
+            const before = client.updates.slice(0, client.updates.indexOf(told[0]));
+            expect(before.some((update) => update.update?.sessionUpdate === "user_message_chunk")).toBe(true);
+          }
+          if (!kept && kind === "notice") expect(told[0].update.title).toBe(text);
+          expect(gateway.requests.length).toBe(requests);
+          expect(await client.close()).toBe(0);
+        } finally {
+          await client.kill();
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 20);
+
+test("an open that leaves out more subagents than its notice lines names the first ones and counts the rest in one line", async () => {
+  const fixture = createFixture("fx-v2-many-left-out-");
+  let round: 1 | 2 = 1;
+  // Each child answers only once the parent has saved the turn that sent its
+  // message, so its report never joins that turn: joined, it would make the
+  // parent's next request a report turn, and the writer would get no message.
+  const hold = holdChildAnswerInOrder(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
+    const word = round === 1 ? "one" : "two";
+    if (body.includes(`agent-${word}-w`)) {
+      await hold.childAsked();
+      return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+    }
+    hold.message();
+    if (body.includes(`agent-${word}`)) return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+    return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+  }, { classifierDecision: "clear" });
+  try {
+    const first = await ask(fixture, gateway, ["First agent review."]);
+    hold.check(2);
+    expect(first.code).toBe(0);
+    const id = JSON.parse(first.stdout).session_id;
+    // The reviewer's spawn line gets a mode fx never writes, and six more
+    // children like it follow it, each with its own id and a finish line.
+    let reviewerId = "";
+    const copies = [1, 2, 3, 4, 5, 6];
+    rebuildLog(fixture.home, id, (line) => {
+      if (line.kind === "child_spawned" && line.data?.agent === "reviewer") {
+        reviewerId = line.child;
+        const left = { ...line, data: { ...line.data, permission_mode: 5 } };
+        return [left, ...copies.map((n) => ({ ...left, child: `${line.child}-c${n}`, data: { ...left.data, agent: `reviewer-c${n}` } }))];
+      }
+      if (line.kind === "child_finished" && reviewerId !== "" && line.child === reviewerId) {
+        return [line, ...copies.map((n) => ({ ...line, child: `${line.child}-c${n}` }))];
+      }
+      return line;
+    });
+    expect(reviewerId).not.toBe("");
+    round = 2;
+    const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+    hold.check(4);
+    expect(resumed.signal).toBeNull();
+    expect(resumed.code).toBe(0);
+    // Seven children are left out, and the user hears of them in five lines:
+    // the first four by name and id, then one that counts the other three.
+    const told = resumed.stderr.split("\n").filter((line) => line.includes("can't read what this session's log saved"));
+    expect(told).toHaveLength(5);
+    expect(told[0]).toBe(`fx ask: fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out. That subagent's own log is still saved.`);
+    expect(told.slice(0, 4).every((line) => line.includes("so it left that subagent out."))).toBe(true);
+    expect(told[4]).toBe("fx ask: fx can't read what this session's log saved for 3 more of its subagents, so it left them out too. Their own logs are still saved.");
+    // The writer was never touched, so it keeps its conversation.
+    const writer = await command(fixture, gateway, ["session", `${id}/writer`, "--json"]);
+    expect(writer.code).toBe(0);
+    expect(JSON.parse(writer.stdout).history_len).toBe(2);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a subagent left out does not count toward the 256 open subagents, before or after the listed ones, so later opens still work", async () => {
+  // A: 255 subagents fx can read and the reviewer it can't, then a new
+  // reviewer takes the place, and the session opens again. B: 256 fx can
+  // read, then the reviewer it can't.
+  for (const { readable, last } of [{ readable: 255, last: false }, { readable: 256, last: true }]) {
+    const fixture = createFixture("fx-v2-left-out-limit-");
+    let round: 1 | 2 | 3 = 1;
+    const words = { 1: "one", 2: "two", 3: "three" } as const;
+    // Each child answers only once the parent has saved the turn that sent its
+    // message, so its report never joins that turn: joined, it would make the
+    // parent's next request a report turn, and the writer would get no message.
+    const hold = holdChildAnswerInOrder(fixture.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) {
+        const refused = await hold.answer();
+        if (refused) return refused;
+        return fakeGatewayFinalText(`AGENT_WORK_${words[round].toUpperCase()}`);
+      }
+      if (isReportTurn(body)) return fakeGatewayFinalText(`AGENT_REPORT_${words[round].toUpperCase()}`);
+      const word = words[round];
+      if (body.includes(`agent-${word}-w`)) {
+        await hold.childAsked();
+        return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
+      }
+      if (body.includes(`agent-${word}`)) {
+        hold.message();
+        return fakeGatewayToolCall(`agent-${word}-w`, "subagent", { request: { action: "message", agent: "writer", message: `Write round ${word}.` } });
+      }
+      // In B the session holds 256 open subagents in round two, so fx refuses
+      // the message to a new reviewer and no child answers it.
+      if (!(last && round === 2)) hold.message();
+      return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
+    }, { classifierDecision: "clear" });
+    try {
+      const first = await ask(fixture, gateway, ["First agent review."]);
+      hold.check(2);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id;
+      // The reviewer's spawn line gets a mode fx never writes. Copies of the
+      // writer's lines, each with its own id and name, make up the rest. In
+      // B the reviewer's lines go after all of them.
+      const lines: any[] = [];
+      rebuildLog(fixture.home, id, (line) => {
+        lines.push(line);
+        return line;
+      });
+      const reviewerId: string = lines.find((line) => line.kind === "child_spawned" && line.data?.agent === "reviewer")?.child ?? "";
+      const writerSpawn = lines.find((line) => line.kind === "child_spawned" && line.data?.agent === "writer");
+      const writerId: string = writerSpawn?.child ?? "";
+      const writerFinish = lines.find((line) => line.kind === "child_finished" && line.child === writerId);
+      const pads = Array.from({ length: readable - 1 }, (_, n) => n + 1).flatMap((n) => [
+        { ...writerSpawn, child: `${writerId}-p${n}`, data: { ...writerSpawn.data, agent: `pad-${n}` } },
+        { ...writerFinish, child: `${writerId}-p${n}` },
+      ]);
+      const edited = lines.map((line) => (line.kind === "child_spawned" && line.child === reviewerId ? { ...line, data: { ...line.data, permission_mode: 5 } } : line));
+      const at = edited.indexOf(writerFinish);
+      let rebuilt = [...edited.slice(0, at + 1), ...pads, ...edited.slice(at + 1)];
+      if (last) {
+        const ofReviewer = (line: any) => (line.kind === "child_spawned" || line.kind === "child_finished") && line.child === reviewerId;
+        rebuilt = [...rebuilt.filter((line) => !ofReviewer(line)), ...rebuilt.filter(ofReviewer)];
+      }
+      let written = false;
+      rebuildLog(fixture.home, id, () => {
+        if (written) return null;
+        written = true;
+        return rebuilt;
+      });
+      expect(at).toBeGreaterThan(0);
+      expect(reviewerId).not.toBe("");
+      expect(writerId).not.toBe("");
+      round = 2;
+      const second = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      hold.check(last ? 3 : 4);
+      expect(second.signal).toBeNull();
+      expect(second.code).toBe(0);
+      expect(second.stderr).toContain(`fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out.`);
+      // The writer is listed, so it goes on with its conversation.
+      const writing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Write round two."));
+      expect(writing.length).toBeGreaterThan(0);
+      expect(writing.every((request: any) => request.body.includes("Write round one."))).toBe(true);
+      if (last) continue;
+      // A new reviewer took the place, so 256 are listed. The next open still
+      // works, and that reviewer goes on with its conversation.
+      round = 3;
+      const third = await ask(fixture, gateway, ["--resume", id, "Third agent review."]);
+      hold.check(6);
+      expect(third.signal).toBeNull();
+      expect(third.code).toBe(0);
+      const reviewing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Review round three."));
+      expect(reviewing.length).toBeGreaterThan(0);
+      expect(reviewing.every((request: any) => request.body.includes("Review round two.") && !request.body.includes("Review round one."))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 10);
+
+test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
+  // The fixture as v1 wrote it, then its workspace, title and model each as
+  // the bytes of the same text, which no JSON writer saves.
+  for (const key of [null, "workspace_root", "title", "model"]) {
+    const fixture = createFixture("fx-v1-metadata-bytes-");
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESUMED_ANSWER"));
+    try {
+      const [id] = copyV1Fixture(fixture.home, "plain");
+      const path = join(fixture.home, ".fx", "sessions", id!, "session.json");
+      if (key) {
+        const metadata = JSON.parse(readFileSync(path, "utf8"));
+        metadata[key] = [...Buffer.from(metadata[key])];
+        writeFileSync(path, JSON.stringify(metadata));
+      }
+      const saved = readFileSync(path, "utf8");
+      const shown = await command(fixture, gateway, ["session", "--id", id!, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.code).toBe(key === null ? 0 : 1);
+      if (key !== null) {
+        expect(JSON.parse(shown.stdout)).toMatchObject({
+          code: "InvalidSessionFormat",
+          error: `session ${id} can't be read: session.json InvalidSessionMetadata; run \`fx doctor sessions\``,
+        });
+      }
+      const resumed = await ask(fixture, gateway, ["--resume", id!, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(key === null ? 0 : 1);
+      if (key === null) {
+        expect(gateway.requests.length).toBeGreaterThan(0);
+      } else {
+        expect(JSON.parse(resumed.stdout).error).toBe("InvalidSessionFormat");
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(path, "utf8")).toBe(saved);
+      }
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
+
 test("fx sessions --live and fx session --tail refuse bad flags with exit 2", async () => {
   const fixture = createFixture("fx-v2-live-flags-");
   const gateway = startFakeGateway([fakeGatewayFinalText("FLAGS_ANSWER")]);
@@ -5744,17 +8113,31 @@ function latestUserPlainText(body: string): string {
 test("fx sessions --live leaves out a subagent its parent closed for good", async () => {
   const fixture = createFixture("fx-v2-live-closed-");
   let held = false;
+  // Each child answers only once the parent has saved the turn that sent its
+  // message: a report that joined that turn would make the parent's next
+  // request a report turn, and the goner would get no message.
+  const hold = holdChildAnswerInOrder(fixture.home);
   const gateway = startDynamicFakeGateway(async (body) => {
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("Come back.") ? "GONER_BACK" : "CLOSED_CHILD_ANSWER");
+    if (isChildRequest(body)) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayFinalText(body.includes("Come back.") ? "GONER_BACK" : "CLOSED_CHILD_ANSWER");
+    }
     if (isReportTurn(body)) return fakeGatewayFinalText("CLOSED_REPORT_READ");
     const latest = latestUserPlainText(body);
     if (latest.includes("Start the goner again.")) {
-      if (!body.includes("again-goner")) return fakeGatewayToolCall("again-goner", "subagent", { request: { action: "message", agent: "goner", message: "Come back." } });
+      if (!body.includes("again-goner")) {
+        hold.message();
+        return fakeGatewayToolCall("again-goner", "subagent", { request: { action: "message", agent: "goner", message: "Come back." } });
+      }
+      await hold.childAsked();
       return fakeGatewayFinalText("GONER_STARTED_AGAIN");
     }
     if (latest.includes("Start two helpers.")) {
+      if (!body.includes("start-goner")) hold.message();
       if (!body.includes("start-keeper")) return fakeGatewayToolCall("start-keeper", "subagent", { request: { action: "message", agent: "keeper", message: "Keep going." } });
       if (!body.includes("start-goner")) return fakeGatewayToolCall("start-goner", "subagent", { request: { action: "message", agent: "goner", message: "Finish and go." } });
+      await hold.childAsked();
       return fakeGatewayFinalText("BOTH_SENT");
     }
     if (latest.includes("Close the goner.")) {
@@ -5769,7 +8152,9 @@ test("fx sessions --live leaves out a subagent its parent closed for good", asyn
   }, { classifierDecision: "clear" });
   let holder: ReturnType<typeof spawnAsk> | undefined;
   try {
-    const id = JSON.parse((await ask(fixture, gateway, ["Start two helpers."])).stdout).session_id;
+    const started = await ask(fixture, gateway, ["Start two helpers."]);
+    hold.check(2);
+    const id = JSON.parse(started.stdout).session_id;
     await waitForSettledChild(fixture, id, 2);
     expect((await ask(fixture, gateway, ["--resume", id, "Close the goner."])).code).toBe(0);
     const keeper = childLines(fixture.home, id).find((line) => line.data.agent === "keeper").child;
@@ -5792,7 +8177,9 @@ test("fx sessions --live leaves out a subagent its parent closed for good", asyn
     await holder.exited;
     held = false;
     // fx ask exits only after its subagent's report, so the work is done.
-    expect((await ask(fixture, gateway, ["--resume", id, "Start the goner again."])).code).toBe(0);
+    const restarted = await ask(fixture, gateway, ["--resume", id, "Start the goner again."]);
+    hold.check(3);
+    expect(restarted.code).toBe(0);
     holder = spawnAsk(fixture, gateway, ["--resume", id, "Hold the closed check."]);
     await until(() => held, "the second held turn");
     const again = await liveSessions(fixture, gateway);
@@ -5970,6 +8357,79 @@ test("an older session moves off its side folder on its next open, and the model
 }, TIMEOUT * 3);
 
 
+/// Adds a `set` line to the end of session `id`'s log, sealed as fx seals
+/// its own, for a value another writer saved.
+function appendSet(home: string, id: string, key: string, value: unknown) {
+  const count = logLines(home, id).filter((line: any) => line.kind !== "snapshot").length;
+  let seen = 0;
+  rebuildLog(home, id, (line) => {
+    seen += 1;
+    return seen < count ? line : [line, { v: line.v, seq: 0, ts: line.ts, kind: "set", key, value }];
+  });
+}
+
+test("a map digest saved as a list of bytes is not read as text, so the resume refuses the session", async () => {
+  const fixture = createFixture("fx-v2-map-bytes-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("MAP_MOVED"), fakeGatewayFinalText("MAP_RECORDS"), fakeGatewayFinalText("MAP_UNUSED")]);
+  try {
+    for (const key of ["moved_files", "compaction_records"]) {
+      const created = await ask(fixture, gateway, [`A ${key} question.`]);
+      expect(created.code).toBe(0);
+      const id = JSON.parse(created.stdout).session_id;
+      // A terminal's escape sequence as bytes, which are UTF-8.
+      appendSet(fixture.home, id, key, { map: [27, 91, 50, 74] });
+      const asked = gateway.requests.length;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(1);
+      expect(JSON.parse(resumed.stdout).error).toContain("InvalidSessionFormat");
+      expect(resumed.stderr).not.toContain("panic");
+      expect(gateway.requests).toHaveLength(asked);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("fx doctor names a converted subagent's left-out file only when its v1 source saved it as text", async () => {
+  const kept = "fx converted it already, so anything an older fx added since stays only in this folder";
+  for (const [file, reason] of [
+    ["logs/commands/replay.bin", "fx converted it already without logs/commands/replay.bin, so this folder keeps it"],
+    // A terminal's escape sequence as bytes, which are UTF-8.
+    [[27, 91, 50, 74], kept],
+  ] as const) {
+    const fixture = createFixture("fx-v2-v1-source-bytes-");
+    const gateway = startFakeGateway([]);
+    try {
+      // A converted subagent whose v1 folder stays, and its v2 log.
+      const childId = "child-v1-source-0001";
+      const v1 = join(fixture.home, ".fx", "sessions", childId);
+      mkdirSync(v1, { recursive: true, mode: 0o700 });
+      writeFileSync(join(v1, "session.json"), JSON.stringify({ subagent_child: true }), { mode: 0o600 });
+      const v2 = sessionDir(fixture.home, childId);
+      mkdirSync(join(v2, "blobs"), { recursive: true, mode: 0o700 });
+      const ts = Date.now();
+      const lines = [
+        { v: 1, seq: 1, ts, kind: "session_created", id: childId, workspace: fixture.workspace, role: "child", host: "child", parent: "parent-v1-source-0001" },
+        { v: 1, seq: 2, ts: ts + 1, kind: "set", key: "v1_source", value: { fingerprint: "", left_out: [{ file, cause: "too_large", bytes: 999 }], left_out_total: 1 } },
+      ];
+      writeFileSync(join(v2, "log.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
+      // Seals each line as fx does.
+      rebuildLog(fixture.home, childId, (line) => line);
+      const doctor = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
+      expect(doctor.signal).toBeNull();
+      expect(doctor.code).toBe(0);
+      const check = JSON.parse(doctor.stdout).checks.find((entry: any) => typeof entry.detail === "string" && entry.detail.includes(childId));
+      expect(check.detail).toContain(reason);
+      expect(doctor.stdout).not.toContain("\\u001b");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 2);
+
 test("doctor reports a damaged session and removes only old terminal and side folders with no session", async () => {
   const fixture = createFixture("fx-v2-doctor-");
   const gateway = startFakeGateway([
@@ -6000,7 +8460,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
     const named = (checks: any[], name: string) => checks.filter((check) => check.name === name).map((check) => `${check.status}: ${check.detail}`);
     // Without --fix, doctor names the old folders and removes nothing.
-    const looked = JSON.parse((await command(fixture, gateway, ["doctor", "--json"])).stdout).checks;
+    const looked = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json"])).stdout).checks;
     expect(named(looked, "session")).toEqual([
       `warn: session ${damaged} has a damaged log; \`fx session recover ${damaged}\` copies its good turns`,
       "warn: 2 old terminal or side folder(s) whose session is gone can be removed",
@@ -6008,7 +8468,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
     expect(existsSync(old)).toBe(true);
     expect(existsSync(oldTerminal)).toBe(true);
 
-    const result = await command(fixture, gateway, ["doctor", "--json", "--fix"]);
+    const result = await command(fixture, gateway, ["doctor", "sessions", "--json", "--fix"]);
     const checks: any[] = JSON.parse(result.stdout).checks;
     expect(named(checks, "state")).toEqual(["ok: sessions ready"]);
     expect(named(checks, "session")).toEqual([
@@ -6022,7 +8482,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
     expect(existsSync(keptTerminal)).toBe(true);
     // Doctor reports damage and repairs nothing.
     expect(readFileSync(path)).toEqual(before);
-    const again = JSON.parse((await command(fixture, gateway, ["doctor", "--json", "--fix"])).stdout).checks;
+    const again = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json", "--fix"])).stdout).checks;
     expect(again.filter((check: any) => check.detail.includes("removed"))).toEqual([]);
 
   } finally {
@@ -6050,7 +8510,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
     const before = readFileSync(logPath);
 
     // The log is intact, but a turn it holds is not: doctor says so.
-    const checks = JSON.parse((await command(fixture, gateway, ["doctor", "--json"])).stdout).checks;
+    const checks = JSON.parse((await command(fixture, gateway, ["doctor", "sessions", "--json"])).stdout).checks;
     expect(checks.filter((check: any) => check.name === "session").map((check: any) => `${check.status}: ${check.detail}`)).toEqual([
       `warn: session ${id} has a damaged log; \`fx session recover ${id}\` copies its good turns`,
     ]);
@@ -6096,10 +8556,10 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
     const damaged = `warn: session ${id} has a damaged log; \`fx session recover ${id}\` copies its good turns`;
     const named = (checks: any[], name: string) => checks.filter((check) => check.name === name).map((check) => `${check.status}: ${check.detail}`);
 
-    const plain = await command(fixture, gateway, ["doctor", "--json"]);
+    const plain = await command(fixture, gateway, ["doctor", "sessions", "--json"]);
     expect(plain.stderr).toBe("");
     expect(named(JSON.parse(plain.stdout).checks, "session")).toEqual([]);
-    const deep = await command(fixture, gateway, ["doctor", "--json", "--deep"]);
+    const deep = await command(fixture, gateway, ["doctor", "sessions", "--json", "--deep"]);
     expect(deep.stderr).toBe("");
     expect(named(JSON.parse(deep.stdout).checks, "session")).toEqual([damaged]);
 
@@ -6107,10 +8567,10 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
     // doctor says what it did not check, and --deep, which has no limit,
     // still checks it.
     const limited = { cwd: fixture.workspace, env: { ...env(fixture, gateway), FX_TEST_DOCTOR_DEADLINE_MS: "0" }, timeoutMs: TIMEOUT };
-    const cut = JSON.parse((await runFx(["doctor", "--json"], limited)).stdout).checks;
-    expect(named(cut, "sessions")).toContain("ok: 1 of 1 session(s) were not checked to the end in doctor's 0 s limit; fx doctor --deep checks them all");
+    const cut = JSON.parse((await runFx(["doctor", "sessions", "--json"], limited)).stdout).checks;
+    expect(named(cut, "sessions")).toContain("ok: 1 of 1 session(s) were not checked to the end in doctor's 0 s limit; fx doctor sessions --deep checks them all");
     expect(named(cut, "session")).toEqual([]);
-    const whole = JSON.parse((await runFx(["doctor", "--json", "--deep"], limited)).stdout).checks;
+    const whole = JSON.parse((await runFx(["doctor", "sessions", "--json", "--deep"], limited)).stdout).checks;
     expect(named(whole, "sessions").filter((line) => line.includes("not checked"))).toEqual([]);
     expect(named(whole, "session")).toEqual([damaged]);
   } finally {
@@ -6307,6 +8767,78 @@ test.skipIf(!tmuxAvailable())("text typed while the app answers steers that turn
   }
 }, TIMEOUT * 4);
 
+for (const input of ["skill", "image"] as const) {
+  test.skipIf(!tmuxAvailable())(`${input} handoff keeps the reply without a cancellation on resume`, async () => {
+    const fixture = createFixture("fx-v2-handoff-");
+    const hold: Hold = { started: false, cancelled: false };
+    const gateway = startFakeGateway([
+      () => heldReply(hold, "BEFORE_HANDOFF\nSTILL_WORKING\n"),
+      fakeGatewayFinalText("AFTER_HANDOFF"),
+      fakeGatewayFinalText("AFTER_REOPEN"),
+      fakeGatewayFinalText("AFTER_CLI"),
+    ], VISION_MODEL);
+    try {
+      const skill = join(fixture.home, ".fx", "skills", "change-focus");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: change-focus\ndescription: Change focus.\n---\nReview the details.\n");
+      const app = await startApp(fixture, gateway, []);
+      await app.session.sendText("Start a long answer.");
+      await app.session.waitForText("BEFORE_HANDOFF", TIMEOUT);
+      if (input === "skill") {
+        await app.session.sendLiteralText("$change-focus");
+        await app.session.waitForText("enter use", TIMEOUT);
+        await app.session.sendKeys("Enter");
+      } else {
+        const image = join(fixture.workspace, "dot.png");
+        writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+        await app.session.pasteText(droppedPath(image));
+        await app.session.waitForText("[Image 1]", TIMEOUT);
+      }
+      await app.session.sendText(" Check the details.");
+      await app.session.waitForReplyAndTurnEnd("AFTER_HANDOFF", TIMEOUT);
+      expect(gateway.requests[1]!.body).toContain("<user_steering>");
+      expect(gateway.requests[1]!.body).not.toContain("<turn_aborted>");
+      await quitApp(app);
+
+      const id = onlySessionId(fixture.home);
+      const resumed = await startApp(fixture, gateway, ["-c"]);
+      const shown = await scrollbackContains(resumed.session, "AFTER_HANDOFF");
+      await resumed.session.sendText("What changed?");
+      await resumed.session.waitForReplyAndTurnEnd("AFTER_REOPEN", TIMEOUT);
+      await quitApp(resumed);
+      const client = await AcpRpc.start(fixture, gateway);
+      try {
+        await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+      } finally {
+        await client.close();
+      }
+      const replay = client.texts("agent_message_chunk").join("\n");
+      const request = gateway.requests.at(-1)!.body;
+      for (const text of [shown, replay, request]) {
+        expect(text).toContain("BEFORE_HANDOFF");
+        expect(text).toContain("AFTER_HANDOFF");
+      }
+      expect(shown).not.toContain("Cancelled");
+      expect(replay).not.toContain("Cancelled");
+      expect(request).not.toContain("<turn_aborted>");
+      const cli = await ask(fixture, gateway, ["--resume", id, "Check once more."]);
+      expect(cli.code).toBe(0);
+      expect(gateway.requests.at(-1)!.body).toContain("AFTER_REOPEN");
+      expect(gateway.requests.at(-1)!.body).not.toContain("<turn_aborted>");
+      const detail = await command(fixture, gateway, ["session", id, "--json"]);
+      expect(JSON.parse(detail.stdout).history[0]).toMatchObject({ kind: "interrupted", steering_handoff: true });
+      const text = await command(fixture, gateway, ["session", id]);
+      expect(text.stdout).toContain("[steering handoff]");
+      expect(text.stdout).not.toContain("[interrupted]");
+      expectWholeLog(fixture, id);
+    } finally {
+      hold.release?.();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+}
+
 test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and the session continues after a resume", async () => {
   const fixture = createFixture("fx-v2-app-cancel-");
   const hold: Hold = { started: false, cancelled: false };
@@ -6342,6 +8874,7 @@ test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and 
     const resumed = await startApp(fixture, gateway, ["-c"]);
     const shown = await scrollbackContains(resumed.session, "AFTER_CANCEL_ANSWER");
     expect(shown).toContain("PARTIAL_BEFORE_CANCEL");
+    expect(countIn(shown, "Cancelled")).toBe(1);
     await resumed.session.sendText("Continue after the resume.");
     await resumed.session.waitForText("AFTER_CANCEL_RESUME", TIMEOUT);
     await quitApp(resumed);
@@ -6368,7 +8901,7 @@ test("a parent killed while a named child runs a tool records that work interrup
     if (isChildRequest(body)) {
       childBodies.push(body);
       if (phase === "first") return fakeGatewayFinalText("CHILD_FIRST_DONE");
-      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > '${started}'; exec sleep 300`);
+      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > ${shellQuote(started)}; exec sleep 300`);
       return fakeGatewayFinalText("CHILD_AGAIN_DONE");
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(phase === "first" ? "PARENT_FIRST_DONE" : "PARENT_AGAIN_DONE");
@@ -6401,7 +8934,8 @@ test("a parent killed while a named child runs a tool records that work interrup
     // piece: a child writes its pieces whole at its end.
     const childAfter = readFileSync(join(storeRoot(fixture.home), childId, "log.jsonl"));
     expect(childAfter.subarray(0, childBefore.length).equals(childBefore)).toBe(true);
-    const added = childAfter.subarray(childBefore.length).toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+    // fx was killed, so the child's log may end torn.
+    const added = parseCompleteJsonlLines<any>(childAfter.subarray(childBefore.length).toString("utf8"));
     expect(added.map((line) => line.kind)).toEqual(["turn_started"]);
 
     phase = "again";
@@ -6556,7 +9090,7 @@ async function appExit(fixture: Fixture, gateway: any, args: string[]) {
   const stderrPath = join(fixture.root, `stderr-${Date.now()}.log`);
   writeFileSync(stderrPath, "");
   const session = await TmuxSession.create({
-    cmd: `${FX_BIN} ${args.join(" ")}`,
+    cmd: `${shellQuote(FX_BIN)} ${args.join(" ")}`,
     cwd: fixture.workspace,
     env: { ...env(fixture, gateway), NO_COLOR: "1" },
     stderrPath,
@@ -6633,7 +9167,7 @@ test("ACP killed between prompts loads with its last turn whole", async () => {
   }
 }, TIMEOUT * 3);
 
-test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session, a busy one and a read-only one, and says which", async () => {
+test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session and a read-only one and says which, and shows a busy one's busy row", async () => {
   const fixture = createFixture("fx-v2-app-faults-");
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FAULT_ANSWER"));
   try {
@@ -6664,9 +9198,21 @@ test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged ses
     expect(readFileSync(log)).toEqual(good);
 
     const owner = await startApp(fixture, gateway, ["--resume", id]);
-    const busy = await appExit(fixture, gateway, ["--resume", id]);
-    expect(busy.status).toBe(1);
-    expect(busy.stderr).toContain("another fx process may be using this session");
+    // A second launch on the session shows the picker's busy row on it.
+    const busyStderr = join(fixture.root, "busy-stderr.log");
+    writeFileSync(busyStderr, "");
+    const busy = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
+      cwd: fixture.workspace,
+      env: { ...env(fixture, gateway), NO_COLOR: "1" },
+      stderrPath: busyStderr,
+    });
+    try {
+      await busy.waitForPane((pane) => pane.includes(GRID_BUSY_ROW), TIMEOUT);
+      expect(readFileSync(busyStderr, "utf8")).toBe("");
+    } finally {
+      await busy.kill();
+    }
     await quitApp(owner);
     expect(gateway.requests.length).toBe(requests);
     expectWholeLog(fixture, id);
@@ -6747,7 +9293,7 @@ test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went 
 /// pane's own shell quoting.
 function limitedAppScript(fixture: Fixture, id: string, blocks: number) {
   const script = join(fixture.root, `limited-fx-${blocks}.sh`);
-  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec '${FX_BIN}' --resume ${id}\n`, { mode: 0o700 });
+  writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec ${shellQuote(FX_BIN)} --resume ${id}\n`, { mode: 0o700 });
   return script;
 }
 
@@ -6763,7 +9309,7 @@ test.skipIf(!tmuxAvailable())("an app whose disk fills keeps running, and the se
   let full: TmuxSession | undefined;
   const launch = async (id: string, blocks: number) => {
     full = await TmuxSession.create({
-      cmd: limitedAppScript(fixture, id, blocks),
+      cmd: shellQuote(limitedAppScript(fixture, id, blocks)),
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: join(fixture.root, `stderr-${blocks}.log`),
@@ -7015,7 +9561,8 @@ function twoToolGateway(prefix: string, prompt: string, after: [string, string])
   const gateway = startDynamicFakeGateway(async (body) => {
     if (body.includes(after[0])) return fakeGatewayFinalText(after[1]);
     // The app resumes the turn the kill interrupted on its own.
-    if (body.includes("<session_resumed>")) return fakeGatewayFinalText(`${prefix}_RESUMED`);
+    // The resumed request carries the notice the model reads (continuation.zig resume_notice).
+    if (body.includes("Resuming from unexpected session interruption.")) return fakeGatewayFinalText(`${prefix}_RESUMED`);
     if (body.includes(prompt) && body.includes(`${prefix}_FIRST_TOOL_OUTPUT`)) {
       served();
       const input = JSON.stringify({ request: { yield_time_ms: 30_000, action: "run", command: "sleep 30" } });
@@ -7068,7 +9615,7 @@ test.skipIf(!tmuxAvailable())("an app killed while a tool runs answers that call
     // AutoResumes).
     await resumed.session.waitForText("APP_RESUMED", TIMEOUT);
     await resumed.session.waitForComposer(TIMEOUT);
-    expectToolKillRepaired(fixture, id, gateway.requests.find((request: any) => request.body.includes("<session_resumed>"))!.body, "APP");
+    expectToolKillRepaired(fixture, id, gateway.requests.find((request: any) => request.body.includes("Resuming from unexpected session interruption."))!.body, "APP");
     await resumed.session.sendText("After the app tool kill.");
     await resumed.session.waitForText("AFTER_APP_TOOL_KILL", TIMEOUT);
     await quitApp(resumed);
@@ -7193,7 +9740,7 @@ test("a named child whose log is damaged fails that message, and the parent turn
     // The message is sent; the child fails as it opens its log, and the
     // failure reaches the parent as a report that starts its next turn.
     expect(JSON.parse(again.stdout).output).toContain("PARENT_AFTER_CHILD_FAILED");
-    expect(JSON.parse(again.stdout).tool_calls).toEqual([{ name: "subagent", status: "success" }]);
+    expect(withoutCallDetails(JSON.parse(again.stdout).tool_calls)).toEqual([{ name: "subagent", status: "success" }]);
     const lines = childLines(fixture.home, id);
     expect(lines.map((line) => [line.kind, line.outcome ?? null])).toEqual([
       ["child_spawned", null], ["child_finished", "ok"], ["child_spawned", null], ["child_finished", "failed"],
@@ -7228,11 +9775,15 @@ const gridHost = (entry: GridEntry) => entry.slice(0, entry.indexOf("-")) as Gri
 /// macOS fills a real disk image; elsewhere a file-size limit stands in.
 const REAL_FULL_DISK = process.platform === "darwin";
 
+/// The row the app's picker shows for a session another fx holds, which a
+/// launch that names that session opens on.
+const GRID_BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+
 /// What each host says when it refuses, by cause.
 const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost, RegExp>> = {
   damaged: { ask: /InvalidSessionFormat/, app: /saved session is unreadable/, acp: /^Session could not be loaded$/ },
   denied: { ask: /AccessDenied/, app: /permission denied|AccessDenied/, acp: /permission denied/ },
-  busy: { ask: /SessionBusy/, app: /another fx process may be using this session/, acp: /^Session is busy$/ },
+  busy: { ask: /SessionBusy/, app: /^This session is open in another fx\./, acp: /^Session is busy$/ },
   // The app's pattern leaves out the terminal recording's line, which names
   // the same fault: a recording that started on the full disk is a leak from
   // the environment, not the session's refusal this row checks.
@@ -7390,7 +9941,7 @@ function attachDiskImage(image: string, mountpoint: string) {
 }
 
 function fillDisk(mountpoint: string) {
-  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > '${mountpoint}/.filler' 2>/dev/null; true`]);
+  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > ${shellQuote(join(mountpoint, ".filler"))} 2>/dev/null; true`]);
 }
 
 type GridAttempt = { entered: boolean; said: string };
@@ -7418,10 +9969,41 @@ function gridComposerText(pane: string): string {
     .join("\n");
 }
 
+test("a prompt counts as accepted and not delivered only from a log line that ends in a newline", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-pending-prompt-"));
+  try {
+    const log = join(dir, "log.jsonl");
+    const prompt = "Grid token T309.";
+    const whole = '{"v":1,"seq":41,"ts":1,"kind":"input_accepted","id":41,"text":"Grid token T309.","crc":"00000000"}';
+    const delivered = '{"v":1,"seq":42,"ts":2,"kind":"input_delivered","id":41,"crc":"00000000"}';
+    const earlier = '{"v":1,"seq":40,"ts":0,"kind":"turn_committed","turn":3,"crc":"00000000"}\n';
+    // The record is on disk with its newline: the app restores it.
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(true);
+    // Every byte but the newline: the app cuts it, so nothing is pending.
+    writeFileSync(log, `${earlier}${whole}`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    // Delivered, or another prompt: nothing is pending either.
+    writeFileSync(log, `${earlier}${whole}\n${delivered}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, prompt)).toBe(false);
+    writeFileSync(log, `${earlier}${whole}\n`);
+    expect(hasPendingAcceptedPromptInLog(log, "Grid token T310.")).toBe(false);
+    expect(hasPendingAcceptedPromptInLog(join(dir, "none.jsonl"), prompt)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/// Whether the app will find `promptText` accepted and not delivered in the log. It reads what the app reads: a
+/// line counts once its newline is written, and bytes after the last newline are a torn tail that the app cuts when it
+/// opens the log (`Scanner` in log.zig). A full disk can stop a write one byte short, leaving the whole record
+/// without its newline.
 function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boolean {
   let lines: LogLine[];
   try {
-    lines = readFileSync(logPath, "utf8")
+    const text = readFileSync(logPath, "utf8");
+    lines = text
+      .slice(0, text.lastIndexOf("\n") + 1)
       .split("\n")
       .filter((line) => line.length > 0)
       .flatMap((line) => {
@@ -7450,9 +10032,11 @@ function hasPendingAcceptedPromptInLog(logPath: string, promptText: string): boo
 
 /// What a grid case saw, kept when one of its entries or checks fails, so a failure that shows only on one
 /// platform can be read afterwards. CI sets FX_E2E_ARTIFACT_DIR and uploads it after every shard, so a failed
-/// first try is kept even when its retry passes; elsewhere it goes under the system temp folder. Nothing is
-/// written for a case that passes.
-type GridTrial = { row: string; name: string; started: number; trail: string[]; kept: boolean };
+/// first try is kept even when its retry passes; elsewhere it goes under a folder of this run's own in the
+/// system temp folder, which is named on stderr. Each failure gets a folder of its own, so a retry's files never
+/// meet the first try's. Nothing is written for a case that passes, and nothing kept can replace the error the
+/// row failed with.
+type GridTrial = { row: string; name: string; started: number; trail: string[]; kept: boolean; dir?: string };
 
 let gridTrial: GridTrial | undefined;
 
@@ -7462,6 +10046,7 @@ function startGridTrial(row: string, fault: string, entry: GridEntry) {
   if (gridTrial?.row !== key) gridTrial = { row: key, name: "", started: Date.now(), trail: [], kept: false };
   gridTrial.name = `${row}-${fault}-${entry}`.replace(/[^A-Za-z0-9._-]+/g, "-");
   gridTrial.kept = false;
+  gridTrial.dir = undefined;
   noteGridTrial(`fault ${fault} begins`);
 }
 
@@ -7469,37 +10054,454 @@ function noteGridTrial(line: string) {
   if (gridTrial) gridTrial.trail.push(`+${Date.now() - gridTrial.started}ms ${line}`);
 }
 
+/// The folder every failure of this run goes under: FX_E2E_ARTIFACT_DIR, or else one made for this run.
+let gridFallbackBase: string | undefined;
+
+function gridArtifactBase(): string {
+  const named = process.env.FX_E2E_ARTIFACT_DIR;
+  if (named) return named;
+  gridFallbackBase ??= mkdtempSync(join(tmpdir(), "fx-grid-evidence-"));
+  return gridFallbackBase;
+}
+
+/// A folder name for a case, within the 255 bytes a name may have once `mkdtempSync` adds its own. A long case name
+/// keeps its start and a hash of the whole, and `trail.txt` holds the whole.
+function gridFolderName(name: string): string {
+  const room = 200;
+  if (name.length <= room) return name;
+  return `${name.slice(0, room - 13)}-${createHash("sha256").update(name).digest("hex").slice(0, 12)}`;
+}
+
+/// This failure's own folder, made when the first file is kept.
 function gridEvidenceDir(): string | undefined {
   if (!gridTrial) return undefined;
-  const dir = join(process.env.FX_E2E_ARTIFACT_DIR || join(tmpdir(), "fx-grid-evidence"), gridTrial.name);
-  mkdirSync(dir, { recursive: true });
-  return dir;
+  if (gridTrial.dir === undefined) {
+    try {
+      const base = gridArtifactBase();
+      mkdirSync(base, { recursive: true });
+      gridTrial.dir = mkdtempSync(join(base, `${gridFolderName(gridTrial.name)}-`));
+      if (!process.env.FX_E2E_ARTIFACT_DIR) console.error(`grid evidence kept in ${gridTrial.dir}`);
+    } catch {
+      // Nowhere to keep the evidence. The error the row failed with is the one that matters.
+    }
+  }
+  return gridTrial.dir;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/// Keeps one file of the evidence, from `content` that has it at once. A step that fails is told in
+/// `<file>.failed.txt`, and never throws: the evidence is read after the row has failed, so it must not replace the
+/// row's own error. It is done when the call returns, so the row can delete its folders next.
+function keepGridFile(dir: string, file: string, content: () => string | Buffer) {
+  try {
+    writeFileSync(join(dir, file), content());
+  } catch (error) {
+    tellGridFailure(dir, file, error);
+  }
+}
+
+/// `keepGridFile` for content that takes a moment, such as a capture of the pane.
+async function keepGridFileLater(dir: string, file: string, content: () => string | Promise<string>) {
+  try {
+    writeFileSync(join(dir, file), await content());
+  } catch (error) {
+    tellGridFailure(dir, file, error);
+  }
+}
+
+function tellGridFailure(dir: string, file: string, error: unknown) {
+  try {
+    writeFileSync(join(dir, `${file}.failed.txt`), `${describeError(error)}\n`);
+  } catch {
+    // The folder itself cannot be written, so there is nowhere left to say so.
+  }
 }
 
 /// The app's screen at the moment its entry failed: what the pane showed, everything scrolled off it, and
-/// whether the app was still running. Only the process's state is listed, never its path or command line.
+/// whether the app was still running. Only the process's state is listed, never its path or command line. When
+/// the app has already exited there is no process to list, so the file says how it ended.
 async function keepGridScreen(session: TmuxSession, token: string) {
   const dir = gridEvidenceDir();
   if (!dir) return;
-  writeFileSync(join(dir, `${token}-pane.txt`), await session.capturePane());
-  writeFileSync(join(dir, `${token}-scrollback.txt`), await session.captureFullScrollback());
-  const alive = Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(session.processPid())]);
-  writeFileSync(join(dir, `${token}-process.txt`), alive.stdout.toString());
+  await keepGridFileLater(dir, `${token}-pane.txt`, () => session.capturePane());
+  await keepGridFileLater(dir, `${token}-scrollback.txt`, () => session.captureFullScrollback());
+  await keepGridFileLater(dir, `${token}-process.txt`, () => {
+    try {
+      const pid = session.processPid();
+      const listed = answeredToolRun(Bun.spawnSync(["ps", "-o", "pid,stat,etime", "-p", String(pid)], { timeout: 10_000 }), `ps -o pid,stat,etime -p ${pid}`);
+      // `ps` exits 1 for a process that has gone since the pid was read.
+      if (listed.exitCode !== 0) throw new Error(`ps exited ${listed.exitCode} for process ${pid}`);
+      return listed.stdout.toString();
+    } catch (error) {
+      // A ps or pgrep that failed, such as one that did not answer, says
+      // nothing about the process: the evidence file names that failure,
+      // not "no process".
+      if (error instanceof ProcessToolFailed) throw error;
+      return `no process: ${describeError(error)}\nrecorded exit status: ${session.recordedExitStatus() ?? "none"}\n`;
+    }
+  });
 }
 
-/// The case's files after a failure: the timing so far, the error, the session's log and folder, and the
-/// app's traces and stderr. Once per case.
+/// A folder's listing, `ls -lao`, which says why it can't be read when it can't.
+function listGridFolder(folder: string): string {
+  const listed = Bun.spawnSync(["ls", "-lao", folder]);
+  if (listed.exitCode !== 0) throw new Error(`ls exited ${listed.exitCode}: ${listed.stderr.toString().trim()}`);
+  return listed.stdout.toString();
+}
+
+/// The sessions in the case's store other than the one it started from: what a new session made. At most five.
+function gridNewSessions(c: GridCase): string[] {
+  try {
+    return readdirSync(storeRoot(c.fixture.home))
+      .filter((name) => /^[A-Za-z0-9_-]{12}$/.test(name) && name !== c.id)
+      .sort()
+      .slice(0, 5);
+  } catch {
+    return [];
+  }
+}
+
+/// Copies the folder `from` to `to` file by file, so one file that can't be read keeps back only itself: its error
+/// words may not name it, so each failure comes back as a line that starts with the path that failed.
+function copyGridFolder(from: string, to: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(from);
+    mkdirSync(to, { recursive: true });
+  } catch (error) {
+    return [`${from}: ${describeError(error)}`];
+  }
+  const failed: string[] = [];
+  for (const name of names) {
+    const source = join(from, name);
+    try {
+      if (statSync(source).isDirectory()) failed.push(...copyGridFolder(source, join(to, name)));
+      else writeFileSync(join(to, name), readFileSync(source));
+    } catch (error) {
+      failed.push(`${source}: ${describeError(error)}`);
+    }
+  }
+  return failed;
+}
+
+/// The case's files after a failure: the timing so far, the error, the log and folder of the session it started
+/// from and of every other one in the store (a new session's), fx's last crash report when there is one, and the
+/// app's traces and stderr. Once per failure, and all of it kept when the call returns.
 function keepGridEvidence(c: GridCase, error: unknown) {
   if (!gridTrial || gridTrial.kept) return;
   gridTrial.kept = true;
-  const dir = gridEvidenceDir()!;
-  writeFileSync(join(dir, "trail.txt"), `${gridTrial.name}\n${gridTrial.trail.join("\n")}\n`);
-  writeFileSync(join(dir, "error.txt"), `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
-  const folder = join(storeRoot(c.fixture.home), c.id);
-  Bun.spawnSync(["cp", "-p", c.log, join(dir, "log.jsonl")]);
-  writeFileSync(join(dir, "session-folder.txt"), Bun.spawnSync(["ls", "-lao", folder]).stdout.toString());
-  Bun.spawnSync(["cp", "-Rp", c.harness, join(dir, "harness")]);
+  const dir = gridEvidenceDir();
+  if (!dir) return;
+  const trial = gridTrial;
+  const root = storeRoot(c.fixture.home);
+  keepGridFile(dir, "trail.txt", () => `${trial.name}\n${trial.trail.join("\n")}\n`);
+  keepGridFile(dir, "error.txt", () => `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  keepGridFile(dir, "log.jsonl", () => readFileSync(c.log));
+  keepGridFile(dir, "session-folder.txt", () => listGridFolder(join(root, c.id)));
+  keepGridFile(dir, "sessions-folder.txt", () => listGridFolder(root));
+  for (const id of gridNewSessions(c)) {
+    keepGridFile(dir, `new-${id}-log.jsonl`, () => readFileSync(join(root, id, "log.jsonl")));
+    keepGridFile(dir, `new-${id}-folder.txt`, () => listGridFolder(join(root, id)));
+  }
+  const crash = join(c.fixture.home, ".fx", "diagnostics", "last-crash.jsonl");
+  if (existsSync(crash)) keepGridFile(dir, "last-crash.jsonl", () => readFileSync(crash));
+  const failed = copyGridFolder(c.harness, join(dir, "harness"));
+  if (failed.length > 0) keepGridFile(dir, "harness.failed.txt", () => `${failed.join("\n")}\n`);
 }
+
+/// Runs `body` with FX_E2E_ARTIFACT_DIR naming a fresh folder, then puts the grid's own state back.
+async function withGridEvidenceFolder(body: (base: string) => Promise<void>) {
+  const base = mkdtempSync(join(tmpdir(), "fx-grid-evidence-test-"));
+  const saved = process.env.FX_E2E_ARTIFACT_DIR;
+  process.env.FX_E2E_ARTIFACT_DIR = join(base, "artifacts");
+  try {
+    await body(base);
+  } finally {
+    if (saved === undefined) delete process.env.FX_E2E_ARTIFACT_DIR;
+    else process.env.FX_E2E_ARTIFACT_DIR = saved;
+    gridTrial = undefined;
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test("the grid keeps the screen of an app that has exited, and the error the row failed with is the one that comes out", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    startGridTrial("exited", "none", "app-id");
+    // fx has gone: its pane has no process, and the helper says so by throwing.
+    const exited = {
+      capturePane: async () => "the pane",
+      captureFullScrollback: async () => "the scrollback",
+      processPid: (): number => {
+        throw new Error("tmux pane process 4242 has 0 direct children");
+      },
+      recordedExitStatus: () => 7,
+    } as unknown as TmuxSession;
+    const original = new Error("app-id: the app neither showed its composer nor exited");
+    const thrown = await (async () => {
+      try {
+        throw original;
+      } catch (error) {
+        await keepGridScreen(exited, "T1");
+        throw error;
+      }
+    })().then(
+      () => undefined,
+      (error) => error,
+    );
+    expect(thrown).toBe(original);
+    const folders = readdirSync(join(base, "artifacts"));
+    expect(folders).toHaveLength(1);
+    const kept = (file: string) => readFileSync(join(base, "artifacts", folders[0]!, file), "utf8");
+    expect(kept("T1-pane.txt")).toBe("the pane");
+    expect(kept("T1-scrollback.txt")).toBe("the scrollback");
+    expect(kept("T1-process.txt")).toContain("tmux pane process 4242 has 0 direct children");
+    expect(kept("T1-process.txt")).toContain("recorded exit status: 7");
+
+    // A capture that fails is told in a file of its own, and the other files are still kept.
+    const broken = {
+      ...exited,
+      capturePane: async () => {
+        throw new Error("tmux: no such pane");
+      },
+    } as unknown as TmuxSession;
+    await keepGridScreen(broken, "T2");
+    expect(kept("T2-pane.txt.failed.txt")).toContain("tmux: no such pane");
+    expect(kept("T2-scrollback.txt")).toBe("the scrollback");
+  });
+});
+
+test("each failure of a grid case keeps its files in a folder of its own, also when the log is read-only", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const home = join(base, "home");
+    const id = "ABCDEFGHIJKL";
+    mkdirSync(join(storeRoot(home), id), { recursive: true });
+    const log = join(storeRoot(home), id, "log.jsonl");
+    const harness = join(base, "harness-source");
+    const c = { fixture: { root: base, home, workspace: base }, id, log, harness } as unknown as GridCase;
+    // Two failures of one case, as a failed try and CI's retry of it: the log is read-only at each.
+    for (const attempt of [1, 2]) {
+      if (existsSync(log)) chmodSync(log, 0o600);
+      writeFileSync(log, `log of try ${attempt}\n`);
+      chmodSync(log, 0o400);
+      rmSync(harness, { recursive: true, force: true });
+      mkdirSync(harness);
+      writeFileSync(join(harness, `stderr-T${attempt}.log`), `stderr of try ${attempt}\n`);
+      startGridTrial("crashed", "read-only", "app-id");
+      keepGridEvidence(c, new Error(`try ${attempt}`));
+    }
+    const artifacts = join(base, "artifacts");
+    const folders = readdirSync(artifacts);
+    expect(folders).toHaveLength(2);
+    for (const folder of folders) expect(folder.startsWith("crashed-read-only-app-id-")).toBe(true);
+    const seen = folders
+      .map((folder) => ({
+        error: readFileSync(join(artifacts, folder, "error.txt"), "utf8").split("\n")[0],
+        log: readFileSync(join(artifacts, folder, "log.jsonl"), "utf8"),
+        harness: readdirSync(join(artifacts, folder, "harness")),
+      }))
+      .sort((a, b) => a.log.localeCompare(b.log));
+    expect(seen).toEqual([
+      { error: "Error: try 1", log: "log of try 1\n", harness: ["stderr-T1.log"] },
+      { error: "Error: try 2", log: "log of try 2\n", harness: ["stderr-T2.log"] },
+    ]);
+  });
+});
+
+/// A case whose session `id` has a folder and a log in its own store, and a harness folder, all under `base`.
+function evidenceCase(base: string, id = "ABCDEFGHIJKL"): GridCase {
+  const home = join(base, "home");
+  mkdirSync(join(storeRoot(home), id), { recursive: true });
+  const log = join(storeRoot(home), id, "log.jsonl");
+  writeFileSync(log, "the log\n");
+  const harness = join(base, "harness-source");
+  mkdirSync(harness);
+  writeFileSync(join(harness, "stderr-T1.log"), "the stderr\n");
+  return { fixture: { root: base, home, workspace: base }, id, log, harness };
+}
+
+/// The one folder a failure kept its files in, under `base/artifacts`.
+function keptFolder(base: string): string {
+  const folders = readdirSync(join(base, "artifacts"));
+  expect(folders).toHaveLength(1);
+  return join(base, "artifacts", folders[0]!);
+}
+
+test("a grid failure with nowhere to keep evidence keeps none, and the error the row failed with is the one that comes out", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    // FX_E2E_ARTIFACT_DIR names a regular file, so no folder can be made under it.
+    const blocker = join(base, "not-a-folder");
+    writeFileSync(blocker, "a file\n");
+    process.env.FX_E2E_ARTIFACT_DIR = blocker;
+    const c = evidenceCase(base);
+    const original = new Error("the row failed");
+    startGridTrial("blocked", "none", "app-id");
+    const session = { capturePane: async () => "pane", captureFullScrollback: async () => "scrollback", processPid: () => process.pid, recordedExitStatus: () => null } as unknown as TmuxSession;
+    const thrown = await (async () => {
+      try {
+        throw original;
+      } catch (error) {
+        await keepGridScreen(session, "T1");
+        keepGridEvidence(c, error);
+        throw error;
+      }
+    })().then(
+      () => undefined,
+      (error) => error,
+    );
+    expect(thrown).toBe(original);
+    expect(readFileSync(blocker, "utf8")).toBe("a file\n");
+    expect(gridTrial?.dir).toBeUndefined();
+  });
+});
+
+test("a grid failure keeps what it can when its log, its session folder or its harness is missing, and says what failed", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    rmSync(c.log);
+    rmSync(join(storeRoot(c.fixture.home), c.id), { recursive: true });
+    rmSync(c.harness, { recursive: true });
+    startGridTrial("missing", "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const kept = keptFolder(base);
+    const text = (file: string) => readFileSync(join(kept, file), "utf8");
+    expect(text("log.jsonl.failed.txt")).toContain("ENOENT");
+    expect(text("log.jsonl.failed.txt")).toContain(c.log);
+    expect(text("session-folder.txt.failed.txt")).toContain("ls exited");
+    expect(text("harness.failed.txt")).toStartWith(`${c.harness}: `);
+    expect(text("harness.failed.txt")).toContain("ENOENT");
+    // The files that could be kept are kept beside the ones that could not.
+    expect(text("error.txt")).toContain("the row failed");
+    expect(text("trail.txt")).toContain("missing-none-app-id");
+    expect(existsSync(join(kept, "log.jsonl"))).toBe(false);
+    expect(existsSync(join(kept, "session-folder.txt"))).toBe(false);
+    expect(existsSync(join(kept, "harness"))).toBe(false);
+  });
+});
+
+test.skipIf(fileModesIgnored)("a grid failure's note on a harness it could not copy names the file that failed", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const unreadable = join(c.harness, "trace-T1.log");
+    writeFileSync(unreadable, "the trace\n");
+    chmodSync(unreadable, 0o000);
+    try {
+      startGridTrial("unreadable", "none", "app-id");
+      keepGridEvidence(c, new Error("the row failed"));
+      const kept = keptFolder(base);
+      expect(readFileSync(join(kept, "harness.failed.txt"), "utf8")).toStartWith(`${unreadable}: `);
+      // The file that can't be read keeps back only itself.
+      expect(readFileSync(join(kept, "harness", "stderr-T1.log"), "utf8")).toBe("the stderr\n");
+      expect(existsSync(join(kept, "harness", "trace-T1.log"))).toBe(false);
+    } finally {
+      chmodSync(unreadable, 0o600);
+    }
+  });
+});
+
+test("a grid failure's process file says there is no process when ps finds none, and lists the process when fx is alive", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    startGridTrial("process", "none", "app-id");
+    const session = (pid: number, status: number | null) =>
+      ({ capturePane: async () => "pane", captureFullScrollback: async () => "scrollback", processPid: () => pid, recordedExitStatus: () => status }) as unknown as TmuxSession;
+    // A pid that has gone since it was read: `ps` exits 1, and the file says how fx ended.
+    await keepGridScreen(session(2 ** 22 + 12345, 137), "GONE");
+    // No exit status was recorded.
+    await keepGridScreen(session(2 ** 22 + 12345, null), "UNKNOWN");
+    // A live process is listed by its state and age, never by its command line.
+    await keepGridScreen(session(process.pid, null), "ALIVE");
+    const kept = keptFolder(base);
+    const text = (file: string) => readFileSync(join(kept, file), "utf8");
+    expect(text("GONE-process.txt")).toContain("no process: ps exited 1 for process");
+    expect(text("GONE-process.txt")).toContain("recorded exit status: 137");
+    expect(text("UNKNOWN-process.txt")).toContain("recorded exit status: none");
+    expect(text("ALIVE-process.txt")).toContain(String(process.pid));
+    expect(text("ALIVE-process.txt")).not.toContain("no process");
+    expect(text("ALIVE-process.txt").split("\n")[0]).not.toContain("COMMAND");
+  });
+});
+
+test("a grid failure keeps the log and folder of a new session, the list of the store, and fx's last crash report when there is one", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const root = storeRoot(c.fixture.home);
+    // A session the case created, beside the one it started from, and a folder that is no session.
+    mkdirSync(join(root, "NEWSESSION12"));
+    writeFileSync(join(root, "NEWSESSION12", "log.jsonl"), "the new log\n");
+    mkdirSync(join(root, "not-a-session"));
+    startGridTrial("new", "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const first = keptFolder(base);
+    expect(readFileSync(join(first, "new-NEWSESSION12-log.jsonl"), "utf8")).toBe("the new log\n");
+    expect(readFileSync(join(first, "new-NEWSESSION12-folder.txt"), "utf8")).toContain("log.jsonl");
+    expect(readFileSync(join(first, "sessions-folder.txt"), "utf8")).toContain("NEWSESSION12");
+    expect(readFileSync(join(first, "log.jsonl"), "utf8")).toBe("the log\n");
+    expect(readdirSync(first).filter((name) => name.startsWith("new-"))).toHaveLength(2);
+    // No crash report, none kept.
+    expect(existsSync(join(first, "last-crash.jsonl"))).toBe(false);
+
+    mkdirSync(join(c.fixture.home, ".fx", "diagnostics"), { recursive: true });
+    writeFileSync(join(c.fixture.home, ".fx", "diagnostics", "last-crash.jsonl"), "the crash\n");
+    startGridTrial("new", "read-only", "app-id");
+    keepGridEvidence(c, new Error("the row failed again"));
+    const second = readdirSync(join(base, "artifacts")).map((name) => join(base, "artifacts", name)).find((dir) => dir !== first)!;
+    expect(readFileSync(join(second, "last-crash.jsonl"), "utf8")).toBe("the crash\n");
+  });
+});
+
+test("a grid failure with no FX_E2E_ARTIFACT_DIR keeps its files in a folder this run made, and says where", async () => {
+  const savedTmp = process.env.TMPDIR;
+  const savedErr = console.error;
+  const base = mkdtempSync(join(tmpdir(), "fx-grid-fallback-test-"));
+  const saidTo: string[] = [];
+  try {
+    await withGridEvidenceFolder(async (inner) => {
+      delete process.env.FX_E2E_ARTIFACT_DIR;
+      process.env.TMPDIR = base;
+      gridFallbackBase = undefined;
+      console.error = (line: string) => saidTo.push(line);
+      const c = evidenceCase(inner);
+      startGridTrial("fallback", "none", "app-id");
+      keepGridEvidence(c, new Error("the first failure"));
+      const runFolder = gridFallbackBase!;
+      expect(runFolder.startsWith(join(base, "fx-grid-evidence-"))).toBe(true);
+      expect(runFolder).not.toBe(join(base, "fx-grid-evidence"));
+      // Another failure of the same run goes under the same folder, in a folder of its own.
+      startGridTrial("fallback", "read-only", "app-id");
+      keepGridEvidence(c, new Error("the second failure"));
+      const kept = readdirSync(runFolder);
+      expect(kept).toHaveLength(2);
+      expect(readdirSync(base)).toEqual([basename(runFolder)]);
+      // `readdirSync` has no fixed order, and macOS lists these two folders the other way round from Linux.
+      expect([...saidTo].sort()).toEqual(kept.map((name) => `grid evidence kept in ${join(runFolder, name)}`).sort());
+    });
+  } finally {
+    console.error = savedErr;
+    if (savedTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmp;
+    gridFallbackBase = undefined;
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a grid case with a long name keeps its evidence in a shortened folder, and the whole name is in the trail", async () => {
+  await withGridEvidenceFolder(async (base) => {
+    const c = evidenceCase(base);
+    const row = "r".repeat(300);
+    startGridTrial(row, "none", "app-id");
+    keepGridEvidence(c, new Error("the row failed"));
+    const kept = keptFolder(base);
+    const folder = basename(kept);
+    expect(Buffer.byteLength(folder)).toBeLessThanOrEqual(255);
+    expect(folder.startsWith("r".repeat(100))).toBe(true);
+    // Two names that start alike but end differently get different folders.
+    expect(gridFolderName(`${row}-a`)).not.toBe(gridFolderName(`${row}-b`));
+    expect(readFileSync(join(kept, "trail.txt"), "utf8").split("\n")[0]).toBe(`${row}-none-app-id`);
+    expect(readFileSync(join(kept, "log.jsonl"), "utf8")).toBe("the log\n");
+  });
+});
 
 /// Enters the case through `entry` and asks for `token`. Under `limit`, the
 /// host runs with that file-size limit.
@@ -7536,10 +10538,11 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
       const args = entry === "app-id" ? `--resume ${c.id}` : entry === "app-last" ? "-c" : "";
       const stderrPath = join(c.harness, `stderr-${token}.log`);
       writeFileSync(stderrPath, "");
-      let cmd = `${FX_BIN} ${args}`;
+      let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
-        cmd = join(c.harness, `limited-${token}.sh`);
-        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec '${FX_BIN}' ${args}\n`, { mode: 0o700 });
+        const script = join(c.harness, `limited-${token}.sh`);
+        writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        cmd = shellQuote(script);
       }
       const paneShowsRestoredPrior = (pane: string) =>
         acceptRestoredPrior &&
@@ -7558,21 +10561,31 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
         }
       };
       try {
-        // Either the composer shows or the app refuses and exits.
+        // Either the composer shows, the app refuses and exits, or, for a
+        // session another fx holds, the picker shows its busy row.
         let settled = false;
         const died = (async () => {
           while (!settled && !exited()) await Bun.sleep(50);
           return "exited" as const;
         })();
-        let started: "composer" | "restored" | "neither" | "exited" = await Promise.race([
+        const composerOrBusy = (pane: string) =>
+          pane.includes(GRID_BUSY_ROW) || (hasEmptyComposer(pane) && !/^Sessions \d+ /m.test(pane));
+        let started: "composer" | "restored" | "busy" | "neither" | "exited" = await Promise.race([
           acceptRestoredPrior
-            ? session.waitForPane(paneShowsRestoredPrior, TIMEOUT).then(() => "restored" as const, () => "neither" as const)
-            : session.waitForComposer(TIMEOUT).then(() => "composer" as const, () => "neither" as const),
+            ? session.waitForPane((pane) => paneShowsRestoredPrior(pane) || pane.includes(GRID_BUSY_ROW), TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "restored" as const),
+                () => "neither" as const,
+              )
+            : session.waitForPane(composerOrBusy, TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "composer" as const),
+                () => "neither" as const,
+              ),
           died,
         ]);
         settled = true;
         if (started === "neither" && exited()) started = "exited";
         if (started === "exited") return { entered: false, said: readFileSync(stderrPath, "utf8") };
+        if (started === "busy") return { entered: false, said: GRID_BUSY_ROW };
         if (started === "neither") throw new Error(`${entry}: the app neither showed its composer nor exited`);
         if (started === "restored") {
           await session.sendKeys("C-u");
@@ -7646,8 +10659,27 @@ function expectGridHistory(exit: GridExit, body: string, label: string) {
 function expectLogKept(faulted: Buffer, after: Buffer, exit: GridExit, fault: GridFault, label: string) {
   if (fault !== "lost-blob") return expect(after.equals(faulted), `${label} log unchanged`).toBe(true);
   expect(after.subarray(0, faulted.length).equals(faulted), `${label} log kept`).toBe(true);
-  const added = after.subarray(faulted.length).toString("utf8").trimEnd().split("\n").filter(Boolean).map((line) => JSON.parse(line).kind);
+  // The open that refused ended on its own, so the log it left is complete.
+  const added = parseEndedJsonlLines<any>(after.subarray(faulted.length).toString("utf8")).map((line) => line.kind);
   expect(added, label).toEqual(exit.startsWith("crashed") ? ["turn_interrupted", "closed"] : ["closed"]);
+}
+
+/// The case's log after its entries. On a real full disk, a resume's
+/// continued turn can open its log turn and then fail to save; the prompt's
+/// turn never continues another turn's log turn, so it closes that one as
+/// superseded and writes the continuation again (F5 in
+/// `tests/tla/turn_cancel/design/DESIGN.md`). Such a log turn holds only its
+/// continuation marker, and the next one starts with it, so no content goes.
+/// Every other case supersedes nothing.
+function gridLogLines(c: GridCase, fault: GridFault, label: string): LogLine[] {
+  if (fault !== "full-disk" || !REAL_FULL_DISK) return logLines(c.fixture.home, c.id);
+  const lines = logLinesWithCopies(c.fixture.home, c.id) as (LogLine & { turn?: number })[];
+  const itemsOf = (turn: number | undefined) => lines.filter((line) => line.turn === turn && line.kind === "item").map((line) => line.type);
+  for (const superseded of lines.filter((line) => line.type === "superseded")) {
+    expect(itemsOf(superseded.turn), `${label}: superseded turn ${superseded.turn}`).toEqual(["turn_continued", "superseded"]);
+    expect(itemsOf(superseded.turn! + 1)[0], `${label}: the turn after superseded turn ${superseded.turn}`).toBe("turn_continued");
+  }
+  return lines;
 }
 
 let gridTokens = 0;
@@ -7752,10 +10784,11 @@ async function gridRow(exit: GridExit, entry: GridEntry) {
           const tail = readFileSync(c.log).subarray(-160);
           expect(tail.at(-1), `${label}: the log ends in ${JSON.stringify(tail.toString("utf8"))}`).toBe(0x0a);
           expectWholeLog(c.fixture, c.id);
-          const reasons = logLines(c.fixture.home, c.id).filter((line) => line.kind === "turn_interrupted").map((line) => line.reason);
+          const lines = gridLogLines(c, fault, label);
+          const reasons = lines.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason);
           if (exit === "cancelled") expect(reasons, label).toContain("cancel");
           if (exit === "crashed" || exit === "crashed-mid-tool") expect(reasons, label).toContain("crash");
-          expect(logLines(c.fixture.home, c.id).map((line) => line.kind).at(-1), label).toBe("closed");
+          expect(lines.map((line) => line.kind).at(-1), label).toBe("closed");
         }
       } catch (error) {
         keepGridEvidence(c, error);

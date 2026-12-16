@@ -2,35 +2,32 @@ const std = @import("std");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
-const agent_steps = @import("../config/agent_steps.zig");
-const env_settings = @import("../config/env_settings.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const shortcut_rules = @import("../shortcuts/shortcuts.zig");
-const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
-const oauth_transport = @import("../auth/oauth_transport.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
-const request_recovery = @import("../agent/runtime/request_recovery.zig");
+const closer = @import("../agent/runtime/closer.zig");
+const mcp_host = @import("../mcp_host/host.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
 const shared_theme = @import("../shared/theme.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
+const job_stop = @import("../shared/job_stop.zig");
+const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
-const workspace_access = @import("../workspace/workspace_access.zig");
-const update_target = @import("../upgrade/update_target.zig");
-const notification_sound = @import("../notifications/sound.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
-const compactor = @import("../compactor/compactor.zig");
 const types = @import("../shared/types.zig");
+const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
+const wait = @import("../wait/wait.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
+const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 
@@ -39,26 +36,86 @@ const Metrics = types.Metrics;
 const PermissionMode = types.PermissionMode;
 const CursorPosition = shell_runtime.CursorPosition;
 const TerminalState = shell_runtime.TerminalState;
+const launch_cursor = shell_runtime.launch_cursor;
+const LaunchCursor = launch_cursor.LaunchCursor;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes, clears fx's program status, and ends with a newline
-/// before the next shell prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ program_status.clear_sequence;
+/// Resets terminal modes and the text color and background a theme may have set,
+/// clears fx's terminal title and program status (plus OSC 9;4 progress when
+/// the terminal supports it), and ends with a newline before the next shell
+/// prompt.
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ program_status.clear_sequence;
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
-/// Original handlers, written at bootstrap and restored at shutdown.
-/// Signal context never mutates them.
+/// Original handlers, written at bootstrap and restored at shutdown. Null
+/// for a signal the install left ignored. Signal context never mutates them.
 var old_sigterm_action: ?std.posix.Sigaction = null;
 var old_sighup_action: ?std.posix.Sigaction = null;
+/// From the install to the uninstall, which claims the end of fx even when
+/// SIGINT alone has the close handler.
+var close_handlers_installed = false;
+
+/// The restore the close handlers chose, for the closer's cut of an exit that
+/// had not given the terminal back yet. Written with the handlers.
+var cut_restore: []const u8 = abnormal_exit_restore;
+
+/// Set once the exit gave the terminal back, so neither a cut nor a close
+/// signal during the exit restores it a second time.
+var terminal_given_back: std.atomic.Value(bool) = .init(false);
+
+/// The exit's last words, kept as the exit learns them so a cut can write
+/// them from the closer thread or a signal handler: the notices no frame
+/// showed (`OwedNotices`), the line that counts the prompts the exit dropped
+/// before they started, then the resume line.
+var cut_owed_notices: [owed_notices_max_bytes]u8 = undefined;
+var cut_owed_notices_len: std.atomic.Value(usize) = .init(0);
+var cut_unsent_line: [exit_prompts_line_max_bytes]u8 = undefined;
+var cut_unsent_line_len: std.atomic.Value(usize) = .init(0);
+var cut_resume_line: [512]u8 = undefined;
+var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
+
+/// Set by `beginExit`. Only an exit that began writes its last words once:
+/// a host that never began one, as the unit tests' apps, writes its own.
+var exit_began: std.atomic.Value(bool) = .init(false);
+
+/// The exit's own lines on the terminal once it gave the terminal back: the
+/// line that says fx is stopping, its erase, and the last words. Each writer
+/// takes `exit_screen_lock` with the close signals blocked on its thread, so
+/// a close signal's handler never waits on a lock its own thread holds, and
+/// the line, its erase, and the words never interleave
+/// (`tests/tla/tui_close/TuiClose.tla` LineClean).
+var exit_screen_lock: std.atomic.Value(bool) = .init(false);
+/// Under the lock: taken by the first of the exit's own end, a cut, or a
+/// close signal's handler, which writes the last words, so they appear once
+/// and no stopping line comes after them.
+var exit_lines_taken = false;
+/// Under the lock: the stopping line is on the screen, so the end that takes
+/// the last words erases it first.
+var stopping_line_shown = false;
+/// Each form of the stopping line in fx's own theme, kept by `beginExit`
+/// before the closer can show one (`ui_render.stopping_line_forms`).
+var stopping_lines: [ui_render.stopping_line_forms.len][96]u8 = undefined;
+var stopping_line_lens: [ui_render.stopping_line_forms.len]usize = @splat(0);
+/// Puts the cursor back on the stopping line's first column once it is
+/// written. A terminal that rewraps the line when the pane narrows keeps the
+/// cursor there, at the start of the rows the line then takes.
+const stopping_line_park = "\r";
+/// Erases the stopping line: from the cursor, on its first column, to the end
+/// of the screen. Below it is nothing but the line, so this clears every row
+/// a rewrap gave it, and it never moves up, so no row above the line is
+/// touched on any terminal.
+const stopping_line_erase = "\r\x1b[J";
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -73,31 +130,38 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Kills the process groups of fx's runs in flight, restores terminal state,
-/// stops the hook groups, installs the default disposition, and re-raises.
-/// `closerMain` reaches this too, so the TUI's close path stops hook groups
-/// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
-/// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
-/// and `raise(3)`.
+/// Kills every child a signal stops, fx's runs in flight and the hook groups
+/// among them, restores terminal state, installs the default disposition,
+/// and re-raises. A terminal is left to its launcher's watchdog, which ends
+/// the shell's group once fx's end closes its pipe. The closer reaches this
+/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
+/// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
     // A sign-in helper or git runs in a group of its own, so the terminal's
     // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
-    // `NoGroupAfterEnd`). The closer has already stopped them with `stopAll`.
+    // `NoGroupAfterEnd`). The closer has already stopped them in its pass.
     process_group.killLive();
-    restoreFoundTty(std.posix.STDIN_FILENO);
-    // Signal context cannot recover from a failed async-signal-safe write.
-    _ = std.c.write(
-        std.posix.STDOUT_FILENO,
-        restore.ptr,
-        restore.len,
-    );
+    // The exit already gave the terminal back, as a third Ctrl+C during the
+    // exit finds it: the restore again would move the shell's cursor.
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Signal context cannot recover from a failed async-signal-safe write.
+        _ = std.c.write(
+            std.posix.STDOUT_FILENO,
+            restore.ptr,
+            restore.len,
+        );
+    }
+    // A close signal after the exit kept its last words, such as one after
+    // its own end claimed the exit, still says them.
+    writeExitLines();
 
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    hooks_host.killLiveGroups();
     std.posix.sigaction(sig, &default_action, null);
     _ = std.c.raise(sig);
 }
@@ -106,137 +170,587 @@ fn abnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
 }
 
+fn progressAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
+    abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, sig);
+}
+
 fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
 }
 
-/// SIGINT, SIGTERM, and SIGHUP close fx: an outside interrupt, a closed window,
-/// a logout, or a reboot. The handler only wakes `closerMain`, which saves
-/// the model request in flight outside signal context, marked as a clean
-/// close, so the next launch
-/// resumes it without counting a crash (`RequestRecovery.closeActive`,
-/// `tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). It then restores
-/// the terminal and re-raises as the handler did before. Without that
-/// thread, the handler restores and re-raises itself. A terminal that hangs
-/// up closes fx the same way (`closeOnHangup`).
-var close_pipe: [2]std.posix.fd_t = .{ -1, -1 };
-var close_signal: std.atomic.Value(i32) = .init(0);
-var closer_tmux = false;
-var closer_started = false;
-
-/// Must remain async-signal-safe: one atomic exchange and one `write(2)`.
-fn closeSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    if (close_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) != null) return;
-    const byte = [1]u8{1};
-    _ = std.c.write(close_pipe[1], &byte, 1);
-}
-
-fn closerMain() void {
-    var byte: [1]u8 = undefined;
-    while (true) {
-        const read = std.c.read(close_pipe[0], &byte, 1);
-        if (read == 1) break;
-        if (read < 0 and std.posix.errno(read) == .INTR) continue;
-        return;
-    }
-    const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
-    const saved = request_recovery.RequestRecovery.closeActive();
-    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
-    // After the save, so a helper killed here cannot change the saved
-    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
-    process_group.stopAll();
-    if (closer_tmux) {
-        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
-    } else {
-        abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
-    }
-}
-
 /// A terminal that hangs up is a closed window too, and fx often sees the
-/// hang-up before SIGHUP. With a turn running, fx closes here as `closerMain`
-/// does: it saves the request in flight marked clean and ends by SIGHUP, so
-/// the turn stays open and the next launch resumes it
-/// (`tests/tla/recovery/Resume.tla` Close). A graceful shutdown would cancel
-/// the turn as Esc does, and nothing would send it again. Returns only when
-/// no turn is running.
+/// hang-up before SIGHUP. With any agent's turn running, main's, another
+/// instance's, or a subagent's, fx closes here as the closer does: it saves
+/// every request in flight marked clean and ends by SIGHUP. Each turn stays
+/// open, and the next launch resumes main's and each instance's turn
+/// (`tests/tla/recovery/Resume.tla` Close, `tests/tla/tui_close/HangupClose.tla`
+/// RunningResumes); a subagent's work ends interrupted, and its report goes to
+/// main. A graceful shutdown would cancel those turns as Esc does, and nothing
+/// would send them again.
+/// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
-        // The terminal's hang-up never reached a sign-in helper or git in a
-        // group of its own, and releasing the terminal next puts SIGHUP's
-        // default back, so stop them first
-        // (`tests/tla/process_group/ProcessGroup.tla` `ForeignRestore`).
-        process_group.stopAll();
+        // The exit that follows keeps this deadline (`closer.beginExit`).
+        _ = close_latch.setEndDeadline(closer.waitsEndFrom(io_mod.awakeMilliTimestamp()));
+        // The terminal's hang-up never reached a sign-in helper, git, or a
+        // hook in a group of its own, nor a terminal's job-control command,
+        // and releasing the terminal next puts SIGHUP's default back. So the
+        // close's own stop runs first: no child starts from here on, and every
+        // one stops by how it stops, terminals included
+        // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
+        // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
+        closer.stopEveryChild();
         return;
     }
-    const saved = request_recovery.RequestRecovery.closeActive();
+    // The window's SIGHUP often comes with the hang-up. Only one of the two
+    // closes: when the signal came first, its closer ends fx.
+    closer.claimClose();
+    const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
-    process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+    } else if (terminal_progress.supported()) {
+        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, std.posix.SIG.HUP);
     } else {
         abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
     }
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
-    std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
-}
-
-/// Starts the closer once per process. False when it cannot run.
-fn startCloser(tmux: bool) bool {
-    if (closer_started) return true;
-    // Close-on-exec, so the commands and servers fx starts do not inherit it.
-    close_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
-    closer_tmux = tmux;
-    const thread = std.Thread.spawn(.{}, closerMain, .{}) catch |err| {
-        debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
-        _ = std.c.close(close_pipe[0]);
-        _ = std.c.close(close_pipe[1]);
-        close_pipe = .{ -1, -1 };
-        return false;
-    };
-    thread.detach();
-    closer_started = true;
-    return true;
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
 /// fx saves the request in flight and restores the tty and the screen before
 /// dying. Raw mode turns the terminal's own Ctrl-C into a key, so a SIGINT
 /// here comes from outside. Called before raw mode turns on, with the tty
-/// mode fx found at startup.
+/// mode fx found at startup. A signal that fx's parent ignored stays ignored
+/// (`signal_disposition.zig`).
 pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+    installAbnormalExitHandlersWithProgress(tmux, false, found);
+}
+
+fn installAbnormalExitHandlersWithProgress(
+    tmux: ?[]const u8,
+    progress_enabled: bool,
+    found: std.posix.termios,
+) void {
     if (!shell_runtime.supports_resize_signal) return;
     found_termios = found;
 
-    const handler: std.posix.Sigaction.handler_fn = if (startCloser(tmux != null))
-        closeSignalHandler
-    else if (tmux == null)
-        abnormalExitHandler
+    // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
+    // every request in flight marked clean, then this restore re-raises
+    // (`closer.zig`). Without the closer, the restore runs as the handler.
+    const finish: closer.Finish = if (tmux != null)
+        tmuxAbnormalExitHandler
+    else if (progress_enabled)
+        progressAbnormalExitHandler
     else
-        tmuxAbnormalExitHandler;
+        abnormalExitHandler;
+    cut_restore = if (tmux != null)
+        tmux_abnormal_exit_restore
+    else if (progress_enabled)
+        progress_abnormal_exit_restore
+    else
+        abnormal_exit_restore;
+    // Every close and cut asks the MCP servers to end before it kills them.
+    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
+    const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
 
-    var old_term: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.TERM, &act, &old_term);
-    old_sigterm_action = old_term;
-
-    var old_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.HUP, &act, &old_hup);
-    old_sighup_action = old_hup;
-
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    old_sigterm_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TERM, &act);
+    old_sighup_action = signal_disposition.installUnlessIgnored(std.posix.SIG.HUP, &act);
+    // The uninstall never puts SIGINT's old action back.
+    _ = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &act);
+    close_handlers_installed = true;
 }
 
-/// SIGINT keeps its close handler. The shutdown guard holds SIGINT ignored
-/// while the normal shutdown runs and restores this handler when it ends, so
-/// restoring SIGINT's old action here would cut that shutdown
-/// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
+/// Prepared before shutdown. The closer cannot borrow the app or wait on an allocator.
+pub const DeadlineRestart = struct {
+    argv: [:null]const ?[*:0]const u8,
+    envp: [:null]const ?[*:0]const u8,
+    keep_fd: ?i32,
+    replace: *const fn (*const DeadlineRestart) void,
+};
+
+pub const RestartPlan = union(enum) { none, unavailable, ready: DeadlineRestart };
+
+// Published with the exit finish in closer.beginExit. Only the deadline winner reads it.
+var deadline_restart: RestartPlan = .none;
+var exit_save_failed: std.atomic.Value(bool) = .init(false);
+
+pub fn noteExitSaveFailure() void {
+    if (exit_began.load(.acquire)) exit_save_failed.store(true, .release);
+}
+
+/// The exit's last words, which every end of it writes: its own end, a cut,
+/// and a close signal's handler.
+const ExitLastWords = struct {
+    /// The notices no frame showed yet, one a line (`OwedNotices.take`).
+    owed_notices: []const u8 = "",
+    /// The prompts the exit drops that no session keeps (R3.8).
+    dropped_prompts: ExitPrompts,
+    /// The resume line the exit's close prints, in fx's own theme, or null
+    /// when it prints none.
+    resume_line: ?[]const u8,
+    restart: RestartPlan = .none,
+};
+
+/// Begins the app's own exit (`closer.beginExit`): from here one deadline
+/// bounds it, and past it, or on a close signal such as a third Ctrl+C, the
+/// closer cuts it, saves and stops, and ends fx with the exit's last words.
+/// The words are a fact of the exit's start, so they are kept before the
+/// closer can see the exit: a cut at once after it still writes them
+/// (`tests/tla/tui_close/TuiClose.tla` LastWords).
+pub fn beginExit(words: ExitLastWords) void {
+    deadline_restart = words.restart;
+    keepExitOwedNotices(words.owed_notices);
+    noteExitUnsentPrompts(words.dropped_prompts);
+    if (words.resume_line) |line| keepExitResumeLine(line);
+    keepStoppingLines();
+    exit_began.store(true, .release);
+    // A slow exit says that fx is stopping, not stuck, once it has run as
+    // long as the activity row lets any wait run unnamed.
+    closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+}
+
+/// Room for the notices an exit can still owe, with the line that counts the ones left out.
+pub const owed_notices_max_bytes = 2048;
+const owed_left_out_room = 64;
+
+/// The notices written to the transcript on screen that no frame of that transcript has shown, so the person has
+/// not seen them, in the order written. A notice is owed only when it went to the transcript the person was looking
+/// at: a hidden agent's notice stays in that agent's transcript, and is owed to no one (`App.writeDomainNotice`). Each
+/// keeps its agent's screen, and a frame that paints a transcript clears only that agent's (`painted`): a switch to
+/// another agent before a frame leaves them owed. An agent that closes leaves its own for the exit (`closed`): no frame
+/// can show them any more, and a session log keeps no such notice, so the exit is the one place left to show them. The
+/// exit writes the ones left first among its last words, so an input pass that writes a notice and then ends fx, such
+/// as a second `/close` right after the first, does not lose it (R3.8).
+pub const OwedNotices = struct {
+    const max_entries = 64;
+    /// The closing reset for a body with a style of its own, so none reaches the lines after it.
+    const style_reset = "\x1b[0m";
+    /// The screen of the notices that agents left when they closed. No agent has it, since screens count up from 0, so
+    /// no paint clears them, and only the exit writes them.
+    const closed_screen = std.math.maxInt(u64);
+
+    /// A kept notice's bytes in `bytes`, with its newline.
+    const Entry = struct { screen: u64, start: u16, len: u16 };
+    /// The notices of `screen` that were left out: one did not fit, or came after one that did not.
+    const LeftOut = struct { screen: u64, count: u32 };
+
+    bytes: [owed_notices_max_bytes]u8 = undefined,
+    used: usize = 0,
+    entries: [max_entries]Entry = undefined,
+    count: usize = 0,
+    /// The exit only counts left-out notices, so their order does not matter and each screen keeps one count, which
+    /// its paint clears. A notice is kept only while none is left out, so none is written ahead of one that was not.
+    left_out: [max_entries]LeftOut = undefined,
+    left_out_len: usize = 0,
+    /// Left-out notices that no paint can clear, so they are counted until the exit and never dropped: those past
+    /// `max_entries` screens with left-out notices of their own, which no paint can tell apart, and those of an agent
+    /// that closed.
+    left_out_until_exit: usize = 0,
+    /// `take`'s copy, so a notice noted after it never writes into the text it returned.
+    taken: [owed_notices_max_bytes]u8 = undefined,
+
+    /// A notice `body` went to the transcript of the agent on screen `screen`.
+    pub fn note(self: *OwedNotices, screen: u64, body: []const u8) void {
+        std.debug.assert(screen != closed_screen);
+        if (body.len == 0) return;
+        const reset: []const u8 = if (std.mem.findScalar(u8, body, 0x1b) != null) style_reset else "";
+        const size = body.len + reset.len + 1;
+        if (self.leftOut() or self.count == max_entries or size > owed_notices_max_bytes - owed_left_out_room - self.used) {
+            self.noteLeftOut(screen);
+            return;
+        }
+        self.entries[self.count] = .{ .screen = screen, .start = @intCast(self.used), .len = @intCast(size) };
+        self.count += 1;
+        const line = self.bytes[self.used..][0..size];
+        @memcpy(line[0..body.len], body);
+        @memcpy(line[body.len..][0..reset.len], reset);
+        line[size - 1] = '\n';
+        self.used += size;
+    }
+
+    fn noteLeftOut(self: *OwedNotices, screen: u64) void {
+        for (self.left_out[0..self.left_out_len]) |*left| {
+            if (left.screen != screen) continue;
+            left.count += 1;
+            return;
+        }
+        if (self.left_out_len == max_entries) {
+            self.left_out_until_exit += 1;
+            return;
+        }
+        self.left_out[self.left_out_len] = .{ .screen = screen, .count = 1 };
+        self.left_out_len += 1;
+    }
+
+    /// A frame painted the transcript of the agent on screen `screen`, and that agent's notices with it.
+    pub fn painted(self: *OwedNotices, screen: u64) void {
+        std.debug.assert(screen != closed_screen);
+        var kept: usize = 0;
+        var used: usize = 0;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.screen == screen) continue;
+            @memmove(self.bytes[used..][0..entry.len], self.bytes[entry.start..][0..entry.len]);
+            self.entries[kept] = .{ .screen = entry.screen, .start = @intCast(used), .len = entry.len };
+            used += entry.len;
+            kept += 1;
+        }
+        self.count = kept;
+        self.used = used;
+        var left_kept: usize = 0;
+        for (self.left_out[0..self.left_out_len]) |left| {
+            if (left.screen == screen) continue;
+            self.left_out[left_kept] = left;
+            left_kept += 1;
+        }
+        self.left_out_len = left_kept;
+    }
+
+    /// The agent on screen `screen` closed, and its transcript with it, before a frame showed the notices it owed.
+    /// The person was looking at that screen when each was written, so they stay owed for the exit alone, in the order
+    /// written, and no paint clears them now. Its left-out notices are counted until the exit, which frees its slot
+    /// for another screen's count.
+    pub fn closed(self: *OwedNotices, screen: u64) void {
+        std.debug.assert(screen != closed_screen);
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.screen == screen) entry.screen = closed_screen;
+        }
+        for (self.left_out[0..self.left_out_len], 0..) |left, index| {
+            if (left.screen != screen) continue;
+            self.left_out_until_exit += left.count;
+            self.left_out[index] = self.left_out[self.left_out_len - 1];
+            self.left_out_len -= 1;
+            return;
+        }
+    }
+
+    fn leftOut(self: *const OwedNotices) bool {
+        return self.left_out_len > 0 or self.left_out_until_exit > 0;
+    }
+
+    /// The owed notices, one a line in the order written, and a line that counts the ones left out. The text is a
+    /// copy, valid until the next `take`, and the list starts empty again.
+    pub fn take(self: *OwedNotices) []const u8 {
+        var left_out = self.left_out_until_exit;
+        for (self.left_out[0..self.left_out_len]) |left| left_out += left.count;
+        var end = self.used;
+        @memcpy(self.taken[0..end], self.bytes[0..end]);
+        if (left_out > 0) {
+            // `note` keeps `owed_left_out_room` free for this line, which every count fits.
+            var count_buf: [owed_left_out_room]u8 = undefined;
+            const line = if (left_out == 1)
+                "1 more notice was not shown.\n"
+            else
+                std.mem.print(&count_buf, "{d} more notices were not shown.\n", .{left_out}) catch "More notices were not shown.\n";
+            @memcpy(self.taken[end..][0..line.len], line);
+            end += line.len;
+        }
+        self.used = 0;
+        self.count = 0;
+        self.left_out_len = 0;
+        self.left_out_until_exit = 0;
+        return self.taken[0..end];
+    }
+};
+
+fn keepExitOwedNotices(text: []const u8) void {
+    const len = @min(text.len, cut_owed_notices.len);
+    @memcpy(cut_owed_notices[0..len], text[0..len]);
+    cut_owed_notices_len.store(len, .release);
+}
+
+/// The notices the exit kept (`OwedNotices`), for its own end to write first.
+pub fn keptOwedNotices() []const u8 {
+    return cut_owed_notices[0..cut_owed_notices_len.load(.acquire)];
+}
+
+/// Keeps each form of the stopping line in fx's own theme, while the theme
+/// is still fx's to read.
+fn keepStoppingLines() void {
+    for (&stopping_lines, &stopping_line_lens, 0..) |*buffer, *len, index| {
+        // Every form fits its buffer; without one the exit shows none.
+        const line_len = if (ui_render.formatOwnStoppingLine(buffer[0 .. buffer.len - stopping_line_park.len], index)) |line| line.len else |_| 0;
+        len.* = 0;
+        if (line_len == 0) continue;
+        @memcpy(buffer[line_len..][0..stopping_line_park.len], stopping_line_park);
+        len.* = line_len + stopping_line_park.len;
+    }
+}
+
+/// The closer's notice for an exit that still runs past its grace: writes
+/// the stopping line where the footer was, in the longest form narrower than
+/// the terminal is now, so it never wraps. Returns false while the exit has
+/// not given the terminal back, so the closer asks again. Writes nothing once
+/// an end took the last words, so the line never comes after them, nor when
+/// stdout is no terminal, such as one that hung up, nor when even the
+/// shortest form does not fit.
+fn showStoppingLine() bool {
+    if (!terminal_given_back.load(.acquire)) return false;
+    const shown = shown: {
+        const hold = ScreenHold.take();
+        defer hold.release();
+        if (exit_lines_taken or stopping_line_shown) break :shown false;
+        const form = ui_render.stoppingLineForm(terminal_env.stdoutColumns()) orelse break :shown false;
+        const len = stopping_line_lens[form];
+        if (len == 0) break :shown false;
+        stopping_line_shown = writeExitScreen(stopping_lines[form][0..len]);
+        break :shown stopping_line_shown;
+    };
+    if (shown) debug_trace.logf("shutdown", "event=exit_stopping_line_shown", .{});
+    return true;
+}
+
+/// The exit screen's lock, held with the close signals blocked on the
+/// holder's thread. Async-signal-safe: a signal mask change and atomics.
+const ScreenHold = struct {
+    before: if (shell_runtime.supports_resize_signal) std.posix.sigset_t else void,
+
+    fn take() ScreenHold {
+        var hold: ScreenHold = undefined;
+        if (comptime shell_runtime.supports_resize_signal) {
+            var close_signals = std.posix.sigemptyset();
+            for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&close_signals, sig);
+            setThreadSignalMask(std.posix.SIG.BLOCK, &close_signals, &hold.before);
+        }
+        while (exit_screen_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        return hold;
+    }
+
+    fn release(hold: ScreenHold) void {
+        exit_screen_lock.store(false, .release);
+        if (comptime shell_runtime.supports_resize_signal) setThreadSignalMask(std.posix.SIG.SETMASK, &hold.before, null);
+    }
+};
+
+/// Sets the calling thread's signal mask: `sigprocmask` is the thread's own
+/// on Linux, and macOS names it `pthread_sigmask`.
+fn setThreadSignalMask(how: anytype, set: *const std.posix.sigset_t, before: ?*std.posix.sigset_t) void {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(@intCast(how), set, before orelse &unused);
+    } else {
+        std.posix.sigprocmask(@intCast(how), set, before);
+    }
+}
+
+/// Takes the exit's last words for the caller, under the exit screen's lock:
+/// false when another end took them first. Erases the stopping line first.
+fn takeExitLinesLocked() bool {
+    if (exit_lines_taken) return false;
+    exit_lines_taken = true;
+    if (stopping_line_shown) {
+        // Nothing is left to tell when this write fails.
+        _ = writeExitScreen(stopping_line_erase);
+        stopping_line_shown = false;
+    }
+    return true;
+}
+
+/// Keeps the resume line that a cut of the exit writes as the exit would
+/// have, once the exit gave the terminal back and fx's own theme styles it.
+fn keepExitResumeLine(line: []const u8) void {
+    const len = @min(line.len, cut_resume_line.len);
+    @memcpy(cut_resume_line[0..len], line[0..len]);
+    cut_resume_line_len.store(len, .release);
+}
+
+/// The exit gave the terminal back.
+pub fn noteTerminalGivenBack() void {
+    terminal_given_back.store(true, .release);
+}
+
+/// The prompts the exit drops, for the cut's notice.
+fn noteExitUnsentPrompts(prompts: ExitPrompts) void {
+    const line = unsentPromptsLine(&cut_unsent_line, prompts) orelse "";
+    cut_unsent_line_len.store(line.len, .release);
+}
+
+/// Claims the exit's last words for its own end, which writes them itself.
+/// Returns false when a cut or a close signal took them first. A host that
+/// began no exit always writes its own.
+pub fn claimExitLines() bool {
+    if (!exit_began.load(.acquire)) return true;
+    const hold = ScreenHold.take();
+    defer hold.release();
+    // Once taken, no other end and no stopping line writes, so the caller's
+    // own writes after this need no lock.
+    return takeExitLinesLocked();
+}
+
+/// Test-only: forgets the exit's last words and their claim.
+fn resetExitLinesForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
+    exit_began.store(false, .seq_cst);
+    exit_lines_taken = false;
+    deadline_restart = .none;
+    exit_save_failed.store(false, .seq_cst);
+    stopping_line_shown = false;
+    stopping_line_lens = @splat(0);
+    cut_owed_notices_len.store(0, .seq_cst);
+    cut_unsent_line_len.store(0, .seq_cst);
+    cut_resume_line_len.store(0, .seq_cst);
+}
+
+/// Writes the exit's last words that it kept, unless another took them.
+/// Async-signal-safe: the exit screen's lock and `write(2)`.
+fn writeExitLines() void {
+    const hold = ScreenHold.take();
+    defer hold.release();
+    if (!takeExitLinesLocked()) return;
+    writeExitNotices();
+    writeExitResumeLine();
+}
+
+fn writeExitNotices() void {
+    // Nothing is left to tell when these writes fail.
+    const owed = keptOwedNotices();
+    if (owed.len > 0) _ = writeExitScreen(owed);
+    const unsent_len = cut_unsent_line_len.load(.acquire);
+    if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
+}
+
+fn writeExitResumeLine() void {
+    const resume_len = cut_resume_line_len.load(.acquire);
+    if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
+}
+
+/// The exit screen's one writer to stdout: the stopping line, its erase, a
+/// cut's terminal give-back, and a cut's last words. Async-signal-safe: one
+/// `write(2)`. Returns whether any of `bytes` went out.
+fn writeExitScreen(bytes: []const u8) bool {
+    return std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len) > 0;
+}
+
+/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
+/// queued prompt the session log keeps is not here: it comes back when its session is reopened.
+pub const ExitPrompts = struct {
+    /// Prompts that had not started, which no worker had.
+    unsent: usize = 0,
+    /// An instance's queued prompts that its session log does not keep, from an unsaved session or a failed write.
+    unsaved: usize = 0,
+    /// The subagents' queued prompts.
+    subagent: usize = 0,
+    /// An instance's prompts that a model request carried with no response byte back, so the provider may not have
+    /// them, and that its session log does not keep.
+    unconfirmed: usize = 0,
+    /// The subagents' prompts that a model request carried with no response byte back.
+    subagent_unconfirmed: usize = 0,
+
+    fn any(self: ExitPrompts) bool {
+        return self.unsent > 0 or self.unsaved > 0 or self.subagent > 0 or self.unconfirmed > 0 or self.subagent_unconfirmed > 0;
+    }
+};
+
+/// Room for the longest line, with the largest count in each sentence.
+pub const exit_prompts_line_max_bytes = 512;
+
+/// The line that says which prompts the exit drops, one sentence for each group, written into `buffer`, or null
+/// for none (R3.8). Each sentence says what happens to its prompts, and only what is true for them.
+pub fn unsentPromptsLine(buffer: []u8, prompts: ExitPrompts) ?[]const u8 {
+    if (!prompts.any()) return null;
+    var w = std.Io.Writer.fixed(buffer);
+    writeExitPromptSentences(&w, prompts) catch return null;
+    w.writeAll("\n") catch return null;
+    return w.buffered();
+}
+
+fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writer.Error!void {
+    if (prompts.unsent == 1) {
+        try w.writeAll("1 prompt had not started, so it was not sent.");
+    } else if (prompts.unsent > 1) {
+        try w.print("{d} prompts had not started, so they were not sent.", .{prompts.unsent});
+    }
+    if (prompts.unsaved > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.unsaved == 1) {
+            try w.writeAll("1 queued prompt was not sent. It was not saved, so it cannot come back.");
+        } else {
+            try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
+        }
+    }
+    try writeUnconfirmedSentence(w, prompts.unconfirmed);
+    if (prompts.subagent > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (prompts.subagent == 1) {
+            try w.writeAll("1 queued subagent prompt was not sent.");
+        } else {
+            try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
+        }
+    }
+    try writeSubagentUnconfirmedSentence(w, prompts.subagent_unconfirmed);
+}
+
+/// Writes the sentence for `count` prompts of an instance that a model request carried with no response byte back,
+/// which its session log does not keep, after a space when `w` holds a sentence already; nothing for none. The exit
+/// line and a close's or a switch's notice share it.
+pub fn writeUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+    } else {
+        try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{count});
+    }
+}
+
+/// As `writeUnconfirmedSentence`, for a subagent's prompts.
+pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 subagent prompt may not have reached the model.");
+    } else {
+        try w.print("{d} subagent prompts may not have reached the model.", .{count});
+    }
+}
+
+/// Runs after the winning close saved and stopped the children. A signal is
+/// a request to close, even when it interrupted an upgrade.
+fn exitCutFinish(cause: closer.ExitCut) u8 {
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Nothing is left to tell when this write fails.
+        _ = writeExitScreen(cut_restore);
+        // The signal's own handler then leaves the terminal as it is.
+        terminal_given_back.store(true, .release);
+    }
+    if (cause == .signal or deadline_restart == .none) {
+        writeExitLines();
+        debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+        return 0;
+    }
+    // Erase the stopping line and restore the signal mask before exec.
+    if (!claimExitLines()) return 1;
+    writeExitNotices();
+    if (deadline_restart == .ready and !exit_save_failed.load(.acquire)) {
+        const restart = &deadline_restart.ready;
+        debug_trace.logf("upgrade", "event=relaunch_after_deadline", .{});
+        restart.replace(restart);
+    } else {
+        debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
+    }
+    const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
+    _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
+    writeExitResumeLine();
+    return 1;
+}
+
+/// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
+/// close handler: a Ctrl+C from here ends fx at once by the signal
+/// (`closer.handler`, `tests/tla/tui_close/TuiClose.tla` KeyExit).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
+    if (!close_handlers_installed) return;
+    // fx ends next. A close signal that came first ends it instead, after its
+    // save, and this waits for that (`closer.claimExit`).
+    closer.claimExit();
 
     if (old_sigterm_action) |old| {
         std.posix.sigaction(std.posix.SIG.TERM, &old, null);
@@ -246,290 +760,8 @@ pub fn uninstallAbnormalExitHandlers() void {
         std.posix.sigaction(std.posix.SIG.HUP, &old, null);
         old_sighup_action = null;
     }
+    close_handlers_installed = false;
 }
-
-pub const StartupState = struct {
-    workspace_root: []u8 = &.{},
-    workspace_access: workspace_access.WorkspaceAccess = .{},
-    credential: ?credentials.Credential = null,
-    /// Set instead of `credential` when the interactive launch leaves a
-    /// Keychain-backed credential to be resolved after the first frame.
-    deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
-    credential_load_failure: ?credentials.LoadFailure = null,
-    auth_mode: credentials.AuthMode = .local,
-    credential_source_preference: ?credentials.Source = null,
-    credential_onboarding_skipped: bool = false,
-    stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
-    fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
-    configured_providers: @import("../config/configured_provider.zig").Registry = .{},
-    model_requests_blocked: bool = false,
-    provider: model_provider.ProviderId = .gateway,
-    selected_model: []u8 = &.{},
-    configured_model: []u8 = &.{},
-    model_source: config_runtime.ModelSource = .compiled_default,
-    permission_mode: PermissionMode = default_permission_mode,
-    yolo_acknowledged: bool = false,
-    permission_rules: types.PermissionRuleSet = .{},
-    agent_step_limit: usize,
-    max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
-    auto_compact_percent: u8 = compactor.default_percent,
-    context_limits: config_runtime.context_limits.Values = .{},
-    /// Where built-in tools are offered, from the settings files; a host
-    /// applies `--tool-placement` over it.
-    tool_placement: config_runtime.tool_placement.Overrides = .{},
-    context_enabled: bool = true,
-    fast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    configured_ultrafast_mode: bool = false,
-    ultrafast_process_override: ?bool = null,
-    ultrafast_mode_source: config_runtime.ConfigSource = .compiled_default,
-    fast_mode_model_bound: bool = false,
-    fast_mode_source: config_runtime.ConfigSource = .compiled_default,
-    slash_menu_categories: bool = true,
-    collapse_tool_calls: bool = false,
-    auto_upgrade: bool = true,
-    rex_resume_rule: bool = true,
-    update_channel: update_target.Channel = .stable,
-    prompt_history_enabled: bool = true,
-    prompt_history_store_allowed: bool = true,
-    config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-    effort: types.ReasoningEffort = .auto,
-    /// Owned gateway provider slugs in preference order; empty leaves routing
-    /// to the gateway.
-    provider_order: [][]const u8 = &.{},
-    provider_strict: bool = false,
-    /// Resolved review-model override for automatic permission review. Owned;
-    /// empty keeps the reviewer's compiled default.
-    review_model: []u8 = &.{},
-    first_call_tool_choice: types.ToolChoice = .auto,
-    statusline_context: bool = false,
-    statusline_session: bool = false,
-    statusline_workspace: bool = false,
-    session_title_generation: bool = true,
-    /// Resolved `cache_warming` preference.
-    cache_warming: bool = true,
-    /// Resolved `rex_session_rename` preference.
-    rex_session_rename: bool = true,
-    notification_turn_end: bool = false,
-    /// `experimental.workspace_capture`: capture the repository at each
-    /// turn's start and end.
-    workspace_capture: bool = false,
-    /// `experimental.sandbox_execution`: run the shell commands that the
-    /// sandbox config places in a sandbox.
-    sandbox_execution: bool = false,
-    /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
-    sandbox_team: []u8 = &.{},
-    /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
-    sandbox_project: []u8 = &.{},
-    notification_attention_required: bool = false,
-    notification_max: bool = false,
-    experimental_hooks: bool = false,
-    theme_monitor_enabled: bool = false,
-    theme: ?[]const u8 = null,
-    /// `shortcuts` from the profile, read by the same settings load as the rest.
-    personal_shortcuts: shortcut_rules.Map = .{},
-    theme_source: shared_theme.PinnedSource = .{},
-
-    pub fn deinit(self: *StartupState, alloc: Allocator) void {
-        self.theme_source.deinit(alloc);
-        self.workspace_access.deinit(alloc);
-        self.configured_providers.deinit(alloc);
-        if (self.workspace_root.len > 0) alloc.free(self.workspace_root);
-        if (self.credential) |*credential| credential.deinit(alloc);
-        if (self.selected_model.len > 0) alloc.free(self.selected_model);
-        if (self.configured_model.len > 0) alloc.free(self.configured_model);
-        if (self.review_model.len > 0) alloc.free(self.review_model);
-        if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
-        if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
-        if (self.provider_order.len > 0) {
-            for (self.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.provider_order);
-        }
-        self.permission_rules.deinit(alloc);
-        if (self.config_diagnostics.len > 0) {
-            for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
-            alloc.free(self.config_diagnostics);
-        }
-        if (self.theme) |value| alloc.free(value);
-        self.* = .{ .agent_step_limit = self.agent_step_limit };
-    }
-
-    pub fn takeWorkspaceRoot(self: *StartupState) []u8 {
-        const value = self.workspace_root;
-        self.workspace_root = &.{};
-        return value;
-    }
-
-    pub fn takeWorkspaceAccess(self: *StartupState) workspace_access.WorkspaceAccess {
-        const value = self.workspace_access;
-        self.workspace_access = .{};
-        return value;
-    }
-
-    pub fn apiKey(self: *const StartupState) ?[]const u8 {
-        const credential = self.credential orelse return null;
-        if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
-        return credential.token;
-    }
-
-    pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
-        if (self.auth_mode == .host_managed) return .host_managed;
-        const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
-        return if (self.credential_source_preference == null)
-            access
-        else
-            access.withExplicitAuthority();
-    }
-
-    pub fn gatewayTeam(self: *const StartupState) ?[]const u8 {
-        const credential = self.credential orelse return null;
-        if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
-        return credential.gatewayTeam();
-    }
-
-    pub fn takeCredential(self: *StartupState) ?credentials.Credential {
-        const value = self.credential;
-        self.credential = null;
-        return value;
-    }
-
-    pub fn takeSelectedModel(self: *StartupState) []u8 {
-        const value = self.selected_model;
-        self.selected_model = &.{};
-        return value;
-    }
-
-    /// Applies an interactive launch `--model` override. Like FX_MODEL, it
-    /// marks a process override and drops compiled-default fast mode; an
-    /// explicit --fast restores fast separately in applyLaunchTurnOverrides.
-    pub fn applyLaunchModelOverride(self: *StartupState, alloc: Allocator, model: []const u8) !void {
-        const owned = try alloc.dupe(u8, model);
-        if (self.selected_model.len > 0) alloc.free(self.selected_model);
-        self.selected_model = owned;
-        self.model_source = .process_override;
-        if (self.fast_mode_source == .compiled_default) {
-            self.fast_mode = false;
-            self.fast_mode_model_bound = false;
-        }
-    }
-
-    /// Applies per-launch turn overrides after session preferences are
-    /// configured, so they shape runtime state without rewriting persistence.
-    pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
-        if (fast) |value| {
-            self.fast_mode = value;
-            // An explicit --fast is bound to the launch model selection so the
-            // footer indicator reflects it; --no-fast clears the binding.
-            self.fast_mode_model_bound = value;
-        }
-        if (ultrafast) |value| {
-            self.ultrafast_process_override = value;
-            self.ultrafast_mode = value;
-        }
-        if (self.ultrafast_mode) self.fast_mode = false;
-    }
-
-    /// Applies per-launch `--provider-order`/`--provider-strict` flags. Like
-    /// the turn overrides, flags shape this launch only and never rewrite
-    /// stored settings.
-    pub fn applyLaunchProviderRouting(self: *StartupState, alloc: Allocator, order: ?[]const []const u8, strict: ?bool) !void {
-        if (order) |slugs| {
-            const owned = try alloc.alloc([]const u8, slugs.len);
-            var filled: usize = 0;
-            errdefer {
-                for (owned[0..filled]) |slug| alloc.free(@constCast(slug));
-                alloc.free(owned);
-            }
-            for (slugs, 0..) |slug, index| {
-                owned[index] = try alloc.dupe(u8, slug);
-                filled += 1;
-            }
-            if (self.provider_order.len > 0) {
-                for (self.provider_order) |slug| alloc.free(@constCast(slug));
-                alloc.free(self.provider_order);
-            }
-            self.provider_order = owned;
-        }
-        if (strict) |value| self.provider_strict = value;
-    }
-
-    pub fn takePermissionRules(self: *StartupState) types.PermissionRuleSet {
-        const value = self.permission_rules;
-        self.permission_rules = .{};
-        return value;
-    }
-
-    /// Moves the owned review-model override out; caller owns the bytes.
-    pub fn takeReviewModel(self: *StartupState) []u8 {
-        const value = self.review_model;
-        self.review_model = &.{};
-        return value;
-    }
-
-    /// Moves the held custom-theme source (and any mod pin) out.
-    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
-        const value = self.theme_source;
-        self.theme_source = .{};
-        return value;
-    }
-};
-
-/// Where `fx status` found the selected model.
-pub const ModelOrigin = enum {
-    env,
-    settings,
-    default,
-
-    pub fn label(self: ModelOrigin) []const u8 {
-        return switch (self) {
-            .env => "FX_MODEL",
-            .settings => "settings",
-            .default => "default",
-        };
-    }
-
-    pub fn of(settings: *const config_runtime.Settings, provider: model_provider.ProviderId, env_model: ?[]const u8) ModelOrigin {
-        if (env_model != null) return .env;
-        return if (settings.models.get(provider) != null) .settings else .default;
-    }
-};
-
-pub const StartupStatus = struct {
-    workspace_root: []u8,
-    provider_endpoint: ?[]u8 = null,
-    provider: model_provider.ProviderId = .gateway,
-    selected_model: []const u8,
-    owned_selected_model: ?[]u8 = null,
-    model_origin: ModelOrigin = .default,
-    /// The reasoning effort a new session starts with, as `StartupState` resolves it.
-    effort: types.ReasoningEffort = .auto,
-    ultrafast_mode: bool = false,
-    auth: auth_runtime.StatusSnapshot = .{},
-    permission_mode: PermissionMode,
-    agent_step_limit: usize,
-    update_channel: update_target.Channel = .stable,
-    config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-    /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.
-    experimental_hooks: bool = false,
-
-    pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
-        alloc.free(self.workspace_root);
-        if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
-        if (self.owned_selected_model) |model| alloc.free(model);
-        self.auth.deinit(alloc);
-        if (self.config_diagnostics.len > 0) {
-            for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
-            alloc.free(self.config_diagnostics);
-        }
-        self.* = undefined;
-    }
-};
-
-const StartupStatusModel = struct {
-    value: []const u8,
-    owned: ?[]u8 = null,
-};
 
 pub const BootstrapConfig = struct {
     alloc: Allocator,
@@ -538,12 +770,10 @@ pub const BootstrapConfig = struct {
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
     footer_rows: u16,
-    startup_min_body_rows: u16 = 0,
-    /// The terminal still shows the screen of the fx build this launch
-    /// replaces after an update, and the first frame clears it and draws the
-    /// conversation from the top. Startup leaves that screen where it is
-    /// instead of scrolling it to keep rows free for the welcome.
-    takes_over_screen: bool = false,
+    /// Gets the launch cursor query and its answer
+    /// (`shell_runtime.launch_cursor`); `finishLaunchViewport` reads the
+    /// answer. Null sends no query.
+    launch_cursor: ?*LaunchCursor = null,
     default_model: []const u8,
     default_agent_step_limit: usize,
     secret_store: host.SecretStore,
@@ -556,514 +786,7 @@ pub const BootstrapConfig = struct {
     model_override: ?[]const u8 = null,
 };
 
-pub fn loadStartupState(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-) !StartupState {
-    return loadStartupStateWithAuthMode(
-        alloc,
-        transport,
-        secret_store,
-        default_model,
-        default_agent_step_limit,
-        .local,
-    );
-}
-
-pub fn loadStartupStateWithAuthMode(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-) !StartupState {
-    return loadStartupStateForRun(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, null, null);
-}
-
-/// `provider_override` is the run's `--provider`; it wins over FX_PROVIDER and
-/// settings and binds configured provider names like the launch flag does.
-/// `model_override` is the run's `--model`. It stands in for a provider without
-/// a saved model; callers still apply it over the selected or resumed model.
-pub fn loadStartupStateForRun(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-) !StartupState {
-    return loadStartupStateForRunWithOverrides(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, &.{});
-}
-
-/// `loadStartupStateForRun` with one run's `--config` values applied as the top
-/// settings layer (`fx ask --config key=value`).
-pub fn loadStartupStateForRunWithOverrides(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-    settings_overrides: []const config_runtime.SettingOverride,
-) !StartupState {
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .blocking, settings_overrides);
-}
-
-pub fn loadStartupStateWithoutCredentials(alloc: Allocator, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
-}
-
-pub fn loadEmbeddedStartupState(
-    alloc: Allocator,
-    home_dir: []const u8,
-    workspace_root: []const u8,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    model_override: ?[]const u8,
-) !StartupState {
-    const owned_workspace_root = try io_mod.realpathAlloc(alloc, workspace_root);
-    return loadStartupStateFromOwnedWorkspace(
-        alloc,
-        oauth_transport.unavailable_provider,
-        host.unavailable_secret_store,
-        owned_workspace_root,
-        default_model,
-        default_agent_step_limit,
-        .local,
-        home_dir,
-        null,
-        null,
-        model_override,
-    );
-}
-
-pub fn loadLibfxStartupState(
-    alloc: Allocator,
-    workspace_root: []const u8,
-    model: []const u8,
-    default_agent_step_limit: usize,
-) Allocator.Error!StartupState {
-    const owned_workspace = try alloc.dupe(u8, workspace_root);
-    errdefer alloc.free(owned_workspace);
-    const selected_model = try alloc.dupe(u8, model);
-    errdefer alloc.free(selected_model);
-    const configured_model = try alloc.dupe(u8, model);
-    return .{
-        .workspace_root = owned_workspace,
-        .selected_model = selected_model,
-        .configured_model = configured_model,
-        .permission_mode = .auto,
-        .agent_step_limit = default_agent_step_limit,
-        .context_enabled = false,
-        .auto_upgrade = false,
-        .rex_resume_rule = false,
-        .prompt_history_enabled = false,
-        .prompt_history_store_allowed = false,
-    };
-}
-
-pub fn loadCatalogStartupStateWithAuthMode(
-    alloc: Allocator,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-) !StartupState {
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override);
-}
-
-/// The interactive launch counterpart of `loadCatalogStartupStateWithAuthMode`:
-/// a credential that would be read from the macOS Keychain is left in
-/// `deferred_credential` so the caller can resolve it after the first frame.
-pub fn loadInteractiveStartupState(
-    alloc: Allocator,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-) !StartupState {
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override, .deferred, &.{});
-}
-
-pub fn loadStartupStatus(
-    alloc: Allocator,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-) !StartupStatus {
-    return loadStartupStatusWithAuthMode(
-        alloc,
-        secret_store,
-        default_model,
-        default_agent_step_limit,
-        .local,
-    );
-}
-
-pub fn loadStartupStatusWithAuthMode(
-    alloc: Allocator,
-    secret_store: host.SecretStore,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-) !StartupStatus {
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    errdefer alloc.free(workspace_root);
-    debug_trace.configureFromEnv(alloc, workspace_root);
-
-    var detailed = try config_runtime.loadMergedSettingsDetailed(alloc, workspace_root);
-    defer detailed.deinit(alloc);
-    const settings = &detailed.settings;
-
-    const run_model = config_runtime.modelEnvOverride();
-    const configured_selection = try config_runtime.selectProviderModel(default_model, settings, null, run_model);
-    const selected_model = try loadStartupStatusModel(alloc, configured_selection.model, null);
-    errdefer if (selected_model.owned) |model| alloc.free(model);
-
-    var auth_status = if (auth_mode == .host_managed)
-        auth_runtime.StatusSnapshot{
-            .active_source = .host_managed,
-            .gateway_connected = true,
-            .chatgpt_connected = true,
-            .grok_connected = true,
-            .google_connected = true,
-        }
-    else
-        try auth_runtime.loadStatusSnapshotForProvider(
-            alloc,
-            secret_store,
-            configured_selection.provider,
-            settings.credential_source,
-        );
-    errdefer auth_status.deinit(alloc);
-
-    const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
-    const result = StartupStatus{
-        .workspace_root = workspace_root,
-        .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,
-        .provider = configured_selection.provider,
-        .selected_model = selected_model.value,
-        .owned_selected_model = selected_model.owned,
-        .model_origin = ModelOrigin.of(settings, configured_selection.provider, run_model),
-        .effort = settings.effort orelse .auto,
-        .ultrafast_mode = detailed.ultrafast_mode_env_override orelse (settings.ultrafast_mode orelse false),
-        .auth = auth_status,
-        .permission_mode = loadPermissionMode(settings.permission_mode),
-        .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
-        .update_channel = settings.update_channel orelse .stable,
-        .config_diagnostics = detailed.diagnostics,
-        .experimental_hooks = settings.experimental_hooks orelse false,
-    };
-    auth_status.owned_team = null;
-    detailed.diagnostics = &.{};
-    return result;
-}
-
-pub fn applyWorkspaceLaunch(
-    self: *StartupState,
-    alloc: Allocator,
-    command_line_directories: []const []const u8,
-    saved_suppressed: bool,
-) !void {
-    try self.workspace_access.applyLaunch(
-        alloc,
-        self.workspace_root,
-        command_line_directories,
-        saved_suppressed,
-    );
-}
-
-fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
-    const owned_workspace_root = try alloc.dupe(u8, workspace_root);
-    return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, owned_workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
-}
-
-const CredentialLoadMode = credentials.LoadMode;
-
-/// Whether a launch credential stored in the macOS Keychain is read during
-/// startup or left in `StartupState.deferred_credential` for the caller.
-const KeychainRead = enum { blocking, deferred };
-
-/// Reading the Keychain spawns a helper process that dominates launch time,
-/// so only lookups that can reach it are worth resolving after the first
-/// frame. An environment credential wins precedence without touching the
-/// Keychain, and other providers read profile files.
-fn keychainReadDeferrable(
-    is_macos: bool,
-    keychain_disabled: bool,
-    provider: model_provider.ProviderId,
-    preferred: ?credentials.Source,
-    env_credential_present: bool,
-) bool {
-    if (!is_macos or keychain_disabled or provider != .gateway) return false;
-    const source = preferred orelse return !env_credential_present;
-    return switch (source) {
-        .fx_login, .stored_key => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
-    };
-}
-
-fn envCredentialPresent(secret_store: host.SecretStore) bool {
-    return credentials.sourcePresence(secret_store, .vercel_oidc_token) == .present or
-        credentials.sourcePresence(secret_store, .ai_gateway_api_key) == .present;
-}
-
-fn loadStartupStateFromOwnedWorkspace(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    owned_workspace_root: []u8,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    profile_home: ?[]const u8,
-    credential_mode: ?CredentialLoadMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-) !StartupState {
-    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, owned_workspace_root, default_model, default_agent_step_limit, auth_mode, profile_home, credential_mode, provider_override, model_override, .blocking, &.{});
-}
-
-fn loadStartupStateWithKeychainRead(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    secret_store: host.SecretStore,
-    owned_workspace_root: []u8,
-    default_model: []const u8,
-    default_agent_step_limit: usize,
-    auth_mode: credentials.AuthMode,
-    profile_home: ?[]const u8,
-    credential_mode: ?CredentialLoadMode,
-    provider_override: ?model_provider.ProviderId,
-    model_override: ?[]const u8,
-    keychain_read: KeychainRead,
-    settings_overrides: []const config_runtime.SettingOverride,
-) !StartupState {
-    var state = StartupState{
-        .agent_step_limit = default_agent_step_limit,
-        .auth_mode = auth_mode,
-    };
-    errdefer state.deinit(alloc);
-
-    state.workspace_root = owned_workspace_root;
-    debug_trace.configureFromEnv(alloc, state.workspace_root);
-    var detailed = if (profile_home) |home_dir|
-        try config_runtime.loadMergedSettingsDetailedFromHome(alloc, home_dir, state.workspace_root)
-    else
-        try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
-    defer detailed.deinit(alloc);
-    try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
-    const settings = &detailed.settings;
-    // A malformed process override must never silently fall through to a
-    // potentially paid profile preference, regardless of credential mode.
-    for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.cause == .invalid_ultrafast_mode_override) {
-            return error.InvalidUltrafastOverride;
-        }
-    }
-    // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
-                if (credential_mode != .stored) return error.InvalidProfileConfiguration;
-                state.model_requests_blocked = true;
-            },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
-        }
-    };
-
-    state.workspace_access = try workspace_access.WorkspaceAccess.init(
-        alloc,
-        state.workspace_root,
-        detailed.additional_directory_sources orelse &.{},
-        &.{},
-        false,
-    );
-    // Skill authority checks run across discovery, refresh, and the skill tool,
-    // so the profile setting is installed process-wide like the env var.
-    try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
-
-    // A launch --provider override must bind configured provider names against
-    // the registry just like the settings and FX_PROVIDER paths do.
-    const bound_override = if (provider_override) |override|
-        try override.bind(settings.providers orelse .{})
-    else
-        null;
-    const run_model = model_override orelse config_runtime.modelEnvOverride();
-    const configured_selection = try config_runtime.selectProviderModel(default_model, settings, bound_override, run_model);
-    state.provider = configured_selection.provider;
-    state.configured_providers = settings.providers orelse .{};
-    settings.providers = null;
-    state.configured_model = try alloc.dupe(u8, configured_selection.model);
-    state.model_source = if (bound_override) |override|
-        detailed.sources.models.get(model_provider.NameKey.fromProvider(override))
-    else
-        detailed.model_source orelse .compiled_default;
-    state.selected_model = try loadInitialModel(alloc, configured_selection.model, null);
-    if (hasProcessModelOverride()) state.model_source = .process_override;
-    state.config_diagnostics = detailed.diagnostics;
-    detailed.diagnostics = &.{};
-    state.prompt_history_store_allowed = detailed.prompt_history_store_allowed;
-    state.credential_source_preference = settings.credential_source;
-    if (auth_mode == .local and !state.model_requests_blocked) {
-        if (credential_mode) |mode| defer_or_resolve: {
-            if (keychain_read == .deferred and mode == .stored and keychainReadDeferrable(
-                builtin.target.os.tag == .macos,
-                secret_store.isDisabled(),
-                state.provider,
-                settings.credential_source,
-                envCredentialPresent(secret_store),
-            )) {
-                state.deferred_credential = .{
-                    .provider = state.provider,
-                    .preferred = settings.credential_source,
-                };
-                break :defer_or_resolve;
-            }
-            const resolution = try credentials.resolveForProvider(
-                alloc,
-                transport,
-                secret_store,
-                mode,
-                state.provider,
-                settings.credential_source,
-            );
-            state.credential = resolution.credential;
-            state.credential_load_failure = resolution.failure;
-            state.stored_key_status = resolution.stored_key_status;
-            state.fx_login_status = resolution.fx_login_status;
-        }
-    }
-    try resolveSettings(alloc, &state, &detailed);
-
-    return state;
-}
-
-/// Turns merged settings into the values a run uses, defaults and `FX_*`
-/// overrides included. The session and `fx config get` both read settings
-/// through it, so the two can't disagree. Call it with `state.agent_step_limit`
-/// holding the default and `state.model_source` already set.
-pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
-    const settings = &detailed.settings;
-    state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
-    state.permission_mode = loadPermissionMode(settings.permission_mode);
-    state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
-    state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
-    state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
-    state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
-    state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
-    state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
-    state.tool_placement = settings.tool_placement;
-    state.context_enabled = settings.context orelse true;
-    const fast_mode = resolveStartupFastMode(
-        state.model_source,
-        settings.fast_mode,
-        detailed.sources.fast_mode,
-        settings.fast_mode_model_bound,
-        detailed.sources.fast_mode_model_bound,
-    );
-    state.fast_mode = fast_mode.enabled;
-    state.fast_mode_model_bound = fast_mode.model_bound;
-    state.fast_mode_source = detailed.sources.fast_mode;
-    state.configured_ultrafast_mode = settings.ultrafast_mode orelse false;
-    state.ultrafast_process_override = detailed.ultrafast_mode_env_override;
-    state.ultrafast_mode = state.ultrafast_process_override orelse state.configured_ultrafast_mode;
-    state.ultrafast_mode_source = detailed.sources.ultrafast_mode;
-    state.slash_menu_categories = settings.slash_menu_categories orelse true;
-    state.collapse_tool_calls = settings.collapse_tool_calls orelse false;
-    state.auto_upgrade = settings.auto_upgrade orelse true;
-    state.rex_resume_rule = settings.rex_resume_rule orelse true;
-    state.update_channel = settings.update_channel orelse .stable;
-    state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
-    state.effort = settings.effort orelse .auto;
-    state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
-    state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;
-    state.provider_strict = settings.provider_strict orelse false;
-    if (settings.provider_order) |order| {
-        const owned_order = try alloc.alloc([]const u8, order.len);
-        var filled: usize = 0;
-        errdefer {
-            for (owned_order[0..filled]) |slug| alloc.free(@constCast(slug));
-            alloc.free(owned_order);
-        }
-        for (order, 0..) |slug, index| {
-            owned_order[index] = try alloc.dupe(u8, slug);
-            filled += 1;
-        }
-        state.provider_order = owned_order;
-    }
-    state.statusline_context = settings.statusline_context orelse false;
-    state.statusline_session = settings.statusline_session orelse false;
-    state.statusline_workspace = settings.statusline_workspace orelse false;
-    state.session_title_generation = settings.session_titles orelse true;
-    state.cache_warming = settings.cache_warming orelse true;
-    state.rex_session_rename = settings.rex_session_rename orelse true;
-    state.personal_shortcuts = if (settings.shortcuts) |map| map.* else .{};
-    const sound_override = soundEnvOverride();
-    const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
-    const max_override: ?bool = if (sound_override) |level| level == .max else null;
-    state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
-    state.workspace_capture = settings.experimental_workspace_capture orelse false;
-    state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
-    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
-    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
-    state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
-    state.notification_max = max_override orelse settings.notification_max orelse false;
-    state.experimental_hooks = settings.experimental_hooks orelse false;
-}
-
-/// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
-pub fn themeEnvOverride() ?[]const u8 {
-    const value = io_mod.getenv("FX_THEME") orelse return null;
-    return if (value.len > 0) value else null;
-}
-
-const StartupFastMode = struct {
-    enabled: bool,
-    model_bound: bool,
-};
-
-fn resolveStartupFastMode(
-    model_source: config_runtime.ModelSource,
-    configured_fast_mode: ?bool,
-    fast_mode_source: config_runtime.ConfigSource,
-    model_bound: ?bool,
-    binding_source: config_runtime.ConfigSource,
-) StartupFastMode {
-    if (configured_fast_mode) |enabled| {
-        return .{
-            .enabled = enabled,
-            .model_bound = enabled and
-                model_bound == true and
-                model_source == fast_mode_source and
-                fast_mode_source == binding_source,
-        };
-    }
-    return .{ .enabled = false, .model_bound = false };
-}
-
-pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
+pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState {
     try cfg.terminal.ensureInteractive();
     try cfg.terminal.captureOriginalTermios();
 
@@ -1071,8 +794,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
     cfg.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(cfg.alloc);
     cfg.shell.layout = minimalLayout();
     try cfg.shell.initBacking(cfg.alloc);
+    // From here every byte fx writes to the terminal goes through the shell's
+    // one writer, after the bytes a busy terminal is still owed.
+    cfg.terminal.tty_writer = .{ .shell = cfg.shell, .metrics = cfg.metrics };
 
-    var state = try loadInteractiveStartupState(
+    var state = try startup_state.loadInteractiveStartupState(
         cfg.alloc,
         cfg.secret_store,
         cfg.default_model,
@@ -1083,7 +809,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
     );
     errdefer state.deinit(cfg.alloc);
 
-    state.credential_onboarding_skipped = cfg.auth_mode == .host_managed or credentialOnboardingDisabled();
+    state.credential_onboarding_skipped = cfg.auth_mode == .host_managed or startup_state.credentialOnboardingDisabled();
 
     errdefer shutdownInteractiveShell(
         cfg.terminal,
@@ -1092,7 +818,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
         cfg.terminal_title,
     );
 
-    installAbnormalExitHandlers(io_mod.getenv("TMUX"), cfg.terminal.original_termios);
+    installAbnormalExitHandlersWithProgress(
+        io_mod.getenv("TMUX"),
+        terminal_progress.supported(),
+        cfg.terminal.original_termios,
+    );
     try cfg.terminal.enableRawMode();
     cfg.terminal.installResizeSignal(cfg.resize_handler);
     cfg.shell.layout = try cfg.terminal.queryLayout(cfg.footer_rows);
@@ -1111,55 +841,95 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
     // surface against it and records the accepted terminal state.
     try cfg.shell.enableShadowVt(cfg.alloc);
 
+    // Enable keyboard/paste protocol modes and disable autowrap for the
+    // interactive session, before any query, so every key and paste the
+    // terminal sends from here on comes in the form the input loop reads:
+    // a paste typed while fx waits for the cursor answer comes bracketed,
+    // not as keys whose line breaks press Enter. Shutdown restores each
+    // mode.
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
+
+    // Asked before theme detection and the session load, so the terminal
+    // answers while fx does them; `finishLaunchViewport` reads the answer.
+    if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
+        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+    };
+
     const truecolor = ui_render.truecolorSupportedForValues(
         io_mod.getenv("COLORTERM"),
         io_mod.getenv("TERM_PROGRAM"),
     );
     ui_render.setTruecolorSupport(truecolor);
-    // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light/dark pin the
-    // builtin variant and skip the OSC 11 probe; any other value names a theme
-    // file under ~/.fx/themes.
-    var configured_theme: ?[]const u8 = state.theme;
-    if (themeEnvOverride()) |value| configured_theme = value;
-    if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
-        switch (choice) {
-            .pin_light, .pin_dark => {
-                const light = choice == .pin_light;
-                // The flag marks "pinned", not the direction: any configured
-                // pin locks live theme updates out.
-                shared_theme.setSource(null, true);
-                ui_render.initTheme(light, null);
-            },
-            .custom => |name| {
-                shared_theme.setSource(name, false);
-                const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-                const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
-                    debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
-                    break :blk null;
-                };
-                if (custom_theme) |resolved| {
-                    ui_render.applyTheme(resolved, detected.rgb);
-                } else {
-                    ui_render.initTheme(detected.light, detected.rgb);
-                }
-            },
-        }
-    } else {
-        shared_theme.setSource(null, false);
-        const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-        ui_render.initTheme(detected.light, detected.rgb);
+    // light, dark, and off pin their theme and skip the OSC 11 probe; fx
+    // follows the terminal; any other value names a theme.
+    const configured_theme = themes.configured(state.theme);
+    const theme_value = configured_theme.value;
+    const theme_origin = configured_theme.origin orelse .settings;
+    switch (theme_value) {
+        .light, .dark => {
+            // Any configured pin locks live theme updates out.
+            shared_theme.setSource(null, if (theme_value == .light) .light else .dark);
+            ui_render.initTheme(theme_value == .light, null);
+        },
+        .off => {
+            // The terminal's own colors look the same in either mode.
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| {
+            shared_theme.setSource(name, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
+            const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                break :blk null;
+            };
+            if (if (resolved) |result| result.loaded() else null) |theme| {
+                ui_render.applyTheme(theme, detected.rgb);
+                shared_theme.noteSourceShown(true);
+            } else {
+                ui_render.initTheme(detected.light, detected.rgb);
+            }
+            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result, null);
+        },
+        .fx => {
+            shared_theme.setSource(null, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            if (detected.known) ui_render.noteTerminalMode(detected.light);
+            ui_render.initTheme(detected.light, detected.rgb);
+        },
     }
     // Custom themes keep live monitoring: terminal mode flips re-resolve the
     // theme pair. Only a configured light/dark pin locks updates out.
     state.theme_monitor_enabled = !ui_render.themeInputLocked();
 
-    const cursor = cfg.terminal.queryCursorPosition() catch blk: {
-        break :blk CursorPosition{
-            .row = cfg.shell.layout.content_bottom,
-            .col = 1,
-        };
-    };
+    return state;
+}
+
+pub const LaunchViewportConfig = struct {
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    /// The launch cursor that `bootstrapInteractiveApp` asked with, or null.
+    launch_cursor: ?*LaunchCursor,
+    startup_min_body_rows: u16 = 0,
+    /// The terminal still shows the screen of the fx build this launch
+    /// replaces after an update, and the first frame clears it and draws the
+    /// conversation from the top. Startup leaves that screen where it is
+    /// instead of scrolling it to keep rows free for the welcome.
+    takes_over_screen: bool = false,
+};
+
+/// Places fx's first row, right before the first frame: where the launch
+/// cursor answer puts it, the row below the shell's text. Only when the
+/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
+/// of the query, or answered the theme probe's later query first, does fx
+/// put it at the footer row, and it traces
+/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
+/// `NoInventedRows`). The interactive terminal modes are already on
+/// (`bootstrapInteractiveApp`).
+pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
+    const cursor = launchCursorPosition(cfg);
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -1181,12 +951,29 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    // Enable keyboard/paste protocol modes and disable autowrap for the
-    // interactive session. Shutdown restores each mode.
-    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
+}
 
-    return state;
+/// The launch cursor answer, read until it comes or its deadline passes, or
+/// the footer row when there is none.
+fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+    const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
+    const launch = cfg.launch_cursor orelse {
+        debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
+        return fallback;
+    };
+    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
+    if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
+    // The input loop reads these bytes before any it reads itself.
+    record_tape.recordStdin(launch.heldBytes());
+    if (launch.position) |position| return position;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(launch.miss.?),
+        launch_cursor.cursor_reply_deadline_ms,
+        fallback.row,
+        launch.heldBytes().len,
+    });
+    return fallback;
 }
 
 fn prepareStartupViewport(
@@ -1195,12 +982,11 @@ fn prepareStartupViewport(
     launch_start_row: *u16,
     startup_min_body_rows: u16,
 ) !u16 {
-    if (shell.layout.content_bottom > 0) {
-        const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
-        const max_start_row = if (reserve_rows > 0)
-            shell.layout.content_bottom - reserve_rows + 1
-        else
-            shell.layout.content_bottom;
+    // A resume has no welcome to reserve. The first frame scrolls the shell
+    // and draws the transcript together, after the session has loaded.
+    const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
+    if (reserve_rows > 0) {
+        const max_start_row = shell.layout.content_bottom - reserve_rows + 1;
         if (launch_start_row.* > max_start_row) {
             try pushLaunchRowsIntoScrollback(shell, metrics, launch_start_row.* - max_start_row);
             launch_start_row.* = max_start_row;
@@ -1304,6 +1090,9 @@ pub fn shutdownInteractiveShellForProcessExit(
     terminal_title: host.TerminalTitle,
 ) void {
     shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, false);
+    // Also on an error path, which gives the terminal back before the exit
+    // begins: a cut or a close signal then leaves it as it is.
+    noteTerminalGivenBack();
 }
 
 fn shutdownInteractiveShellWithOptions(
@@ -1314,11 +1103,16 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(shell, metrics, normalExitRestoreSequence(io_mod.getenv("TMUX"))) catch {};
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
     terminal_title.clear();
     record_tape.shutdown();
     holdBeforeDisableRawMode();
     finishLeavingInteractiveMode(terminal, shell, metrics);
+    terminal.tty_writer = null;
     terminal.uninstallResizeSignal();
     if (uninstall_close_handlers) uninstallAbnormalExitHandlers();
 }
@@ -1339,6 +1133,8 @@ pub const ShutdownStageTrace = struct {
 
     started_ms: i64,
     last_ms: i64,
+    /// The step that began last and has not ended, or null.
+    open_step: ?[]const u8 = null,
     stages: [max_recorded_stages]Stage = undefined,
     stages_len: usize = 0,
 
@@ -1347,18 +1143,39 @@ pub const ShutdownStageTrace = struct {
         return .{ .started_ms = now_ms, .last_ms = now_ms };
     }
 
-    pub fn mark(self: *ShutdownStageTrace, stage: []const u8) void {
+    /// Logs that a step starts, before it can wait, so a stuck exit names its
+    /// step while it waits, and ends the step before it: its line and its
+    /// stage in the report say how long it took. A step has no mark of its
+    /// own at its end.
+    pub fn begin(self: *ShutdownStageTrace, step: []const u8) void {
+        self.endOpenStep();
+        debug_trace.logf(
+            "shutdown",
+            "stage_begin name={s} total_ms={d}",
+            .{ step, io_mod.milliTimestamp() - self.started_ms },
+        );
+        self.open_step = step;
+    }
+
+    /// Ends the last step: the exit's own steps are over.
+    pub fn finish(self: *ShutdownStageTrace) void {
+        self.endOpenStep();
+    }
+
+    fn endOpenStep(self: *ShutdownStageTrace) void {
+        const step = self.open_step orelse return;
+        self.open_step = null;
         const now_ms = io_mod.milliTimestamp();
         const step_ms = now_ms - self.last_ms;
         const total_ms = now_ms - self.started_ms;
         debug_trace.logf(
             "shutdown",
             "stage name={s} step_ms={d} total_ms={d}",
-            .{ stage, step_ms, total_ms },
+            .{ step, step_ms, total_ms },
         );
         self.last_ms = now_ms;
         if (self.stages_len < max_recorded_stages) {
-            self.stages[self.stages_len] = .{ .name = stage, .step_ms = step_ms, .total_ms = total_ms };
+            self.stages[self.stages_len] = .{ .name = step, .step_ms = step_ms, .total_ms = total_ms };
             self.stages_len += 1;
         }
     }
@@ -1373,12 +1190,27 @@ pub const ShutdownStageTrace = struct {
 };
 
 /// Persists the shutdown breakdown for the next session's /trace report.
-/// Best-effort: a diagnostics write failure must never fail exit.
-pub fn writeLastShutdownReport(alloc: Allocator, trace: *const ShutdownStageTrace) void {
+/// Best-effort: a diagnostics write failure must never fail exit. It ends the
+/// last step first, and its own write is traced after the report is saved, so
+/// the report never holds it. A diagnostic, so it is replaced whole but never
+/// synced to disk: a crash right after an exit may lose it.
+pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) void {
+    trace.finish();
+    debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.milliTimestamp() - trace.started_ms});
+    const write_started_ms = io_mod.milliTimestamp();
     writeLastShutdownReportInner(alloc, trace) catch |err| {
         debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
     };
+    const now_ms = io_mod.milliTimestamp();
+    debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
 }
+
+fn skipSyncFile(_: ?*anyopaque, _: std.Io.File) anyerror!void {}
+
+fn skipSyncDir(_: ?*anyopaque, _: std.Io.Dir) anyerror!void {}
+
+/// The report's replace: whole, private, and never synced.
+const report_write_ops: io_mod.DurableOps = .{ .sync_file = skipSyncFile, .sync_dir = skipSyncDir };
 
 fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTrace) !void {
     const home = io_mod.homeDir() orelse return;
@@ -1407,18 +1239,20 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     defer fx_dir.close();
     var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.diagnostics_dir_name);
     defer diagnostics.close();
-    try io_mod.durableReplaceVerified(
+    try io_mod.durableReplaceVerifiedWithOps(
         alloc,
         &diagnostics,
         profile_paths.last_shutdown_report_file_name,
         out.writer.buffered(),
+        report_write_ops,
     );
 }
 
-/// Reads the persisted shutdown breakdown for the /trace report. A home folder
-/// that is not known reads as missing; the bytes are allocated in `alloc`.
-pub fn readLastShutdownReport(alloc: Allocator) io_mod.FileRead {
-    const home = io_mod.homeDir() orelse return .missing;
+/// Reads the persisted shutdown breakdown under `home` for the /trace report.
+/// A home folder that is not known reads as missing; the bytes are allocated
+/// in `alloc`.
+pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
     return readLastShutdownReportAt(alloc, path);
@@ -1457,19 +1291,136 @@ test "last shutdown report read refuses a FIFO at once and reads a regular file"
     }
 }
 
-test "shutdown stage trace advances monotonically and records stages" {
+test "shutdown stage trace advances monotonically and records each step when the next begins" {
     var trace = ShutdownStageTrace.init();
-    trace.mark("first");
+    trace.begin("first");
+    trace.begin("second");
     try std.testing.expect(trace.last_ms >= trace.started_ms);
-    trace.mark("second");
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    trace.finish();
     try std.testing.expect(trace.last_ms >= trace.started_ms);
     try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
     try std.testing.expectEqualStrings("first", trace.recordedStages()[0].name);
+    try std.testing.expectEqualStrings("second", trace.recordedStages()[1].name);
+}
+
+test "shutdown stage trace names a step when it begins and records only finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("worker_join");
+    switch (io_mod.readRegularFile(alloc, path, 64 * 1024)) {
+        .bytes => |before_end| {
+            defer alloc.free(before_end);
+            try std.testing.expect(std.mem.find(u8, before_end, "[shutdown] stage_begin name=worker_join total_ms=") != null);
+        },
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expectEqual(@as(usize, 0), trace.recordedStages().len);
+
+    trace.finish();
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    try std.testing.expectEqualStrings("worker_join", trace.recordedStages()[0].name);
+}
+
+test "the last shutdown report write is traced when it starts and ends, and saves only the finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("session_close");
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < written);
+
+    const report_path = try profile_paths.lastShutdownReportPath(alloc, home);
+    defer alloc.free(report_path);
+    const report = switch (io_mod.readRegularFile(alloc, report_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
+    try std.testing.expect(std.mem.find(u8, report, "\"name\":\"session_close\"") != null);
+}
+
+test "the last shutdown report write traces its start, its failure, and its end when the diagnostics folder cannot be made" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // A regular file where the profile folder goes: the verified open refuses it, whatever the sandbox lets a
+    // read-only file take.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.rootName(), .data = "not a folder" });
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("session_close");
+    // Best effort: a write that fails never fails exit (R7.1).
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const failed = std.mem.find(u8, trace_text, "[shutdown] last shutdown report write failed err=DurablePathUnsafe") orelse
+        return error.TestExpectedReportWriteFailure;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < failed and failed < written);
+    // The write itself is traced, not recorded.
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
 }
 
 test "shutdown stage trace bounds recorded stages" {
     var trace = ShutdownStageTrace.init();
-    for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.mark("stage");
+    for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.begin("stage");
+    trace.finish();
     try std.testing.expectEqual(ShutdownStageTrace.max_recorded_stages, trace.recordedStages().len);
 }
 
@@ -1482,7 +1433,11 @@ fn suspendTerminalForJobControl(
     metrics: *Metrics,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(shell, metrics, normalExitRestoreSequence(io_mod.getenv("TMUX"))) catch {};
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
     finishLeavingInteractiveMode(terminal, shell, metrics);
 }
 
@@ -1499,8 +1454,17 @@ pub fn suspendToJobControl(
     if (!shell_runtime.supports_resize_signal) return;
 
     suspendTerminalForJobControl(terminal, shell, metrics);
-    _ = std.c.raise(std.posix.SIG.TSTP);
+    stopForJobControl();
     try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
+}
+
+/// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
+/// resume's redraw, so the person's key does nothing: before the raise, fx
+/// traces that this is likely and why (R3.8). The raise happens in every
+/// case, so the trace never changes what Ctrl+Z does.
+fn stopForJobControl() void {
+    if (job_stop.forecast()) |reason| job_stop.trace("app", reason);
+    _ = std.c.raise(std.posix.SIG.TSTP);
 }
 
 fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
@@ -1527,13 +1491,35 @@ fn resumeTerminalAfterJobControl(
     footer_rows: u16,
     paste_events_enabled: bool,
 ) !void {
-    shell.layout = terminal.queryLayout(footer_rows) catch shell.layout;
+    adoptResumedLayout(shell, terminal.queryLayout(footer_rows));
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
     debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
     try shell.requestTerminalReset(metrics);
     shell.render_requests.request(.first_frame);
+}
+
+/// The terminal can have any size when fx continues, and no resize signal
+/// tells fx of a change made while it was stopped. A size fx draws becomes the
+/// layout. One it cannot draw keeps the last layout and holds frames until a
+/// resize brings a size that fits, as a live resize to it does
+/// (`resize_runtime.handleInvalidResize`). A terminal that hung up keeps the
+/// last layout, and the next write to it finds the hang-up.
+/// (`tests/tla/resize_runtime/ResizeLifecycle.tla` `Resume`, `NoFrameAtBad`)
+fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) void {
+    const layout = read catch |err| {
+        if (!ui_terminal.isInvalidLayoutError(err)) return;
+        shell.terminal_dimensions_invalid = true;
+        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        return;
+    };
+    // A tape replays its frames at the size its last resize frame names, so
+    // a new size goes on it, as a live resize records it
+    // (`resize_runtime.applyResizeWithLayoutResolved`).
+    if (layout.cols != shell.layout.cols or layout.rows != shell.layout.rows) record_tape.recordResize(layout.cols, layout.rows);
+    shell.layout = layout;
+    shell.terminal_dimensions_invalid = false;
 }
 
 fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, paste_events_enabled: bool) !void {
@@ -1545,10 +1531,15 @@ fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, 
 }
 
 fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
-    return if (tmux == null)
-        normal_exit_restore
+    return normalExitRestoreSequenceWithProgress(tmux, false);
+}
+
+fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bool) []const u8 {
+    if (tmux != null) return tmux_normal_exit_restore;
+    return if (progress_enabled)
+        progress_normal_exit_restore
     else
-        tmux_normal_exit_restore;
+        normal_exit_restore;
 }
 
 /// Full transcript steady state is `active`: the terminal owns the
@@ -1664,11 +1655,10 @@ pub fn approvalInlineRestoreTransition(
     } };
 }
 
-pub fn commitApprovalInlineRestore(terminal: *TerminalState) void {
+pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
-    terminal.alternate_frame_layout = .{};
+    setAlternateScreenOwner(terminal, shell, .none);
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -1752,8 +1742,7 @@ pub fn handoffFullTranscriptToApproval(
             .full => "full",
         }},
     );
-    terminal.alternate_screen_owner = .file_approval;
-    terminal.alternate_frame_layout = .{};
+    setAlternateScreenOwner(terminal, shell, .file_approval);
 }
 
 fn setFullTranscriptProjection(
@@ -1790,8 +1779,7 @@ fn enterAlternateScreen(
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
     // Keep the flag set if the write fails so shutdown still attempts a restore.
-    terminal.alternate_screen_owner = owner;
-    terminal.alternate_frame_layout = .{};
+    setAlternateScreenOwner(terminal, shell, owner);
     try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
 }
 
@@ -1807,8 +1795,20 @@ fn leaveAlternateScreen(
     );
     try writeLifecycleTerminalBytes(shell, metrics, restore);
     terminal.alternate_mouse_tracking_active = false;
-    terminal.alternate_screen_owner = .none;
+    setAlternateScreenOwner(terminal, shell, .none);
+}
+
+/// Every change of the alternate screen's owner goes through here. The new
+/// owner starts with no frame layout and no kept paint: a paint cut on one
+/// screen never resumes on another (`TranscriptRuntime.writeScreenFrame`).
+fn setAlternateScreenOwner(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    owner: shell_runtime.AlternateScreenOwner,
+) void {
+    terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
+    shell.screenChanged();
 }
 
 fn setAlternateScreenMouseTracking(
@@ -1860,14 +1860,21 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
-    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
+    const cleanup = "\x1b[J\x1b[?25h";
+    const bytes = if (shell.footer_viewport.has_frame) cleanup else cleanup ++ "\n";
+    // Best effort: the terminal can close while fx returns it to the shell.
+    _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
+/// Writes `bytes` whole after the bytes the terminal still owes, so they never
+/// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
-    shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-        if (ui_terminal.terminalGone(shell.stdout_file.handle, err)) return error.TerminalHungUp;
-        return err;
-    };
+    try shell.writeTerminalBytes(metrics, bytes);
+    feedLifecycleShadow(shell, bytes);
+}
+
+/// Feeds bytes fx wrote outside a frame commit to the shadow grid.
+pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -1875,8 +1882,6 @@ pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics,
             .{ bytes.len, @errorName(err) },
         );
     }
-    record_tape.recordStdout(bytes);
-    metrics.ansi_bytes += bytes.len;
 }
 
 fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
@@ -1888,291 +1893,6 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     if (row == 0) return 1;
     if (shell.layout.rows == 0) return row;
     return @min(row, shell.layout.rows);
-}
-
-fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
-    const fallback = configured orelse default_permission_mode;
-    const mode = io_mod.getenv("FX_PERMISSION_MODE") orelse return fallback;
-    return config_runtime.parsePermissionMode(mode) orelse fallback;
-}
-
-/// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
-/// Long-running hosts read it when a session starts, so a mode saved by
-/// another fx process since startup applies. `home_dir` defaults to `HOME`.
-pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !PermissionMode {
-    var paths = if (home_dir) |home|
-        try config_runtime.discoverPathsFromHome(alloc, home, workspace_root)
-    else
-        try config_runtime.discoverPaths(alloc, workspace_root);
-    defer paths.deinit(alloc);
-    var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
-    defer settings.deinit(alloc);
-    return loadPermissionMode(settings.permission_mode);
-}
-
-test "loadSavedPermissionMode reads the mode saved after startup" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace_root);
-
-    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
-    defer env.deinit();
-    try std.testing.expectEqual(default_permission_mode, try loadSavedPermissionMode(alloc, null, workspace_root));
-
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"ask\"}\n");
-    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, workspace_root));
-
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"yolo\"}\n");
-    try std.testing.expectEqual(PermissionMode.yolo, try loadSavedPermissionMode(alloc, home_root, workspace_root));
-}
-
-test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"yolo\"}\n");
-
-    var env = try TestEnv.install(alloc, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_PERMISSION_MODE", .value = "ask" },
-    });
-    defer env.deinit();
-    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
-}
-
-fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
-    return agent_steps.resolveMaxAgentStepsWithOverride(
-        configured,
-        fallback,
-        io_mod.getenv("FX_MAX_AGENT_STEPS"),
-    );
-}
-
-fn initialModelId(default_model: []const u8, configured: ?[]const u8) []const u8 {
-    return config_runtime.modelEnvOverride() orelse configured orelse default_model;
-}
-
-test "loadStartupState starts Codex from FX_PROVIDER and FX_MODEL without a saved model" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_PROVIDER", .value = "codex" },
-        .{ .key = "FX_MODEL", .value = "  gpt-env  " },
-    });
-    defer env.deinit();
-
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default/model", 25);
-    defer state.deinit(std.testing.allocator);
-    try std.testing.expectEqual(model_provider.ProviderId.codex, state.provider);
-    try std.testing.expectEqualStrings("gpt-env", state.selected_model);
-    try std.testing.expectEqualStrings("gpt-env", state.configured_model);
-    try std.testing.expectEqual(config_runtime.ModelSource.process_override, state.model_source);
-
-    // A blank FX_MODEL is no model at all, so the setup error still surfaces.
-    var blank_env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_PROVIDER", .value = "codex" },
-        .{ .key = "FX_MODEL", .value = " \t " },
-    });
-    defer blank_env.deinit();
-    try std.testing.expectError(
-        error.CodexModelNotSelected,
-        loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default/model", 25),
-    );
-}
-
-test "loadStartupState seeds a provider without a saved model from the launch --model" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace_root);
-
-    var env = try TestEnv.install(alloc, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_MODEL", .value = "gpt-env" },
-    });
-    defer env.deinit();
-
-    // fx --provider codex --model gpt-flag from a Gateway-only profile: the
-    // flag outranks FX_MODEL as the seeded preference; callers apply it last.
-    var state = try loadStartupStateFromOwnedWorkspace(
-        alloc,
-        oauth_transport.unavailable_provider,
-        host.unavailable_secret_store,
-        try alloc.dupe(u8, workspace_root),
-        "default/model",
-        25,
-        .local,
-        null,
-        null,
-        .codex,
-        "gpt-flag",
-    );
-    defer state.deinit(alloc);
-    try std.testing.expectEqual(model_provider.ProviderId.codex, state.provider);
-    try std.testing.expectEqualStrings("gpt-flag", state.configured_model);
-}
-
-test "loadStartupStatus reports where the selected model came from" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-
-    {
-        var env = try TestEnv.install(alloc, &.{
-            .{ .key = "HOME", .value = home_root },
-            .{ .key = "FX_PROVIDER", .value = "codex" },
-            .{ .key = "FX_MODEL", .value = "gpt-env" },
-        });
-        defer env.deinit();
-        var status = try loadStartupStatusWithAuthMode(alloc, host.unavailable_secret_store, "default/model", 25, .host_managed);
-        defer status.deinit(alloc);
-        try std.testing.expectEqual(model_provider.ProviderId.codex, status.provider);
-        try std.testing.expectEqualStrings("gpt-env", status.selected_model);
-        try std.testing.expectEqual(ModelOrigin.env, status.model_origin);
-    }
-    {
-        var env = try TestEnv.install(alloc, &.{
-            .{ .key = "HOME", .value = home_root },
-            .{ .key = "FX_PROVIDER", .value = "codex" },
-        });
-        defer env.deinit();
-        try std.testing.expectError(
-            error.CodexModelNotSelected,
-            loadStartupStatusWithAuthMode(alloc, host.unavailable_secret_store, "default/model", 25, .host_managed),
-        );
-    }
-    {
-        var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
-        defer env.deinit();
-        var status = try loadStartupStatusWithAuthMode(alloc, host.unavailable_secret_store, "default/model", 25, .host_managed);
-        defer status.deinit(alloc);
-        try std.testing.expectEqualStrings("default/model", status.selected_model);
-        try std.testing.expectEqual(ModelOrigin.default, status.model_origin);
-    }
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"provider\":\"codex\",\"models\":{\"codex\":\"gpt-saved\"}}\n");
-    {
-        var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
-        defer env.deinit();
-        var status = try loadStartupStatusWithAuthMode(alloc, host.unavailable_secret_store, "default/model", 25, .host_managed);
-        defer status.deinit(alloc);
-        try std.testing.expectEqualStrings("gpt-saved", status.selected_model);
-        try std.testing.expectEqual(ModelOrigin.settings, status.model_origin);
-    }
-}
-
-fn loadInitialModel(alloc: Allocator, default_model: []const u8, configured: ?[]const u8) ![]u8 {
-    return alloc.dupe(u8, initialModelId(default_model, configured));
-}
-
-fn hasProcessModelOverride() bool {
-    return config_runtime.modelEnvOverride() != null;
-}
-
-fn loadStartupStatusModel(alloc: Allocator, default_model: []const u8, configured: ?[]const u8) !StartupStatusModel {
-    const owned = try alloc.dupe(u8, initialModelId(default_model, configured));
-    return .{ .value = owned, .owned = owned };
-}
-
-fn credentialOnboardingDisabled() bool {
-    return env_settings.testSwitchOn(io_mod.getenv("FX_TEST_SKIP_ONBOARDING"));
-}
-
-fn soundEnvOverride() ?env_settings.SoundPreset {
-    return env_settings.soundPreset(io_mod.getenv("FX_SOUND") orelse return null);
-}
-
-const EnvEntry = struct {
-    key: []const u8,
-    value: []const u8,
-};
-
-const TestEnv = struct {
-    alloc: Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: Allocator, entries: []const EnvEntry) !*TestEnv {
-        const self = try alloc.create(TestEnv);
-        errdefer alloc.destroy(self);
-
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-
-        for (entries) |entry| {
-            try self.map.put(entry.key, entry.value);
-        }
-
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *TestEnv) void {
-        io_mod.resetEnvironForTest();
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
-
-test "permission mode parser accepts known modes" {
-    try std.testing.expectEqual(PermissionMode.ask, config_runtime.parsePermissionMode("ask").?);
-    try std.testing.expectEqual(PermissionMode.auto, config_runtime.parsePermissionMode("auto").?);
-    try std.testing.expectEqual(PermissionMode.yolo, config_runtime.parsePermissionMode("yolo").?);
-    try std.testing.expect(config_runtime.parsePermissionMode("weird") == null);
-}
-
-test "permission mode loader defaults to auto" {
-    var env = try TestEnv.install(std.testing.allocator, &.{});
-    defer env.deinit();
-
-    try std.testing.expectEqual(PermissionMode.auto, loadPermissionMode(null));
-    try std.testing.expectEqual(PermissionMode.ask, loadPermissionMode(.ask));
-}
-
-test "permission mode environment accepts yolo without changing fallback" {
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "FX_PERMISSION_MODE", .value = "yolo" },
-    });
-    defer env.deinit();
-
-    try std.testing.expectEqual(PermissionMode.yolo, loadPermissionMode(.ask));
-}
-
-test "agent step limit loader distinguishes missing and explicit zero" {
-    var env = try TestEnv.install(std.testing.allocator, &.{});
-    defer env.deinit();
-
-    try std.testing.expectEqual(agent_steps.default_max_agent_steps, loadAgentStepLimit(agent_steps.default_max_agent_steps, null));
-    try std.testing.expectEqual(@as(usize, 0), loadAgentStepLimit(agent_steps.default_max_agent_steps, 0));
-    try std.testing.expectEqual(@as(usize, 50), loadAgentStepLimit(agent_steps.default_max_agent_steps, 50));
 }
 
 fn minimalLayout() types.Layout {
@@ -2298,7 +2018,11 @@ test "approval inline restore keeps ownership armed until frame commit" {
     try std.testing.expect(terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 51), terminal.alternate_frame_layout.layout_id);
 
-    commitApprovalInlineRestore(&terminal);
+    var shell = TranscriptRuntime{ .stdout_file = std.Io.File.stdout() };
+    defer shell.deinit(std.testing.allocator);
+    try shell.screen_paint_cut.appendSlice(std.testing.allocator, "\x1b[?25l");
+    commitApprovalInlineRestore(&terminal, &shell);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
     try std.testing.expect(!terminal.fileApprovalScreenActive());
     try std.testing.expect(!terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
@@ -2659,37 +2383,125 @@ test "abnormal exit restoration leaves the alternate screen" {
     try std.testing.expect(std.mem.find(u8, normal_exit_restore, "\x1b[?2031l") != null);
 }
 
+/// The close signals in the order of `startCloseSignalsForTest`.
+const test_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+/// Starts each of `test_close_signals` with the handler in `starts`, so a
+/// test does not depend on what the test process inherited, and returns what
+/// each had, for `restoreCloseSignalsForTest`.
+fn startCloseSignalsForTest(starts: [test_close_signals.len]?std.posix.Sigaction.handler_fn) [test_close_signals.len]std.posix.Sigaction {
+    var saved: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, starts, &saved) |sig, start, *old| {
+        const action: std.posix.Sigaction = .{ .handler = .{ .handler = start }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(sig, &action, old);
+    }
+    return saved;
+}
+
+fn restoreCloseSignalsForTest(saved: [test_close_signals.len]std.posix.Sigaction) void {
+    for (test_close_signals, saved) |sig, old| std.posix.sigaction(sig, &old, null);
+}
+
+const at_default_for_test: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.DFL);
+
 test "installed close handlers cover SIGINT as they cover SIGTERM" {
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    var saved_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    // The install starts the closer and the uninstall claims the end of fx,
+    // so a later test starts from neither.
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     defer uninstallAbnormalExitHandlers();
 
     var int_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_action.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
 }
 
 test "uninstalling the close handlers keeps SIGINT's close handler" {
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    var saved_int: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     uninstallAbnormalExitHandlers();
 
     var int_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_action.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
+}
+
+/// Takes `sig` as its close handler does before any closer thread can wake,
+/// so the save has not begun, installs the close handlers, and reports
+/// whether the uninstall then waits for the closer instead of returning.
+fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.handler(sig);
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    const Uninstaller = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            uninstallAbnormalExitHandlers();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var uninstaller = Uninstaller{};
+    // An owned task, awaited below (RULES.md R3.9).
+    var task = try std.testing.io.concurrent(Uninstaller.run, .{&uninstaller});
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the uninstall ends.
+    closer.resetForTest();
+    task.await(std.testing.io);
+    return held;
+}
+
+test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.TERM));
+}
+
+test "the close handlers leave each close signal that fx's parent ignored, and the uninstall keeps it ignored" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const ignored: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.IGN);
+    const saved = startCloseSignalsForTest(ignored);
+    defer restoreCloseSignalsForTest(saved);
+    defer closer.resetForTest();
+
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    var during: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &during) |sig, *now| std.posix.sigaction(sig, null, now);
+    uninstallAbnormalExitHandlers();
+    var after: [test_close_signals.len]std.posix.Sigaction = undefined;
+    for (test_close_signals, &after) |sig, *now| std.posix.sigaction(sig, null, now);
+
+    // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
+    for (during, after) |now, later| {
+        try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
+        try std.testing.expect(later.handler.handler == std.posix.SIG.IGN);
+    }
+}
+
+test "with SIGTERM and SIGHUP ignored, the uninstall still waits for the closer once fx took SIGINT" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(.{ std.posix.SIG.IGN, std.posix.SIG.IGN, std.posix.SIG.DFL });
+    defer restoreCloseSignalsForTest(saved);
+    try std.testing.expect(try uninstallWaitsAfterCloseForTest(.INT));
 }
 
 test "the close path puts back the tty mode fx found at startup" {
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
@@ -2718,23 +2530,17 @@ test "shutdown release test controls require both absolute paths" {
 }
 
 test "shutdownInteractiveShell keeps TERM and HUP close handlers until after disableRawMode" {
-    if (!shell_runtime.supports_resize_signal or !shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
-    var saved_int: std.posix.Sigaction = undefined;
-    var saved_term: std.posix.Sigaction = undefined;
-    var saved_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    std.posix.sigaction(std.posix.SIG.TERM, null, &saved_term);
-    std.posix.sigaction(std.posix.SIG.HUP, null, &saved_hup);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
-    defer std.posix.sigaction(std.posix.SIG.TERM, &saved_term, null);
-    defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
@@ -2765,8 +2571,8 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
             var act_hup: std.posix.Sigaction = undefined;
             std.posix.sigaction(std.posix.SIG.TERM, null, &act_term);
             std.posix.sigaction(std.posix.SIG.HUP, null, &act_hup);
-            saw_term_during_raw = act_term.handler.handler == closeSignalHandler;
-            saw_hup_during_raw = act_hup.handler.handler == closeSignalHandler;
+            saw_term_during_raw = act_term.handler.handler == closer.handler;
+            saw_hup_during_raw = act_hup.handler.handler == closer.handler;
         }
     };
     Probe.saw_term_during_raw = false;
@@ -2791,29 +2597,23 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_after);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_after);
     std.posix.sigaction(std.posix.SIG.INT, null, &int_after);
-    try std.testing.expectEqual(saved_term.handler.handler, term_after.handler.handler);
-    try std.testing.expectEqual(saved_hup.handler.handler, hup_after.handler.handler);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_after.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_after.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_after.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_after.handler.handler);
 }
 
 test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers until uninstall" {
-    if (!shell_runtime.supports_resize_signal or !shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.master);
     defer _ = std.c.close(pty.slave);
 
-    var saved_int: std.posix.Sigaction = undefined;
-    var saved_term: std.posix.Sigaction = undefined;
-    var saved_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
-    std.posix.sigaction(std.posix.SIG.TERM, null, &saved_term);
-    std.posix.sigaction(std.posix.SIG.HUP, null, &saved_hup);
-    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
-    defer std.posix.sigaction(std.posix.SIG.TERM, &saved_term, null);
-    defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
@@ -2838,26 +2638,192 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     var hup_mid: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_mid);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_mid);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), term_mid.handler.handler);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), hup_mid.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), term_mid.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), hup_mid.handler.handler);
 
     uninstallAbnormalExitHandlers();
     var term_end: std.posix.Sigaction = undefined;
     var hup_end: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_end);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_end);
-    try std.testing.expectEqual(saved_term.handler.handler, term_end.handler.handler);
-    try std.testing.expectEqual(saved_hup.handler.handler, hup_end.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, term_end.handler.handler);
+    try std.testing.expectEqual(std.posix.SIG.DFL, hup_end.handler.handler);
+}
+
+test "every exit and suspend gives the terminal its own background back" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        progress_normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.background_reset_sequence) != null);
+    }
+}
+
+test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced before the raise" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "app");
+
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+    stopForJobControl();
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=ignored") != null);
+}
+
+test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "suspend.out", .{ .truncate = true, .read = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2, .divider_bottom_row = 3, .hint_row = 4 },
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    // What a committed frame of a theme with both colors gave the terminal.
+    try shell.shadow_vt.?.feed("\x1b]10;#c80df5\x1b\\\x1b]11;#0b3d0b\x1b\\");
+    var terminal = TerminalState{};
+    var metrics = Metrics{};
+
+    suspendTerminalForJobControl(&terminal, &shell, &metrics);
+
+    var bytes: [4096]u8 = undefined;
+    const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
+    try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
+}
+
+test "a resume holds frames in a terminal larger than fx draws, and draws at a size that fits again" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    // `native_session.resizeFd` knows the window size request on these two.
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    const footer_rows: u16 = 4;
+    const before = try ui_terminal.layoutFromSize(30, 120, footer_rows);
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = before, .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+
+    // The terminal grew past what fx draws while fx was stopped.
+    try native_session.resizeFd(pty.master, .{ .columns = 4, .rows = 65535 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(before, shell.layout);
+
+    // It fits again by the next resume, and no resize signal said so.
+    try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 40 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
+}
+
+test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
+    // From #5419's review: a session recorded with FX_RECORD and resized while
+    // fx was stopped replayed the frames after `fg` at the old size.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const tape_path = try std.Io.Dir.path.join(alloc, &.{ dir, "resume.fxtape" });
+    defer alloc.free(tape_path);
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    record_tape.shutdown();
+    defer record_tape.shutdown();
+    try record_tape.configure(alloc, tape_path, 120, 30, "vtest");
+
+    const footer_rows: u16 = 4;
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = try ui_terminal.layoutFromSize(30, 120, footer_rows) };
+    defer shell.deinit(alloc);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(30, 120, footer_rows));
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(65535, 4, footer_rows));
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(40, 100, footer_rows));
+    record_tape.shutdown();
+
+    var tape = try tmp.dir.openFile(io_mod.getIo(), "resume.fxtape", .{});
+    defer tape.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &tape, 4096);
+    defer alloc.free(bytes);
+    var parser = try record_tape.Parser.init(bytes);
+    const frame = (try parser.next()) orelse return error.TestExpectedResizeFrame;
+    try std.testing.expectEqual(record_tape.Kind.resize, frame.kind);
+    try std.testing.expectEqual(@as(usize, 4), frame.payload.len);
+    try std.testing.expectEqual(@as(u16, 100), std.mem.readInt(u16, frame.payload[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 40), std.mem.readInt(u16, frame.payload[2..4], .little));
+    try std.testing.expect((try parser.next()) == null);
 }
 
 test "exit and suspend restoration clear the program status record" {
     for ([_][]const u8{
         normal_exit_restore,
+        progress_normal_exit_restore,
         tmux_normal_exit_restore,
         abnormal_exit_restore,
+        progress_abnormal_exit_restore,
         tmux_abnormal_exit_restore,
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
+}
+
+test "exit restoration clears OSC 9;4 only when progress reporting is enabled outside tmux and abnormal exits clear OSC 0 title" {
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, true), terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress("tmux", true), terminal_progress.clear_sequence) == null);
+
+    try std.testing.expect(std.mem.find(u8, progress_abnormal_exit_restore, terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+
+    for ([_][]const u8{
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_render.terminal_title_clear_sequence) != null);
     }
 }
 
@@ -2874,6 +2840,17 @@ test "terminal keyboard stack restore stays paired with enable policy" {
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[?5522l") == null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?2004l") != null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[>4;0m") != null);
+}
+
+test "every exit returns the default text color a theme set" {
+    for ([_][]const u8{
+        normalExitRestoreSequence(null),
+        normalExitRestoreSequence(""),
+        abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.foreground_reset_sequence) != null);
+    }
 }
 
 test "launch scrollback push creates top-of-viewport space" {
@@ -3088,384 +3065,10 @@ test "shutdown cleanup before first frame leaves existing screen untouched" {
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[?25h") != null);
 }
 
-test "startup credential modes select a refresh policy, never a narrower source set" {
-    const modes = @typeInfo(CredentialLoadMode).@"enum".field_names;
-    try std.testing.expectEqual(@as(usize, 2), modes.len);
-    try std.testing.expectEqualStrings("stored", modes[0]);
-    try std.testing.expectEqualStrings("refresh_if_needed", modes[1]);
-}
-
-test "loadStartupState applies core env overrides" {
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "FX_MODEL", .value = "  env-model  " },
-        .{ .key = "AI_GATEWAY_API_KEY", .value = "gateway-key" },
-        .{ .key = "FX_PERMISSION_MODE", .value = "auto" },
-        .{ .key = "FX_MAX_AGENT_STEPS", .value = "37" },
-    });
-    defer env.deinit();
-
-    var state = try loadStartupState(
-        std.testing.allocator,
-        oauth_transport.unavailable_provider,
-        host.unavailable_secret_store,
-        "default-model",
-        12,
-    );
-    defer state.deinit(std.testing.allocator);
-
-    try std.testing.expect(state.workspace_root.len > 0);
-    try std.testing.expectEqualStrings("env-model", state.selected_model);
-    try std.testing.expectEqualStrings("default-model", state.configured_model);
-    try std.testing.expectEqual(config_runtime.ModelSource.process_override, state.model_source);
-    try std.testing.expect(!state.fast_mode);
-    try std.testing.expectEqualStrings("gateway-key", state.apiKey().?);
-    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, state.credential.?.source);
-    try std.testing.expectEqual(PermissionMode.auto, state.permission_mode);
-    try std.testing.expectEqual(@as(usize, 37), state.agent_step_limit);
-}
-
-test "ultrafast startup separates profile preferences from process overrides" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "profile-off");
-    try tmp.dir.createDirPath(io_mod.getIo(), "profile-on");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const profile_off_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "profile-off");
-    defer alloc.free(profile_off_root);
-    const profile_on_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "profile-on");
-    defer alloc.free(profile_on_root);
-    const settings = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"ultrafast_mode\":false}},\"{s}\":{{\"ultrafast_mode\":true}}}}}}\n",
-        .{ profile_off_root, profile_on_root },
-    );
-    defer alloc.free(settings);
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", settings);
-
-    const env = try TestEnv.install(alloc, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_ULTRAFAST", .value = "1" },
-    });
-    defer env.deinit();
-    var profile_off_env_on = try loadStartupStateForWorkspace(alloc, profile_off_root, "default/model", 25);
-    defer profile_off_env_on.deinit(alloc);
-    try std.testing.expect(!profile_off_env_on.configured_ultrafast_mode);
-    try std.testing.expect(profile_off_env_on.ultrafast_mode);
-    try std.testing.expectEqual(@as(?bool, true), profile_off_env_on.ultrafast_process_override);
-
-    try env.map.put("FX_ULTRAFAST", "0");
-    var profile_on_env_off = try loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25);
-    defer profile_on_env_off.deinit(alloc);
-    try std.testing.expect(profile_on_env_off.configured_ultrafast_mode);
-    try std.testing.expect(!profile_on_env_off.ultrafast_mode);
-    try std.testing.expectEqual(@as(?bool, false), profile_on_env_off.ultrafast_process_override);
-
-    try env.map.put("FX_ULTRAFAST", "paid");
-    try std.testing.expectError(
-        error.InvalidUltrafastOverride,
-        loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25),
-    );
-}
-
-test "host-managed startup skips every local credential source" {
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "AI_GATEWAY_API_KEY", .value = "must-not-load" },
-    });
-    defer env.deinit();
-
-    var state = try loadStartupStateWithAuthMode(
-        std.testing.allocator,
-        oauth_transport.unavailable_provider,
-        host.unavailable_secret_store,
-        "default-model",
-        12,
-        .host_managed,
-    );
-    defer state.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(credentials.AuthMode.host_managed, state.auth_mode);
-    try std.testing.expect(state.credential == null);
-    try std.testing.expect(state.apiKey() == null);
-    try std.testing.expectEqual(credentials.CatalogAccess.host_managed, state.modelCatalogAccess());
-}
-
-test "loadStartupState defaults fast mode off and requires bound explicit preferences" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "absent");
-    try tmp.dir.createDirPath(io_mod.getIo(), "configured");
-    try tmp.dir.createDirPath(io_mod.getIo(), "disabled");
-    try tmp.dir.createDirPath(io_mod.getIo(), "legacy-fast");
-    try tmp.dir.createDirPath(io_mod.getIo(), "bound-fast");
-    try tmp.dir.createDirPath(io_mod.getIo(), "codex");
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const absent_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "absent");
-    defer std.testing.allocator.free(absent_root);
-    const configured_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "configured");
-    defer std.testing.allocator.free(configured_root);
-    const disabled_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "disabled");
-    defer std.testing.allocator.free(disabled_root);
-    const legacy_fast_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "legacy-fast");
-    defer std.testing.allocator.free(legacy_fast_root);
-    const bound_fast_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "bound-fast");
-    defer std.testing.allocator.free(bound_fast_root);
-    const codex_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "codex");
-    defer std.testing.allocator.free(codex_root);
-
-    const fixture = try std.testing.allocator.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"model\":\"openai/gpt-5\"}},\"{s}\":{{\"fast_mode\":false}},\"{s}\":{{\"model\":\"zai/glm-5.3\",\"fast_mode\":true}},\"{s}\":{{\"model\":\"provider/fast-toggle\",\"fast_mode\":true,\"fast_mode_model_bound\":true}},\"{s}\":{{\"provider\":\"codex\",\"codex_model\":\"gpt-5.4-mini\"}}}}}}\n",
-        .{ configured_root, disabled_root, legacy_fast_root, bound_fast_root, codex_root },
-    );
-    defer std.testing.allocator.free(fixture);
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", fixture);
-
-    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
-    defer env.deinit();
-
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "zai/glm-5.2", 25);
-    defer absent.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("zai/glm-5.2", absent.selected_model);
-    try std.testing.expectEqualStrings("zai/glm-5.2", absent.configured_model);
-    try std.testing.expect(!absent.fast_mode);
-    try std.testing.expect(!absent.fast_mode_model_bound);
-
-    var configured = try loadStartupStateForWorkspace(std.testing.allocator, configured_root, "zai/glm-5.2", 25);
-    defer configured.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("openai/gpt-5", configured.selected_model);
-    try std.testing.expectEqualStrings("openai/gpt-5", configured.configured_model);
-    try std.testing.expect(!configured.fast_mode);
-    try std.testing.expect(!configured.fast_mode_model_bound);
-
-    var disabled = try loadStartupStateForWorkspace(std.testing.allocator, disabled_root, "zai/glm-5.2", 25);
-    defer disabled.deinit(std.testing.allocator);
-    try std.testing.expect(!disabled.fast_mode);
-    try std.testing.expect(!disabled.fast_mode_model_bound);
-
-    var legacy_fast = try loadStartupStateForWorkspace(std.testing.allocator, legacy_fast_root, "zai/glm-5.2", 25);
-    defer legacy_fast.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("zai/glm-5.3", legacy_fast.selected_model);
-    try std.testing.expect(legacy_fast.fast_mode);
-    try std.testing.expect(!legacy_fast.fast_mode_model_bound);
-
-    var bound_fast = try loadStartupStateForWorkspace(std.testing.allocator, bound_fast_root, "zai/glm-5.2", 25);
-    defer bound_fast.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("provider/fast-toggle", bound_fast.selected_model);
-    try std.testing.expect(bound_fast.fast_mode);
-    try std.testing.expect(bound_fast.fast_mode_model_bound);
-
-    var codex = try loadStartupStateForWorkspace(std.testing.allocator, codex_root, "zai/glm-5.2", 25);
-    defer codex.deinit(std.testing.allocator);
-    try std.testing.expectEqual(model_provider.ProviderId.codex, codex.provider);
-    try std.testing.expectEqualStrings("gpt-5.4-mini", codex.selected_model);
-    try std.testing.expect(!codex.fast_mode);
-}
-
-test "loadStartupState resolves slash menu categories default and explicit false" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
-    defer env.deinit();
-
-    var initial = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
-    defer initial.deinit(std.testing.allocator);
-    try std.testing.expect(initial.slash_menu_categories);
-
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"slash_menu_categories\":false}\n");
-    var hidden = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
-    defer hidden.deinit(std.testing.allocator);
-    try std.testing.expect(!hidden.slash_menu_categories);
-}
-
-test "loadStartupState resolves max_agent_steps default zero and positive values" {
-    var env = try TestEnv.install(std.testing.allocator, &.{});
-    defer env.deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "absent");
-    try tmp.dir.createDirPath(io_mod.getIo(), "zero");
-    try tmp.dir.createDirPath(io_mod.getIo(), "positive");
-    try writeFixtureFile(tmp.dir, "zero/.fx.json", "{\"max_agent_steps\":0}");
-    try writeFixtureFile(tmp.dir, "positive/.fx.json", "{\"max_agent_steps\":50}");
-
-    const absent_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "absent");
-    defer std.testing.allocator.free(absent_root);
-    const zero_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "zero");
-    defer std.testing.allocator.free(zero_root);
-    const positive_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "positive");
-    defer std.testing.allocator.free(positive_root);
-
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "default-model", agent_steps.default_max_agent_steps);
-    defer absent.deinit(std.testing.allocator);
-    try std.testing.expectEqual(agent_steps.default_max_agent_steps, absent.agent_step_limit);
-
-    var zero = try loadStartupStateForWorkspace(std.testing.allocator, zero_root, "default-model", agent_steps.default_max_agent_steps);
-    defer zero.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), zero.agent_step_limit);
-
-    var positive = try loadStartupStateForWorkspace(std.testing.allocator, positive_root, "default-model", agent_steps.default_max_agent_steps);
-    defer positive.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 50), positive.agent_step_limit);
-}
-
-test "loadStartupState resolves max_tool_result_bytes default and explicit values" {
-    var env = try TestEnv.install(std.testing.allocator, &.{});
-    defer env.deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "absent");
-    try tmp.dir.createDirPath(io_mod.getIo(), "explicit");
-    try writeFixtureFile(tmp.dir, "explicit/.fx.json", "{\"max_tool_result_bytes\":131072}");
-
-    const absent_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "absent");
-    defer std.testing.allocator.free(absent_root);
-    const explicit_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "explicit");
-    defer std.testing.allocator.free(explicit_root);
-
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "default-model", 25);
-    defer absent.deinit(std.testing.allocator);
-    try std.testing.expectEqual(tool_result_limits.default_max_tool_result_bytes, absent.max_tool_result_bytes);
-
-    var explicit = try loadStartupStateForWorkspace(std.testing.allocator, explicit_root, "default-model", 25);
-    defer explicit.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 131072), explicit.max_tool_result_bytes);
-}
-
-test "loadStartupState falls back to auto for invalid first_call_tool_choice" {
-    var env = try TestEnv.install(std.testing.allocator, &.{});
-    defer env.deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"first_call_tool_choice\":\"required\"}");
-
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
-    defer state.deinit(std.testing.allocator);
-
-    try std.testing.expectEqual(types.ToolChoice.auto, state.first_call_tool_choice);
-}
-
-test "loadStartupState diagnoses the retired fuzzy skill setting" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"skill_match_fuzzy\":true}");
-
-    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
-    defer env.deinit();
-
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
-    defer state.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
-    try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.retired_skill_match_fuzzy, state.config_diagnostics[0].cause);
-}
-
-test "credential onboarding can be skipped independently from Keychain" {
-    var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "FX_TEST_SKIP_ONBOARDING", .value = "1" },
-        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
-    });
-    defer env.deinit();
-
-    const onboarding_skipped = credentialOnboardingDisabled();
-    try std.testing.expect(onboarding_skipped);
-}
-
-test "only a Keychain-backed Gateway credential is deferred past the first frame" {
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .fx_login, false));
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, .stored_key, true));
-    try std.testing.expect(keychainReadDeferrable(true, false, .gateway, null, false));
-    // An environment credential wins automatic precedence without the Keychain.
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, null, true));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .ai_gateway_api_key, false));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, .vercel_oidc_token, false));
-    try std.testing.expect(!keychainReadDeferrable(true, false, .codex, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(true, true, .gateway, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(false, false, .gateway, .fx_login, false));
-}
-
-fn keychainEnabledForTest(_: ?*anyopaque) bool {
-    return false;
-}
-
-test "interactive launch leaves a Keychain credential unresolved for the caller" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"fx_login\"}");
-    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace_root);
-    // The real Keychain stays off; the fake store below reports it enabled.
-    var env = try TestEnv.install(alloc, &.{
-        .{ .key = "HOME", .value = home_root },
-        .{ .key = "FX_PROVIDER", .value = "" },
-        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
-    });
-    defer env.deinit();
-
-    var keychain_store = host.unavailable_secret_store;
-    keychain_store.is_disabled_fn = keychainEnabledForTest;
-    for ([_]KeychainRead{ .blocking, .deferred }) |keychain_read| {
-        var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, keychain_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read, &.{});
-        defer state.deinit(alloc);
-        try std.testing.expect(state.credential == null);
-        if (keychain_read == .deferred and builtin.target.os.tag == .macos) {
-            const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
-            try std.testing.expectEqual(model_provider.ProviderId.gateway, request.provider);
-            try std.testing.expectEqual(@as(?credentials.Source, .fx_login), request.preferred);
-            try std.testing.expectEqual(credentials.FxLoginReadStatus.not_attempted, state.fx_login_status);
-        } else {
-            // Test builds keep the fx login in the profile, where it is absent.
-            try std.testing.expect(state.deferred_credential == null);
-            try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
-        }
-    }
-}
-
-fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
-    var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
-    defer file.close(io_mod.getIo());
-    try file.writeStreamingAll(io_mod.getIo(), text);
-}
-
 test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -3480,4 +3083,595 @@ test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs
     master.?.close(io_mod.getIo());
     master = null;
     try std.testing.expectError(error.TerminalHungUp, writeLifecycleTerminalBytes(&shell, &metrics, "abc"));
+}
+
+test "every change of the alternate screen's owner drops a kept paint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-changes.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 4,
+            .cols = 16,
+            .content_bottom = 1,
+            .divider_top_row = 1,
+            .input_row = 2,
+            .divider_bottom_row = 3,
+            .hint_row = 4,
+        },
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+    const kept = "\x1b[?25l\x1b[1;1Hrow one";
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try handoffFullTranscriptToApproval(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    try enterCatalogMenuScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+}
+
+test "an owner change that drops a kept paint traces what it dropped and why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-trace.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    // Nothing kept: the change drops nothing and says nothing.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try shell.screen_paint_cut.appendSlice(alloc, "\x1b[?25l\x1b[1;1Hrow one");
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "screen paint cut dropped"));
+    try std.testing.expect(std.mem.find(u8, trace, "screen paint cut dropped bytes=19 reason=alternate_screen_owner_change") != null);
+}
+
+test "the exit's line says each group of prompts it drops once, in order, and only what is true for it" {
+    var buffer: [exit_prompts_line_max_bytes]u8 = undefined;
+    const cases = [_]struct { prompts: ExitPrompts, text: ?[]const u8 }{
+        .{ .prompts = .{}, .text = null },
+        .{ .prompts = .{ .unsent = 1 }, .text = "1 prompt had not started, so it was not sent.\n" },
+        .{ .prompts = .{ .unsent = 2 }, .text = "2 prompts had not started, so they were not sent.\n" },
+        .{ .prompts = .{ .unsaved = 1 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unsaved = 2 }, .text = "2 queued prompts were not sent. They were not saved, so they cannot come back.\n" },
+        .{ .prompts = .{ .subagent = 1 }, .text = "1 queued subagent prompt was not sent.\n" },
+        .{ .prompts = .{ .subagent = 2 }, .text = "2 queued subagent prompts were not sent.\n" },
+        .{ .prompts = .{ .unsent = 1, .unsaved = 1 }, .text = "1 prompt had not started, so it was not sent. 1 queued prompt was not sent. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unsent = 1, .subagent = 1 }, .text = "1 prompt had not started, so it was not sent. 1 queued subagent prompt was not sent.\n" },
+        .{ .prompts = .{ .unsaved = 2, .subagent = 1 }, .text = "2 queued prompts were not sent. They were not saved, so they cannot come back. 1 queued subagent prompt was not sent.\n" },
+        .{
+            .prompts = .{ .unsent = 2, .unsaved = 3, .subagent = 4 },
+            .text = "2 prompts had not started, so they were not sent. 3 queued prompts were not sent. They were not saved, so they cannot come back. 4 queued subagent prompts were not sent.\n",
+        },
+        .{ .prompts = .{ .unconfirmed = 1 }, .text = "1 prompt may not have reached the model. It was not saved, so it cannot come back.\n" },
+        .{ .prompts = .{ .unconfirmed = 2 }, .text = "2 prompts may not have reached the model. They were not saved, so they cannot come back.\n" },
+        .{ .prompts = .{ .subagent_unconfirmed = 1 }, .text = "1 subagent prompt may not have reached the model.\n" },
+        .{ .prompts = .{ .subagent_unconfirmed = 2 }, .text = "2 subagent prompts may not have reached the model.\n" },
+        .{
+            .prompts = .{ .unsaved = 1, .unconfirmed = 1, .subagent = 1, .subagent_unconfirmed = 1 },
+            .text = "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back. 1 queued subagent prompt was not sent. 1 subagent prompt may not have reached the model.\n",
+        },
+    };
+    for (cases) |case| {
+        const line = unsentPromptsLine(&buffer, case.prompts);
+        if (case.text) |text| try std.testing.expectEqualStrings(text, line.?) else try std.testing.expect(line == null);
+    }
+    const max = std.math.maxInt(usize);
+    const longest = unsentPromptsLine(&buffer, .{ .unsent = max, .unsaved = max, .subagent = max, .unconfirmed = max, .subagent_unconfirmed = max }).?;
+    try std.testing.expect(std.mem.endsWith(u8, longest, " subagent prompts may not have reached the model.\n"));
+}
+
+test "each change of the alternate screen's owner owes the terminal its tool images again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "owner-images.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    _ = try shell.inline_images.show(alloc, .{ .path = "/tmp/fx-images-test/a.png", .width_px = 30, .height_px = 20 });
+    const image = &shell.inline_images.images.items[0];
+    image.owed = false;
+
+    // The alternate screen starts with no image.
+    try enterApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(image.owed);
+    image.owed = false;
+    // The terminal dropped the alternate screen's images; the main screen is owed nothing it lacks, and one more
+    // copy is harmless.
+    try leaveApprovalScreen(&terminal, &shell, &metrics);
+    try std.testing.expect(image.owed);
+}
+
+test "the exit's last words are claimed once, by the exit's end or by a cut, and kept ready to write" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    // A host that began no exit writes its own words every time.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(claimExitLines());
+
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(.{ .unsent = 1 });
+    try std.testing.expectEqualStrings("1 prompt had not started, so it was not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(.{ .unsent = 3 });
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    noteExitUnsentPrompts(.{ .unsent = 3, .unsaved = 1, .subagent = 2 });
+    try std.testing.expectEqualStrings("3 prompts had not started, so they were not sent. 1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent.\n", cut_unsent_line[0..cut_unsent_line_len.load(.seq_cst)]);
+    keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
+    try std.testing.expectEqualStrings("Resume this session with:\nfx --resume session-123\n", cut_resume_line[0..cut_resume_line_len.load(.seq_cst)]);
+    // The exit's own end takes them first: a cut after it writes nothing.
+    try std.testing.expect(claimExitLines());
+    try std.testing.expect(!claimExitLines());
+
+    // A cut takes them first: the exit's end then leaves them. The test
+    // writes no words, since stdout here is the test runner's.
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    noteExitUnsentPrompts(.{});
+    try std.testing.expectEqual(@as(usize, 0), cut_unsent_line_len.load(.seq_cst));
+    writeExitLines();
+    try std.testing.expect(!claimExitLines());
+}
+
+/// A closer `Finish` that records its signal and returns, so the test binary
+/// goes on.
+const CutFinishForTest = struct {
+    var signal: std.atomic.Value(i32) = .init(0);
+    var replaced: std.atomic.Value(bool) = .init(false);
+
+    fn replace(_: *const DeadlineRestart) void {
+        replaced.store(true, .seq_cst);
+    }
+
+    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace } };
+
+    fn finish(sig: std.posix.SIG) callconv(.c) void {
+        signal.store(@intCast(@backingInt(sig)), .seq_cst);
+    }
+};
+
+test "a close signal at once after the exit began still writes the exit's last words, the notices no frame showed first" {
+    resetExitLinesForTest();
+    closer.resetForTest();
+    CutFinishForTest.signal.store(0, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    defer {
+        closer.resetForTest();
+        close_latch.resetForTest();
+        process_group.resetStopForTest();
+        resetExitLinesForTest();
+        terminal_given_back.store(false, .seq_cst);
+    }
+    // The exit gave the terminal back, so the cut writes only the words.
+    terminal_given_back.store(true, .seq_cst);
+    // The words go to a pipe in place of stdout, which here is the test
+    // runner's.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    try std.testing.expect(closer.start(CutFinishForTest.finish));
+    beginExit(.{
+        .restart = CutFinishForTest.restart,
+        .owed_notices = "1 queued prompt was not sent.\n",
+        .dropped_prompts = .{ .unsent = 2 },
+        .resume_line = "Resume this session with:\nfx --resume session-123\n",
+    });
+    // A third Ctrl+C, before the exit took any other step.
+    closer.handler(.INT);
+    while (CutFinishForTest.signal.load(.seq_cst) == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
+    // Stdout back, so the pipe's last writer is gone and its read ends.
+    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(pipe[0], buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    try std.testing.expectEqualStrings(
+        "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
+        buffer[0..len],
+    );
+}
+
+test "a failed save during shutdown prevents an upgrade at the deadline" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    defer terminal_given_back.store(false, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    deadline_restart = CutFinishForTest.restart;
+    exit_began.store(true, .release);
+    noteExitSaveFailure();
+    try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
+}
+
+test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "first");
+    owed.painted(0);
+    owed.note(0, "second");
+    owed.note(0, "");
+    owed.note(0, "third");
+    try std.testing.expectEqualStrings("second\nthird\n", owed.take());
+
+    owed.painted(0);
+    try std.testing.expectEqualStrings("", owed.take());
+
+    // A notice too long for the room left is counted, and so is every one after it, so no later notice is
+    // written ahead of one left out.
+    owed.note(0, "kept");
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(0, &too_long);
+    owed.note(0, "after");
+    try std.testing.expectEqualStrings("kept\n2 more notices were not shown.\n", owed.take());
+}
+
+test "a frame of another agent's transcript leaves a notice owed, and the exit writes every owed one in order" {
+    var owed: OwedNotices = .{};
+    // `/close` writes its notice to main's transcript (screen 0), and `/launch` shows a new agent (screen 3)
+    // before a frame: that agent's frame paints only its own transcript.
+    owed.note(0, "1 queued prompt was not sent.");
+    owed.note(3, "launched");
+    owed.note(0, "second on main");
+    owed.painted(3);
+    try std.testing.expectEqualStrings("1 queued prompt was not sent.\nsecond on main\n", owed.take());
+
+    owed.note(3, "on the new agent");
+    owed.painted(0);
+    try std.testing.expectEqualStrings("on the new agent\n", owed.take());
+}
+
+test "past the entry limit, each screen's left-out notices are counted on their own, so its paint clears exactly them" {
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+
+    // Past the limit on main's transcript: another agent's paint keeps the count, main's clears it.
+    owed.note(0, "past the limit on main");
+    owed.painted(5);
+    owed.painted(3);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.painted(0);
+    const kept = owed.take();
+    try std.testing.expectEqual(@as(usize, OwedNotices.max_entries), std.mem.count(u8, kept, "tracked\n"));
+    try std.testing.expect(std.mem.find(u8, kept, "not shown") == null);
+
+    // Left out on two screens: each paint clears its own screen's, and the count holds the rest.
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "past the limit on main");
+    owed.note(3, "past the limit on another agent");
+    owed.note(3, "more on another agent");
+    owed.painted(5);
+    owed.painted(0);
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "past the screen limit, left-out notices are counted until the exit, and a closed screen frees its count's slot" {
+    const filler = 1000;
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    // One screen more than the slots for left-out counts: no paint can clear the last screen's notice.
+    for (1..OwedNotices.max_entries + 2) |screen| owed.note(screen, "left out");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    // Every slot taken, then a screen closes: its count goes to the exit, and its slot takes the next screen's
+    // count, which that screen's paint clears.
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    for (1..OwedNotices.max_entries + 1) |screen| owed.note(screen, "left out");
+    owed.closed(3);
+    const next_screen = OwedNotices.max_entries + 1;
+    owed.note(next_screen, "left out after the close");
+    owed.note(next_screen, "more left out after the close");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+}
+
+test "a notice after a left-out one is counted, never written ahead of it, also once another screen painted" {
+    // The review's sequence: past the entry limit main's notice is left out, and a paint of the agent that filled
+    // the list empties it, but main's later notice must not be written ahead of its earlier one.
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(5, "tracked");
+    owed.note(0, "earlier");
+    owed.painted(5);
+    owed.note(0, "later");
+    try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "a closed agent's owed notices stay for the exit, in the order written, and its left-out ones are counted until then" {
+    var owed: OwedNotices = .{};
+    // The person was looking at the agent on screen 7 when it wrote these, and it closed before a frame showed them.
+    owed.note(7, "first on the closed agent");
+    owed.note(0, "on main");
+    owed.note(7, "second on the closed agent");
+    owed.closed(7);
+    // No paint shows them now: neither main's nor one for the closed agent's screen.
+    owed.painted(7);
+    try std.testing.expectEqualStrings("first on the closed agent\non main\nsecond on the closed agent\n", owed.take());
+
+    // Past the entry limit on the agent that then closed: its left-out notice is counted at the exit, and a later
+    // notice on main, which main's paint showed, is never written ahead of it.
+    for (0..OwedNotices.max_entries) |_| owed.note(7, "tracked");
+    owed.note(7, "left out on the closed agent");
+    owed.closed(7);
+    owed.note(0, "later on main");
+    owed.painted(0);
+    const kept = owed.take();
+    try std.testing.expectEqual(@as(usize, OwedNotices.max_entries), std.mem.count(u8, kept, "tracked\n"));
+    try std.testing.expect(std.mem.endsWith(u8, kept, "tracked\n1 more notice was not shown.\n"));
+}
+
+test "take returns a copy and starts the list over, so a later notice never writes into the text it returned" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "first");
+    const text = owed.take();
+    // A notice after the take with no paint between, as the exit's own steps can write one.
+    owed.note(0, "second");
+    try std.testing.expectEqualStrings("first\n", text);
+    try std.testing.expectEqualStrings("second\n", owed.take());
+
+    // The take also starts the count of left-out notices over.
+    const too_long: [owed_notices_max_bytes]u8 = @splat('x');
+    owed.note(0, &too_long);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+    owed.note(0, "after");
+    try std.testing.expectEqualStrings("after\n", owed.take());
+}
+
+test "an owed notice with a style of its own ends with a reset, so the exit's next line has none" {
+    var owed: OwedNotices = .{};
+    owed.note(0, "plain");
+    owed.note(0, "\x1b[1mbold");
+    try std.testing.expectEqualStrings("plain\n\x1b[1mbold\x1b[0m\n", owed.take());
+}
+
+/// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
+/// copy this returns, so the exit's lines go where a test reads them and
+/// never to the test runner's own stdout.
+fn pointStdoutForTest(fd: std.posix.fd_t) !std.posix.fd_t {
+    if (comptime !builtin.is_test) @compileError("pointStdoutForTest is test-only");
+    const saved = std.c.dup(std.posix.STDOUT_FILENO);
+    if (saved < 0) return error.DupFailed;
+    if (std.c.dup2(fd, std.posix.STDOUT_FILENO) < 0) return error.DupFailed;
+    return saved;
+}
+
+/// Test-only: stdout back from `pointStdoutForTest`.
+fn restoreStdoutForTest(saved: std.posix.fd_t) void {
+    if (comptime !builtin.is_test) @compileError("restoreStdoutForTest is test-only");
+    // A failed restore leaves nothing a test can do.
+    _ = std.c.dup2(saved, std.posix.STDOUT_FILENO);
+    _ = std.c.close(saved);
+}
+
+/// Test-only: what `fd` holds now, waiting at most a moment for each part.
+fn drainForTest(fd: std.posix.fd_t, buffer: []u8) []u8 {
+    var len: usize = 0;
+    while (len < buffer.len) {
+        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&fds, 1, 100) <= 0) break;
+        const read = std.c.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    return buffer[0..len];
+}
+
+fn beginLinesForTest() void {
+    resetExitLinesForTest();
+    exit_began.store(true, .seq_cst);
+    terminal_given_back.store(false, .seq_cst);
+    keepStoppingLines();
+    noteExitUnsentPrompts(.{ .unsent = 1 });
+    keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
+}
+
+test "a slow exit's stopping line waits for the terminal, comes before the last words, and never after them" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    // The closer asks before the exit gave the terminal back: nothing yet, ask again.
+    const before_given_back = showStoppingLine();
+    const nothing = drainForTest(pty.master, &buffer).len;
+    terminal_given_back.store(true, .seq_cst);
+    const shown = showStoppingLine();
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    // The exit's own end takes the last words: it erases the line first.
+    const took = claimExitLines();
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+    // The closer's timer fires at the edge, right after the words began.
+    const late = showStoppingLine();
+    const late_bytes = drainForTest(pty.master, &buffer).len;
+    restoreStdoutForTest(saved_stdout);
+
+    try std.testing.expect(!before_given_back);
+    try std.testing.expectEqual(@as(usize, 0), nothing);
+    try std.testing.expect(shown);
+    try std.testing.expect(std.mem.find(u8, line_bytes, ui_render.stopping_line_forms[0]) != null);
+    try std.testing.expect(std.mem.find(u8, line_bytes, "\n") == null);
+    try std.testing.expect(took);
+    try std.testing.expectEqualStrings(stopping_line_erase, erase_bytes);
+    try std.testing.expect(late);
+    try std.testing.expectEqual(@as(usize, 0), late_bytes);
+    try std.testing.expect(!claimExitLines());
+}
+
+test "a cut after the stopping line erases it before it writes the last words" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    _ = showStoppingLine();
+    writeExitLines();
+    const out = drainForTest(pty.master, &buffer);
+    restoreStdoutForTest(saved_stdout);
+
+    const line_at = std.mem.find(u8, out, ui_render.stopping_line_forms[0]) orelse return error.TestExpectedLine;
+    const erase_at = std.mem.findPos(u8, out, line_at, stopping_line_erase) orelse return error.TestExpectedErase;
+    const words_at = std.mem.find(u8, out, "1 prompt had not started") orelse return error.TestExpectedWords;
+    try std.testing.expect(line_at < erase_at and erase_at < words_at);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Resume this session with:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ui_render.stopping_line_forms[0]));
+}
+
+test "a narrow pane gets the stopping line's short form, and one too narrow for it gets none" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+
+    // 20 columns: the full form would wrap, so the short one shows, and the
+    // end's one erase clears it.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 20);
+    try std.testing.expect(showStoppingLine());
+    const short = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(short);
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqualStrings(stopping_line_erase, drainForTest(pty.master, &buffer));
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[1]) != null);
+    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[0]) == null);
+
+    // 11 columns: not even "Stopping fx" fits, so nothing shows and the end
+    // erases nothing.
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(24, 11);
+    try std.testing.expect(showStoppingLine());
+    try std.testing.expect(claimExitLines());
+    try std.testing.expectEqual(@as(usize, 0), drainForTest(pty.master, &buffer).len);
+}
+
+test "a pane narrowed while the stopping line shows keeps every row above it, and the erase leaves none of the line" {
+    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const vt = @import("../terminal/engine.zig");
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    var buffer: [512]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pty.slave);
+    defer restoreStdoutForTest(saved_stdout);
+    beginLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    try pty.setSize(6, 80);
+    try std.testing.expect(showStoppingLine());
+    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(line_bytes);
+    try std.testing.expect(claimExitLines());
+    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
+    defer std.testing.allocator.free(erase_bytes);
+
+    // A terminal that clips a narrowed row, as fx's own does, in place of
+    // rewrapping it: the transcript's last rows, the line under them, the
+    // pane narrowed to 20 columns, then the erase and the last words.
+    var grid = try vt.Grid.init(std.testing.allocator, 80, 6);
+    defer grid.deinit();
+    try grid.feed("row one\r\nrow two\r\n");
+    try grid.feed(line_bytes);
+    try grid.resize(20, 6);
+    try grid.feed(erase_bytes);
+    try grid.feed("Resume this session with:");
+    var rows: [6]std.ArrayList(u8) = @splat(.empty);
+    defer for (&rows) |*row| row.deinit(std.testing.allocator);
+    for (&rows, 1..) |*row, number| try grid.rowTextTrimmed(@intCast(number), row);
+    try std.testing.expectEqualStrings("row one", rows[0].items);
+    try std.testing.expectEqualStrings("row two", rows[1].items);
+    try std.testing.expectEqualStrings("Resume this se", rows[2].items[0..@min(rows[2].items.len, 14)]);
+    for (rows) |row| try std.testing.expect(std.mem.find(u8, row.items, "Stopping") == null);
+    // The erase never moves up: it starts on the line's first column.
+    try std.testing.expect(std.mem.find(u8, erase_bytes, "A") == null);
+    try std.testing.expect(std.mem.endsWith(u8, line_bytes, stopping_line_park));
+}
+
+test "with stdout no terminal the exit writes no stopping line and so erases none" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    beginLinesForTest();
+    defer resetExitLinesForTest();
+    defer terminal_given_back.store(false, .seq_cst);
+    terminal_given_back.store(true, .seq_cst);
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    var buffer: [256]u8 = undefined;
+    const saved_stdout = try pointStdoutForTest(pipe[1]);
+    _ = std.c.close(pipe[1]);
+    const done = showStoppingLine();
+    const took = claimExitLines();
+    restoreStdoutForTest(saved_stdout);
+    const out = drainForTest(pipe[0], &buffer);
+
+    try std.testing.expect(done);
+    try std.testing.expect(took);
+    try std.testing.expectEqual(@as(usize, 0), out.len);
 }

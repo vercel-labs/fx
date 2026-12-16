@@ -11,7 +11,7 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -25,6 +25,7 @@ ClipboardRead ClipboardRead-no_mode_deadline temporal -deadlock
 ClipboardRead ClipboardRead-resync_timeout NoReplyInComposer -deadlock
 ClipboardRead ClipboardRead-type_stalled_start NoReplyInComposer -deadlock
 ClipboardRead ClipboardRead-no_start_resync NoReplyInComposer -deadlock
+ClipboardRead ClipboardRead-report_packet_resync KeysKept -deadlock
 PasteEvents PasteEvents - -deadlock
 PasteEvents PasteEvents-paste_uses_current_owner PasteTextToRecordedOwner -deadlock
 PasteEvents PasteEvents-no_exit_mode_reset ModeOffAfterExit -deadlock
@@ -33,5 +34,10 @@ PasteEvents PasteEvents-listing_while_busy_accepted OneRequestAtATime -deadlock
 PasteEvents PasteEvents-no_reply_deadline temporal -deadlock
 PasteEvents PasteEvents-rearm_after_denial DeniedStaysOff -deadlock
 PasteEvents PasteEvents-ctrl_v_always_asks NoUnprovenCtrlVRead -deadlock
+PasteEvents PasteEvents-dup_ok_busy OneSettlementPerPasteEvent -deadlock
+PasteEvents PasteEvents-overlap_fails_listing temporal -deadlock
+PasteEvents PasteEvents-passwordless_overlap_fails temporal -deadlock
+PasteEvents PasteEvents-stray_fails_listing temporal -deadlock
+PasteEvents PasteEvents-explicit_before_stray StrayNeverDiscardsListing -deadlock
 PasteEvents PasteEvents-current-today temporal -deadlock
 CHECKS

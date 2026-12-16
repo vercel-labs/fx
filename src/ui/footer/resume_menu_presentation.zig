@@ -9,6 +9,7 @@ const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const render_request = @import("../render_request.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const SessionMenuProjection = render_input.SessionMenuProjection;
@@ -19,10 +20,31 @@ const title_rows: u16 = 1;
 pub const max_visible_items: u16 = 20;
 pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + max_visible_items;
 const minimum_title_column_width: usize = 12;
+const maximum_title_column_width: usize = 60;
 // Each session is a single line now: the workspace, age, and turn count live
 // in the title row's right cluster, so there is no separate path row or gap.
 const path_rows: u16 = 0;
 const item_gap_rows: u16 = 0;
+
+const compact_retry_text = " · retry";
+const compact_busy_text = " · busy, f fork";
+const compact_question_text = " · restart there?";
+
+/// The keys the busy row takes, widest first: the row of a session another
+/// fx has open.
+pub const busy_row_hint_variants = [_][]const u8{
+    "enter retry     f fork     esc back",
+    "enter retry  f fork  esc back",
+    "enter f esc",
+};
+
+/// The keys the folder question takes, widest first (D112).
+pub const folder_question_hint_variants = [_][]const u8{
+    "enter restart there     n open here     esc back",
+    "enter restart there  n open here  esc back",
+    "enter restart  n here  esc back",
+    "enter n esc",
+};
 
 const SessionMenuLayout = struct {
     session_count: usize = 0,
@@ -65,7 +87,7 @@ const SessionMenuLayout = struct {
                 .row_count = 1,
             };
         }
-        if (projection.selection_failure != null and row_budget == 2) {
+        if (projection.hasFeedback() and row_budget == 2) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -77,7 +99,7 @@ const SessionMenuLayout = struct {
                 .row_count = 2,
             };
         }
-        if (projection.selection_failure != null and row_budget == 3) {
+        if (projection.hasFeedback() and row_budget == 3) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -89,7 +111,7 @@ const SessionMenuLayout = struct {
                 .row_count = 3,
             };
         }
-        if (projection.selection_failure != null and projection.has_more and row_budget <= 5) {
+        if (projection.hasFeedback() and projection.has_more and row_budget <= 5) {
             const compact_item_stride: u16 = if (row_budget == 4)
                 title_rows
             else
@@ -109,7 +131,7 @@ const SessionMenuLayout = struct {
         }
         if (projection.has_more) {
             var layout = buildPaged(session_count, navigation_count, selected, row_budget);
-            if (projection.selection_failure != null) layout.feedback_row = 1;
+            if (projection.hasFeedback()) layout.feedback_row = 1;
             return layout;
         }
         if (row_budget == 2) {
@@ -148,7 +170,7 @@ const SessionMenuLayout = struct {
             .visible_session_items = visible_items,
             .first_item_row = first_item_row,
             .item_stride = item_stride,
-            .feedback_row = if (projection.selection_failure != null) 1 else null,
+            .feedback_row = if (projection.hasFeedback()) 1 else null,
             .row_count = first_item_row + visible_items * item_stride - item_gap_rows,
         };
     }
@@ -215,6 +237,7 @@ pub fn composeSessionMenuRow(
     if (row_index >= layout.row_count) return row;
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
     if (layout.feedback_row == row_index) {
+        if (projection.folder_question) |question| return composeFolderQuestionRow(alloc, question, width);
         return composeSelectionFailureRow(alloc, projection.selection_failure.?, width);
     }
     if (projection.load_state != .ready or layout.navigation_count == 0) {
@@ -249,10 +272,17 @@ pub fn composeSessionMenuRow(
             projection.now_ms,
             columns,
             width,
+            compactFeedbackText(projection),
         );
     }
     const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
     return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
+}
+
+fn compactFeedbackText(projection: SessionMenuProjection) []const u8 {
+    if (projection.folder_question != null) return compact_question_text;
+    if (projection.selection_failure == .open_elsewhere) return compact_busy_text;
+    return compact_retry_text;
 }
 
 /// A row whose session opens: its right cluster says so, after fx's
@@ -353,11 +383,12 @@ fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {
         const age = session_catalog.relativeActivityAgeCompact(&age_buf, summary.updated_at_ms, projection.now_ms);
         var turns_buf: [32]u8 = undefined;
         const turns = sessionTurnsText(&turns_buf, summary.history_len);
-        cols.title = @max(cols.title, display_width.visibleWidth(session_catalog.displayTitle(summary)));
-        cols.workspace = @max(cols.workspace, display_width.visibleWidth(sessionWorkspaceLabel(summary)));
+        cols.title = @max(cols.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary)));
+        cols.workspace = @max(cols.workspace, row_text.terminalSafeSingleLineWidth(sessionWorkspaceLabel(summary)));
         cols.age = @max(cols.age, display_width.visibleWidth(age));
         cols.turns = @max(cols.turns, display_width.visibleWidth(turns));
     }
+    cols.title = @min(cols.title, maximum_title_column_width);
     return cols;
 }
 
@@ -395,7 +426,7 @@ fn composeTitleRowOpening(
     const workspace = sessionWorkspaceLabel(summary);
     var turns_buf: [32]u8 = undefined;
     const turns = sessionTurnsText(&turns_buf, summary.history_len);
-    const workspace_col = @max(columns.workspace, display_width.visibleWidth(workspace));
+    const workspace_col = @max(columns.workspace, row_text.terminalSafeSingleLineWidth(workspace));
     const age_col = @max(columns.age, display_width.visibleWidth(age));
     const turns_col = @max(columns.turns, display_width.visibleWidth(turns));
     const cluster_width = workspace_col + MetadataColumns.separator_width + age_col + MetadataColumns.separator_width + turns_col;
@@ -408,7 +439,10 @@ fn composeTitleRowOpening(
     const metadata_overhead = prefix_width + picker_presentation.inline_picker_column_gap_width + metadata_width;
     const available_title_width = content_width -| metadata_overhead;
     const show_metadata = metadata_width > 0 and available_title_width >= minimum_title_column_width;
-    const measured_title_width = @max(columns.title, display_width.visibleWidth(session_catalog.displayTitle(summary)));
+    const measured_title_width = @min(
+        @max(columns.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary))),
+        maximum_title_column_width,
+    );
     const title_col = if (show_metadata)
         @min(measured_title_width, available_title_width)
     else
@@ -427,7 +461,7 @@ fn composeTitleRowOpening(
     // Selection is signaled by brightness: bold bright white when selected,
     // dim gray otherwise, so the two are clearly distinct. No marker glyph.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row_text.appendSingleLineMiddleEllipsized(alloc, &row, session_catalog.displayTitle(summary), title_budget);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, session_catalog.displayTitle(summary), title_budget);
     try row.appendSlice(alloc, ui_render.reset_style);
 
     if (opening) |mark| {
@@ -447,8 +481,8 @@ fn composeTitleRowOpening(
         // Workspace and turn count left-aligned, age right-aligned: each column
         // keeps its own digits in line. The turn count closes the row, so it
         // needs no trailing padding.
-        try row.appendSlice(alloc, workspace);
-        try row.appendNTimes(alloc, ' ', workspace_col - display_width.visibleWidth(workspace));
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, workspace, workspace_col);
+        try row_text.appendSpacesToColumn(alloc, &row, metadata_start + workspace_col);
         try row.appendSlice(alloc, " · ");
         try row.appendNTimes(alloc, ' ', age_col - display_width.visibleWidth(age));
         try row.appendSlice(alloc, age);
@@ -517,6 +551,32 @@ fn composeSelectionFailureRow(
     return row;
 }
 
+/// The row that asks where the picked session works: restart fx in its own
+/// folder, or open it here. While the restart would stop other work, it
+/// says what to do instead.
+fn composeFolderQuestionRow(
+    alloc: Allocator,
+    question: SessionMenuProjection.FolderQuestion,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const indent_width: usize = if (width > 4) 2 else 0;
+    if (indent_width > 0) try row.appendSlice(alloc, "  ");
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    const folder = text_utils.terminalSafe(question.folder);
+    if (question.refused) {
+        try text.writer.print("A restart would stop the other agents. Close them, or run fx --resume {f} in {f}.", .{ text_utils.terminalSafe(question.session_id), folder });
+        try row.appendSlice(alloc, ui_render.red_style);
+    } else {
+        try text.writer.print("This session works in {f}. Restart fx there?", .{folder});
+    }
+    try row_text.appendSingleLineEllipsized(alloc, &row, text.written(), @as(usize, width) -| indent_width);
+    if (question.refused) try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
 fn composeCompactFailureTitleRow(
     alloc: Allocator,
     summary: session_store.SessionSummary,
@@ -524,8 +584,8 @@ fn composeCompactFailureTitleRow(
     now_ms: i64,
     columns: MetadataColumns,
     width: u16,
+    retry_text: []const u8,
 ) !std.ArrayList(u8) {
-    const retry_text = " · retry";
     const retry_width: u16 = @intCast(display_width.visibleWidth(retry_text));
     const suffix_width = @min(width, retry_width);
     var row = try composeTitleRow(
@@ -547,6 +607,8 @@ fn cloneClippedRow(alloc: Allocator, bytes: []const u8, width: u16) !std.ArrayLi
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, bytes, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -659,7 +721,7 @@ test "resume menu explains retryable selected session contention" {
     }{
         .{
             .failure = .open_elsewhere,
-            .message = "This session is open in another fx. Close it there, then press enter to retry.",
+            .message = "This session is open in another fx. Fork it, or close it there and retry.",
         },
         .{
             .failure = .being_updated,
@@ -683,6 +745,28 @@ test "resume menu explains retryable selected session contention" {
         try std.testing.expect(std.mem.find(u8, row.items, case.message) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "SessionCommitBoundaryUnavailable") == null);
     }
+}
+
+test "resume menu's compact busy row names the fork key" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("one"),
+        .title = @constCast("Selected session"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .literal("en"),
+        .history_len = 1,
+    }};
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .selection_failure = .open_elsewhere,
+    };
+    var row = try composeSessionMenuRow(alloc, projection, 1, 100, 2);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Selected session") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "busy, f fork") != null);
 }
 
 test "resume menu keeps selected title and retry feedback in compact layouts" {
@@ -786,9 +870,9 @@ test "resume menu keeps long titles on one narrow row without a workspace spill 
     try std.testing.expectEqual(@as(usize, 0), next_row.items.len);
 }
 
-test "resume menu keeps shared-prefix session titles distinguishable when narrow" {
+test "resume menu cuts long titles with trailing ellipsis when narrow" {
     const alloc = std.testing.allocator;
-    const alpha = session_store.SessionSummary{
+    const session = session_store.SessionSummary{
         .id = @constCast("alpha"),
         .workspace_root = @constCast("/workspace"),
         .title = @constCast("Shared production composer regression investigation session alpha"),
@@ -797,27 +881,13 @@ test "resume menu keeps shared-prefix session titles distinguishable when narrow
         .conversation_language = .literal("en"),
         .history_len = 1,
     };
-    const beta = session_store.SessionSummary{
-        .id = @constCast("beta"),
-        .workspace_root = @constCast("/workspace"),
-        .title = @constCast("Shared production composer regression investigation session beta"),
-        .created_at_ms = 1,
-        .updated_at_ms = 1,
-        .conversation_language = .literal("en"),
-        .history_len = 1,
-    };
 
-    var alpha_row = try composeTitleRow(alloc, alpha, true, 1, .{}, 64);
-    defer alpha_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, alpha_row.items, "Shared p") != null);
-    try std.testing.expect(std.mem.find(u8, alpha_row.items, "n alpha") != null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(alpha_row.items) <= 64);
-
-    var beta_row = try composeTitleRow(alloc, beta, false, 1, .{}, 64);
-    defer beta_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, beta_row.items, "Shared p") != null);
-    try std.testing.expect(std.mem.find(u8, beta_row.items, "on beta") != null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(beta_row.items) <= 64);
+    var row = try composeTitleRow(alloc, session, true, 1, .{}, 64);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Shared production composer") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "…") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "session alpha") == null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 64);
 }
 
 test "resume menu metadata follows the widest matching title across windows" {
@@ -957,7 +1027,7 @@ test "resume menu clips long titles before metadata across VT widths" {
         .{ .width = 40, .expect_metadata = false, .expect_full_title = false },
         .{ .width = 80, .expect_metadata = true, .expect_full_title = false },
         .{ .width = 120, .expect_metadata = true, .expect_full_title = false },
-        .{ .width = 220, .expect_metadata = true, .expect_full_title = true },
+        .{ .width = 220, .expect_metadata = true, .expect_full_title = false },
     };
 
     for (cases) |case| {
@@ -1147,4 +1217,178 @@ test "resume menu says sessions still load when a search has no match in the fir
     var done = try composeSessionMenuRow(alloc, projection, 2, 80, 3);
     defer done.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, done.items, "No sessions found.") != null);
+}
+
+test "resume menu caps long URL titles at 60 columns with trailing ellipsis on wide terminals" {
+    const alloc = std.testing.allocator;
+    const long_url = "https://x.com/i/oauth2/authorize?client_id=dGp1WjlNSEx6VUM0TGUwZHZmdkY&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=tweet.read";
+    const exact_sixty = "123456789012345678901234567890123456789012345678901234567890";
+    const summaries = [_]session_store.SessionSummary{
+        .{
+            .id = @constCast("short"),
+            .workspace_root = @constCast("/Users/example/research"),
+            .title = @constCast("Short session"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 8,
+        },
+        .{
+            .id = @constCast("url"),
+            .workspace_root = @constCast("/Users/example/research"),
+            .title = @constCast(long_url),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 1,
+        },
+        .{
+            .id = @constCast("sixty"),
+            .workspace_root = @constCast("/Users/example/research"),
+            .title = @constCast(exact_sixty),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 2,
+        },
+    };
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .now_ms = 1_000 + 3 * std.time.ms_per_day,
+    };
+
+    // The column is the same at every width a person may use: a wide
+    // terminal must not let a pasted URL carry the metadata to the edge.
+    for ([_]u16{ 120, 200, 320 }) |width| {
+        const short_text = try menuRowText(alloc, projection, 2, width);
+        defer alloc.free(short_text);
+        const url_text = try menuRowText(alloc, projection, 3, width);
+        defer alloc.free(url_text);
+        const sixty_text = try menuRowText(alloc, projection, 4, width);
+        defer alloc.free(sixty_text);
+
+        // 2-cell indent + 60-cell capped title column + 4-cell gap = column 66.
+        const expected_metadata_col: usize = 2 + 60 + picker_presentation.inline_picker_column_gap_width;
+        const short_meta = std.mem.find(u8, short_text, "research · 3d · 8 turns") orelse return error.MissingShortMetadata;
+        const url_meta = std.mem.find(u8, url_text, "research · 3d · 1 turn") orelse return error.MissingUrlMetadata;
+        const sixty_meta = std.mem.find(u8, sixty_text, "research · 3d · 2 turns") orelse return error.MissingSixtyMetadata;
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(short_text[0..short_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(url_text[0..url_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(sixty_text[0..sixty_meta]));
+
+        // Trailing ellipsis keeps the readable URL prefix and drops the query tail.
+        try std.testing.expect(std.mem.find(u8, url_text, long_url[0..59] ++ "…") != null);
+        try std.testing.expect(std.mem.find(u8, url_text, "response_type") == null);
+
+        // A 60-cell title fits whole without an ellipsis.
+        try std.testing.expect(std.mem.find(u8, sixty_text, exact_sixty) != null);
+        try std.testing.expect(std.mem.find(u8, sixty_text, "…") == null);
+    }
+}
+
+test "resume menu escapes terminal control sequences in saved titles" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("esc"),
+        .workspace_root = @constCast("/Users/example/research"),
+        .title = @constCast("bad\x1b[31mtitle\nnext"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1_000,
+        .conversation_language = .literal("en"),
+        .history_len = 1,
+    }};
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .now_ms = 1_000 + std.time.ms_per_min,
+    };
+
+    const row_text_out = try menuRowText(alloc, projection, 2, 120);
+    defer alloc.free(row_text_out);
+    try std.testing.expect(std.mem.find(u8, row_text_out, "\\x1b[31m") != null);
+    try std.testing.expect(std.mem.find(u8, row_text_out, "research · 1m · 1 turn") != null);
+}
+
+test "resume menu escapes terminal control sequences in saved workspace basenames and keeps metadata aligned" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{
+        .{
+            .id = @constCast("esc-ws"),
+            .workspace_root = @constCast("/Users/example/ws\x1b[31mred\nnext"),
+            .title = @constCast("Bad workspace"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 1,
+        },
+        .{
+            .id = @constCast("plain-ws"),
+            .workspace_root = @constCast("/Users/example/research"),
+            .title = @constCast("Plain workspace"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 2,
+        },
+    };
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .now_ms = 1_000 + std.time.ms_per_min,
+    };
+
+    var raw_bad = try composeSessionMenuRow(alloc, projection, 2, 120, 5);
+    defer raw_bad.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, raw_bad.items, "\x1b[31m") == null);
+
+    const bad_text = try menuRowText(alloc, projection, 2, 120);
+    defer alloc.free(bad_text);
+    const plain_text = try menuRowText(alloc, projection, 3, 120);
+    defer alloc.free(plain_text);
+
+    try std.testing.expect(std.mem.find(u8, bad_text, "ws\\x1b[31mred next · 1m · 1 turn") != null);
+    const bad_age = std.mem.find(u8, bad_text, " · 1m · ") orelse return error.MissingBadAge;
+    const plain_age = std.mem.find(u8, plain_text, " · 1m · ") orelse return error.MissingPlainAge;
+    try std.testing.expectEqual(
+        display_width.visibleWidth(bad_text[0..bad_age]),
+        display_width.visibleWidth(plain_text[0..plain_age]),
+    );
+}
+
+test "a resume menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("one"),
+        .workspace_root = @constCast("/workspace/one"),
+        .title = @constCast("First session"),
+        .created_at_ms = 1,
+        .updated_at_ms = std.time.ms_per_min,
+        .conversation_language = .literal("en"),
+        .history_len = 4,
+    }};
+    for (std.enums.values(session_catalog.Scope)) |scope| {
+        const projection: SessionMenuProjection = .{
+            .active = true,
+            .load_state = .ready,
+            .summaries = &summaries,
+            .now_ms = 2 * std.time.ms_per_min,
+            .scope = scope,
+        };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("scope {t} at {d} columns\n", .{ scope, width });
+            var row = try composeSessionMenuRow(alloc, projection, 0, width, 10);
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }

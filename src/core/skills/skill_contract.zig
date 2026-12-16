@@ -47,6 +47,8 @@ pub const Skill = struct {
 pub const SkillDiagnosticCause = union(enum) {
     invalid_metadata: InvalidMetadataCause,
     linked_candidate_unavailable,
+    /// A link in a root that follows no links: fx's own skills folder or a mod's.
+    link_not_followed,
     unreadable,
     oversized,
 };
@@ -127,18 +129,9 @@ pub const Locations = struct {
 
 pub const SkillSource = enum {
     workspace_fx,
-    workspace_shared,
-    workspace_opencode,
-    workspace_codex,
-    workspace_claude,
     workspace_agents,
-    workspace_claw,
     global_fx,
-    global_opencode,
-    global_codex,
-    global_claude,
     global_agents,
-    global_claw,
     /// A skill a mod ships. Its `Skill.mod_label` names the mod.
     mod,
 };
@@ -1303,8 +1296,16 @@ test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
     });
 }
 
+test "every saved input of the skill_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").skill_file, skill_file_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzParseSkillFile` reads. A saved input past it
+/// reads as empty.
+const skill_file_buffer_bytes = 4096;
+
 fn fuzzParseSkillFile(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [skill_file_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     const parsed = parseSkillFile(input);

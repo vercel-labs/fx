@@ -5,9 +5,9 @@
 // merged in time order with what the harness did (the `/mcp` verbs). Checked against
 // HostSwap.tla through HostSwapTrace.tla.
 import { afterAll, expect, test } from "bun:test";
-import { rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, targetHelpers } from "../lib/context";
+import { targetHelpers } from "../lib/context";
 import { outDir } from "../lib/tlc";
 import { BUN, FIXTURE, fixture, merge, save, serverEvents, stdioServer, waitFor, writeProfile, type Fixture, type ServerEvent } from "./driver";
 import { Shell } from "./shell";
@@ -15,14 +15,13 @@ import { checkTrace, type TraceRecord } from "./trace";
 
 const TOOL = "mcp_s_hold";
 
-// This file's own output folder, so that removing it cannot take the folder the other files of a run share. It stays
-// when FX_TLA_OUT names where output goes. Without it, it goes, and so does the shared folder when this file was the
-// only one to use it.
+// This file's own output folder, so that removing it cannot take the folder the other files of a run share
+// (`artifacts`, made once when `lib/context` loads: a file that runs after this one still writes into it). It stays when
+// FX_TLA_OUT names where output goes, and goes without it.
 const swapOut = outDir("host-swap");
 afterAll(() => {
   if (process.env.FX_TLA_OUT) return;
   rmSync(swapOut, { recursive: true, force: true });
-  try { rmdirSync(artifacts); } catch { /* another file's output is in it */ }
 });
 const log = (f: Fixture, ev: string, name?: string) => serverEvents(f).filter((e) => e.ev === ev && (name === undefined || e.name === name));
 
@@ -65,8 +64,9 @@ test("a call holds the old host through a swap: its server stays until the call 
   const shell = await holdShell("hs-hold");
   const f = shell.f;
   try {
-    await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
+    // A launch starts no server: the prompt does.
     await shell.tui.sendText("Run the hold tool.");
+    await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
     const called = await waitFor("the call started", () => log(f, "call_start", "s")[0], 30_000);
     // The last server goes while the call holds the host it leased: the shell swaps to no host.
     await shell.type("/mcp remove s", { event: "swap", data: { to: "none" } });
@@ -104,6 +104,8 @@ test("a swap with no lease held stops the old host's server at once (trace ACCEP
   shell.records.push({ event: "swap", data: { to: "host" }, at: Date.now() });
   try {
     await shell.start();
+    // A launch starts no server: the first prompt does. HostSwap.tla has no step for it.
+    await shell.tui.sendText("Say hello.");
     await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
     await waitFor("s listed", () => log(f, "listed", "s")[0], 20_000);
     await shell.type("/mcp remove s", { event: "swap", data: { to: "none" } });

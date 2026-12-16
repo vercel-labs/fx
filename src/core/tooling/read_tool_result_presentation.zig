@@ -1,12 +1,15 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
+const toolbox = @import("toolbox.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -260,8 +263,10 @@ fn presentedRequest(args: std.json.ObjectMap, handle_buffer: *[max_escaped_handl
     return .{ .kind = view.kind, .handle = view.handle };
 }
 
-fn parseArguments(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| return switch (err) {
+/// Parses `arguments_json` in the presentation scratch. Each caller copies out
+/// what it returns, so the parse tree does not stay in the caller's allocator.
+fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
+    const parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, arguments_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -302,15 +307,9 @@ fn recordKind(letter: u8) OpenedRecordId.Kind {
 fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
     return switch (kind) {
         .turn => "turn",
-        .tool_call => "tool call",
-        .compaction => "compaction",
+        .tool_call => "tool output",
+        .compaction => "summary",
     };
-}
-
-/// A saved record by its kind and ID, such as "tool call T5". The caller
-/// owns the result.
-fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
-    return alloc.print("{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
 }
 
 /// `query` as a row repeats it: terminal-safe, cut short past
@@ -318,7 +317,7 @@ fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
 fn quotedQuery(alloc: Allocator, query: []const u8) Allocator.Error![]u8 {
     var encoded = try text_utils.encodeTerminalSafe(alloc, query, max_query_label_bytes);
     defer encoded.deinit(alloc);
-    return alloc.print("\"{s}\"", .{encoded.bytes});
+    return fmt_rt.allocPrint(alloc, "\"{s}\"", .{encoded.bytes});
 }
 
 /// `handle` as `validate` opens it. The caller owns the result.
@@ -352,7 +351,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         .range => readPresentation("Reading", "Read", outputNoun(request.handle, "more command output", "more output")),
         .query => readPresentation("Searching", "Searched", outputNoun(request.handle, "command output", "saved output")),
         .images => readPresentation("Reloading", "Reloaded", "saved images"),
-        .record => readPresentation("Opening", "Opened", "earlier conversation"),
+        .record => readPresentation("Reading", "Read", "earlier conversation"),
         .history_search => readPresentation("Searching", "Searched", "earlier conversation"),
     };
 }
@@ -361,7 +360,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
 /// for a history search, a saved record, or arguments `decode` rejects. The
 /// caller owns the returned handle.
 pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
@@ -376,7 +375,7 @@ pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// the conversation, a saved record, saved images, or arguments `decode`
 /// rejects. The caller owns the returned handle.
 pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .range) return null;
@@ -399,7 +398,7 @@ pub const OutputSearch = struct {
 /// What a search of a saved output looks for. Null for any other request and
 /// for arguments `decode` rejects.
 pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OutputSearch {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .query) return null;
@@ -412,7 +411,7 @@ pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Erro
 /// page. Null for any other request and for arguments `decode` rejects. The
 /// caller owns `id`.
 pub fn openedRecordId(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OpenedRecordId {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .record) return null;
@@ -428,24 +427,21 @@ pub fn displayTarget(
     arguments_json: []const u8,
     source: ?[]const u8,
 ) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
         .range => {
             const name = source orelse return null;
-            return try alloc.print("more output from {s}", .{name});
+            return try fmt_rt.allocPrint(alloc, "more output from {s}", .{name});
         },
         .query => {
             const query = try quotedQuery(alloc, view.query);
             defer alloc.free(query);
-            return try alloc.print("{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
+            return try fmt_rt.allocPrint(alloc, "{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
         },
-        .record => {
-            const name = try recordName(alloc, view.handle);
-            defer alloc.free(name);
-            return try alloc.print("earlier {s}", .{name});
-        },
+        // The record's ID is the model's handle, which a person can't use.
+        .record => return try fmt_rt.allocPrint(alloc, "earlier {s}", .{recordNoun(recordKind(view.handle[0]))}),
         .images, .history_search => return null,
     }
 }
@@ -473,35 +469,39 @@ const naming_arguments = [_]NamingArgument{
 /// call's arguments do. The target lives in `arena`.
 pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.OpenedRecord {
     const call = compactor.recordedToolCall(head) orelse return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    const args = (try tool_args.unwrapRequest(arena, parsed.object)) orelse return null;
-    return namedCall(call.tool, args);
+    // The parse and the unwrapped request stay in the scratch; only the target is copied into `arena`.
+    var parsed = (try parseArguments(call.arguments)) orelse return null;
+    defer parsed.deinit();
+    const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
+    const record = namedCall(call.tool, args) orelse return null;
+    return .{ .kind = record.kind, .target = try arena.dupe(u8, record.target) };
 }
 
 fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
     if (types.isMcpToolName(tool)) return withTarget(.mcp, tool);
-    if (std.mem.eql(u8, tool, "toolbox")) {
+    if (toolbox.isCall(tool)) {
         const run = tool_args.optionalStringArg(args, "run") orelse return null;
         if (types.isMcpToolName(run)) return withTarget(.mcp, run);
         // A built-in tool the toolbox ran is named as a direct call of it.
         const inner = args.get("arguments") orelse return null;
-        if (inner != .object or std.mem.eql(u8, run, "toolbox")) return null;
+        if (inner != .object or toolbox.isCall(run)) return null;
         return namedCall(run, inner.object);
     }
     const naming = namingArgument(tool) orelse return null;
+    if (std.mem.eql(u8, tool, "shell")) {
+        // Only a run runs its command, and the shell drops a null placeholder
+        // one before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+        if (!tool_args.shellActionIsRun(args)) return null;
+        return withTarget(naming.kind, tool_args.nullablePlaceholderStringArg(args, naming.field) orelse return null);
+    }
     return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
 }
 
 /// The argument that names a saved call of `tool`. A web search, fx's own or
 /// a provider's, such as AI Gateway's `exa_search`, is named by its query, as
-/// the search's own row is (`tool_presentation.isWebSearchName` and
-/// `isProviderSearchAlias`).
+/// the search's own row is (`tool_presentation.isWebSearchName`).
 fn namingArgument(tool: []const u8) ?NamingArgument {
-    if (tool_presentation.isWebSearchName(tool) or tool_presentation.isProviderSearchAlias(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
+    if (tool_presentation.isWebSearchName(tool)) return .{ .tool = tool, .kind = .search, .field = "query" };
     for (naming_arguments) |naming| if (std.mem.eql(u8, tool, naming.tool)) return naming;
     return null;
 }
@@ -537,6 +537,16 @@ test "a reopened record names its saved call by the argument that names it" {
         .{ .head = "T16 toolbox: notes\n" ++ call_head ++ "{\"open\":\"notes\"}\n\nResult:\n", .kind = null },
         .{ .head = "T17 subagent: message scout\n" ++ call_head ++ "{\"action\":\"message\",\"agent\":\"scout\"}\n\nResult:\n", .kind = null },
         .{ .head = "T18 shell: stop s1\n" ++ call_head ++ "{\"action\":\"stop\",\"session_id\":\"s1\"}\n\nResult:\n", .kind = null },
+        // Only a shell run runs its command, and the shell drops a null placeholder one.
+        .{ .head = "T18 shell: stop s1 ls\n" ++ call_head ++ "{\"action\":\"stop\",\"session_id\":\"s1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: run null\n" ++ call_head ++ "{\"action\":\"run\",\"command\":\"null\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: git status\n" ++ call_head ++ "{\"command\":\"git status\"}\n\nResult:\n", .kind = .run, .target = "git status" },
+        // The shell refuses an action that is not a string, so the call ran nothing.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":null,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        // The shell refuses a call with no action whose command sits beside a session.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":\"shell-1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T19 read_file: \n" ++ call_head ++ "{\"path\":\"  \"}\n\nResult:\n", .kind = null },
         .{ .head = "T20 read_file: x\n" ++ call_head ++ "{\"path\":\"" ++ text_utils.repeat("a", types.OpenedRecord.max_target_bytes + 1) ++ "\"}\n\nResult:\n", .kind = null },
         .{ .head = "T21 read_file: x\n" ++ call_head ++ "not json\n\nResult:\n", .kind = null },
@@ -602,7 +612,7 @@ test "read_tool_result rows name what each request reads" {
     // An empty query reads a range, as `decode` treats it.
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"\"}", "Reading", "Read", "more output");
     try expectPresentation("{\"request\":{\"handle\":\"image-result-abc\"}}", "Reloading", "Reloaded", "saved images");
-    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":{\"search\":[\"retry budget\"]}}", "Searching", "Searched", "earlier conversation");
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"request\":\"handle\"}", .{});
@@ -621,9 +631,9 @@ test "read_tool_result display targets name the source, query, and record" {
     );
     try expectDisplayTarget("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
     try expectDisplayTarget("{\"handle\":\"result-x\",\"query\":\"needle\"}", null, "saved output for \"needle\"");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool call T5");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn M12");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier compaction L2");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool output");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier summary");
     try expectDisplayTarget("{\"request\":{\"handle\":\"image-result-abc\"}}", "vision", null);
     try expectDisplayTarget("{\"request\":{\"search\":\"retry\"}}", null, null);
     try expectDisplayTarget("not json", "zig build test", null);
@@ -666,10 +676,10 @@ test "read_tool_result rows read a request sent as JSON text as they read an obj
     const query_text = "{\"request\":\"{\\\"handle\\\":\\\"" ++ replay ++ "\\\",\\\"query\\\":\\\"error:\\\"}\"}";
     try expectPresentation(query_text, "Searching", "Searched", "command output");
     try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\"result-x\\\"}\"}", "Reading", "Read", "more output");
-    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":\"{\\\"search\\\":[\\\"retry budget\\\"]}\"}", "Searching", "Searched", "earlier conversation");
     try expectDisplayTarget(query_text, "zig build test", "zig build test output for \"error:\"");
-    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool call T5");
+    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool output");
     const restored = (try requestedHandle(alloc, "{\"request\":\"{\\\"handle\\\":\\\" result-shell-abc \\\"}\"}")).?;
     defer alloc.free(restored);
     try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
@@ -754,8 +764,8 @@ test "read_tool_result rows name what a request text longer than 4 KiB reads" {
             },
             .{
                 .request = try std.json.Stringify.valueAlloc(arena, .{ .handle = "t5", .note = padding }, .{}),
-                .action = "Opening",
-                .completed = "Opened",
+                .action = "Reading",
+                .completed = "Read",
                 .noun = "earlier conversation",
             },
             .{
@@ -908,7 +918,7 @@ test "read_tool_result rows name a text that repeats a field they do not read" {
         "{\"handle\":\"t5\",\"x\":{\"a\":1,\"a\":2}}",
     }) |text| {
         const arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
-        try expectPresentation(arguments_json, "Opening", "Opened", "earlier conversation");
+        try expectPresentation(arguments_json, "Reading", "Read", "earlier conversation");
         const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{})).object;
         try std.testing.expect(try tool_args.unwrapRequest(arena, args) == null);
     }
@@ -954,4 +964,23 @@ test "read_tool_result requested handles match what validate opens" {
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"handle\":\"T5\"}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"search\":[\"x\"]}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "[]") == null);
+}
+
+test "read_tool_result requested handle parses its padded arguments in the scratch allocator and leaves only the handle in the turn" {
+    const arguments = "{\"request\":{\"handle\":\"result-shell-abc\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const restored = (try requestedHandle(turn.allocator(), arguments)).?;
+    try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "read_tool_result opened record parses its padded head in the scratch allocator and leaves only the target in the turn" {
+    const head = "T4 read_file: src/cli.zig\nCall ID: call-1\n\nArguments:\n{\"path\":\"src/cli.zig\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}\n\nResult:\n";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const record = (try openedRecord(turn.allocator(), head)) orelse return error.TestExpectedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.read, record.kind);
+    try std.testing.expectEqualStrings("src/cli.zig", record.target);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

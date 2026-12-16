@@ -175,7 +175,8 @@ function withTimeout(promise, message, timeoutMs) {
 
 try {
   await runCase("incremental stream", "transport=mock&autorun=say%20hello&chunk-delay=75&model=sdk%2Fchrome-model&mode=code", (result) => {
-    const modelChunks = result.chunks.filter((chunk) => !chunk.startsWith("[context]"));
+    const modelChunks = result.chunks;
+    expect(!modelChunks.some((chunk) => chunk.includes("[context]")), `a context notice reached the stream ${JSON.stringify(modelChunks)}`);
     expect(result.stopReason === "end_turn", `unexpected stop reason ${result.stopReason}`);
     expect(modelChunks.join("").trimEnd() === "hello world", `unexpected chunks ${JSON.stringify(result.chunks)}`);
     expect(modelChunks.filter((chunk) => chunk.trim()).length >= 2, "browser stream was buffered");

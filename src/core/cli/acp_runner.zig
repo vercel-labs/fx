@@ -7,6 +7,7 @@ const gateway_provider = @import("../gateway/gateway_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
 const host_attachments = @import("../hosts/host_attachments.zig");
+const session_sink = @import("../session/session_sink.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
@@ -59,6 +60,8 @@ pub const Config = struct {
     /// Grok and a configured provider) without a credential; the host adds one
     /// at its fetch edge. Gateway keeps `auth_mode`.
     provider_auth_mode: credentials.AuthMode = .local,
+    /// Returns an owned report for the session's Google account. Native fx only.
+    google_usage: ?*const fn (Allocator, []const u8, *const std.atomic.Value(bool)) anyerror![]u8 = null,
     /// For `minimal_kernel` runs: a settings-style providers object whose
     /// providers the run may use. Borrowed for the server's lifetime.
     configured_providers_json: ?[]const u8 = null,
@@ -81,6 +84,21 @@ pub const Config = struct {
     /// Raw prompt image and checkpoint bytes from a libfx host. Null for
     /// hosts that only speak standard ACP, such as `fx acp`.
     host_attachments: ?host_attachments.Store = null,
+    /// The door to a wasm host's snapshot store, which fx-core.wasm's
+    /// `session/*` keep each session in. Null for every other host.
+    snapshot_door: ?*const session_sink.SnapshotDoor = null,
+    /// How a libfx journal waits for its host's store on a host that cannot
+    /// await an ACP response: fx-core.wasm asks its host's import. Null for
+    /// every other host, whose journal waits on a `libfx/journal_flush`
+    /// request.
+    journal_flush: ?*const fn () error{JournalFlushFailed}!void = null,
+    /// Aborts the model request a libfx host has open for fx: the Node
+    /// addon's fetch bridge. fx calls it when it takes the host's cancel,
+    /// after it marks the turn cancelling and sets the cancel flags, so the
+    /// request's end can only end the turn as cancelled
+    /// (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). Null for
+    /// every other host.
+    host_fetch_abort: ?HostFetchAbort = null,
 
     /// libfx's kernel: fx-core.wasm and the Node addon. `fx acp` runs the full one.
     pub inline fn minimalKernel(self: *const Config) bool {
@@ -96,6 +114,16 @@ pub const Config = struct {
     pub inline fn allowsNativeTools(self: *const Config) bool {
         if (comptime builtin.is_test) return self.allow_native_tools;
         return !build_options.libfx_kernel;
+    }
+};
+
+/// A host's door to abort its open model request (`Config.host_fetch_abort`).
+pub const HostFetchAbort = struct {
+    context: *anyopaque,
+    abort_fn: *const fn (context: *anyopaque) void,
+
+    pub fn abort(self: HostFetchAbort) void {
+        self.abort_fn(self.context);
     }
 };
 

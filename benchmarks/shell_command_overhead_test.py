@@ -5,10 +5,14 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from scripts.tests.job_files import files_job_runs
+from scripts.tests.workflow_text import workflow_jobs
 
 
 MODULE_PATH = pathlib.Path(__file__).with_name("shell_command_overhead.py")
@@ -107,7 +111,12 @@ def need_step_script() -> str:
         if line and not line.startswith(" " * 10):
             break
         script.append(line[10:])
-    return "\n".join(script) + "\n"
+    # The tests run the step in a throwaway repository, so it gets the
+    # script that names the diff base by its path in this checkout.
+    text = "\n".join(script) + "\n"
+    if "scripts/ci-diff-base.sh" not in text:
+        raise AssertionError("the need step no longer calls scripts/ci-diff-base.sh")
+    return text.replace("scripts/ci-diff-base.sh", shlex.quote(str(REPO_ROOT / "scripts" / "ci-diff-base.sh")))
 
 
 def sets_fetch_depth_2(checkout: str) -> bool:
@@ -125,11 +134,11 @@ def shell_job_problems(workflow: str) -> list[str]:
     checkout = steps[0]
     # The step diffs the merge commit against its first parent, which a
     # depth-1 checkout leaves out.
-    if not re.match(r"uses: actions/checkout@v4[ \t]*(?:#.*)?$", checkout.splitlines()[0]):
+    if not re.match(r"uses: actions/checkout@v4(?:[ \t]+(?:#.*)?)?$", checkout.splitlines()[0]):
         problems.append("the first step is not the checkout")
     if not sets_fetch_depth_2(checkout):
         problems.append("the checkout does not set fetch-depth: 2")
-    if not re.search(r"^        id: need[ \t]*(?:#.*)?$", steps[1], re.MULTILINE):
+    if not re.search(r"^        id: need(?:[ \t]+(?:#.*)?)?$", steps[1], re.MULTILINE):
         problems.append("the second step is not the need step")
     later = steps[2:]
     if len(later) <= 5:
@@ -164,6 +173,18 @@ def git(repo: pathlib.Path, *args: str) -> None:
     """Runs git in `repo` with the empty home its test made next to it."""
     home = repo.parent / "home"
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=isolated_env(home))
+
+
+class NeedStepScriptTests(unittest.TestCase):
+    def test_the_script_path_survives_a_checkout_path_with_a_space(self) -> None:
+        global REPO_ROOT
+        saved = REPO_ROOT
+        REPO_ROOT = pathlib.Path("/tmp/a checkout/fx")
+        try:
+            script = need_step_script()
+        finally:
+            REPO_ROOT = saved
+        self.assertIn("base=\"$('/tmp/a checkout/fx/scripts/ci-diff-base.sh')\"", script)
 
 
 class ShellBenchmarkFilterTests(unittest.TestCase):
@@ -240,12 +261,24 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "src/core/execution/run.zig",
             "src/core/shell_command/command_effect.zig",
             "src/core/tooling/tool_runtime.zig",
-            "src/core/mcp_host/mcp_call_wire.zig",
+            "src/core/tool_bridge/wire.zig",
+            "src/core/mcp_host/mcp_call_client.zig",
             "benchmarks/shell_command_overhead.py",
             ".github/workflows/bench.yml",
+            "scripts/ci-diff-base.sh",
             "build.zig",
             "build.zig.zon",
         ):
+            with self.subTest(path):
+                self.assert_decision(self.write(path), run=True)
+
+    def test_every_file_the_job_runs_runs_the_benchmark(self) -> None:
+        job = workflow_jobs(BENCH_WORKFLOW.read_text(encoding="utf-8"))["shell-command-overhead"]
+        runs = files_job_runs(REPO_ROOT, job)
+        # ci-diff-base.sh sources clean-git.sh beside it.
+        self.assertIn("scripts/clean-git.sh", runs)
+        self.assertIn("benchmarks/shell_command_overhead.py", runs)
+        for path in sorted(runs):
             with self.subTest(path):
                 self.assert_decision(self.write(path), run=True)
 
@@ -280,6 +313,14 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
         for name in ("caf\u00e9-\u65e5\u672c.zig", "a\tb.zig", 'a"b.zig', "a\\b.zig", "a b.zig"):
             with self.subTest(name):
                 self.assert_decision(self.write(f"src/tools/shell/{name}"), run=True)
+
+    def test_a_merge_queue_run_without_its_event_fails_the_step(self) -> None:
+        # A queue run diffs against the queue's base from the event, which
+        # scripts/tests/test_merge_group_base.py checks; without it the step
+        # must fail, not decide from the commit's first parent.
+        code, output, _ = self.decide(self.write("src/tools/shell/shell.zig"), event="merge_group")
+        self.assertNotEqual(0, code)
+        self.assertEqual("", output)
 
     def test_events_other_than_pull_request_always_run(self) -> None:
         for event in ("push", "schedule", "workflow_dispatch"):
@@ -321,6 +362,22 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "the second step is not the need step",
             shell_job_problems(self.edited_job("id: need", "# id: need")),
         )
+
+    def test_the_step_checks_need_a_space_before_a_comment(self) -> None:
+        # YAML reads "#" glued to a value as part of the value, not a comment.
+        self.assertIn(
+            "the first step is not the checkout",
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4#nospace")),
+        )
+        self.assertIn(
+            "the second step is not the need step",
+            shell_job_problems(self.edited_job("id: need", "id: need#nospace")),
+        )
+        self.assertEqual(
+            [],
+            shell_job_problems(self.edited_job("uses: actions/checkout@v4", "uses: actions/checkout@v4  # merge base")),
+        )
+        self.assertEqual([], shell_job_problems(self.edited_job("id: need", "id: need # decides the run")))
 
     @staticmethod
     def edited_job(old: str, new: str) -> str:
@@ -405,6 +462,131 @@ class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
             )
             self.assertEqual(0, result.returncode, result.stderr[-2000:])
             self.assertEqual(before, config.read_text(encoding="utf-8"))
+
+
+SCRIPT_TIMEOUT_S = 60
+
+# Exits before its first request, the way a crashed fx does.
+FX_THAT_EXITS = "import sys\nsys.exit(3)\n"
+
+# Keeps running until it is killed.
+FX_THAT_WAITS = "import time\ntime.sleep(600)\n"
+
+
+def fake_fx(folder: pathlib.Path, source: str) -> pathlib.Path:
+    binary = folder / "fake-fx"
+    binary.write_text(f"#!{sys.executable}\n{source}")
+    binary.chmod(0o755)
+    return binary
+
+
+def open_fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def run_script(*flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(MODULE_PATH), *flags], capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_S)
+
+
+def run_main(*flags: str) -> int:
+    from unittest import mock
+
+    with mock.patch.object(sys, "argv", [str(MODULE_PATH), *flags]), mock.patch("builtins.print"):
+        return shell_command_overhead.main()
+
+
+class ShellCommandOverheadUsageTests(unittest.TestCase):
+    def test_an_existing_output_folder_is_a_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            result = run_script("--binary", str(binary), "--output", folder)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(f"error: --output {folder} already exists", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_flags_out_of_range_are_usage_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            for flag, value in (("--calls", "0"), ("--rc-delay", "-1"), ("--rc-delay", "nan"), ("--rc-delay", "inf"), ("--timeout", "0")):
+                with self.subTest(flag=flag, value=value):
+                    result = run_script("--binary", str(binary), "--output", f"{folder}/out", flag, value)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"error: {flag} must", result.stderr)
+                    self.assertFalse((pathlib.Path(folder) / "out").exists())
+
+
+class ShellCommandOverheadCleanupTests(unittest.TestCase):
+    def test_a_failed_run_closes_the_fixture_server_and_stops_its_thread(self) -> None:
+        import http.server
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            before, threads = open_fd_count(), set(threading.enumerate())
+            real_close = http.server.ThreadingHTTPServer.server_close
+            with mock.patch.object(http.server.ThreadingHTTPServer, "server_close", autospec=True, side_effect=real_close) as server_close:
+                self.assertEqual(run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0"), 1)
+            self.assertEqual(server_close.call_count, 1)
+            self.assertEqual(open_fd_count(), before)
+            self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())["code"], 3)
+
+    def test_a_binary_that_cannot_run_stops_the_fixture(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            binary.chmod(0o644)
+            before, threads = open_fd_count(), set(threading.enumerate())
+            with self.assertRaises(PermissionError):
+                run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0")
+            self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(open_fd_count(), before)
+
+    def test_an_interrupt_kills_and_reaps_fx_and_stops_the_fixture(self) -> None:
+        # The deep review of #6802: fx runs in its own session, so Ctrl+C
+        # reaches only the benchmark, and fx was left running.
+        import signal
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
+            spawned: list[subprocess.Popen] = []
+            before, threads = open_fd_count(), set(threading.enumerate())
+            real_wait = subprocess.Popen.wait
+
+            def interrupt_the_first_timed_wait(proc, timeout=None):
+                if timeout is None:
+                    return real_wait(proc)
+                spawned.append(proc)
+                raise KeyboardInterrupt()
+
+            try:
+                with mock.patch.object(subprocess.Popen, "wait", interrupt_the_first_timed_wait):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0")
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+                self.assertEqual(set(threading.enumerate()) - threads, set())
+                self.assertEqual(open_fd_count(), before)
+            finally:
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        real_wait(proc)
+
+    def test_a_timeout_survives_an_fx_group_that_is_already_gone(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
+            with mock.patch.object(os, "killpg", side_effect=ProcessLookupError):
+                code = run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0", "--timeout", "1")
+            self.assertEqual(code, 1)
+            report = json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())
+            self.assertEqual((report["code"], report["timed_out"]), (-9, True))
 
 
 if __name__ == "__main__":

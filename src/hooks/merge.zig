@@ -16,7 +16,9 @@ const Builder = struct {
     alloc: std.mem.Allocator,
     /// Every string allocated so far, freed when the merge ends.
     scratch: std.ArrayList([]u8) = .empty,
-    /// Notices in the order they were added. Their text points into scratch.
+    /// Notices in the order they were added. Their text points into `scratch`,
+    /// static strings, or the caller's `results` (all outlive `buildNotices`,
+    /// which copies every text before `merge` returns).
     pending: std.ArrayList(PendingNotice) = .empty,
 
     fn deinit(self: *Builder) void {
@@ -34,50 +36,40 @@ const Builder = struct {
         return text;
     }
 
-    fn format(self: *Builder, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error![]const u8 {
-        return self.keep(try self.alloc.print(fmt, args));
-    }
-
-    fn addFormatted(
-        self: *Builder,
-        kind: answer.NoticeKind,
-        hook_id: []const u8,
-        comptime fmt: []const u8,
-        args: anytype,
-    ) std.mem.Allocator.Error!void {
-        const text = try self.format(fmt, args);
+    fn addNotice(self: *Builder, kind: answer.NoticeKind, hook_id: []const u8, text: []const u8) std.mem.Allocator.Error!void {
         try self.pending.append(self.alloc, .{ .kind = kind, .hook_id = hook_id, .text = text });
     }
 
-    fn cutNotice(self: *Builder, hook_id: []const u8, what: []const u8) std.mem.Allocator.Error!void {
-        try self.addFormatted(.cut, hook_id, "{s}: the {s} was cut to {d} characters", .{ hook_id, what, limits.text_chars });
+    noinline fn addOwned(self: *Builder, kind: answer.NoticeKind, hook_id: []const u8, text: []u8) std.mem.Allocator.Error!void {
+        const kept = try self.keep(text);
+        try self.addNotice(kind, hook_id, kept);
+    }
+
+    noinline fn addDropped(self: *Builder, hook_id: []const u8, what: []const u8, file_name: []const u8) std.mem.Allocator.Error!void {
+        try self.addOwned(.dropped, hook_id, try self.alloc.print("{s} returned {s}, which {s} does not accept", .{ hook_id, what, file_name }));
+    }
+
+    noinline fn cutNotice(self: *Builder, hook_id: []const u8, what: []const u8) std.mem.Allocator.Error!void {
+        try self.addOwned(.cut, hook_id, try self.alloc.print("{s}: the {s} was cut to {d} characters", .{ hook_id, what, limits.text_chars }));
     }
 
     /// Describes what went wrong, for a failure notice and a blocking reason.
-    fn failureWhat(self: *Builder, failure: answer.Failure) std.mem.Allocator.Error![]const u8 {
+    noinline fn failureWhat(self: *Builder, failure: answer.Failure) std.mem.Allocator.Error![]const u8 {
         const detail = limits.cutChars(failure.detail, notice_detail_chars).text;
         return switch (failure.kind) {
-            .spawn_failed => self.format("could not start: {s}", .{detail}),
-            .timed_out => self.format("timed out", .{}),
-            .cancelled => self.format("was cancelled", .{}),
-            .exit_code => self.exitCodeWhat(failure, detail),
-            .signaled => self.signaledWhat(failure, detail),
-            .invalid_output => self.format("returned output fx could not read: {s}", .{detail}),
-            .output_too_large => self.format("wrote more output than fx reads", .{}),
+            .spawn_failed => self.keep(try self.alloc.print("could not start: {s}", .{detail})),
+            .timed_out => "timed out",
+            .cancelled => "was cancelled",
+            .exit_code => self.codeOrSignalWhat("exited with code", @intCast(failure.exit_code.?), detail),
+            .signaled => self.codeOrSignalWhat("was stopped by signal", @intCast(failure.signal.?), detail),
+            .invalid_output => self.keep(try self.alloc.print("returned output fx could not read: {s}", .{detail})),
+            .output_too_large => "wrote more output than fx reads",
         };
     }
 
-    fn exitCodeWhat(self: *Builder, failure: answer.Failure, detail: []const u8) std.mem.Allocator.Error![]const u8 {
-        const code = failure.exit_code.?;
-        if (detail.len > 0) return self.format("exited with code {d}: {s}", .{ code, detail });
-        return self.format("exited with code {d}", .{code});
-    }
-
-    /// A process that a signal stopped did not exit, so its text names the signal, not a code.
-    fn signaledWhat(self: *Builder, failure: answer.Failure, detail: []const u8) std.mem.Allocator.Error![]const u8 {
-        const signal = failure.signal.?;
-        if (detail.len > 0) return self.format("was stopped by signal {d}: {s}", .{ signal, detail });
-        return self.format("was stopped by signal {d}", .{signal});
+    noinline fn codeOrSignalWhat(self: *Builder, prefix: []const u8, num: i64, detail: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (detail.len > 0) return self.keep(try self.alloc.print("{s} {d}: {s}", .{ prefix, num, detail }));
+        return self.keep(try self.alloc.print("{s} {d}", .{ prefix, num }));
     }
 };
 
@@ -147,67 +139,68 @@ pub fn merge(
         effective[index] = .{};
         switch (result.result) {
             .failure => |failure| {
+                // fx cancelled the hook, so it did not fail: the cancel already shows where it happened.
+                const notes_failure = failure.kind != .cancelled;
+                const blocks = result.on_failure == .block and caps.deny;
+                // Neither a notice nor a block reads the failure text, so it is not built.
+                if (!notes_failure and !blocks) continue;
                 const what = try builder.failureWhat(failure);
-                try builder.addFormatted(.failure, result.hook_id, "{s} failed: {s}", .{ result.hook_id, what });
-                if (result.on_failure == .block and caps.deny) {
-                    const reason = try builder.format("{s} failed and is set to block on failure: {s}", .{ result.hook_id, what });
+                if (notes_failure) {
+                    try builder.addOwned(.failure, result.hook_id, try alloc.print("{s} failed: {s}", .{ result.hook_id, what }));
+                }
+                if (blocks) {
+                    const reason = try builder.keep(try alloc.print("{s} failed and is set to block on failure: {s}", .{ result.hook_id, what }));
                     effective[index] = .{ .decision = .deny, .reason = reason };
                 }
             },
             .answer => |given| {
                 var eff = given;
                 if (given.decision != .proceed and !accepts(caps, given.decision)) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned {s}, which {s} does not accept", .{
-                        result.hook_id,
-                        decisionWord(given.decision),
-                        file_name,
-                    });
+                    try builder.addDropped(result.hook_id, decisionWord(given.decision), file_name);
                     eff.decision = .proceed;
                     eff.reason = null;
                 }
                 if (given.updated_input != null and !caps.rewrite) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned updated input, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "updated input", file_name);
                     eff.updated_input = null;
                 }
                 if (given.additional_context != null and !caps.context) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned added context, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "added context", file_name);
                     eff.additional_context = null;
                 }
                 if (given.continue_reason != null and !caps.continue_turn) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned a continue request, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "a continue request", file_name);
                     eff.continue_reason = null;
                 }
                 if (given.stop_reason != null and !caps.stop_turn) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned a stop request, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "a stop request", file_name);
                     eff.stop_reason = null;
                 }
                 if (given.updated_output != null and !caps.replace_output) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned replacement output, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "replacement output", file_name);
                     eff.updated_output = null;
                 }
                 if (given.retry and !caps.retry) {
-                    try builder.addFormatted(.dropped, result.hook_id, "{s} returned a retry request, which {s} does not accept", .{ result.hook_id, file_name });
+                    try builder.addDropped(result.hook_id, "a retry request", file_name);
                     eff.retry = false;
                 }
                 if (given.system_message) |message| {
                     const cut = limits.cutChars(message, limits.text_chars);
-                    try builder.addFormatted(.message, result.hook_id, "{s}", .{cut.text});
+                    try builder.addNotice(.message, result.hook_id, cut.text);
                     if (cut.was_cut) try builder.cutNotice(result.hook_id, "message");
                 }
                 effective[index] = eff;
             },
             .changed => {
-                try builder.addFormatted(.changed, result.hook_id, "{s}: its command or a file it runs changed since you trusted it. Run fx hook trust {s} to trust it again.", .{
+                try builder.addOwned(.changed, result.hook_id, try alloc.print("{s}: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.", .{
                     result.hook_id,
-                    result.hook_id,
-                });
+                }));
                 // On an event that can deny, a hook that changed since it was trusted stops the action, since the
                 // trust that let its command run is gone. Other events only warn.
                 if (caps.deny) {
-                    const reason = try builder.format("hook {s} changed since you trusted it. Run fx hook trust {s} to trust it again.", .{
+                    const reason = try builder.keep(try alloc.print("hook {s} changed since you trusted this folder. Run /trust or fx hook trust to review it.", .{
                         result.hook_id,
-                        result.hook_id,
-                    });
+                    }));
                     effective[index] = .{ .decision = .deny, .reason = reason };
                 }
             },
@@ -296,7 +289,11 @@ pub fn merge(
     for (results) |result| {
         switch (result.result) {
             .changed => changed += 1,
-            .answer, .failure => ran += 1,
+            .answer => ran += 1,
+            .failure => |failure| {
+                ran += 1;
+                if (failure.kind == .cancelled) outcome.cancelled = true;
+            },
         }
     }
     outcome.ran = ran;
@@ -389,13 +386,13 @@ test "a hook that changed since it was trusted denies on an event that can deny,
 
     try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
     try std.testing.expectEqualStrings("guard", outcome.decided_by.?);
-    try std.testing.expectEqualStrings("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.", outcome.reason.?);
+    try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", outcome.reason.?);
     try std.testing.expectEqual(@as(usize, 1), outcome.ran);
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqual(answer.NoticeKind.changed, outcome.notices[0].kind);
     try std.testing.expectEqualStrings("guard", outcome.notices[0].hook_id);
     try std.testing.expectEqualStrings(
-        "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again.",
+        "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.",
         outcome.notices[0].text,
     );
 }
@@ -509,6 +506,104 @@ test "merge turns a blocking failure into a deny" {
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqual(answer.NoticeKind.failure, outcome.notices[0].kind);
     try std.testing.expectEqualStrings("A failed: exited with code 1: boom", outcome.notices[0].text);
+}
+
+test "merge gives no failure notice for a hook fx cancelled, and still notes a timed-out one" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .proceed, .{ .kind = .cancelled }),
+        failed("B", .proceed, .{ .kind = .timed_out }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+    try std.testing.expectEqual(answer.NoticeKind.failure, outcome.notices[0].kind);
+    try std.testing.expectEqualStrings("B failed: timed out", outcome.notices[0].text);
+}
+
+test "merge keeps the deny of a blocking hook that fx cancelled, with no failure notice" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .cancelled }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
+    try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+}
+
+/// Counts the new allocations made through it. It never grows a block in place, so a growth is always a new
+/// allocation and the count does not depend on where the backing allocator put the last block, as
+/// `testing_allocator.no_resize` does for code that may import it.
+const CountingAllocator = struct {
+    backing: std.mem.Allocator,
+    allocations: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = countAlloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = countFree } };
+    }
+
+    fn countAlloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        self.allocations += 1;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn countFree(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// How many new allocations `merge` makes for `results` on `name`.
+fn mergeAllocations(name: event.EventName, results: []const answer.HandlerResult) !usize {
+    var counting: CountingAllocator = .{ .backing = std.testing.allocator };
+    var outcome = try merge(counting.allocator(), name, results);
+    outcome.deinit(counting.allocator());
+    return counting.allocations;
+}
+
+test "merge builds no failure text for a cancelled hook that neither notes nor blocks" {
+    // A hook that answered nothing is the floor: merge allocates only its own work list for it.
+    const floor = try mergeAllocations(.pre_tool_use, &.{answered("A", .{})});
+
+    try std.testing.expectEqual(floor, try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .cancelled })}));
+    // PostCompact cannot deny, so a blocking hook that fx cancelled there does not block either.
+    try std.testing.expectEqual(floor, try mergeAllocations(.post_compact, &.{failed("A", .block, .{ .kind = .cancelled })}));
+    // A hook that blocks still builds its reason, and a real failure still builds its notice.
+    try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .cancelled })}) > floor);
+    try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .timed_out })}) > floor);
+}
+
+test "merge marks a run that fx cancelled, and keeps the deny of a blocking hook" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .cancelled }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+}
+
+test "merge does not mark a run whose hook timed out" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .timed_out }),
+        answered("B", .{}),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expect(!outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
 }
 
 test "merge cannot block on an event that does not deny" {

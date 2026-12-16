@@ -483,16 +483,20 @@ test "lab emit and read round trip preserves all indexes" {
         .segment_bytes = 8192,
         .sync_interval_ms = 20,
     });
-    while (rec.inner.tick_count.load(.acquire) == 0) {
-        try std.Thread.yield();
+    // The recorder stops once, on every way out of this block, before the
+    // folder is read.
+    {
+        defer rec.stop();
+        while (rec.inner.tick_count.load(.acquire) == 0) {
+            try std.Thread.yield();
+        }
+        var payload: [default_payload_bytes]u8 = @splat(0xA5);
+        for (0..5) |i| {
+            std.mem.writeInt(u32, payload[0..4], 0, .little);
+            std.mem.writeInt(u64, payload[4..12], @intCast(i), .little);
+            rec.emit(1, 0, &payload);
+        }
     }
-    var payload: [default_payload_bytes]u8 = @splat(0xA5);
-    for (0..5) |i| {
-        std.mem.writeInt(u32, payload[0..4], 0, .little);
-        std.mem.writeInt(u64, payload[4..12], @intCast(i), .little);
-        rec.emit(1, 0, &payload);
-    }
-    rec.stop();
 
     var it = tmp.dir.iterate();
     var seg_count: usize = 0;

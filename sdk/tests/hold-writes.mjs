@@ -12,10 +12,11 @@
 // With `landFirst`, a held write lands at once and only its result waits, so
 // the log holds it before its worker hears so. With `unreported`, a held
 // memory() write the chain refuses resolves as if it landed, as a World that
-// takes a write without reporting a competing one would.
+// takes a write without reporting a competing one would. With `lag`, each
+// write lands `lag(entry)` ms after it goes out, as on a slow World.
 const decoder = new TextDecoder();
 
-export function holdWrites(durability, held, { landFirst = false, unreported = false } = {}) {
+export function holdWrites(durability, held, { landFirst = false, unreported = false, lag = () => 0 } = {}) {
   const waiting = [];
   const arrivals = [];
   let open = false;
@@ -37,15 +38,21 @@ export function holdWrites(durability, held, { landFirst = false, unreported = f
     });
     return done;
   };
+  // Sends the write, which lands `lag(entry)` ms after it goes out.
+  const send = async (entry, write) => {
+    const lagMs = lag(entry);
+    if (lagMs > 0) await new Promise((wait) => setTimeout(wait, lagMs));
+    return write();
+  };
   const after = async (entry, write) => {
     if (landFirst) {
-      const landed = await write();
+      const landed = await send(entry, write);
       (await pause(entry))();
       return landed;
     }
     const done = await pause(entry);
     try {
-      return await write();
+      return await send(entry, write);
     } catch (error) {
       if (unreported && error?.code === "FX_FENCED" && held(entry)) return entry.a;
       throw error;

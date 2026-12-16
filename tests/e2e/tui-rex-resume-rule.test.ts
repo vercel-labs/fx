@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
+import { tapeHoldsText } from "./tape-writes";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -52,10 +54,6 @@ type RunFiles = {
   tape: string;
   stderr: string;
 };
-
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", "'\\''")}'`;
-}
 
 function fakeRexScript(dir: string): string {
   const calls = shellQuote(join(dir, "calls.log"));
@@ -538,9 +536,11 @@ test.skipIf(!tmuxAvailable())(
         ...filesUnder(fixture.configRex),
         ...filesUnder(join(fixture.home, ".fx", "rex")),
         files.trace,
-        files.tape,
       ];
       const leaks = searched.filter((file) => readFileSync(file).includes(Buffer.from(TOKEN)));
+      // The tape has a frame header between two writes, so it is searched in
+      // fx's writes joined too (FXC-4196).
+      if (tapeHoldsText(files.tape, TOKEN)) leaks.push(files.tape);
       expect(leaks).toEqual([]);
     } finally {
       await session?.kill();

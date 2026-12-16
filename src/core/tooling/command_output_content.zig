@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 
@@ -261,8 +262,17 @@ pub const Decoder = struct {
         }
     }
 
+    /// Writes the bytes of an escape that did not end as text. Its bytes
+    /// 0x80 and above take the text's own UTF-8 path, so a C1 control among
+    /// them is written as `\u{00NN}` and a byte that is no UTF-8 as `\xNN`
+    /// (R4.6).
     fn flushIncompleteEscape(self: *Decoder, sink: anytype) !void {
         for (self.escape_bytes[0..self.escape_len]) |byte| {
+            if (byte >= 0x80) {
+                try self.appendUtf8Byte(byte, sink);
+                continue;
+            }
+            try self.flushUtf8(sink, true);
             if (byte < 0x20 or byte == 0x7f) {
                 try emitByteEscape(sink, byte);
             } else {
@@ -270,6 +280,7 @@ pub const Decoder = struct {
                 try sink.appendText(&bytes);
             }
         }
+        try self.flushUtf8(sink, true);
         if (self.escape_overflow) try sink.appendText("...");
         self.resetEscape();
     }
@@ -489,12 +500,12 @@ pub fn canonicalizeForegroundResult(
     for ([_]Stream{ .stdout, .stderr }) |stream| {
         const label = @tagName(stream);
         var open_buf: [16]u8 = undefined;
-        const open = std.mem.print(&open_buf, "<{s}>\n", .{label}) catch
+        const open = fmt_rt.bufPrint(&open_buf, "<{s}>\n", .{label}) catch
             unreachable;
         if (!std.mem.startsWith(u8, remaining, open)) continue;
 
         var close_buf: [20]u8 = undefined;
-        const close = std.mem.print(&close_buf, "\n</{s}>\n", .{label}) catch
+        const close = fmt_rt.bufPrint(&close_buf, "\n</{s}>\n", .{label}) catch
             unreachable;
         const body_and_tail = remaining[open.len..];
         const close_start = std.mem.find(u8, body_and_tail, close) orelse {
@@ -687,9 +698,82 @@ test "canonical equality distinguishes transforms from literal projections" {
     try std.testing.expect(eql(literal_live, literal_result));
 }
 
+/// Fails when `text`, a record's text, holds a byte or character that a
+/// terminal reads as a control: one below 0x20 but a tab, DEL, a C1 control
+/// (U+0080 to U+009F), or bytes that are not UTF-8.
+fn expectPresentationSafe(text: []const u8) !void {
+    errdefer std.debug.print("record {f}\n", .{std.zig.fmtString(text)});
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    var view = std.unicode.Utf8View.initUnchecked(text).iterator();
+    while (view.nextCodepoint()) |codepoint| {
+        try std.testing.expect(codepoint == '\t' or (codepoint >= 0x20 and codepoint != 0x7f and (codepoint < 0x80 or codepoint > 0x9f)));
+    }
+}
+
+// From #5723's deep review (FXC-4042): a control byte ends an unfinished
+// CSI, and the decoder wrote the bytes it held for it as they were, so a C1
+// control in UTF-8 among them reached the terminal. VTE, Konsole and
+// Alacritty act on one: an OSC can set the window title.
+test "an unfinished escape writes the C1 controls it holds as text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { raw: []const u8, record: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "\x1b[\xc2\x9b?25\x01done\n", .record = "\\x1b[\\u{009b}?25\\x01done" },
+        .{ .raw = "\x1b[\xc2\x9d0;1234\x01 then \x1b[\xc2\x9c\x01 end\n", .record = "\\x1b[\\u{009d}0;1234\\x01 then \\x1b[\\u{009c}\\x01 end" },
+        // Text in an unfinished escape stays text, and a byte that is no
+        // UTF-8 is written as one.
+        .{ .raw = "\x1b[\xc3\xa9\xff\x01\n", .record = "\\x1b[\xc3\xa9\\xff\\x01" },
+        // An OSC that the stream ends before its terminator.
+        .{ .raw = "\x1b]\xc2\x9d0;title", .record = "\\x1b]\\u{009d}0;title" },
+        // The bytes of a letter that the stream cut keep their place: at the
+        // end of the escape, and before the ASCII after them (FXC-4066).
+        .{ .raw = "\x1b]\xe2\x82", .record = "\\x1b]\\xe2\\x82" },
+        .{ .raw = "\x1b[\xc2?25\x01", .record = "\\x1b[\\xc2?25\\x01" },
+        // A cut letter that fills the escape's last byte is written before
+        // the "..." for the bytes it had no room for, so it never joins the
+        // text after them (#5742's deep review).
+        .{
+            .raw = "\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\xc2\x9d\x01\x9d\n",
+            .record = "\\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\\xc2...\\x9d",
+        },
+    };
+    for (cases) |case| {
+        var output = try normalizeForTest(alloc, &.{case.raw});
+        defer output.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), output.records.items.len);
+        try std.testing.expectEqualStrings(case.record, output.records.items[0].text.items);
+    }
+}
+
+test "a record never holds a control, whatever bytes a command writes and however they are split" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "\x1b",     "[",    "]",    "\x1b\\",  "\x07",     "\xc2\x9b", "\xc2\x9c", "\xc2\x9d",
+        "\xc2\x85", "\xc2", "\x9b", "\xff",    "\xe2\x82", "\xac",     "\x01",     "\x7f",
+        "\r",       "\n",   "\t",   "0;title", "?25",      "m",        "\xc3\xa9", "abc ",
+    };
+    var prng = std.Random.DefaultPrng.init(4042);
+    const random = prng.random();
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..2000) |_| {
+        raw.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 32)) |_| try raw.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        const split = random.uintAtMost(usize, raw.items.len);
+        var output = try normalizeForTest(alloc, &.{ raw.items[0..split], raw.items[split..] });
+        defer output.deinit(alloc);
+        errdefer std.debug.print("raw {f}\n", .{std.zig.fmtString(raw.items)});
+        for (output.records.items) |record| try expectPresentationSafe(record.text.items);
+    }
+}
+
+/// The most bytes of an input that `fuzzCommandOutputContent` reads. A saved input past it
+/// reads as empty.
+const command_output_content_buffer_bytes = 4096;
+
 fn fuzzCommandOutputContent(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var input_buffer: [4096]u8 = undefined;
+    var input_buffer: [command_output_content_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const split = input.len / 2;
@@ -698,6 +782,7 @@ fn fuzzCommandOutputContent(_: void, smith: *std.testing.Smith) anyerror!void {
     try output.append(alloc, .stdout, input[0..split]);
     try output.append(alloc, .stdout, input[split..]);
     try output.finish(alloc);
+    for (output.records.items) |record| try expectPresentationSafe(record.text.items);
 
     if (try canonicalizeForegroundResult(alloc, input)) |parsed_value| {
         var parsed = parsed_value;
@@ -712,6 +797,11 @@ test "fuzz command output content" {
             "\x1b[31mred\x1b[0m\n",
             "exit_code=0\n<stdout>\none\n</stdout>\n",
             "\xff\x00\xe2\x82",
+            "\x1b[\xc2\x9d0;1234\x01\n",
         }) ++ @import("fuzz_corpus").command_output_content.*),
     });
+}
+
+test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_output_content, command_output_content_buffer_bytes);
 }

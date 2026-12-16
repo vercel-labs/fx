@@ -2,14 +2,14 @@
 // and the Grok CLI proxy. The clock is pinned so day ranges are exact.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
-  isComposerLine,
   isEmptyComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -20,6 +20,7 @@ import {
   codexBreakdownBody,
   codexProfileBody,
   codexUsageBody,
+  googleUsageBody,
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
@@ -29,9 +30,11 @@ import {
   type UsageFakeOptions,
   utcDate,
   writeChatGptLogin,
+  writeGoogleLogin,
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const TODAY = utcDate(USAGE_NOW_MS);
@@ -57,8 +60,7 @@ function rows(start: string): ReportRow[] {
 }
 
 function liveComposerLine(pane: string): string {
-  const lines = pane.split("\n").filter(isComposerLine);
-  return lines[lines.length - 1] ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function composerText(pane: string): string {
@@ -162,6 +164,39 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "Ctrl+O over /usage gives the frame back to the menu, and Esc then closes the menu",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrl-o-", { report: (from) => rows(from) });
+      const tracePath = join(env.HOME, "trace.log");
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+
+      await session.sendKeys("C-o");
+      // Ctrl+O opens the full transcript, and the next frame closes it again for the menu.
+      const back = await session.waitForPane(
+        (pane) =>
+          trace().includes("depth_transition from=inline to=full") &&
+          trace().includes("close_full_transcript") &&
+          pane.includes("Usage 2  today  7d  [month]") &&
+          !pane.includes("pgup/pgdn scroll"),
+        TIMEOUT,
+      );
+      expect(back).toContain("tab period");
+
+      // The transcript is gone, so Esc closes the menu itself.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab period") && !pane.includes("pgup/pgdn scroll"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "an fx login's /usage refused for a token another fx replaced reads again with the newer stored login",
     async () => {
       const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
@@ -194,6 +229,39 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         "Bearer rotated-token",
         "Bearer rotated-token",
         "Bearer rotated-token",
+      ]);
+      expect(issuer.refreshes).toHaveLength(0);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an fx login whose team's plan cannot read usage reports says so, not that the sign-in was refused",
+    async () => {
+      const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+      // AI Gateway's answer to a Hobby or Pro trial team, whose sign-in still runs models.
+      const { home, fake, env } = start("fx-tui-usage-plan-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+      });
+      const stopGateway = stop;
+      stop = () => {
+        stopGateway?.();
+        issuer.stop();
+      };
+      writeFxLogin(home, issuer.issuerUrl, "launch-token");
+      session = await TmuxSession.create({
+        env: { ...env, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      // Another fx renews the shared login, so a retry would have a newer token to send.
+      rotateFxLogin(home, "rotated-token");
+      await session.sendText("/usage");
+      const pane = await session.waitForText("usage reports aren't available for this team", TIMEOUT);
+      expect(pane).toContain("(fx login)");
+      expect(pane).not.toContain("refused this sign-in");
+      // A newer token cannot change what the plan allows, so fx asks once.
+      expect(fake.requests.filter((request) => request.path === "/v1/report").map((request) => request.authorization)).toEqual([
+        "Bearer launch-token",
       ]);
       expect(issuer.refreshes).toHaveLength(0);
     },
@@ -253,6 +321,76 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "Google /usage shows monthly allowance and model shares at 120x40 and narrow width, and key mode stays unavailable without Gateway copy",
+    async () => {
+      const { home, fake, env } = start("fx-tui-usage-google-", {
+        google: { usage: googleUsageBody() },
+      });
+      writeGoogleLogin(home, "acct_google_e2e", "ya29.google-tui");
+      session = await TmuxSession.create({
+        width: 120,
+        height: 40,
+        env: { ...env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const pane120 = await session.waitForText("5.1% used, 94.9% left this month", TIMEOUT);
+      expect(pane120).toContain("Usage: Google AI Ultra plan");
+      expect(pane120).toContain("resets in 19d 16h");
+      expect(pane120).toContain("Share of usage by model");
+      expect(pane120).toContain("gemini-4-neon");
+      expect(pane120).toContain("70%");
+      expect(pane120).toContain("gemini-4-hydrogen");
+      expect(pane120).toContain("30%");
+      expect(pane120).toContain("ctrl+r refresh");
+      expect(pane120).toContain("esc close");
+      expect(pane120).not.toContain("tab period");
+      expect(pane120).not.toContain("AI Gateway");
+      expect(fake.requests).toHaveLength(1);
+      expect(fake.requests[0]).toMatchObject({
+        path: "/v1alpha:getUsagePerUserQuota",
+        authorization: "Bearer ya29.google-tui",
+        team: null,
+        dpop: null,
+        apiKey: null,
+      });
+
+      // Narrow terminal keeps the balance and model shares readable.
+      await session.resizeWindow(50, 30, 400);
+      const pane50 = await session.waitForPane(
+        (pane) => pane.includes("5.1% used, 94.9% left this month") && pane.includes("gemini-4-neon") && pane.includes("70%"),
+        TIMEOUT,
+      );
+      expect(pane50).toContain("Share of usage by model");
+      expect(pane50).toContain("30%");
+
+      // ctrl+r refreshes at once inside the one-minute floor.
+      await session.sendHexBytes(["12"]);
+      await session.waitForPane(() => fake.requests.length === 2, TIMEOUT);
+      await session.kill();
+      session = null;
+
+      // Key mode shows unavailable without calling Google or Gateway and never mentions AI Gateway.
+      const keyFixture = start("fx-tui-usage-google-key-", {
+        google: { usage: googleUsageBody() },
+      });
+      session = await TmuxSession.create({
+        width: 120,
+        height: 40,
+        env: { ...keyFixture.env, FX_PROVIDER: "google", FX_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "test-gemini-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const keyPane = await session.waitForText("Gemini API key has no plan allowance", TIMEOUT);
+      expect(keyPane).toContain("/provider google plan");
+      expect(keyPane).not.toContain("AI Gateway");
+      expect(keyPane).toContain("esc close");
+      expect(keyFixture.fake.requests).toHaveLength(0);
+    },
+    TIMEOUT * 2,
   );
 
   test(
@@ -623,7 +761,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
     async () => {
       const { env } = start("fx-tui-usage-agents-", { report: (from) => rows(from) });
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --instances 2`,
+        cmd: `"${FX_BIN}" --instances 2`,
         env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
       });
       await session.waitForComposer(TIMEOUT);
@@ -911,6 +1049,36 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
+    "Ctrl+N with no newer prompt to show keeps the /usage detail screen and its model",
+    async () => {
+      const { env } = start("fx-tui-usage-ctrl-n-", {
+        report: () => [
+          { model: "anthropic/claude-opus-4-6", request_count: 4, input_tokens: 40, output_tokens: 8, total_cost: 2 },
+          { model: "openai/gpt-5", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 },
+        ],
+      });
+      session = await TmuxSession.create({
+        env: { ...env, AI_GATEWAY_API_KEY: "e2e-usage-key" },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/usage");
+      await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("model 2 of 2", 5_000);
+
+      // Ctrl+N changes no text, so the menu keeps its view. Up then shows
+      // the first model's details, which a reset table would not.
+      await session.sendHexBytes(["0e"]);
+      await session.sendKeys("Up");
+      const previous = await session.waitForText("model 1 of 2", 5_000);
+      expect(previous).toContain("Usage: anthropic/claude-opus-4-6");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "B1828 E2: failed turn while /usage is open closes /usage and restores prompt",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-restore-"));
@@ -969,17 +1137,10 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       releaseFail();
       const restored = await session.waitForPane((pane) => {
         if (pane.includes("tab period")) return false;
-        const barLines = pane
-          .split("\n")
-          .map((line) => line.trimEnd())
-          .filter((line) => line.startsWith("┃"));
-        return barLines.length >= 2 && barLines[barLines.length - 1] === "┃ restore my failed prompt";
+        const barCount = pane.split("\n").filter((line) => line.startsWith("┃")).length;
+        return barCount >= 2 && lastComposerLine(pane) === "┃ restore my failed prompt";
       }, 5_000);
-      const barLines = restored
-        .split("\n")
-        .map((line) => line.trimEnd())
-        .filter((line) => line.startsWith("┃"));
-      expect(barLines[barLines.length - 1]).toBe("┃ restore my failed prompt");
+      expect(lastComposerLine(restored)).toBe("┃ restore my failed prompt");
     },
     TIMEOUT,
   );
@@ -1030,8 +1191,13 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         VERCEL_OIDC_TOKEN: undefined,
       };
 
-      const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
-        env,
+      const seedProc = bunSpawnFx(["usage", "--period", "month"], {
+        env: fxChildEnv({
+          ...usageEnv(gateway.baseUrl, clock),
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_SOUND: "0",
+        }),
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1348,5 +1514,258 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       expect(trace).toContain("usage menu closed and its query cleared reason=ctrl_d ");
     },
     TIMEOUT,
+  );
+
+  test(
+    "2125_E1: /usage with unwritable cache drops Day 2 month after clock moves back to Day 1 and month returns 500",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-unwritable-"));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in memory.
+      writeFileSync(join(home, ".fx", "usage-cache"), "not-a-directory\n");
+      const clock = join(root, "clock");
+      writeUsageClock(clock, USAGE_NOW_MS);
+
+      let phase: "day2" | "day1" = "day2";
+      let monthCalls = 0;
+      const fake = usageFake({
+        report: (from) => {
+          if (phase === "day2") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") {
+              monthCalls += 1;
+              return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+            }
+            return [];
+          }
+          if (from === DAY1) {
+            return [{ model: "provider/day1-today", request_count: 1, input_tokens: 10, output_tokens: 5, total_cost: 1.0 }];
+          }
+          if (from === "2026-10-05") {
+            return [{ model: "provider/week-d1", request_count: 4, input_tokens: 40, output_tokens: 10, total_cost: 10.0 }];
+          }
+          if (from === "2026-10-01") monthCalls += 1;
+          return new Response("gateway error", { status: 500 });
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const day2Pane = await session.waitForPane(
+        (pane) => monthCalls >= 1 && pane.includes("provider/month-d2") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day2Pane).toMatch(/month\s+\$40\.50/);
+
+      // Step clock back to Day 1 and refresh while Day 1 month fails with 500.
+      phase = "day1";
+      writeUsageClock(clock, DAY1_MS);
+      await session.sendHexBytes(["12"]);
+
+      const day1Pane = await session.waitForPane(
+        (pane) => monthCalls >= 2 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day1Pane).toMatch(/7d\s+\$11\.00/);
+      expect(day1Pane).not.toContain("provider/month-d2");
+      expect(day1Pane).not.toContain("$40.50");
+      expect(day1Pane).not.toContain("$40.00");
+
+      await session.sendKeys("Tab");
+      await session.waitForText("[today]", TIMEOUT);
+      await session.sendKeys("Tab");
+      const weekPane = await session.waitForText("provider/week-d1", TIMEOUT);
+      expect(weekPane).toContain("[7d]");
+      expect(weekPane).not.toContain("provider/month-d2");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2125_E2: /usage first reopen with null in-memory entry filters future-day cache written by another fx process",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-first-reopen-"));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const clock1 = join(root, "clock-day1");
+      const clock2 = join(root, "clock-day2");
+      writeUsageClock(clock1, DAY1_MS);
+      writeUsageClock(clock2, USAGE_NOW_MS);
+
+      let allowDay2 = false;
+      const fake = usageFake({
+        report: (from) => {
+          if (!allowDay2) return new Response("gateway error", { status: 500 });
+          if (from === DAY2) {
+            return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+          }
+          if (from === "2026-10-06") {
+            return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+          }
+          if (from === "2026-10-01") {
+            return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+          }
+          return [];
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const baseEnv = {
+        ...usageEnv(gateway.baseUrl, clock1),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env: baseEnv });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      await session.waitForPane(
+        (pane) => pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      await session.sendKeys("Escape");
+      await session.waitForComposer(TIMEOUT);
+
+      // Another fx process writes Day 2's cache file while its clock is Day 2.
+      allowDay2 = true;
+      const seedProc = bunSpawnFx(["usage", "--period", "month"], {
+        env: fxChildEnv({
+          ...usageEnv(gateway.baseUrl, clock2),
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_SOUND: "0",
+        }),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedOut, seedCode] = await Promise.all([new Response(seedProc.stdout).text(), seedProc.exited]);
+      expect(seedCode).toBe(0);
+      expect(seedOut).toContain("provider/month-d2");
+
+      // Reopen /usage in the Day 1 process while Day 1 gateway still fails: first reopen must not flash Day 2.
+      allowDay2 = false;
+      await session.sendText("/usage");
+      const reopened = await session.waitForPane(
+        (pane) =>
+          (pane.includes("(press ctrl+r to retry)") || pane.includes("period")) &&
+          pane.includes("AI Gateway error") &&
+          !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(reopened).toContain("(press ctrl+r to retry)");
+      expect(reopened).not.toContain("provider/month-d2");
+      expect(reopened).not.toContain("provider/week-d2");
+      expect(reopened).not.toContain("$40.50");
+      expect(reopened).not.toContain("$40.00");
+      expect(reopened).not.toContain("$22.50");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "2236_E1: /usage with unwritable cache drops Day 2 month after clock moves back to Day 1 and today returns 500",
+    async () => {
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const DAY1_MS = USAGE_NOW_MS - DAY_MS;
+      const DAY1 = utcDate(DAY1_MS);
+      const DAY2 = TODAY;
+      const root = mkdtempSync(join(tmpdir(), "fx-tui-usage-today500-"));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in memory.
+      writeFileSync(join(home, ".fx", "usage-cache"), "not-a-directory\n");
+      const clock = join(root, "clock");
+      writeUsageClock(clock, USAGE_NOW_MS);
+
+      let phase: "day2" | "day1" = "day2";
+      let day1TodayCalls = 0;
+      const fake = usageFake({
+        report: (from) => {
+          if (phase === "day2") {
+            if (from === DAY2) {
+              return [{ model: "provider/day2-today", request_count: 2, input_tokens: 10, output_tokens: 5, total_cost: 0.5 }];
+            }
+            if (from === "2026-10-06") {
+              return [{ model: "provider/week-d2", request_count: 6, input_tokens: 60, output_tokens: 20, total_cost: 22.5 }];
+            }
+            if (from === "2026-10-01") {
+              return [{ model: "provider/month-d2", request_count: 15, input_tokens: 150, output_tokens: 60, total_cost: 40.0 }];
+            }
+            return [];
+          }
+          if (from === DAY1) day1TodayCalls += 1;
+          return new Response("gateway error", { status: 500 });
+        },
+      });
+      const gateway = startFakeGateway([], { usage: fake.handler });
+      stop = () => {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      };
+      const env = {
+        ...usageEnv(gateway.baseUrl, clock),
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "e2e-usage-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      session = await TmuxSession.create({ env });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/usage");
+      const day2Pane = await session.waitForPane(
+        (pane) => pane.includes("provider/month-d2") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day2Pane).toMatch(/month\s+\$40\.50/);
+
+      // Step clock back to Day 1 and refresh while Day 1 today fails with 500 (no partial entry).
+      phase = "day1";
+      writeUsageClock(clock, DAY1_MS);
+      await session.sendHexBytes(["12"]);
+
+      const day1Pane = await session.waitForPane(
+        (pane) => day1TodayCalls >= 1 && pane.includes("AI Gateway error") && !pane.includes("updating"),
+        TIMEOUT,
+      );
+      expect(day1Pane).toContain("(press ctrl+r to retry)");
+      expect(day1Pane).not.toContain("provider/month-d2");
+      expect(day1Pane).not.toContain("provider/week-d2");
+      expect(day1Pane).not.toContain("$40.50");
+      expect(day1Pane).not.toContain("$40.00");
+      expect(day1Pane).not.toContain("$22.50");
+    },
+    TIMEOUT * 2,
   );
 });

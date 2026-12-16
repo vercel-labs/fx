@@ -3,11 +3,11 @@
 //! file named by its first argument and writes one JSON result per operation
 //! to the file named by its second.
 //!
-//! The lab plays `Runtime.wait`'s part and knows nothing about the model: it
-//! keeps one command's start, last output, and exit, opens and polls one wait
-//! at the times the driver names, and reports what the module decided. Like
-//! `Runtime.wait`, it ends a wait on a finished command before it asks the
-//! module.
+//! The lab plays `Runtime.waitOrYield`'s part and knows nothing about the
+//! model: it keeps one command's start, last output, exit, and steering flag,
+//! opens and polls one wait at the times the driver names, and reports what
+//! the module decided. Like `Runtime.waitOrYield`, it checks a finished
+//! command first, then steering, then `quiet_notice.poll`.
 const std = @import("std");
 const quiet_notice = @import("quiet_notice");
 
@@ -35,6 +35,7 @@ const Lab = struct {
     started_ms: i64 = 0,
     last_output_ms: i64 = 0,
     running: bool = true,
+    steer_due: bool = false,
     wait: ?quiet_notice.Wait = null,
 };
 
@@ -52,7 +53,16 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.running = false;
     } else if (is(op.op, "begin")) {
         if (lab.wait != null) result.@"error" = "a wait is already open";
+        lab.steer_due = false;
         lab.wait = quiet_notice.beginWait(op.now, lab.last_output_ms, op.ceiling, lab.limit_ms);
+    } else if (is(op.op, "steer")) {
+        if (lab.wait == null) {
+            result.@"error" = "no wait is open";
+            return;
+        }
+        if (!lab.running) result.@"error" = "steer after exit";
+        if (lab.steer_due) result.@"error" = "already steering";
+        lab.steer_due = true;
     } else if (is(op.op, "poll")) {
         const wait = lab.wait orelse {
             result.@"error" = "no wait is open";
@@ -63,6 +73,9 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         var crossed = false;
         if (!lab.running) {
             end = "done";
+        } else if (lab.steer_due) {
+            end = "steer";
+            crossed = quiet_notice.crossedAt(wait, op.now, lab.last_output_ms, lab.limit_ms);
         } else {
             const step = quiet_notice.poll(wait, op.now, lab.last_output_ms, lab.limit_ms);
             armed = step.wait.armed;
@@ -74,22 +87,12 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         }
         if (end) |reason| {
             lab.wait = null;
+            lab.steer_due = false;
             result.end = reason;
             result.crossed = crossed;
             result.ended_armed = armed;
             result.times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
         }
-    } else if (is(op.op, "steer")) {
-        const wait = lab.wait orelse {
-            result.@"error" = "no wait is open";
-            return;
-        };
-        const crossed = if (lab.running) quiet_notice.crossedAt(wait, op.now, lab.last_output_ms, lab.limit_ms) else false;
-        lab.wait = null;
-        result.end = "steer";
-        result.crossed = crossed;
-        result.ended_armed = wait.armed;
-        result.times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
     } else {
         result.@"error" = "unknown op";
     }

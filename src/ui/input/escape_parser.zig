@@ -295,6 +295,16 @@ fn setBaseEscapeStage(stage: *u8, base: u8) void {
     stage.* = (stage.* & escape_meta_mask) | base;
 }
 
+/// Whether a legacy (X10) mouse report waits for its button byte.
+pub fn isLegacyX10ButtonStage(stage: u8) bool {
+    return baseEscapeStage(stage) == legacy_x10_button_stage;
+}
+
+/// Whether a legacy (X10) mouse report waits for its row byte, its last.
+pub fn isLegacyX10RowStage(stage: u8) bool {
+    return baseEscapeStage(stage) == legacy_x10_row_stage;
+}
+
 pub fn isLegacyX10PayloadStage(stage: u8) bool {
     return switch (baseEscapeStage(stage)) {
         legacy_x10_button_stage,
@@ -333,6 +343,32 @@ pub fn isBareEscapeStage(stage: u8) bool {
 
 pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
+}
+
+/// Whether an unfinished sequence, as `stage` and its parameters hold it, is
+/// the start of a bracketed paste's start marker, `ESC [ 200 ~`. In the CSI
+/// parameter stage, `digit_count` counts the digits that `param` holds. An
+/// Esc right before it makes it meta-prefixed, and `consumeKeyReport` still
+/// decodes it as the start marker, so its start is one too.
+/// Whether the unfinished sequence holds digits of a bracketed paste's start
+/// marker: `ESC [ 2`, `ESC [ 20`, or `ESC [ 200`.
+pub fn holdsPasteStartMarkerDigits(stage: u8, param: u16, digit_count: u16) bool {
+    return baseEscapeStage(stage) == 3 and startsPasteStartMarker(stage, param, digit_count);
+}
+
+/// Whether the unfinished sequence is `ESC [` with nothing after it.
+pub fn isControlSequenceIntroducerStage(stage: u8) bool {
+    return baseEscapeStage(stage) == 2;
+}
+
+pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
+    return switch (baseEscapeStage(stage)) {
+        1, 2 => true,
+        3 => (digit_count == 1 and param == 2) or
+            (digit_count == 2 and param == 20) or
+            (digit_count == 3 and param == 200),
+        else => false,
+    };
 }
 
 fn resetMouseEscapeDecode(stage: *u8, param: *u16, param2: *u16, mouse: *MouseInput) void {

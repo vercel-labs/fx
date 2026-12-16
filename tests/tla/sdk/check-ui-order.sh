@@ -20,7 +20,7 @@
 #   ./check-ui-order.sh
 #   ./check-ui-order.sh UiStreamOrder UiStreamOrder-ParallelMulti
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 

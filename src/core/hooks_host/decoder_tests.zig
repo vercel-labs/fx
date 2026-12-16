@@ -8,7 +8,7 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
-const io_mod = @import("../shared/io.zig");
+const regex = @import("../regex/regex.zig");
 
 const config = hooks.config;
 const match = hooks.match;
@@ -24,9 +24,17 @@ test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     });
 }
 
+test "every saved input of the hook_file_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_file_parse, hook_file_parse_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzParseHookFile` reads. A saved input past it
+/// reads as empty.
+const hook_file_parse_buffer_bytes = 8192;
+
 fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
-    var buffer: [8192]u8 = undefined;
+    var buffer: [hook_file_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var file = try config.parse(alloc, bytes, .{ .layer = .profile, .workspace_root = "/Users/example/workspace" });
     defer file.deinit(alloc);
@@ -43,14 +51,27 @@ fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
 }
 
 test "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes" {
-    try testing.fuzz({}, fuzzCompile, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each pattern with an empty name, a name in a list, and a tool name a pattern can match.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Edit" }}, &.{.{ .bytes = "mcp__fs__write" }} };
+    // `(a|b-ac|d)c` holds a plain name inside a group. A split that ignored groups would spell out `b-ac`, which
+    // the pattern finds inside it (`ac`) but does not match whole.
+    const seeds = fuzz_seed.slicesThen(.{ "", "Bash|Edit", "mcp__.*__write", "(a|b-ac|d)c", "Read|my-tool" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCompile, &seeds);
+    try testing.fuzz({}, fuzzCompile, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_matcher_compile.*) });
 }
+
+test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_matcher_compile, hook_matcher_compile_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzCompile` reads. A saved input past it
+/// reads as empty.
+const hook_matcher_compile_buffer_bytes = 1536;
 
 fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
-    var pattern_buffer: [1536]u8 = undefined;
+    var pattern_buffer: [hook_matcher_compile_buffer_bytes]u8 = undefined;
     var name_buffer: [256]u8 = undefined;
     const pattern = pattern_buffer[0..@intCast(smith.slice(&pattern_buffer))];
     const name = name_buffer[0..@intCast(smith.slice(&name_buffer))];
@@ -76,16 +97,48 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
         },
         .regex => {},
     }
+    // Each name the matcher spells out whole it also matches, so a hook that runs for a name an older fx gave a
+    // tool names that name itself.
+    for (matcher.spelledNames()) |spelled| {
+        try testing.expect(spelled.len > 0);
+        try testing.expect(matcher.matches(spelled));
+    }
+    // A regular expression searches anywhere in a value, so the check above passes for any piece of its own text.
+    // A spelled name is a whole alternative at the top of the pattern, so the pattern anchored at both ends matches
+    // it whole too.
+    if (matcher.spelledNames().len == 0) return;
+    const anchored = try std.mem.concat(alloc, u8, &.{ "^(", pattern, ")$" });
+    defer alloc.free(anchored);
+    var whole = regex.compile(alloc, anchored) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // Four more bytes or one more group can pass the regular expression's limits, and an empty part of a name
+        // list is no regular expression; the checks above still hold.
+        error.InvalidPattern, error.PatternTooLong => return,
+    };
+    defer whole.deinit(alloc);
+    for (matcher.spelledNames()) |spelled| try testing.expect(whole.matches(spelled));
 }
 
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
-    try testing.fuzz({}, fuzzReadOutput, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_output_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each stdout with no stderr and the first of each choice, then with stderr, a block on failure,
+    // exit code 2 and the engine's default limit, then with empty stderr, a Stop and the larger limit.
+    const tails: []const []const fuzz_seed.Read = comptime &.{ &.{}, &.{ .{ .bytes = "oops\nmore" }, fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 2), fuzz_seed.value(u8, 1) }, &.{ .{ .bytes = "" }, fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 2) } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "{\"decision\":\"block\",\"reason\":\"no\"}", "plain context" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzReadOutput, &seeds);
+    try testing.fuzz({}, fuzzReadOutput, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_output_read.*) });
 }
 
+test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_output_read, hook_output_read_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzReadOutput` reads. A saved input past it
+/// reads as empty.
+const hook_output_read_buffer_bytes = 4096;
+
 fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
-    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_buffer: [hook_output_read_buffer_bytes]u8 = undefined;
     var stderr_buffer: [1024]u8 = undefined;
     const stdout = stdout_buffer[0..@intCast(smith.slice(&stdout_buffer))];
     const stderr = stderr_buffer[0..@intCast(smith.slice(&stderr_buffer))];
@@ -93,10 +146,13 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     const name = names[smith.value(u8) % names.len];
     const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
     const code = smith.value(u8);
+    // The caller's limit: one level less than the engine's default, the default, or a larger one that the engine must clamp.
+    const depth_limits = [_]usize{ 255, 256, 300 };
+    const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, .{
+    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, updated_input_max_depth, .{
         .code = code,
         .stdout = stdout,
         .stderr = stderr,
@@ -127,66 +183,68 @@ fn expectWithin(input: []const u8, borrowed: []const u8) !void {
     try testing.expect(borrowed_start + borrowed.len <= start + input.len);
 }
 
-test "a trust file loads into digests and disabled hooks, or is refused, for fuzzed bytes" {
+test "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes" {
     try testing.fuzz({}, fuzzTrustLoad, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"version\":1}",
+            "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
+            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
+            "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
+            "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
+        }) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
 }
 
+test "every saved input of the hook_trust_load fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_trust_load, hook_trust_load_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzTrustLoad` reads. A saved input past it
+/// reads as empty.
+const hook_trust_load_buffer_bytes = 8192;
+
+/// A trust file is outside bytes: anyone with the person's account can edit it. Its bytes parse into a store within
+/// the caps or are refused, and a store that parsed writes back as text that parses into the same text again.
 fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
-    var buffer: [8192]u8 = undefined;
+    var buffer: [hook_trust_load_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    try io_mod.writeFileAtomic(alloc, file_path, bytes);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-
-    var store = trust.load(alloc, file_path) catch |err| switch (err) {
+    var store = trust.parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        error.TrustFileUnsafe, error.TrustFileNotRegular, error.TrustFileInvalid, error.TrustFileUnreadable => return,
+        error.TrustFileInvalid => return,
     };
     defer store.deinit(alloc);
     try expectWithinTrustInput(&store, bytes.len);
 
-    // A store that loaded and was saved again loads back as the same store.
-    const saved_path = try std.Io.Dir.path.join(alloc, &.{ folder, "saved-trust.json" });
-    defer alloc.free(saved_path);
-    try trust.save(alloc, saved_path, &store);
-    var again = try trust.load(alloc, saved_path);
+    const once = try trust.render(alloc, &store);
+    defer alloc.free(once);
+    var again = try trust.parse(alloc, once);
     defer again.deinit(alloc);
-    try expectSameTrustStore(&store, &again);
+    const twice = try trust.render(alloc, &again);
+    defer alloc.free(twice);
+    try testing.expectEqualStrings(once, twice);
 }
 
-/// A loaded store holds at most the entries the loader allows. Each digest is 32 bytes written as 64
-/// lowercase hex digits, and every text it holds is no longer than the file it came from.
+/// A parsed store holds at most the entries the parser allows, no two equal folders or approvals, and no text longer
+/// than the bytes it came from.
 fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
-    try testing.expect(store.entries.items.len <= trust.max_entries);
-    for (store.entries.items) |entry| {
-        for (entry.digest) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
-        try testing.expect(entry.label.len <= input_len);
+    try testing.expect(store.folders.items.len <= trust.max_entries);
+    try testing.expect(store.approved.items.len <= trust.max_entries);
+    try testing.expect(store.disabled.items.len <= trust.max_entries);
+    try testing.expect(store.legacy.items.len <= trust.max_entries);
+    for (store.folders.items, 0..) |folder, index| {
+        try testing.expect(folder.len > 0 and folder.len <= input_len);
+        for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
+    }
+    for (store.approved.items) |approval| {
+        try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
+        for (approval.hooks_sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
     for (store.disabled.items) |item| {
         try testing.expect(item.workspace.len <= input_len);
         try testing.expect(item.id.len <= input_len);
-    }
-}
-
-fn expectSameTrustStore(expected: *const trust.Store, actual: *const trust.Store) !void {
-    try testing.expectEqual(expected.entries.items.len, actual.entries.items.len);
-    for (expected.entries.items, actual.entries.items) |want, got| {
-        try testing.expectEqualSlices(u8, &want.digest, &got.digest);
-        try testing.expectEqualStrings(want.label, got.label);
-    }
-    try testing.expectEqual(expected.disabled.items.len, actual.disabled.items.len);
-    for (expected.disabled.items, actual.disabled.items) |want, got| {
-        try testing.expectEqualStrings(want.workspace, got.workspace);
-        try testing.expectEqualStrings(want.id, got.id);
     }
 }
 
@@ -196,8 +254,16 @@ test "a run-log line is read as one run, or skipped, for fuzzed bytes" {
     });
 }
 
+test "every saved input of the hook_log_line fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_log_line, hook_log_line_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzHookLogLine` reads. A saved input past it
+/// reads as empty.
+const hook_log_line_buffer_bytes = 4096;
+
 fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [hook_log_line_buffer_bytes]u8 = undefined;
     const line = buffer[0..@intCast(smith.slice(&buffer))];
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

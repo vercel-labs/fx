@@ -55,6 +55,12 @@ export function lengthCut(model: string) {
   return stream(model, [], "max_tokens");
 }
 
+// Not backed by a capture. The `refusal` stop reason follows the public API
+// reference: the model declines and sends no content.
+export function refusal(model: string) {
+  return stream(model, [], "refusal");
+}
+
 // Only 404 was recorded. The other names follow the public API reference.
 const errorTypes: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error" };
 

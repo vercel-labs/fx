@@ -260,7 +260,7 @@ async function perform(action: Action, s: State, t: State, procs: Record<Proc, P
   switch (action.kind) {
     case "Open": {
       await session.sendText("/usage");
-      const shown = await until(async () => (await session.capturePane()).includes("usage: API key"));
+      const shown = await until(async () => (await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!shown) throw new Divergence(`${action.p}: /usage did not open`);
       // Reopening while a fetch is in flight starts nothing new.
       const f = fetchOf(s, action.p) === null ? fetchOf(t, action.p) : null;
@@ -269,12 +269,12 @@ async function perform(action: Action, s: State, t: State, procs: Record<Proc, P
     }
     case "Close": {
       await session.sendKeys("Escape");
-      const closed = await until(async () => !(await session.capturePane()).includes("usage: API key"));
+      const closed = await until(async () => !(await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!closed) throw new Divergence(`${action.p}: /usage did not close`);
       return;
     }
     case "Manual":
-      await session.sendKeys("r");
+      await session.sendKeys("C-r");
       await proc.claimStart(fetchOf(t, action.p)!);
       return;
     case "Timer":

@@ -2,22 +2,23 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { logLines, onlySessionId, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { tapeHoldsText } from "./tape-writes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const {
   FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall,
-  fakeShellRun, heldFakeGatewayFinalText, startDynamicFakeGateway,
+  fakeShellRun, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway,
   hasEmptyComposer, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
-const { HAS_API_KEY } = await import("../evals/eval-helpers");
+const { FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
+const { bunSpawnFx } = await import("./fx-spawn");
 
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const HEAD = "HISTORY_HEAD_29b7";
 const TAIL = "HISTORY_TAIL_16d3";
 // A fact entry, which the compacted conversation keeps whatever the turn
@@ -28,7 +29,7 @@ const REOPEN = "REOPEN_OK_492a";
 const ACTIVITY = /Compacting \d+% \((?:\d+h)?(?:\d+m)?\d+s\)/;
 // The share of the summary written, then the compaction row's own clock.
 const COMPACTION_CLOCK = /Compacting (\d+)% \(((?:\d+h)?(?:\d+m)?\d+s)\)/;
-const TURN_CLOCK = /Thinking \(((?:\d+h)?(?:\d+m)?\d+s)\)/;
+const TURN_CLOCK = /Working \(((?:\d+h)?(?:\d+m)?\d+s)\)/;
 function clockSeconds(clock: string): number {
   const [, hours, minutes, seconds] = /^(?:(\d+)h)?(?:(\d+)m)?(\d+)s$/.exec(clock)!;
   return Number(hours ?? 0) * 3600 + Number(minutes ?? 0) * 60 + Number(seconds);
@@ -61,27 +62,33 @@ const COMPACTION_CALL_LINE = /^  (?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}:\d{2} ·
 function withoutCompactionCallLines(full: string): string {
   return full.replace(COMPACTION_CALL_LINE, "");
 }
+// A manual compaction on an OpenAI or Anthropic model, as this one is, first
+// notes in the transcript that their saved thinking can drop. It stays there
+// by design; nothing else may speak of compaction. It wraps at any width.
+const THINKING_NOTE = new RegExp(
+  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press Esc to cancel.`
+    .split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("(?:\\s|\\x1b\\[[0-9;]*m)+"),
+  "g",
+);
+function withoutThinkingNote(text: string): string {
+  return text.replace(THINKING_NOTE, "");
+}
+function thinkingNotes(text: string): number {
+  return text.match(THINKING_NOTE)?.length ?? 0;
+}
 
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
 type Outcome = "success" | "cancel" | "empty" | "provider-error";
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
-function conversationLines(text: string): string[] {
-  return text.split("\n").filter(Boolean).filter((line) => !["closed", "snapshot"].includes(JSON.parse(line).kind));
+function conversationLines(text: string) {
+  return parseCompleteJsonlLines<{ kind?: string }>(text).filter((line) => !["closed", "snapshot"].includes(line.kind ?? ""));
 }
 
 /// The compactions a session log holds.
 function checkpoints(bytes: Buffer): number {
-  const text = bytes.toString();
-  const lastNewline = text.lastIndexOf("\n");
-  if (lastNewline < 0) return 0;
-  return text.slice(0, lastNewline).split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line)).filter((line) => line.kind === "compacted").length;
+  return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
 
 test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
@@ -99,7 +106,8 @@ async function until(predicate: () => boolean, label: string, timeout = 20_000) 
   }
 }
 
-async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0) {
+/// `heldSummary` is the summary request of the attempt that waits for `summaryHold`.
+async function fixture(trigger: Trigger, outcome: Outcome = "success", longResume = false, overflowDelayMs = 0, heldSummary = 1) {
   // Ctrl+O includes the recording path; keep it free of forbidden notice words.
   const root = mkdtempSync(join(tmpdir(), "fx-activity-"));
   const home = join(root, "home");
@@ -136,7 +144,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       if (phase === "attempt" && outcome === "provider-error") {
         return Response.json({ error: { message: "Synthetic summary rejection for Bearer abcdef0123456789xyz" } }, { status: 400 });
       }
-      if (phase === "attempt" && summaries === 1) return summaryHold.response;
+      if (phase === "attempt" && summaries === heldSummary) return summaryHold.response;
       // Each chunk/retry needs a fresh Response, not a consumed held body.
       return fakeGatewayFinalText(phase === "attempt" && outcome === "empty" ? "" : HANDOFF);
     }
@@ -180,7 +188,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   const stderrPaths: string[] = [];
   const tapes: string[] = [];
   async function cli(args: string[], expectedStderr = "") {
-    const child = Bun.spawn([binary, ...args], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = bunSpawnFx(args, { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     try {
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -204,7 +212,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       delete terminalEnv.FX_TRACE_SCOPES;
     }
     // Do not inherit provider overrides, credentials, shell startup or dotenv state.
-    const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --resume ${shellQuote(sessionId)}`;
+    const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath: stderr, width: 90, height: 32, minimumHistoryLines: 25_000,
@@ -224,11 +232,9 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     if (lines < 18_000) return;
     const tracePath = join(root, `terminal-${launchIndex}.trace`);
     // Wait only after submission: the composer accepts input during restoration,
-    // but replies need the immutable history source to hand off to the live one.
-    // 18k rows / 64 per frame needs about 282 frames. Debug observations reached
-    // 77 ms median / 134 ms max per frame; 60s bounds the drain, not the reply.
-    await until(() => readFileSync(tracePath, "utf8").includes("resume historical flow committed"),
-      `resume history-source handoff in ${tracePath}`, 60_000);
+    // and the resumed flow's first frame commits before the reply can show.
+    await until(() => readFileSync(tracePath, "utf8").includes("unwritten flow owed rows="),
+      `resumed flow's first frame in ${tracePath}`, 60_000);
   }
   function durable() {
     const bytes = readFileSync(eventsPath);
@@ -290,12 +296,13 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
 
 /// Compaction leaves nothing in the transcript but one `Context compacted`
 /// line for each compaction that succeeded on this screen.
-async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>, root: string, label: string, compacted = 0) {
+async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>, root: string, label: string, compacted = 0, notes = 0) {
   const inline = await terminal.captureFullScrollbackEscapes();
   writeFileSync(join(root, `${label}.scrollback.ansi`), inline);
   expect(inline.length).toBeGreaterThan(0);
   expect(compactedSeconds(inline)).toHaveLength(compacted);
-  expect(withoutCompactedLines(inline)).not.toMatch(COMPACTION_OUTPUT);
+  expect(thinkingNotes(inline)).toBe(notes);
+  expect(withoutThinkingNote(withoutCompactedLines(inline))).not.toMatch(COMPACTION_OUTPUT);
   await terminal.sendKeys("C-o");
   await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
   await terminal.sendKeys("End");
@@ -303,7 +310,7 @@ async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>,
   writeFileSync(join(root, `${label}.full-transcript.txt`), full);
   // The full transcript shows one page, which may not reach the line.
   expect(compactedSeconds(full).length).toBeLessThanOrEqual(compacted);
-  expect(withoutCompactedLines(withoutCompactionCallLines(full))).not.toMatch(COMPACTION_OUTPUT);
+  expect(withoutThinkingNote(withoutCompactedLines(withoutCompactionCallLines(full)))).not.toMatch(COMPACTION_OUTPUT);
   await terminal.sendKeys("C-o");
   await terminal.waitForComposer(5000);
 }
@@ -329,6 +336,16 @@ async function assertLive(terminal: InstanceType<typeof TmuxSession>) {
 /// saves the first read (D87), so a reopened transcript and Ctrl+O show the
 /// turn as it ran, while the model never gets a.txt back: not on the next
 /// turn, and not after the reopen.
+// fx measures a request as a whole, tool catalog included, and compacts when
+// that estimate reaches 10% of the usable input: the window less the 8192
+// tokens kept for output. The turn must compact once, after a.txt's preview
+// and before the calls that follow. Measured: a point below about 6.6k
+// compacts on the turn's first request, and a point up to about 8.9k gives
+// exactly one compaction. The point, 7.8k, sits about 1.1k from either side,
+// so a tool catalog that grows by less than that keeps one compaction.
+const FOLDED_AUTO_COMPACT_AT_TOKENS = 7_800;
+const FOLDED_AUTO_CONTEXT_WINDOW = FOLDED_AUTO_COMPACT_AT_TOKENS * 10 + 8192;
+
 async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   const root = mkdtempSync(join(tmpdir(), `fx-folded-read-${trigger}-`));
   const home = join(root, "home");
@@ -382,7 +399,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
       () => fakeGatewayToolCall("read_c", "read_file", { path: "c.txt" }),
     ];
     return steps[turnSteps - 1]?.() ?? fakeGatewayFinalText(DONE);
-  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 67_000 + 8192, max_tokens: 8192 }] });
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: FOLDED_AUTO_CONTEXT_WINDOW, max_tokens: 8192 }] });
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-compaction-key",
@@ -397,7 +414,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   async function launch(resume: string | null) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -495,7 +512,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         if (trigger === "manual") {
           await terminal.sendKeys("C-o");
           await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
-          expect(await terminal.capturePane()).not.toMatch(COMPACTION_OUTPUT);
+          expect(withoutThinkingNote(await terminal.capturePane())).not.toMatch(COMPACTION_OUTPUT);
           await terminal.sendKeys("C-o");
           await terminal.waitForText(ACTIVITY, 5000);
           await terminal.resizeWindow(52, 24);
@@ -512,7 +529,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
           expect(f.counts().summaries).toBe(2);
         } else {
           await until(() => f.counts().ordinary === f.seedTurns + (trigger === "overflow" ? 2 : 1), "ordinary request after compaction");
-          const pane = await terminal.waitForText(/Thinking \(/, 10_000);
+          const pane = await terminal.waitForText(/Working \(/, 10_000);
           expect(pane).not.toMatch(ACTIVITY);
           expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
           f.ordinaryHold.release("CURRENT_TURN_OK_f713");
@@ -527,7 +544,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 10_000);
         expect(f.counts()).toEqual({ ...before, ordinary: before.ordinary + 1 });
         expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
-        await assertCompactionQuiet(terminal, f.root, "completed", 1);
+        // Only the manual compaction notes the saved thinking first.
+        await assertCompactionQuiet(terminal, f.root, "completed", 1, trigger === "manual" ? 1 : 0);
         await f.close();
         f.phase("reopen");
         const reopened = await f.launch();
@@ -549,6 +567,29 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       } finally { await f.cleanup(passed); }
     }, 120_000);
   }
+
+  test("auto: Esc during the summary's follow-up saves the summary, keeps the prompt, and the message sent meanwhile does not compact again", async () => {
+    const f = await fixture("auto", "success", false, 0, 2);
+    let passed = false;
+    try {
+      const terminal = await f.launch();
+      await terminal.sendText("Continue the current turn.");
+      // The first notes hold only facts, so fx asks a follow-up; it is held.
+      await until(() => f.counts().summaries === 2, "follow-up request in flight");
+      await terminal.waitForText(ACTIVITY, 10_000);
+      f.phase("followup");
+      await terminal.sendText("Follow the latest request.");
+      await terminal.sendInterruptEscapePair(10_000);
+      await until(() => f.durable() === 1, "summary saved after the cancel");
+      await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 20_000);
+      // The next turn reads the saved summary and asks for none of its own.
+      expect(f.counts().summaries).toBe(2);
+      expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
+      expect(f.savedEvents()).toContain("Continue the current turn.");
+      await f.close();
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  }, 120_000);
 
   test("manual: the row moves while the model reads, then counts the summary as it is written", async () => {
     const f = await fixture("manual", "success");
@@ -763,6 +804,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await until(() => f.counts().summaries > 0, "summary boundary");
         if (outcome !== "provider-error") {
           await assertLive(terminal);
+          // The note is up while the summary runs, so Esc can still cancel it.
+          await terminal.waitForPane((pane) => thinkingNotes(pane) === 1 && ACTIVITY.test(pane), 5000);
           expect(f.durable()).toBe(0);
           if (outcome === "cancel") {
             await terminal.sendInterruptEscapePair(10_000);
@@ -779,8 +822,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         const afterFailure = f.counts();
         if (outcome === "cancel") f.summaryHold.dispose();
         await terminal.sendKeys("Escape");
-        await terminal.waitForPane((pane) => !/compact/i.test(pane) && hasEmptyComposer(pane), 5000);
-        await assertCompactionQuiet(terminal, f.root, "failed");
+        await terminal.waitForPane((pane) => !/compact/i.test(withoutThinkingNote(pane)) && hasEmptyComposer(pane), 5000);
+        await assertCompactionQuiet(terminal, f.root, "failed", 0, 1);
         f.phase("followup");
         await terminal.sendText("Recover with another request.");
         await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 10_000);
@@ -814,7 +857,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         const terminal = await f.launch();
         await terminal.sendText("Cancel this held response.");
         await until(() => trigger === "auto" ? f.counts().summaries === 1 : f.counts().ordinary === 2, "held cancellation boundary");
-        await terminal.waitForText(trigger === "auto" ? ACTIVITY : /Thinking \(/, 10_000);
+        await terminal.waitForText(trigger === "auto" ? ACTIVITY : /Working \(/, 10_000);
         await terminal.sendInterruptEscapePair(10_000);
         if (trigger === "auto") {
           await terminal.waitForText("Compaction cancelled.", 10_000);
@@ -826,9 +869,9 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
           await terminal.waitForText("Cancelled", 10_000);
         }
         await terminal.waitForPane((pane) => hasEmptyComposer(pane) &&
-          !/Compaction cancelled|Compacting|Thinking/.test(pane), 5000);
-        const interruptions = () => f.savedEvents().trim().split("\n")
-          .map((line) => JSON.parse(line)).filter((line) => line.kind === "item" && line.type === "interruption");
+          !/Compaction cancelled|Compacting|Working|Thinking/.test(pane), 5000);
+        const interruptions = () => parseCompleteJsonlLines<{ kind?: string; type?: string; data: { reason?: string; cancellation_origin?: string } }>(f.savedEvents())
+          .filter((line) => line.kind === "item" && line.type === "interruption");
         await until(() => interruptions().length === 1, "durable cancellation", 5000);
         expect(interruptions()[0].data.reason).toBe("cancelled");
         // An ordinary cancellation leaves its origin out, which reads as "turn".
@@ -962,14 +1005,17 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     } finally { await f.cleanup(passed); }
   }, 60_000);
 
-  test("ordinary held request remains Thinking without compaction or extra requests", async () => {
+  test("ordinary held request remains Working without compaction or extra requests", async () => {
     const f = await fixture("ordinary");
     let passed = false;
     try {
       const terminal = await f.launch();
       await terminal.sendText("Ordinary control request.");
       await until(() => f.counts().ordinary === 2, "ordinary held request");
-      await terminal.waitForText(/Thinking \(/, 5000);
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const working = await terminal.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), 5000);
+      expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(f.counts().summaries).toBe(0);
       expect(f.durable()).toBe(0);
       f.ordinaryHold.release("ORDINARY_CONTROL_OK_727a");
@@ -1023,7 +1069,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
-      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
+      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}`;
     let terminal: InstanceType<typeof TmuxSession> | undefined;
     let passed = false;
     try {
@@ -1057,9 +1103,13 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       expect(source).toContain(`[Turn in progress]\n[User, this message stays in the conversation after the summary]\n${task}`);
 
       const log = join(sessionDir(home, onlySessionId(home)), "log.jsonl");
-      await until(() => readFileSync(log, "utf8").includes("\"turn_committed\""), "saved turn", 10_000);
-      const handoff = readFileSync(log, "utf8").trim().split("\n")
-        .map((line) => JSON.parse(line)).find((line) => line.kind === "compacted")?.data.summary ?? "";
+      await until(
+        () => parseCompleteJsonlLines<{ kind?: string }>(readFileSync(log, "utf8")).some((line) => line.kind === "turn_committed"),
+        "saved turn",
+        10_000,
+      );
+      const handoff = parseCompleteJsonlLines<{ kind?: string; data?: { summary?: string } }>(readFileSync(log, "utf8"))
+        .find((line) => line.kind === "compacted")?.data?.summary ?? "";
       expect(handoff.startsWith("fx-compactor-v1\n")).toBe(true);
       const state = JSON.parse(handoff.slice("fx-compactor-v1\n".length));
       // Only the turn in progress was compacted; its steering is kept exactly.
@@ -1123,7 +1173,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache,transcript_window",
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
-      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
+      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}`;
     const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
     let terminal: InstanceType<typeof TmuxSession> | undefined;
     let passed = false;
@@ -1213,7 +1263,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     let passed = false;
     try {
       terminal = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         isolated: true,
         env: {
@@ -1376,7 +1426,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -1397,7 +1447,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
-      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Thinking \(/.test(pane), 15_000);
+      // The step after the first read keeps the row on Running.
+      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Running \(/.test(pane), 15_000);
       await until(() => steps === 2, "the second read's request");
       await live.sendText("/effort high");
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
@@ -1469,7 +1520,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `⚠ ${NOTICE_REJECTION}`,
+      `! ${NOTICE_REJECTION}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
@@ -1485,7 +1536,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `* Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
+      `» Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
@@ -1513,7 +1564,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
 const LIVE_MODEL = process.env.FX_COMPACTION_LIVE_MODEL ?? "anthropic/claude-haiku-4.5";
 const LIVE = process.env.FX_E2E_REAL_API === "1" && HAS_API_KEY;
 // The turn row names its phase: thinking, running a tool, or generating.
-const LIVE_TURN_CLOCK = /(?:Thinking|Running|Generating) \(((?:\d+h)?(?:\d+m)?\d+s)\)/;
+const LIVE_TURN_CLOCK = /(?:Working|Thinking|Running|Generating) \(((?:\d+h)?(?:\d+m)?\d+s)\)/;
 const LIVE_PROMPT = "Use read_file to read part1.txt, then part2.txt, then part3.txt, one file per step. Then reply with the single word DONE.";
 
 describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live model", () => {
@@ -1547,7 +1598,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
     const samples: { at: number; turn?: number; compaction?: number; percent?: number }[] = [];
     let passed = false;
     try {
-      const seed = Bun.spawn([binary, "ask", "--json", "--auto", "Read seed.txt."], {
+      const seed = bunSpawnFx(["ask", "--json", "--auto", "Read seed.txt."], {
         cwd: workspace, stdin: "ignore", stdout: "pipe", stderr: "pipe",
         env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root, AI_GATEWAY_API_KEY: "synthetic-seed-key",
@@ -1562,7 +1613,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       const sessionId = JSON.parse(seedOut).session_id as string;
 
       terminal = await TmuxSession.create({
-        cmd: `${shellQuote(binary)} --resume ${shellQuote(sessionId)}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`,
         cwd: workspace,
         env: {
           HOME: home, TMPDIR: root,
@@ -1671,7 +1722,9 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
 
 // After a compaction the model reopens saved calls by their IDs. Each row
 // says what the saved call did, from the record's head, and never its ID,
-// which only Ctrl+O shows.
+// not even in Ctrl+O, since a person can't use it.
+/// A saved record's ID in parentheses, such as "(T1)" or "(M1)", which no row shows.
+const RECORD_ID = /\([TML]\d+\)/;
 const REOPEN_HANDOFF = "Facts:\nF1: REOPEN_ROWS_HANDOFF_3f0b: the user seeded three saved calls.";
 /// A call the fake gateway sends. One with `providerResult` ran at the
 /// provider, as AI Gateway's own web search does, which sends its result too.
@@ -1693,34 +1746,34 @@ const REOPEN_SEED: ReopenTurn = {
 const REOPEN_NOTE: ReopenTurn = { prompt: "Note the seed.", done: "NOTE_ROWS_DONE_5f6", rows: [], full: [], calls: [] };
 const REOPEN_TURNS: ReopenTurn[] = [
   {
-    // Two reads next to each other share one row; Ctrl+O names each.
+    // Two reads next to each other share one row; Ctrl+O names each one.
     prompt: "Reopen two.", done: "FOLD_ROWS_DONE_1b2",
     calls: [
       { id: "fold-read", name: "read_tool_result", input: { handle: "T1" } },
       { id: "fold-grep", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of client.rs (T1)", "● Reopened earlier search for \"ws.ping\" (T2)"],
+    full: ["● Read earlier output from client.rs", "● Read earlier search results for \"ws.ping\""],
   },
   {
     prompt: "Reopen by query.", done: "QUERY_ROWS_DONE_2c3",
     calls: [{ id: "query-grep", name: "read_tool_result", input: { handle: "T2", query: "ws.ping" } }],
-    rows: ["● Reopened earlier search for \"ws.ping\""],
-    full: ["● Reopened earlier search for \"ws.ping\" (T2)"],
+    rows: ["● Read earlier search results for \"ws.ping\""],
+    full: ["● Read earlier search results for \"ws.ping\""],
   },
   {
     // A later page does not hold the record's first line.
     prompt: "Reopen a later page.", done: "PAGE_ROWS_DONE_3d4",
     calls: [{ id: "page-log", name: "read_tool_result", input: { handle: "T3", start_byte: 30 } }],
     // The command's short form, as its own row showed it: "Ran git log --oneline".
-    rows: ["● Reopened earlier run of git log --oneline"],
-    full: ["● Reopened earlier run of git log --oneline (T3)"],
+    rows: ["● Read earlier output from git log --oneline"],
+    full: ["● Read earlier output from git log --oneline"],
   },
   {
     prompt: "Reopen the turn.", done: "TURN_ROWS_DONE_4e5",
     calls: [{ id: "turn-open", name: "read_tool_result", input: { handle: "M1" } }],
-    rows: ["● Reopened an earlier turn"],
-    full: ["● Reopened an earlier turn (M1)"],
+    rows: ["● Read an earlier turn"],
+    full: ["● Read an earlier turn"],
   },
 ];
 
@@ -1733,9 +1786,10 @@ type ReopenScenario = {
   project?: Record<string, unknown>;
   /// The widths the terminal takes after the reopening turns, in order.
   resizes?: number[];
-  /// Records each run's terminal output (`FX_RECORD`), so a test can read
-  /// every byte fx wrote.
-  tapes?: boolean;
+  /// Texts that no byte fx writes may hold. Each run records its terminal
+  /// output (`FX_RECORD`), and the result names, for each run, the ones its
+  /// tape holds.
+  neverWritten?: string[];
 };
 const BULK_TEXT = "history alpha beta gamma delta sample line and some more words here\n".repeat(390);
 const REOPEN_ROWS: ReopenScenario = {
@@ -1761,13 +1815,13 @@ const LARGE_TURNS: ReopenTurn[] = [
       { id: "large-fold-2", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of large-1.txt (T1)", "● Reopened earlier read of large-2.txt (T2)"],
+    full: ["● Read earlier output from large-1.txt", "● Read earlier output from large-2.txt"],
   },
   {
     prompt: "Reopen one large.", done: "LARGE_ONE_DONE_8c9",
     calls: [{ id: "large-one", name: "read_tool_result", input: { handle: "T3" } }],
-    rows: ["● Reopened earlier read of large-3.txt"],
-    full: ["● Reopened earlier read of large-3.txt (T3)"],
+    rows: ["● Read earlier output from large-3.txt"],
+    full: ["● Read earlier output from large-3.txt"],
   },
 ];
 const REOPEN_LARGE_ROWS: ReopenScenario = {
@@ -1799,26 +1853,27 @@ const HOSTILE_TURNS: ReopenTurn[] = [
   {
     prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
     calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
-    rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
-    full: ["● Reopened earlier use of S to \\x1b[31mboom (T1)"],
+    rows: ["● Read earlier output from S to \\x1b[31mboom"],
+    full: ["● Read earlier output from S to \\x1b[31mboom"],
   },
   {
     prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
     calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
-    rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
-    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07 (T2)"],
+    rows: ["● Read earlier output from S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
+    full: ["● Read earlier output from S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
   },
   {
     prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
     calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
-    rows: ["● Reopened earlier search for \"zig 0.17\""],
-    full: ["● Reopened earlier search for \"zig 0.17\" (T3)"],
+    rows: ["● Read earlier search results for \"zig 0.17\""],
+    full: ["● Read earlier search results for \"zig 0.17\""],
   },
 ];
 const REOPEN_HOSTILE_ROWS: ReopenScenario = {
   seed: HOSTILE_SEED, turns: HOSTILE_TURNS,
   files: { "bulk-1.txt": BULK_TEXT, "bulk-2.txt": BULK_TEXT },
-  tapes: true,
+  // The raw escapes of the tool names, which fx shows only as text.
+  neverWritten: ["\x1b[31mboom", "\x1b]8;;https://evil.example"],
 };
 
 /// Where a run of `reopenSavedCalls` records its terminal output, beside
@@ -1903,8 +1958,8 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const launchEnv = scenario.tapes ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
-    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    const launchEnv = scenario.neverWritten ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: cols, height: 90, startupWaitMs: 0,
@@ -1966,10 +2021,16 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
     }));
     // The calls whose results have a stored copy, which the session names.
-    const log = readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8").split("\n");
+    const log = endedLogLines(home, onlySessionId(home)) as any[];
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
-      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
-    const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
+      line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
+    // Each run's tape is searched here, before the root goes, in fx's writes
+    // joined as well as in the file: the file has a frame header between two
+    // writes (FXC-4196).
+    const neverWritten = scenario.neverWritten;
+    const tapes = neverWritten
+      ? stderrPaths.map((path) => neverWritten.filter((raw) => tapeHoldsText(tapePathOf(path), raw)))
+      : [];
     passed = true;
     return { rows, full, resized, stored, tapes };
   } finally {
@@ -1985,12 +2046,12 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
 
 describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction", () => {
   for (const cols of [120, 40]) {
-    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O adds its ID`, async () => {
+    test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O names each call with no record ID`, async () => {
       const { rows, full } = await reopenSavedCalls(cols);
       for (const { turn, live, resumed } of rows) {
         console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
       }
-      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
       for (const { turn, live, resumed } of rows) {
         expect(live).toHaveLength(turn.rows.length);
         live.forEach((shown, index) => expectRowFits(shown, turn.rows[index]!, cols));
@@ -1998,14 +2059,15 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
         for (const line of turn.full) expect(full).toContain(line);
       }
       expect(full).not.toContain("tool call T");
+      expect(full).not.toMatch(RECORD_ID);
     }, 120_000);
   }
 
-  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O still names each", async () => {
+  test("a resize draws reopened rows again after the transcript dropped their results, and Ctrl+O names each call with no record ID", async () => {
     const scenario = REOPEN_LARGE_ROWS;
     const { rows, full, resized, stored } = await reopenSavedCalls(120, scenario);
     for (const { cols, rows: shown } of resized) console.log(`resized to ${cols} cols: ${JSON.stringify(shown)}`);
-    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
     // Each reopened result has a stored copy, so the transcript dropped it.
     expect(stored).toEqual(scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)));
     expect(resized.map(({ cols }) => cols)).toEqual([40, 120]);
@@ -2023,6 +2085,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(resized[0]!.rows[0]![0]).toEndWith("…");
     expect(resized[1]!.rows).toEqual(scenario.turns.map((turn) => turn.rows));
     expect(full).not.toContain("tool call T");
+    expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
 
   test("a reopened MCP tool whose name holds escapes shows them as text, live, in Ctrl+O and after resume, and a provider's search names its query", async () => {
@@ -2031,7 +2094,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     for (const { turn, live, resumed } of rows) {
       console.log(`${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
     }
-    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
     scenario.turns.forEach((turn, index) => {
       expect(rows[index]!.live).toEqual(turn.rows);
       expect(rows[index]!.resumed).toEqual(turn.rows);
@@ -2040,9 +2103,8 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     // No byte fx wrote, live with Ctrl+O or after resume, is a raw escape
     // from the names.
     expect(tapes).toHaveLength(2);
-    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom", "\x1b]8;;https://evil.example"]
-      .filter((raw) => tape.includes(Buffer.from(raw)))
-      .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
+    const written = tapes.flatMap((found, run) => found.map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
     expect(written).toEqual([]);
+    expect(full).not.toMatch(RECORD_ID);
   }, 180_000);
 });

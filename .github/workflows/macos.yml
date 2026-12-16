@@ -7,7 +7,10 @@ name: macOS
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
+  # The merge queue runs the required checks on each pull request on top of
+  # the newest main before it merges.
+  merge_group:
   workflow_dispatch:
     inputs:
       sdk_native:
@@ -15,11 +18,11 @@ on:
         type: boolean
         default: false
 
-# A label other than ci:macos starts no macOS work and no "macOS arm64" check; ci:macos requests the checks,
-# and giving ignored label runs their own group keeps opening a labeled PR from cancelling its real run.
+# Dispatched ci:macos runs use refs/heads/<branch>, so they stay out of the
+# pull request's concurrency group and never cancel a running PR check.
 concurrency:
-  group: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('macos-label-{0}', github.run_id) || format('macos-{0}', github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ github.event.action != 'labeled' }}
+  group: macos-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -27,7 +30,6 @@ permissions:
 jobs:
   detect:
     name: Detect macOS need
-    if: ${{ !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -51,33 +53,83 @@ jobs:
             base="$(git merge-base origin/main HEAD)"
             scripts/detect-macos-need.sh "$base" HEAD
           else
-            # The pull request merge commit's first parent is the base branch.
-            scripts/detect-macos-need.sh HEAD^1 HEAD
+            # The merge commit's first parent on a pull request, the queue's
+            # base on a merge queue run.
+            base="$(scripts/ci-diff-base.sh)"
+            scripts/detect-macos-need.sh "$base" HEAD
           fi
 
+  # fx's own unit tests run in shards, split by test name as Linux splits them
+  # (scripts/unit_test_shards.py), so each shard compiles only its own tests.
+  # The first shard also runs the session manager, fuzz seed, flight recorder
+  # lab, and benchmark tests, and the signing tests.
+  # scripts/tests/test_unit_test_shards.py checks that every test is in
+  # exactly one of these shards.
   unit:
-    name: macOS arm64 unit tests
+    name: macOS arm64 unit tests (shard ${{ matrix.label }})
     needs: detect
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    # The whole suite runs in this one job, and on a busy macOS pool it now
+    # often takes 55 to 60 minutes, so 60 cancelled passing runs.
+    timeout-minutes: 90
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      # The matrix's size, so the count cannot disagree with the shards that run.
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 0
+            label: "1/4"
+          - shard: 1
+            label: "2/4"
+          - shard: 2
+            label: "3/4"
+          - shard: 3
+            label: "4/4"
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
 
       - name: Test signing and release routing
+        if: matrix.shard == 0
         run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
 
+      # The test binary prints nothing until it ends, so --test-timeout names a
+      # test that hangs instead of leaving the job silent until its time limit,
+      # and --summary all shows each test binary's compile and run time.
       - name: Run unit tests
-        run: zig build test -Doptimize=ReleaseSafe
+        shell: bash
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          # macOS has bash 3.2, which has no mapfile.
+          filters=()
+          while IFS= read -r filter; do
+            filters+=("$filter")
+          done < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
 
   build:
     name: macOS arm64 build
@@ -91,13 +143,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The binary size report runs on macOS after each merge, with this
+      # runner's /bin/bash 3.2.
+      - name: Test the binary size report script with macOS bash
+        run: |
+          /bin/bash --version | head -n 1
+          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
+
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-build-ReleaseSafe-baseline
 
-      # Both E2E shards run this binary on other runners, so build for the
+      # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
@@ -119,14 +179,21 @@ jobs:
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
     timeout-minutes: 60
+    # Each shard must fit its time limit even when one of its files, or one
+    # part of a split file, fails and runs a second time;
+    # tests/e2e/ci-shards.test.ts checks this from the weights in
+    # tests/e2e/macos-shard-weights.json.
     strategy:
       fail-fast: false
       matrix:
         shard:
           - index: 0
-            label: "1/2"
+            label: "1/3"
           - index: 1
-            label: "2/2"
+            label: "2/3"
+          - index: 2
+            label: "3/3"
+            native_sdk: true
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -170,20 +237,21 @@ jobs:
         working-directory: tests/e2e
 
       # The fake Vercel API runs the sandbox scripts with GNU find, GNU coreutils and bash 4.4, as the Linux sandbox has them.
-      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so both shards install them.
+      # The shard weights decide which shard runs runner.test.ts and sandbox-provider.test.ts, so every shard installs them.
       - name: Install the GNU tools the runner E2E files need
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install --quiet bash coreutils findutils
 
       # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
+      # The shard count is the matrix's size, so it cannot disagree with the shards that run.
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
         env:
           FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
         run: |
-          bun ci-shards.ts --shard-count 2 --shard-index "$SHARD_INDEX" \
+          bun ci-shards.ts --shard-count "${{ strategy.job-total }}" --shard-index "$SHARD_INDEX" \
             --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
           files=()
           while IFS= read -r test_file; do
@@ -206,16 +274,18 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      # The addon takes about 5 minutes, so it runs on the shard whose matrix
+      # entry sets native_sdk, which ci-shards.test.ts counts in its budget.
       - name: Setup Node
-        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0
+        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.native_sdk
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
       - name: Build and load the native SDK addon
-        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.index == 0
+        if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.native_sdk
         run: |
-          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build libfx-napi -Dnapi-surface=core
           npm run --prefix sdk test:node-napi
 
   # Real fx processes take the MCP credential store's lock on the macOS
@@ -258,14 +328,13 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | shasum -a 256 -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 
   macos:
-    name: ${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && 'macOS arm64 (label event, not required)' || 'macOS arm64' }}
-    if: ${{ always() && !(github.event.action == 'labeled' && github.event.label.name != 'ci:macos') }}
+    name: macOS arm64
+    if: ${{ always() }}
     needs: [detect, unit, build, e2e, store-lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -33,6 +33,8 @@ export type {
   FxFetch,
   FxFollowUp,
   FxGatewayProvider,
+  FxGooglePlanCredentials,
+  FxGooglePlanProvider,
   FxGoogleProvider,
   FxGrokProvider,
   FxHostTool,

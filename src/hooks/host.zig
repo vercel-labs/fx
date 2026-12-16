@@ -13,7 +13,12 @@ pub const ProcessRequest = struct {
     argv: []const []const u8,
     stdin: []const u8,
     cwd: []const u8,
-    /// Applied last, over a copy of the host's own environment that already has AI_AGENT set; on a name clash these values win.
+    /// The chat that the event's agent runs in, and a subagent's names below
+    /// it. The host gives them to the process with the other variables that
+    /// fx gives every program it starts.
+    session_id: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+    /// Applied last, over a copy of the host's own environment that already has fx's variables set; on a name clash these values win.
     env: []const EnvVar,
     timeout_ms: u32,
     stdout_limit: usize,
@@ -52,7 +57,18 @@ pub const Host = struct {
     now_ms: *const fn (ctx: *anyopaque) u64,
     /// Writes one debug line. Must not block for long.
     trace: *const fn (ctx: *anyopaque, line: []const u8) void,
-    /// Whether a trusted hook changed since it was trusted, so it must not start. The engine asks right
-    /// before each hook's process starts. Null when the host does not check. The host reads the files.
-    hook_changed: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!bool = null,
+    /// Whether a hook may start now. The engine asks right before each hook's process starts. Null when the
+    /// host does not check, and then every hook starts. The host reads the files.
+    hook_gate: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!Gate = null,
+};
+
+/// What the host's check says of one hook right before it starts.
+pub const Gate = enum {
+    /// It starts.
+    run,
+    /// It waits for trust, such as after its folder lost its trust: it does not start and has no say.
+    waits,
+    /// The person approved its hook file, and the file's hooks differ now: it does not start, and on an event
+    /// that can deny, the run denies, since the guard the person approved is not what would run.
+    changed,
 };

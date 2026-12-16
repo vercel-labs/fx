@@ -447,8 +447,38 @@ fn numericPart(arena: Allocator, value: []const u8) Allocator.Error!?[]const u8 
     return std.mem.trimEnd(u8, out.items, ".");
 }
 
-const success_words = [_][]const u8{ "pass", "passed", "passes", "passing", "succeeded", "success", "successful", "successfully", "works", "worked", "green" };
-const failure_words = [_][]const u8{ "fail", "failed", "fails", "failing", "failure", "error", "errors", "broke", "broken", "crash", "crashed", "not", "no", "timeout", "rejected", "denied", "missing", "exit", "nonzero" };
+fn packedWordsLen(comptime words: anytype) usize {
+    comptime var total: usize = 0;
+    inline for (words) |w| total += 1 + w.len;
+    return total;
+}
+
+fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
+    var buf: [packedWordsLen(words)]u8 = undefined;
+    comptime var offset: usize = 0;
+    inline for (words) |w| {
+        buf[offset] = w.len;
+        offset += 1;
+        @memcpy(buf[offset..][0..w.len], w);
+        offset += w.len;
+    }
+    return buf;
+}
+
+fn containsPackedIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < packed_bytes.len) {
+        const len = packed_bytes[offset];
+        offset += 1;
+        const word = packed_bytes[offset..][0..len];
+        offset += len;
+        if (std.ascii.eqlIgnoreCase(target, word)) return true;
+    }
+    return false;
+}
+
+const success_words = packWords(.{ "pass", "passed", "passes", "passing", "succeeded", "success", "successful", "successfully", "works", "worked", "green" });
+const failure_words = packWords(.{ "fail", "failed", "fails", "failing", "failure", "error", "errors", "broke", "broken", "crash", "crashed", "not", "no", "timeout", "rejected", "denied", "missing", "exit", "nonzero" });
 
 /// Marks `text` about tool call `number` when the call failed and the text
 /// calls it a success.
@@ -475,10 +505,8 @@ fn callsSuccess(note: []const u8) bool {
     var saw_success = false;
     var words = std.mem.tokenizeAny(u8, note, " \t\r\n.,;:!?()[]\"'`-");
     while (words.next()) |word| {
-        for (failure_words) |failure| if (std.ascii.eqlIgnoreCase(word, failure)) return false;
-        for (success_words) |success| if (std.ascii.eqlIgnoreCase(word, success)) {
-            saw_success = true;
-        };
+        if (containsPackedIgnoreCase(&failure_words, word)) return false;
+        if (containsPackedIgnoreCase(&success_words, word)) saw_success = true;
     }
     return saw_success;
 }

@@ -3,6 +3,29 @@
 //! CLI call the `Dashboard` and render its `Snapshot`. AI Gateway sign-ins
 //! read usage reports; a ChatGPT plan through Codex reads its limits, and a
 //! Grok plan its allowance and credits. All usage logic lives here.
+//!
+//! `Accounts` reads every connected account at once, without switching
+//! providers: one `Dashboard` for each built-in provider fx is signed in to,
+//! and a row for each configured connection, which is never fetched.
+//!
+//! Each account's report has one of four states (`Status`):
+//!   ready        the last fetch stored its report, or none has run yet
+//!   fetching     a fetch for the account is in flight
+//!   failed       the last fetch failed; the last report stays, with its age
+//!   unavailable  nothing to fetch with: no usable sign-in, or a provider
+//!                whose usage fx cannot read, such as a configured connection
+//! A report carries the time its fetch started (`fetchedAtMs`), and an
+//! account shows only reports of the sign-in it holds now.
+//!
+//! Refresh rules, for each account on its own (`policy.zig`): at most one
+//! fetch in flight; opening and the timer wait for the 60-second floor after
+//! a fetch starts or fails; the 15-minute timer runs only while open; Ctrl+R
+//! (`refresh`) skips the floor but never starts a second fetch. Nothing
+//! fetches before the first open. A switched sign-in starts over with its own
+//! floor, and a dropped one cancels its fetch. A reply that arrives after a
+//! switch, a sign-out, or a close is cached for its own sign-in and never
+//! shown for another. `tests/tla/usage/ConnectedAccounts.tla` models these
+//! rules, and `tests/tla/usage/LeanUsage.tla` the floor, timer and days.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +35,10 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
+pub const google = @import("google.zig");
+const accounts = @import("accounts.zig");
+const secret = @import("../core/auth/secret.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -19,6 +46,13 @@ const Io = std.Io;
 pub const Period = view.Period;
 pub const View = view.View;
 pub const Scope = report.Scope;
+pub const Accounts = accounts.Accounts;
+pub const Connections = accounts.Connections;
+pub const SignIn = accounts.SignIn;
+pub const Provider = accounts.Provider;
+pub const Account = accounts.Account;
+pub const Row = accounts.Row;
+pub const Overview = accounts.Overview;
 
 /// Which service a request goes to; fx resolves the origin.
 pub const Service = enum {
@@ -30,6 +64,9 @@ pub const Service = enum {
     chatgpt,
     /// The Grok CLI proxy, `cli-chat-proxy.grok.com/v1` (`/billing`).
     grok,
+    /// Google Gemini API, `generativelanguage.googleapis.com`
+    /// (`/v1alpha:getUsagePerUserQuota`).
+    google,
 };
 
 pub const Request = struct {
@@ -107,14 +144,19 @@ pub const Unavailable = enum {
     unsupported_provider,
     /// The provider's sign-in has expired; it renews on the next message.
     refresh_needed,
+    /// A Google Gemini API key: key mode has no Google AI Ultra plan allowance.
+    google_api_key,
+    /// The Google AI Ultra sign-in has expired; it renews on the next message.
+    google_refresh_needed,
 };
 
 /// Why the last refresh failed. Cached numbers stay on screen.
 pub const Failure = enum {
     network,
-    /// 401/403: the provider refused this sign-in.
+    /// 401, or a plan provider's 403: the provider refused this sign-in.
     refused,
-    /// 402/404: the team cannot use usage reports.
+    /// 402/404, or AI Gateway's 403: the team or plan cannot use usage
+    /// reports.
     not_available,
     rate_limited,
     server,
@@ -147,6 +189,9 @@ pub const Snapshot = struct {
     /// For `.grok`: the Grok plan's allowance and credits, when fetched.
     grok_usage: ?grok.Usage = null,
     grok_at_ms: ?i64 = null,
+    /// For `.google`: the Google AI Ultra plan's monthly allowance, when fetched.
+    google_usage: ?google.Usage = null,
+    google_at_ms: ?i64 = null,
 
     pub fn of(self: *const Snapshot, period: Period) *const View {
         return &self.views[@backingInt(period)];
@@ -223,6 +268,7 @@ pub const Snapshot = struct {
     pub fn fetchedAtMsFor(self: *const Snapshot, period: Period) ?i64 {
         if (self.scope == .codex) return self.codex_at_ms;
         if (self.scope == .grok) return self.grok_at_ms;
+        if (self.scope == .google) return self.google_at_ms;
         return self.of(period).fetched_at_ms;
     }
 
@@ -241,8 +287,7 @@ const Session = struct {
     account_id: ?[]u8 = null,
 
     fn deinit(self: *Session, gpa: Allocator) void {
-        std.crypto.secureZero(u8, self.bearer);
-        gpa.free(self.bearer);
+        secret.zeroAndFree(gpa, self.bearer);
         if (self.team) |t| gpa.free(t);
         gpa.free(self.label);
         if (self.account_id) |a| gpa.free(a);
@@ -270,6 +315,7 @@ pub const Dashboard = struct {
     /// atomic on wasm32; readers only compare it, so wrapping is harmless.
     generation: std.atomic.Value(usize) = .init(0),
     worker: ?std.Thread = null,
+    fetch_done: Io.Event = .unset,
     /// Runs each fetch inside `tick` and `waitForFetch` instead of on a worker
     /// thread: always in single-threaded builds (wasm), and in tests of that
     /// path.
@@ -290,7 +336,7 @@ pub const Dashboard = struct {
 
     /// Cancels the fetch in flight and frees everything. Safe to call twice.
     pub fn deinit(self: *Dashboard) void {
-        self.cancel.store(true, .release);
+        self.cancelFetch();
         self.joinWorker();
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -329,6 +375,20 @@ pub const Dashboard = struct {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.is_open = false;
+    }
+
+    /// The sign-in is gone: drops it and its numbers, and cancels its fetch,
+    /// whose answer then stores nothing. Never waits on the fetch. A later
+    /// `open` starts over, with a floor of its own.
+    pub fn forget(self: *Dashboard) void {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        self.is_open = false;
+        self.dropSessionLocked(.no_gateway_sign_in);
+        if (self.fetch_state.in_flight) self.cancel.store(true, .release);
+        self.failure = null;
+        self.fetch_owed = false;
+        self.bump();
     }
 
     /// `Ctrl+R`. Returns whether a fetch started.
@@ -444,24 +504,79 @@ pub const Dashboard = struct {
         const codex_usage: ?codex.Usage = if (codex_entry) |c| try c.value.clone(arena.allocator()) else null;
         const grok_entry: ?cache.Grok = if (entry) |e| e.grok else null;
         const grok_usage: ?grok.Usage = if (grok_entry) |g| try g.value.clone(arena.allocator()) else null;
+        const google_entry: ?cache.Google = if (entry) |e| e.google else null;
+        const google_usage: ?google.Usage = if (google_entry) |g| try g.value.clone(arena.allocator()) else null;
+        const scope: ?Scope = if (self.session) |s|
+            s.scope
+        else if (self.unavailable) |u| switch (u) {
+            .google_api_key, .google_refresh_needed => .google,
+            else => null,
+        } else null;
         return .{
             .arena = arena,
             .views = views,
             .status = status,
             .label = label,
             .now_ms = now,
-            .scope = if (self.session) |s| s.scope else null,
+            .scope = scope,
             .codex_usage = codex_usage,
             .codex_at_ms = if (codex_entry) |c| c.at_ms else null,
             .grok_usage = grok_usage,
             .grok_at_ms = if (grok_entry) |g| g.at_ms else null,
+            .google_usage = google_usage,
+            .google_at_ms = if (google_entry) |g| g.at_ms else null,
         };
     }
 
-    /// Waits for the fetch in flight, if any. For `fx usage` and tests.
-    pub fn waitForFetch(self: *Dashboard) void {
+    /// Waits for the fetch in flight, if any. Only this file's tests call it:
+    /// `fx usage` waits with `waitForFetchUnless`, which stops at a hang-up.
+    fn waitForFetch(self: *Dashboard) void {
         self.runQueuedFetch();
         self.joinWorker();
+    }
+
+    /// `waitForFetch` that stops waiting once `stop` is set: it then cancels
+    /// the fetch in flight, which ends at its next look at the cancel, and
+    /// joins it. For `fx usage`, which stops when its terminal hangs up. A
+    /// fetch that runs inline, with no worker, runs to its end.
+    pub fn waitForFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) void {
+        if (!self.awaitFetchUnless(stop)) self.cancelFetch();
+        self.joinWorker();
+    }
+
+    /// Waits for the fetch in flight, if any, until `stop` is set or the
+    /// wait is cancelled. Returns whether the fetch ended. Neither cancels
+    /// the fetch nor joins its worker, so an owner of several dashboards can
+    /// cancel every fetch before it joins any (RULES.md R2.4).
+    pub fn awaitFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) bool {
+        self.runQueuedFetch();
+        while (self.fetchInFlight()) {
+            if (stop.load(.seq_cst)) return false;
+            // Completion wakes the caller. Only the external stop flag needs polling.
+            self.fetch_done.waitTimeout(self.io(), .{ .duration = .{
+                .raw = .fromMilliseconds(stop_poll_ms),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return false,
+            };
+        }
+        return true;
+    }
+
+    /// Asks the fetch in flight to end at its next look at the cancel.
+    /// Never waits.
+    pub fn cancelFetch(self: *Dashboard) void {
+        self.cancel.store(true, .release);
+    }
+
+    /// How often `waitForFetchUnless` looks at its stop flag.
+    const stop_poll_ms = 10;
+
+    fn fetchInFlight(self: *Dashboard) bool {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        return self.fetch_state.in_flight;
     }
 
     /// Runs a fetch `inline_fetches` queued, without the lock: while a request
@@ -508,24 +623,23 @@ pub const Dashboard = struct {
             if (std.mem.eql(u8, &s.identity, &identity)) {
                 // Same person; take the fresher token.
                 const bearer = self.gpa.dupe(u8, c.bearer) catch return;
-                std.crypto.secureZero(u8, s.bearer);
-                self.gpa.free(s.bearer);
+                secret.zeroAndFree(self.gpa, s.bearer);
                 s.bearer = bearer;
                 return;
             }
         }
         const bearer = self.gpa.dupe(u8, c.bearer) catch return self.dropSessionLocked(.no_gateway_sign_in);
         const team_copy: ?[]u8 = if (c.team) |t| (self.gpa.dupe(u8, t) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             return self.dropSessionLocked(.no_gateway_sign_in);
         }) else null;
         const label = self.gpa.dupe(u8, c.label) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             if (team_copy) |t| self.gpa.free(t);
             return self.dropSessionLocked(.no_gateway_sign_in);
         };
         const account_copy: ?[]u8 = if (c.account_id) |a| (self.gpa.dupe(u8, a) catch {
-            self.gpa.free(bearer);
+            secret.zeroAndFree(self.gpa, bearer);
             if (team_copy) |t| self.gpa.free(t);
             self.gpa.free(label);
             return self.dropSessionLocked(.no_gateway_sign_in);
@@ -551,10 +665,18 @@ pub const Dashboard = struct {
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
         if (self.entry) |*e| e.deinit();
-        self.entry = self.readCache(identity);
+        self.entry = null;
+        self.reloadEntryLocked();
     }
 
+    /// A fetch `inline_fetches` queued has sent nothing yet, so it leaves
+    /// with its sign-in and never sends the token that sign-in dropped.
     fn dropSessionLocked(self: *Dashboard, reason: Unavailable) void {
+        if (self.queued_job) |*job| {
+            job.deinit(self.gpa);
+            self.queued_job = null;
+            self.fetch_state.in_flight = false;
+        }
         if (self.session) |*s| s.deinit(self.gpa);
         self.session = null;
         if (self.partial) |*p| p.owned.deinit();
@@ -572,18 +694,15 @@ pub const Dashboard = struct {
     fn reloadEntryLocked(self: *Dashboard) void {
         const s = self.session orelse return;
         var fresh = self.readCache(s.identity) orelse return;
-        const current = if (self.entry) |*e| e else {
-            self.entry = fresh;
-            return;
-        };
         const now = self.host.now_fn(self.host.ctx);
-        const merged = cache.own(self.gpa, s.identity, cache.merge(current.entry, fresh.entry, now)) catch {
-            current.deinit();
-            self.entry = fresh;
+        const base: cache.Entry = if (self.entry) |*e| e.entry else .{};
+        const merged = cache.own(self.gpa, s.identity, cache.merge(base, fresh.entry, now)) catch {
+            // Keep the existing in-memory entry (or null) on OOM so an unfiltered future-day cache never enters self.entry.
+            fresh.deinit();
             return;
         };
         fresh.deinit();
-        current.deinit();
+        if (self.entry) |*e| e.deinit();
         self.entry = merged;
     }
 
@@ -650,6 +769,7 @@ pub const Dashboard = struct {
                 self.worker = null;
             }
             self.cancel.store(false, .release);
+            self.fetch_done.reset();
             self.worker = std.Thread.spawn(.{}, runJob, .{ self, job }) catch {
                 var j = job;
                 j.deinit(self.gpa);
@@ -666,6 +786,7 @@ pub const Dashboard = struct {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.fetch_state.in_flight = false;
+        defer self.fetch_done.set(self.io());
         switch (outcome) {
             .stored => |owned| {
                 self.fetch_state.failed_at_ms = null;
@@ -747,8 +868,7 @@ pub const Dashboard = struct {
         const s = if (self.session) |*session| session else return;
         if (!std.mem.eql(u8, s.bearer, rejected)) return;
         const bearer = self.gpa.dupe(u8, job.bearer) catch return;
-        std.crypto.secureZero(u8, s.bearer);
-        self.gpa.free(s.bearer);
+        secret.zeroAndFree(self.gpa, s.bearer);
         s.bearer = bearer;
     }
 };
@@ -778,7 +898,7 @@ const Job = struct {
 
     fn init(gpa: Allocator, s: Session, plan: policy.Plan, now: i64) !Job {
         const bearer = try gpa.dupe(u8, s.bearer);
-        errdefer gpa.free(bearer);
+        errdefer secret.zeroAndFree(gpa, bearer);
         const team = if (s.team) |t| try gpa.dupe(u8, t) else null;
         errdefer if (team) |t| gpa.free(t);
         return .{
@@ -793,12 +913,8 @@ const Job = struct {
     }
 
     fn deinit(self: *Job, gpa: Allocator) void {
-        std.crypto.secureZero(u8, self.bearer);
-        gpa.free(self.bearer);
-        if (self.rejected) |r| {
-            std.crypto.secureZero(u8, r);
-            gpa.free(r);
-        }
+        secret.zeroAndFree(gpa, self.bearer);
+        if (self.rejected) |r| secret.zeroAndFree(gpa, r);
         if (self.team) |t| gpa.free(t);
         if (self.account_id) |a| gpa.free(a);
     }
@@ -844,6 +960,7 @@ const Run = struct {
     breakdown_part: ?codex.BreakdownOwned = null,
     grok_part: ?grok.Owned = null,
     settings_part: ?grok.SettingsOwned = null,
+    google_part: ?google.Owned = null,
 
     fn deinit(self: *Run) void {
         for (self.parts.items) |*p| p.deinit();
@@ -853,11 +970,19 @@ const Run = struct {
         if (self.breakdown_part) |*b| b.deinit();
         if (self.grok_part) |*g| g.deinit();
         if (self.settings_part) |*s| s.deinit();
+        if (self.google_part) |*g| g.deinit();
     }
 
     fn fail(self: *Run, outcome: Outcome) error{Stop} {
         self.stop = outcome;
         return error.Stop;
+    }
+
+    /// For an extra part, such as the budget line, that stopped: a failure
+    /// keeps the rest of the fetch, but a cancel stops the whole fetch, which
+    /// then stores nothing.
+    fn keepGoingUnlessCancelled(self: *Run) error{Stop}!void {
+        if (self.stop == .cancelled) return error.Stop;
     }
 };
 
@@ -865,6 +990,9 @@ fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
     var run: Run = .{ .dashboard = dashboard, .job = job };
     defer run.deinit();
     const fetched = collect(&run) catch return run.stop;
+    // A cancel that came after the last request still stores nothing, as
+    // `deinit` and `waitForFetchUnless` expect.
+    if (dashboard.cancel.load(.acquire)) return .cancelled;
 
     const now = dashboard.host.now_fn(dashboard.host.ctx);
     // What the dashboard holds now counts too: the plan may have skipped
@@ -902,6 +1030,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
     const job = run.job;
     if (job.scope == .codex) return .{ .codex = .{ .at_ms = job.started_ms, .value = try fetchCodex(run) } };
     if (job.scope == .grok) return .{ .grok = .{ .at_ms = job.started_ms, .value = try fetchGrok(run) } };
+    if (job.scope == .google) return .{ .google = .{ .at_ms = job.started_ms, .value = try fetchGoogle(run) } };
     var fetched: cache.Entry = .{
         .today = .{ .day = job.plan.day, .at_ms = job.started_ms, .models = try fetchRows(run, job.plan.todayRange()) },
     };
@@ -930,7 +1059,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
         // The budget line is extra: a failure here keeps the usage numbers.
         if (fetchBudget(run)) |budget| {
             if (budget) |value| fetched.budget = .{ .at_ms = job.started_ms, .value = value };
-        } else |_| {}
+        } else |_| try run.keepGoingUnlessCancelled();
     }
     return fetched;
 }
@@ -946,7 +1075,7 @@ fn fetchRows(run: *Run, range: [2]i64) error{Stop}![]const report.ModelRow {
         .bearer = job.bearer,
         .team = if (job.scope == .member) job.team else null,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     var rows = report.parseModelRows(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.parts.append(gpa, rows) catch {
         rows.deinit();
@@ -967,7 +1096,7 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer dashboard.gpa.free(body);
+    defer secret.zeroAndFree(dashboard.gpa, body);
     const owned = codex.parse(dashboard.gpa, body, dashboard.host.now_fn(dashboard.host.ctx)) catch return run.fail(.{ .failed = .bad_response });
     run.codex_part = owned;
     var value = owned.usage;
@@ -977,8 +1106,8 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     if (fetchProfile(run)) |profile| {
         value.profile = profile;
         publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
-    } else |_| {}
-    if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| {}
+    } else |_| try run.keepGoingUnlessCancelled();
+    if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| try run.keepGoingUnlessCancelled();
     return value;
 }
 
@@ -997,7 +1126,7 @@ fn fetchBreakdown(run: *Run) error{Stop}!codex.Breakdown {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseBreakdown(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.breakdown_part = owned;
     return owned.breakdown;
@@ -1013,7 +1142,7 @@ fn fetchProfile(run: *Run) error{Stop}!codex.Profile {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseProfile(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.profile_part = owned;
     return owned.profile;
@@ -1031,14 +1160,14 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseBilling(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.grok_part = owned;
     var value = owned.usage;
     publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The plan's name is extra: a failure keeps the billing, and the cache
     // keeps the name it already has.
-    if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
+    if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| try run.keepGoingUnlessCancelled();
     return value;
 }
 
@@ -1052,10 +1181,28 @@ fn fetchGrokSettings(run: *Run) error{Stop}!grok.Settings {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseSettings(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.settings_part = owned;
     return owned.settings;
+}
+
+/// A Google AI Ultra plan's monthly allowance and per-model usage shares.
+/// Borrows from `run`.
+fn fetchGoogle(run: *Run) error{Stop}!google.Usage {
+    const job = run.job;
+    const gpa = run.dashboard.gpa;
+    const body = try get(run, .{
+        .service = .google,
+        .path = google.path,
+        .bearer = job.bearer,
+        .team = null,
+        .account_id = job.account_id,
+    });
+    defer secret.zeroAndFree(gpa, body);
+    const owned = google.parse(gpa, body) catch return run.fail(.{ .failed = .bad_response });
+    run.google_part = owned;
+    return owned.usage;
 }
 
 fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
@@ -1064,11 +1211,13 @@ fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
     var path_buf: [256]u8 = undefined;
     const path = report.budgetPath(&path_buf, team, job.plan.day) catch return null;
     const body = try get(run, .{ .service = .vercel_api, .path = path, .bearer = job.bearer, .team = null });
-    defer run.dashboard.gpa.free(body);
+    defer secret.zeroAndFree(run.dashboard.gpa, body);
     return report.parseBudget(run.dashboard.gpa, body) catch run.fail(.{ .failed = .bad_response });
 }
 
 /// One GET; returns the body of a 200, or stops with the failure it maps to.
+/// The caller frees the body with `secret.zeroAndFree`: a 200 can be a
+/// proxy's error page that quotes the bearer.
 fn get(run: *Run, request: Request) error{Stop}![]u8 {
     const dashboard = run.dashboard;
     const response = dashboard.host.fetch_fn(dashboard.host.ctx, dashboard.gpa, request, &dashboard.cancel) catch |err| return run.fail(switch (err) {
@@ -1077,13 +1226,194 @@ fn get(run: *Run, request: Request) error{Stop}![]u8 {
         error.Unavailable, error.OutOfMemory => .{ .failed = .network },
     });
     if (response.status == 200) return response.body;
-    dashboard.gpa.free(response.body);
-    return run.fail(.{ .failed = statusFailure(response.status) });
+    // A refusal can quote the bearer it refused.
+    secret.zeroAndFree(dashboard.gpa, response.body);
+    return run.fail(.{ .failed = statusFailure(request.service, response.status) });
 }
 
-fn statusFailure(status: u16) Failure {
+test "a refused usage answer that quotes the key is wiped before it is freed" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3276";
+    const Refusing = struct {
+        // `dupe`, not `print`, so the fake itself gives back no block that holds the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 401, .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"invalid token " ++ canary ++ "\"}}") };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+    var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Refusing.fetch, .now_fn = Refusing.now, .io_fn = Refusing.io, .home = "" });
+    // `get` reads only the dashboard's host, allocator and cancel flag.
+    const job: Job = undefined;
+    var run: Run = .{ .dashboard = &dashboard, .job = &job };
+    try testing.expectError(error.Stop, get(&run, .{ .service = .gateway, .path = "/v1/report", .bearer = canary, .team = null }));
+    try testing.expect(run.stop == .failed and run.stop.failed == .refused);
+    try scan.expectWiped();
+}
+
+test "a 200 usage answer that quotes the key is wiped before it is freed, by every part's fetch" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3406";
+    const Quoting = struct {
+        // A proxy's page, not JSON, so the parse stops before it copies the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 200, .body = try alloc.dupe(u8, "upstream refused token " ++ canary) };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var bearer = canary.*;
+    var team = "team_1".*;
+    var job: Job = undefined;
+    job.scope = .member;
+    job.bearer = &bearer;
+    job.team = &team;
+    job.account_id = null;
+    job.rejected = null;
+    job.plan = .{ .day = 20737, .finished = false, .budget = true };
+    job.started_ms = 20737 * std.time.ms_per_day;
+    const Fetch = enum { rows, codex, breakdown, profile, grok, grok_settings, google, budget };
+    for (std.enums.values(Fetch)) |part| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Quoting.fetch, .now_fn = Quoting.now, .io_fn = Quoting.io, .home = "" });
+        var run: Run = .{ .dashboard = &dashboard, .job = &job };
+        defer run.deinit();
+        const stopped = switch (part) {
+            .rows => if (fetchRows(&run, .{ 20737, 20737 })) |_| false else |_| true,
+            .codex => if (fetchCodex(&run)) |_| false else |_| true,
+            .breakdown => if (fetchBreakdown(&run)) |_| false else |_| true,
+            .profile => if (fetchProfile(&run)) |_| false else |_| true,
+            .grok => if (fetchGrok(&run)) |_| false else |_| true,
+            .grok_settings => if (fetchGrokSettings(&run)) |_| false else |_| true,
+            .google => if (fetchGoogle(&run)) |_| false else |_| true,
+            .budget => if (fetchBudget(&run)) |_| false else |_| true,
+        };
+        try testing.expect(stopped and run.stop == .failed and run.stop.failed == .bad_response);
+        try scan.expectWiped();
+    }
+}
+
+test "FXC-4281: every /usage parse gives back wiped every block that held a quoted secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall
+    // builds. Escaped, the secret is only in the copies each parse decodes.
+    const Part = enum { rows, budget, codex, profile, breakdown, grok, grok_settings };
+    for (std.enums.values(Part)) |part| {
+        errdefer std.debug.print("failed part: {s}\n", .{@tagName(part)});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const a = scan.allocator();
+        switch (part) {
+            .rows => {
+                var rows = try report.parseModelRows(a,
+                    \\{"note":"refused SECRET\u005fMARK","results":[{"model":"openai/gpt-5","request_count":2,"total_cost":1.5}]}
+                );
+                defer rows.deinit();
+                try testing.expectEqualStrings("openai/gpt-5", rows.models[0].model);
+            },
+            .budget => {
+                const budget = try report.parseBudget(a,
+                    \\{"note":"refused SECRET\u005fMARK","users":[{"budget":{"refreshPeriod":"monthly","limitAmount":10,"currentSpend":1}}]}
+                ) orelse return error.TestExpectedBudget;
+                try testing.expectEqual(@as(f64, 10), budget.limit);
+            },
+            .codex => {
+                var owned = try codex.parse(a,
+                    \\{"note":"refused SECRET\u005fMARK","plan_type":"plus"}
+                , 0);
+                defer owned.deinit();
+                try testing.expectEqualStrings("plus", owned.usage.plan);
+            },
+            .profile => {
+                var owned = try codex.parseProfile(a,
+                    \\{"note":"refused SECRET\u005fMARK","stats":{"lifetime_tokens":5},"profile":{"display_name":"Ada"}}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("Ada", owned.profile.name orelse "");
+            },
+            .breakdown => {
+                var owned = try codex.parseBreakdown(a,
+                    \\{"note":"refused SECRET\u005fMARK","data":[{"date":"2026-10-11","models":[{"model":"gpt-5","credits":3}]}]}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("gpt-5", owned.breakdown.days[0].models[0].model);
+            },
+            .grok => {
+                var owned = try grok.parseBilling(a,
+                    \\{"note":"refused SECRET\u005fMARK","config":{"creditUsagePercent":12,"productUsage":[{"product":"PRODUCT_GROK_BUILD","usagePercent":5}]}}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("grok build", owned.usage.products[0].name);
+            },
+            .grok_settings => {
+                var owned = try grok.parseSettings(a,
+                    \\{"note":"refused SECRET\u005fMARK","subscription_tier":"SuperGrok"}
+                );
+                defer owned.deinit();
+                try testing.expectEqualStrings("SuperGrok", owned.settings.plan orelse "");
+            },
+        }
+        try scan.expectWiped();
+    }
+}
+
+test "FXC-4281: a sign-in or a fetch whose copy fails part way gives back its bearer wiped" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-4281";
+    const Offline = struct {
+        fn fetch(_: ?*anyopaque, _: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return error.Unavailable;
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    // The bearer is the first copy; each later index fails a copy after it.
+    for ([_]usize{ 1, 2, 3 }) |fail_index| {
+        errdefer std.debug.print("failed sign-in copy: {d}\n", .{fail_index});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        var dashboard = Dashboard.init(failing.allocator(), .{ .fetch_fn = Offline.fetch, .now_fn = Offline.now, .io_fn = Offline.io, .home = "" });
+        defer dashboard.deinit();
+        dashboard.installCredentialLocked(.{ .scope = .codex, .bearer = canary, .team = "team_1", .subject = "acct_9", .account_id = "acct_9", .label = "codex (ChatGPT)" });
+        try testing.expect(dashboard.session == null);
+        try scan.expectWiped();
+    }
+    var bearer = canary.*;
+    var team = "team_1".*;
+    var label = "codex (ChatGPT)".*;
+    var account = "acct_9".*;
+    const session: Session = .{ .identity = cache.identityOf(.codex, "acct_9", "team_1"), .scope = .codex, .bearer = &bearer, .team = &team, .label = &label, .account_id = &account };
+    for ([_]usize{ 1, 2 }) |fail_index| {
+        errdefer std.debug.print("failed fetch copy: {d}\n", .{fail_index});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        try testing.expectError(error.OutOfMemory, Job.init(failing.allocator(), session, .{ .day = 20737, .finished = false, .budget = true }, 0));
+        try scan.expectWiped();
+    }
+}
+
+/// AI Gateway answers `/v1/report` with 403 when the team's plan cannot read
+/// usage reports and with 401 when it refuses the sign-in
+/// (https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api).
+fn statusFailure(service: Service, status: u16) Failure {
     return switch (status) {
-        401, 403 => .refused,
+        401 => .refused,
+        403 => if (service == .gateway) .not_available else .refused,
         402, 404 => .not_available,
         429 => .rate_limited,
         else => if (status >= 500) .server else .bad_response,
@@ -1097,6 +1427,7 @@ test {
     _ = codex;
     _ = view;
     _ = grok;
+    _ = google;
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,6 +1450,15 @@ const FakeGateway = struct {
     count: usize = 0,
     /// While set, every request waits, so a test can keep a fetch in flight.
     held: std.atomic.Value(bool) = .init(false),
+    /// When set, every request waits until the dashboard cancels it, as a
+    /// provider that never answers does.
+    held_until_cancel: bool = false,
+    /// Ends a `held_until_cancel` wait with no cancel, so a test that finds
+    /// none can still join the fetch.
+    escape: std.atomic.Value(bool) = .init(false),
+    /// Requests whose path contains `cancel_match` signal `slow_entered` and
+    /// wait until the dashboard cancels them.
+    cancel_match: ?[]const u8 = null,
     /// While set, requests whose path contains `slow_match` signal `slow_entered`
     /// and wait until `slow_release` is set.
     slow_match: ?[]const u8 = null,
@@ -1142,6 +1482,8 @@ const FakeGateway = struct {
     fail_with: ?FetchError = null,
     /// Optional override for `/v1/report` response bodies in tests.
     gateway_body_fn: ?*const fn ([]const u8) []const u8 = null,
+    /// Optional override for Google allowance response bodies in tests.
+    google_body_override: ?[]const u8 = null,
 
     const today_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const window_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":90,\"total_cost\":40},{\"model\":\"openai/gpt-5.6-luna\",\"request_count\":7,\"total_cost\":0.5}]}";
@@ -1160,6 +1502,8 @@ const FakeGateway = struct {
     const grok_billing_body = "{\"config\":{\"creditUsagePercent\":42.5,\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"end\":\"2026-10-15T00:00:00Z\"}," ++
         "\"productUsage\":[{\"product\":\"PRODUCT_GROK_BUILD\",\"usagePercent\":61.2}],\"prepaidBalance\":{\"val\":1250},\"onDemandCap\":{\"val\":10000},\"onDemandUsed\":{}}}";
     const grok_settings_body = "{\"subscription_tier_display\":\"SuperGrok\",\"on_demand_enabled\":true}";
+    const google_usage_body = "{\"remainingPercentage\":94.9,\"resetTime\":\"2027-01-01T08:00:00Z\"," ++
+        "\"modelUsages\":[{\"modelId\":\"gemini-4-hydrogen\",\"usedPercentage\":30.0},{\"modelId\":\"gemini-4-neon\",\"usedPercentage\":70.0}]}";
 
     fn host(self: *FakeGateway, home: []const u8) Host {
         return .{ .ctx = self, .fetch_fn = fetch, .now_fn = now, .io_fn = testIo, .home = home, .renew_fn = renew };
@@ -1183,8 +1527,17 @@ const FakeGateway = struct {
         return testing.io;
     }
 
-    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+    fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, cancel: *std.atomic.Value(bool)) FetchError!Response {
         const self: *FakeGateway = @ptrCast(@alignCast(ctx.?));
+        if (self.held_until_cancel) {
+            while (!cancel.load(.acquire) and !self.escape.load(.acquire)) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        }
+        if (self.cancel_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
+            self.slow_entered.store(true, .release);
+            while (!cancel.load(.acquire)) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        };
         if (self.reenter) |dashboard| {
             var redraw = try dashboard.snapshot(alloc);
             redraw.deinit();
@@ -1220,6 +1573,8 @@ const FakeGateway = struct {
             .{ .status = self.settings_status, .body = try alloc.dupe(u8, grok_settings_body) }
         else
             .{ .status = self.status, .body = try alloc.dupe(u8, grok_billing_body) };
+        if (request.service == .google)
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.google_body_override orelse google_usage_body) };
         const body = if (request.service == .chatgpt)
             codex_body
         else if (request.service == .vercel_api)
@@ -1286,6 +1641,228 @@ test "opening shows the cache at once and fills it from AI Gateway in the backgr
     other.waitForFetch();
     // It already has today's finished days: only today and the budget.
     try testing.expectEqual(@as(usize, 2), other_gateway.count);
+}
+
+test "a wait for the fetch that its caller stops cancels the fetch and stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // A provider that never answers: only the cancel ends the wait below.
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(usize, 0), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status != .fetching);
+
+    // Nothing was cached: a second process opening later has no numbers.
+    var other_gateway: FakeGateway = .{ .held_until_cancel = true };
+    var other = Dashboard.init(testing.allocator, other_gateway.host(home));
+    defer other.deinit();
+    other.open(member);
+    var instant = try other.snapshot(testing.allocator);
+    defer instant.deinit();
+    try testing.expectEqual(@as(f64, 0), instant.of(.today).totals.total_cost);
+}
+
+test "a Google allowance reply wakes the command before its next stop check" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Clock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
+    var clock = Clock.install();
+    defer clock.deinit();
+    var gateway: FakeGateway = .{ .slow_match = google.path, .slow_release = .init(false) };
+    var host = gateway.host("");
+    host.io_fn = struct {
+        fn io(_: ?*anyopaque) Io {
+            return @import("../core/shared/io.zig").getIo();
+        }
+    }.io;
+    var dashboard = Dashboard.init(testing.allocator, host);
+    defer dashboard.deinit();
+    defer gateway.slow_release.store(true, .release);
+    const plan: Credential = .{ .scope = .google, .bearer = "test", .team = null, .subject = "test" };
+    var stop = std.atomic.Value(bool).init(false);
+    dashboard.open(plan);
+    Clock.releaseAt(3, &gateway.slow_release);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(i64, 3), Clock.elapsedMs());
+    var snapshot = try dashboard.snapshot(testing.allocator);
+    defer snapshot.deinit();
+    try testing.expect(snapshot.status == .ready);
+    try testing.expectEqual(@as(f64, 94.9), snapshot.google_usage.?.remaining_percent);
+}
+
+test "a wait for the fetch whose stop stays unset waits for the whole fetch" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    var stop = std.atomic.Value(bool).init(false);
+    dashboard.waitForFetchUnless(&stop);
+    // Today, the finished week and month, and the budget, as `waitForFetch`.
+    try testing.expectEqual(@as(usize, 4), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .ready);
+}
+
+/// What a cancelled fetch leaves: no `~/.fx/usage-cache` and no entry.
+fn expectNothingStored(tmp: *std.testing.TmpDir, dashboard: *const Dashboard) !void {
+    try testing.expect(dashboard.entry == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ".fx/" ++ cache.dir_name, .{}));
+}
+
+/// Opens `credential`, waits until the request that `gateway.cancel_match`
+/// holds has started, then stops the wait as a hang-up does.
+fn stopDuringHeldRequest(gateway: *FakeGateway, dashboard: *Dashboard, credential: Credential) void {
+    dashboard.open(credential);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+}
+
+test "a stop during the budget request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .cancel_match = "/ai-gateway/usage-report" };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    stopDuringHeldRequest(&gateway, &dashboard, member);
+    // Today, the finished week and month answered; the budget was cancelled.
+    try testing.expectEqual(@as(usize, 3), gateway.count);
+    try expectNothingStored(&tmp, &dashboard);
+    try testing.expect(dashboard.failure == null);
+}
+
+test "a stop during a Codex activity or breakdown request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    // The limits answered before each; the activity answered before the breakdown.
+    const cases = [_]struct { held: []const u8, answered: usize }{
+        .{ .held = codex.profile_path, .answered = 1 },
+        .{ .held = codex.breakdown_path, .answered = 2 },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .cancel_match = case.held };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+
+        stopDuringHeldRequest(&gateway, &dashboard, chatgpt);
+        // No request after the cancelled one.
+        try testing.expectEqual(case.answered, gateway.count);
+        try expectNothingStored(&tmp, &dashboard);
+    }
+}
+
+test "a stop during the Grok settings request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .cancel_match = grok.settings_path };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+
+    stopDuringHeldRequest(&gateway, &dashboard, xai);
+    // The billing answered; the settings were cancelled.
+    try testing.expectEqual(@as(usize, 1), gateway.count);
+    try expectNothingStored(&tmp, &dashboard);
+}
+
+test "an extra request that fails with no cancel keeps the rest of the fetch and stores it" {
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    const cases = [_]struct { credential: Credential, failing: []const u8, requests: usize }{
+        .{ .credential = member, .failing = "/ai-gateway/usage-report", .requests = 4 },
+        .{ .credential = chatgpt, .failing = codex.profile_path, .requests = 3 },
+        .{ .credential = chatgpt, .failing = codex.breakdown_path, .requests = 3 },
+        .{ .credential = xai, .failing = grok.settings_path, .requests = 2 },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .fail_match = case.failing };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+
+        dashboard.open(case.credential);
+        var stop = std.atomic.Value(bool).init(false);
+        dashboard.waitForFetchUnless(&stop);
+        try testing.expectEqual(case.requests, gateway.count);
+        try testing.expect(dashboard.entry != null);
+        try testing.expect(dashboard.failure == null);
+        try tmp.dir.access(testing.io, ".fx/" ++ cache.dir_name, .{});
+    }
+}
+
+test "a wait for the fetch whose own task is cancelled cancels the fetch before it joins" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // A provider that never answers: only the cancel, or the escape below,
+    // ends the request.
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    dashboard.open(member);
+
+    const Joining = struct {
+        /// Waits until the wait has left its polling for the join, which
+        /// takes the worker, then records whether it cancelled the fetch
+        /// and lets the request end either way.
+        fn watch(d: *Dashboard, g: *FakeGateway, cancelled: *bool) void {
+            while (true) {
+                d.mutex.lockUncancelable(testing.io);
+                const joining = d.worker == null;
+                d.mutex.unlock(testing.io);
+                if (joining) break;
+                std.atomic.spinLoopHint();
+            }
+            cancelled.* = d.cancel.load(.acquire);
+            g.escape.store(true, .release);
+        }
+    };
+    // The stop never comes: cancelling the task interrupts the wait.
+    var stop = std.atomic.Value(bool).init(false);
+    // Without a spare thread, `deinit` cancels the held request and joins it.
+    var waiting = testing.io.concurrent(Dashboard.waitForFetchUnless, .{ &dashboard, &stop }) catch return error.SkipZigTest;
+    var cancelled = false;
+    const watcher = std.Thread.spawn(.{}, Joining.watch, .{ &dashboard, &gateway, &cancelled }) catch |err| {
+        gateway.escape.store(true, .release);
+        waiting.cancel(testing.io);
+        return err;
+    };
+    waiting.cancel(testing.io);
+    watcher.join();
+    try testing.expect(cancelled);
+    try expectNothingStored(&tmp, &dashboard);
 }
 
 test "without a worker thread, tick runs the fetch open started, outside the lock" {
@@ -1568,6 +2145,72 @@ test "a Grok sign-in reads its plan's billing and name from the Grok proxy" {
     try testing.expectEqual(@as(?f64, 42.5), refused.grok_usage.?.used_percent);
 }
 
+test "a Google plan sign-in fetches monthly allowance with account isolation and rejects empty replies" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    const acct_a: Credential = .{ .scope = .google, .bearer = "google_token_a", .team = null, .subject = "google_sub_a", .account_id = "google_sub_a", .label = "Google AI Ultra plan" };
+    const acct_b: Credential = .{ .scope = .google, .bearer = "google_token_b", .team = null, .subject = "google_sub_b", .account_id = "google_sub_b", .label = "Google AI Ultra plan" };
+
+    dashboard.open(acct_a);
+    dashboard.waitForFetch();
+    try testing.expectEqual(@as(usize, 1), gateway.count);
+    try testing.expectEqualStrings(google.path, gateway.path(0));
+    try testing.expect(!gateway.teams[0]);
+
+    var snap_a = try dashboard.snapshot(testing.allocator);
+    defer snap_a.deinit();
+    try testing.expectEqual(@as(?Scope, .google), snap_a.scope);
+    try testing.expect(snap_a.status == .ready);
+    const u = snap_a.google_usage.?;
+    try testing.expectEqual(@as(f64, 94.9), u.remaining_percent);
+    try testing.expectEqual(@as(f64, 5.1), u.used_percent);
+    try testing.expectEqualStrings("2027-01-01T08:00:00Z", u.reset_time.?);
+    try testing.expectEqual(@as(usize, 2), u.models.len);
+    try testing.expectEqualStrings("gemini-4-neon", u.models[0].model_id);
+    try testing.expectEqual(snap_a.google_at_ms, snap_a.fetchedAtMs());
+    try testing.expect(snap_a.codex_usage == null and snap_a.grok_usage == null);
+
+    // Switching to another Google account whose response is empty fails closed and never leaks account A.
+    gateway.google_body_override = "{}";
+    dashboard.open(acct_b);
+    dashboard.waitForFetch();
+    var snap_b = try dashboard.snapshot(testing.allocator);
+    defer snap_b.deinit();
+    try testing.expectEqual(@as(?Scope, .google), snap_b.scope);
+    try testing.expectEqual(Status{ .failed = .bad_response }, snap_b.status);
+    try testing.expect(snap_b.google_usage == null);
+    try testing.expect(snap_b.fetchedAtMs() == null);
+
+    // A refused 401 renews from the store once and keeps working.
+    gateway.google_body_override = null;
+    gateway.refused_bearer = "google_token_b";
+    gateway.renewed_bearer = "google_token_b_fresh";
+    gateway.now_ms += policy.floor_ms;
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+    var renewed = try dashboard.snapshot(testing.allocator);
+    defer renewed.deinit();
+    try testing.expect(renewed.status == .ready);
+    try testing.expectEqual(@as(usize, 1), gateway.refusals);
+    try testing.expectEqual(@as(usize, 1), gateway.renewals);
+    try testing.expectEqual(@as(f64, 94.9), renewed.google_usage.?.remaining_percent);
+
+    // Google key-mode unavailable keeps scope .google with no network calls and no cached balance.
+    const requests_before = gateway.count;
+    dashboard.openUnavailable(.google_api_key);
+    var key_snap = try dashboard.snapshot(testing.allocator);
+    defer key_snap.deinit();
+    try testing.expectEqual(@as(?Scope, .google), key_snap.scope);
+    try testing.expectEqual(Status{ .unavailable = .google_api_key }, key_snap.status);
+    try testing.expect(key_snap.google_usage == null);
+    try testing.expectEqual(requests_before, gateway.count);
+}
+
 test "the floor holds open and the 15-minute timer, never r" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1623,7 +2266,7 @@ test "a refused refresh keeps the cached numbers and says why" {
     dashboard.open(member);
     dashboard.waitForFetch();
 
-    gateway.status = 403;
+    gateway.status = 401;
     gateway.now_ms += policy.floor_ms;
     try testing.expect(dashboard.refresh());
     dashboard.waitForFetch();
@@ -1631,6 +2274,49 @@ test "a refused refresh keeps the cached numbers and says why" {
     defer today.deinit();
     try testing.expectEqual(Status{ .failed = .refused }, today.status);
     try testing.expectApproxEqAbs(@as(f64, 2.5), today.of(.today).totals.total_cost, 1e-9);
+}
+
+// AI Gateway answers `/v1/report` with 403 for a team whose plan cannot read
+// usage reports, such as a Hobby team with Token Pass, while the same sign-in
+// still runs models. Only a 401 says the sign-in itself was refused.
+test "AI Gateway's 403 to a usage report says the team cannot read reports, not that the sign-in was refused" {
+    for ([_]Credential{ member, api_key }) |credential| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .status = 403 };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(credential);
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .not_available }, snap.status);
+        // A newer token cannot change what the team's plan allows.
+        try testing.expectEqual(@as(usize, 0), gateway.renewals);
+        try testing.expectEqual(@as(usize, 1), gateway.count);
+    }
+}
+
+test "a ChatGPT or Grok 403 to a usage read still says the sign-in was refused and asks for a newer token" {
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    for ([_]Credential{ chatgpt, xai }) |credential| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .status = 403 };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(credential);
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expectEqual(Status{ .failed = .refused }, snap.status);
+        try testing.expectEqual(@as(usize, 1), gateway.renewals);
+    }
 }
 
 test "an answer that arrived but cannot be read shows as a bad response, not a network failure" {
@@ -2765,4 +3451,199 @@ test "2065_U2: publishPartial filters future-day incoming finished when base is 
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
     try testing.expect(snap.of(.days_7).empty());
+}
+
+test "2125_U1: reloadEntryLocked filters future-day disk cache when self.entry is null" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .status = 500,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day1_gw.host(home));
+    defer dashboard.deinit();
+    // Open while no cache exists so self.entry starts null.
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Another fx process writes a Day 2 cache entry while its clock is ahead.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 4, .total_cost = 12.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(testing.allocator, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // First reopen/snapshot while clock is Day 1 must drop the future Day 2 finished entry.
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+    }
+}
+
+test "2125_U2: reloadEntryLocked out-of-memory fallback never stores unfiltered future-day cache" {
+    const base_alloc = testing_allocator.no_resize;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    // Seed self.entry with Day 1 data (full Day 1 fetch succeeds so self.entry is populated).
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+    try testing.expect(dashboard.entry != null);
+
+    // Overwrite the shared cache with a Day 2 entry containing a future month.
+    const dot_fx = try std.Io.Dir.path.join(base_alloc, &.{ home, ".fx" });
+    defer base_alloc.free(dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const identity = cache.identityOf(.api_key, api_key.bearer, "");
+    const future_week = [_]report.ModelRow{.{ .model = "provider/week-future", .totals = .{ .request_count = 6, .total_cost = 22.5 } }};
+    const future_month = [_]report.ModelRow{.{ .model = "provider/month-future", .totals = .{ .request_count = 15, .total_cost = 50.0 } }};
+    var stored = try cache.store(base_alloc, testing.io, dot_fx_dir, identity, .{
+        .finished = .{
+            .day = report.utcDay(day2_ms),
+            .at_ms = day2_ms,
+            .days_7 = &future_week,
+            .month = &future_month,
+        },
+    }, day2_ms, null);
+    stored.deinit();
+
+    // Count exact allocations made by readCache so FailingAllocator fails inside cache.own.
+    var probe = std.testing.FailingAllocator.init(base_alloc, .{});
+    dashboard.gpa = probe.allocator();
+    if (dashboard.readCache(identity)) |p| {
+        var owned = p;
+        owned.deinit();
+    }
+    const read_allocs = probe.alloc_index;
+    try testing.expect(read_allocs > 0);
+
+    var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    dashboard.gpa = failing.allocator();
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        dashboard.reloadEntryLocked();
+    }
+    dashboard.gpa = base_alloc;
+    try testing.expect(failing.has_induced_failure);
+
+    {
+        dashboard.mutex.lockUncancelable(testing.io);
+        defer dashboard.mutex.unlock(testing.io);
+        const fin = dashboard.entry.?.entry.finished.?;
+        try testing.expectEqual(report.utcDay(day1_ms), fin.day);
+        for (fin.month) |row| {
+            try testing.expect(!std.mem.eql(u8, row.model, "provider/month-future"));
+        }
+    }
+
+    // Null-entry reload under OOM also keeps self.entry null rather than storing unfiltered disk data.
+    var null_dash = Dashboard.init(base_alloc, day1_gw.host(home));
+    defer null_dash.deinit();
+    var null_day1_gw: FakeGateway = .{ .now_ms = day1_ms, .status = 500 };
+    null_dash.host = null_day1_gw.host(home);
+    null_dash.session = .{
+        .identity = identity,
+        .scope = .api_key,
+        .bearer = try base_alloc.dupe(u8, api_key.bearer),
+        .team = null,
+        .label = try base_alloc.dupe(u8, "test"),
+        .account_id = null,
+    };
+    var null_failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = read_allocs });
+    null_dash.gpa = null_failing.allocator();
+    {
+        null_dash.mutex.lockUncancelable(testing.io);
+        defer null_dash.mutex.unlock(testing.io);
+        null_dash.reloadEntryLocked();
+    }
+    null_dash.gpa = base_alloc;
+    try testing.expect(null_failing.has_induced_failure);
+    try testing.expect(null_dash.entry == null);
+}
+
+test "2236_U1: view.buildParts drops future-day finished entry when unwritable cache and Day 1 today HTTP 500 leave Day 2 in self.entry" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+
+    // Block ~/.fx/usage-cache with a regular file so Day 2 lives only in self.entry.
+    const dot_fx = try std.Io.Dir.path.join(testing.allocator, &.{ home, ".fx" });
+    defer testing.allocator.free(dot_fx);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dot_fx);
+    var dot_fx_dir = try std.Io.Dir.cwd().openDir(testing.io, dot_fx, .{});
+    defer dot_fx_dir.close(testing.io);
+    const blocker = try dot_fx_dir.createFile(testing.io, cache.dir_name, .{});
+    blocker.close(testing.io);
+
+    const day_ms = std.time.ms_per_day;
+    const day1_ms = 20736 * day_ms + 23 * std.time.ms_per_hour;
+    const day2_ms = 20737 * day_ms + 3 * std.time.ms_per_hour;
+
+    var day2_gw: FakeGateway = .{
+        .now_ms = day2_ms,
+        .gateway_body_fn = cachedDaysBody,
+    };
+    var dashboard = Dashboard.init(testing.allocator, day2_gw.host(home));
+    defer dashboard.deinit();
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+
+    // Clock moves back to Day 1 and today fails with HTTP 500 so reloadEntryLocked returns early with Day 2 in self.entry.
+    var day1_gw: FakeGateway = .{
+        .now_ms = day1_ms,
+        .gateway_body_fn = cachedDaysBody,
+        .fail_match = "start_date=2026-10-10",
+        .fail_status = 500,
+    };
+    dashboard.host = day1_gw.host(home);
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .server }, snap.status);
+    try testing.expect(snap.of(.days_7).empty());
+    try testing.expect(snap.of(.month).empty());
+    try testing.expect(!snap.of(.month).finished_current);
+    for (snap.of(.month).models) |row| {
+        try testing.expect(!std.mem.eql(u8, row.model, "provider/month-cached"));
+    }
 }

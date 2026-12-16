@@ -20,6 +20,7 @@ fn reviewCodex(
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     return responses_reviewer.review(alloc, input, request, .{
+        .provider = .codex,
         .source = .chatgpt_subscription,
         .model = openai_codex_models.reviewer_model,
         .validate_fn = validateCredential,

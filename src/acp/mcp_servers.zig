@@ -1,5 +1,4 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const acp_types = @import("types.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -181,6 +180,8 @@ pub fn prepare(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
+    const tool_names_dir: ?[]u8 = if (fx_home != null) try profile_paths.mcpToolNamesDir(alloc, home) else null;
+    defer if (tool_names_dir) |path| alloc.free(path);
     var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
     defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(alloc);
     if (comptime !build_options.libfx) {
@@ -202,6 +203,7 @@ pub fn prepare(
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
         .mod_pins = if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
         .mods_root = if (build_options.libfx) .{} else configs.mods_root,
+        .tool_names_dir = tool_names_dir,
     }, builtin_tools.registry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = try alloc.print("MCP servers could not start: {s}", .{@errorName(err)}) },
@@ -667,8 +669,12 @@ test "ACP MCP parser rejects invalid remote transports" {
     );
 }
 
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const acp_mcp_servers_buffer_bytes = 4096;
+
 fn fuzzParse(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [acp_mcp_servers_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     if (parse(std.testing.allocator, buffer[0..len])) |configs| {
         var owned = configs;
@@ -794,6 +800,26 @@ test "a session with no servers and no notes has no host" {
     try std.testing.expect(preparation == .none);
 }
 
+test "an ACP session's host keeps each server's tool names in fx's folder, as the terminal app's does" {
+    const alloc = std.testing.allocator;
+    var configs = try parse(alloc,
+        \\{"mcpServers":[{"name":"own","command":"/bin/own","args":[],"env":[],"_meta":{"fx":{"shared":false}}}]}
+    );
+    defer configs.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+
+    var preparation = try prepare(alloc, &configs, fx_home, .{}, null);
+    defer preparation.deinit(alloc);
+    const expected = try std.Io.Dir.path.join(alloc, &.{ fx_home, "mcp-tools" });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, preparation.host.runtime.options.tool_names_dir orelse return error.TestExpectedToolNamesDir);
+}
+
 test "ACP MCP parser handles fuzzed request bytes" {
     try std.testing.fuzz({}, fuzzParse, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -804,4 +830,8 @@ test "ACP MCP parser handles fuzzed request bytes" {
             "{\"mcpServers\":[{\"type\":\"http\",\"name\":\"fixture\",\"url\":\"http://localhost:4321/mcp\",\"headers\":[]}]}",
         }) ++ @import("fuzz_corpus").acp_mcp_servers.*),
     });
+}
+
+test "every saved input of the acp_mcp_servers fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_mcp_servers, acp_mcp_servers_buffer_bytes);
 }

@@ -347,14 +347,14 @@ fn validFormat(format: Format, raw: []const u8) bool {
 
 fn email(s: []const u8) bool {
     const at = std.mem.findScalar(u8, s, '@') orelse return false;
-    return at > 0 and at + 1 < s.len and std.mem.findScalarPos(u8, s, at + 1, '@') == null and std.mem.findAny(u8, s, " \t") == null;
+    return at > 0 and at + 1 < s.len and std.mem.findScalarPos(u8, s, at + 1, '@') == null and !elicitation_url.hasSpaceOrControl(s);
 }
 
 fn uri(s: []const u8) bool {
     const colon = std.mem.findScalar(u8, s, ':') orelse return false;
     if (colon == 0 or colon + 1 == s.len or !std.ascii.isAlphabetic(s[0])) return false;
     for (s[1..colon]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return false;
-    return std.mem.findAny(u8, s, " \t") == null;
+    return !elicitation_url.hasSpaceOrControl(s);
 }
 
 /// YYYY-MM-DD, a real day.
@@ -397,6 +397,18 @@ fn digits(s: []const u8) ?u32 {
 // ---- tests ----
 
 const testing = std.testing;
+
+test "a uri or email answer with a space or a control byte is refused, and a plain one is kept" {
+    // JSON can carry DEL (0x7f) unescaped; every other control byte must be escaped, which `plainString` refuses.
+    for ([_][]const u8{ "\"https://example.test/x\x7f\"", "\"https://example.test/my path\"", "\"https://example.test/\tx\"" }) |raw| {
+        try std.testing.expect(!validFormat(.uri, raw));
+    }
+    for ([_][]const u8{ "\"user@example.test\x7f\"", "\"a b@example.test\"", "\"user@exa\tmple.test\"" }) |raw| {
+        try std.testing.expect(!validFormat(.email, raw));
+    }
+    try std.testing.expect(validFormat(.uri, "\"https://example.test/my%20path\""));
+    try std.testing.expect(validFormat(.email, "\"user@example.test\""));
+}
 
 test "reads the spec's form and URL examples" {
     var form: Form = .{};
