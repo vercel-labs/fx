@@ -1,8 +1,8 @@
 #!/bin/sh
-# Model-checks DurableSession.tla, PromptIntake.tla, ImageStore.tla,
-# DurableSteer.tla and AgentRouting.tla with TLC, confirms each witness is
-# violated, and writes the state graphs the drivers in ../drivers/ walk
-# against the code.
+# Model-checks DurableSession.tla, DurableHandOff.tla, PromptIntake.tla,
+# ImageStore.tla, DurableSteer.tla, AgentRouting.tla, UiStreamOrder.tla,
+# CancelMark.tla and IdRetention.tla with TLC, confirms each witness is violated, and writes the state graphs
+# the drivers in ../drivers/ walk against the code.
 #
 # Needs Java 11+ and tla2tools.jar:
 #   brew install openjdk
@@ -15,13 +15,16 @@
 #   bun ../drivers/drive.mjs write && bun ../drivers/drive.mjs cutoff
 #   bun ../drivers/drive.mjs leased   # the Heartbeat graph, on a World without liveness
 #   bun ../drivers/drive.mjs queue    # the QueueHeld graph, on a World whose queue shows it
+#   bun ../drivers/drive.mjs handoff  # the hand-off graph: a host stops one worker's process
 #   bun ../drivers/drive-intake.mjs   # prompts with images
 #   bun ../drivers/drive-images.mjs   # images stored once, across crashes and reopens
 #   bun ../drivers/drive-agents.mjs   # AgentRouting
 #   bun ../drivers/drive-steer.mjs ideal && bun ../drivers/drive-steer.mjs faults   # DurableSteer
 #   bun ../drivers/drive-tenants.mjs   # TenantIsolation
+#   bun ../drivers/sdk/ui-order.ts   # UiStreamOrder, with TLC checking each run
+#   bun ../drivers/sdk/id-retention.ts   # IdRetention, which writes its own graph
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 
 jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
 [ -f "$jar" ] || { echo "tla2tools.jar not found at $jar (set TLA2TOOLS_JAR)" >&2; exit 2; }
@@ -73,6 +76,44 @@ for pair in UiInOrder:UiInOrder NoStaleShown:NoStaleShown NotTwoActive:NotTwoAct
         echo "== witness $witness NOT reached" >&2; status=1
     fi
 done
+# DurableHandOff.tla: a host hands one worker's process off, as on SIGTERM
+# (agent.handOff()). The lookup graph is the one drive.mjs handoff walks; the
+# send config adds a freeze and a call with effects.
+echo "== DurableHandOff (lookup)"
+if "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
+    -metadir "$work/handoff-lookup" -dump dot,actionlabels "graphs/handoff" \
+    -config DurableHandOff-lookup.cfg DurableHandOff.tla > "$work/handoff-lookup.log" 2>&1; then
+    grep -E 'distinct states|depth of' "$work/handoff-lookup.log"
+else
+    cat "$work/handoff-lookup.log"; status=1
+fi
+echo "== DurableHandOff (send)"
+if "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup \
+    -metadir "$work/handoff-send" -config DurableHandOff-send.cfg DurableHandOff.tla > "$work/handoff-send.log" 2>&1; then
+    grep -E 'distinct states|depth of' "$work/handoff-send.log"
+else
+    cat "$work/handoff-send.log"; status=1
+fi
+# Each hand-off witness must break its invariant. Today breaks HandOffReleases:
+# SIGTERM ends the process while it holds its lease. TakesWork and Retakes
+# break AskedClaimsNothing: an asked worker claims, or takes the session back
+# at the bound. YieldFirst breaks YieldMakesProgress, CountsCutoff breaks
+# YieldIsNoCutoff, and Continues breaks NotContinued: another worker finishes
+# the turn after a hand-off.
+for pair in Today:HandOffReleases TakesWork:AskedClaimsNothing Retakes:AskedClaimsNothing \
+    YieldFirst:YieldMakesProgress CountsCutoff:YieldIsNoCutoff Continues:NotContinued; do
+    witness="${pair%%:*}" invariant="${pair#*:}"
+    if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/hw-$witness" \
+        -config "HandOffWitness-$witness.cfg" DurableHandOff.tla 2>&1 | grep -q -E "Invariant $invariant is violated"; then
+        echo "== hand-off witness $witness reached"
+    else
+        echo "== hand-off witness $witness NOT reached" >&2; status=1
+    fi
+done
+
+# UiStreamOrder.tla: the order a viewer sees a session's UI lines in, which
+# check-ui-order.sh checks with its planted mutations.
+./check-ui-order.sh || status=1
 # DurableSteer.tla: where each message a user sends ends up. The ideal graph
 # has no faults, and the faults graph adds cancels, deadline handoffs and
 # client retries.
@@ -178,6 +219,8 @@ done
 # config, and each witness breaks RunsOnOwner: NoNames is routing without
 # names, as before them, and NoOwnerCheck a worker that runs any session it
 # is handed.
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in send; do
     echo "== AgentRouting ($config)"
     if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
@@ -187,6 +230,8 @@ for config in send; do
     fi
     grep -E 'distinct states|depth of' "$work/agents-$config.log"
 done
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in drains-send; do
     if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/agents-$config" \
         -config "AgentRouting-$config.cfg" AgentRouting.tla > "$work/agents-$config.log" 2>&1; then
@@ -243,4 +288,74 @@ for pair in "TrustBody:Invariant OnlySentRuns is violated" "ShareName:Invariant 
         echo "== tenant witness $witness NOT reached" >&2; status=1
     fi
 done
+
+# QueueRecovery.tla: restart recovery on a World the app shares with the
+# Workflow SDK. QueueRecovery is libfx as it is and must pass. NoNamespace is
+# libfx before its sessions recorded their queue namespace: recovery sends
+# them to the Workflow SDK, which fails them. NoBareAck records it but has a
+# route that refuses a recovery message when no agent is named "default",
+# which the World delivers again. ../drivers/sdk/queue-recovery.ts checks
+# runs of the real SDK against it through QueueRecoveryTrace.tla.
+echo "== QueueRecovery"
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
+. ../lib/tlc.sh
+# Every QueueRecovery check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+QueueRecovery QueueRecovery -
+QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed
+QueueRecovery QueueRecovery-NoBareAck RecoveryAckedFirstTime
+VERDICTS
+
+# CancelMark.tla: once fx says a turn is cancelled, or its cancel is on
+# record, no start after that sends a model request for it, for the engine
+# with a host journal on each core and for a durable session. Each planted bug breaks its
+# rule: NoMark is fx before the journal mark, ResumeIgnoresMark a resume
+# that continues a marked turn, ResumeThenCancel durable.js resuming and only
+# then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
+# ResultSkipsSettle a result that says cancelled before the mark is stored,
+# SayAtYield a result that says cancelled for a turn the core kept open at
+# its yield, AbortFirst a host that aborts the native core's open request
+# before the core has the cancel, so the turn ends as a finished one while fx
+# says it is cancelled, and WebReadEndsFinished a web core that ends a turn
+# whose read the host's cancel aborted as a finished one. A run ends in a state with nothing left to do, so deadlock is
+# not checked.
+echo "== CancelMark"
+# Every CancelMark check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CancelMark CancelMark-engine - -deadlock
+CancelMark CancelMark-durable - -deadlock
+CancelMark CancelMark-NoMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeIgnoresMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeThenCancel CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
+CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-AbortFirst SaidCancelledEndsCancelled -deadlock
+CancelMark CancelMark-web - -deadlock
+CancelMark CancelMark-WebReadEndsFinished SaidCancelledEndsCancelled -deadlock
+VERDICTS
+
+# IdRetention.tla: what a durable session remembers of the message ids it
+# took, across checkpoints. Window is libfx before it kept every id, which
+# forgot one past a checkpoint's ordered list and ran it again on a retry,
+# and WorkerWrites its worker, which wrote an input with no content for a
+# delivery the log forgot; KeepAndWorkerWrites is that worker with every id
+# kept. OlderTakesHeld and OlderFromOrder are bugs planted in the fix. Each
+# must break its rule. A run ends with nothing left to do, so deadlock is not
+# checked. The drive config is the graph ../drivers/sdk/id-retention.ts has
+# TLC write and walks.
+echo "== IdRetention"
+# Every IdRetention check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+IdRetention IdRetention - -deadlock
+IdRetention IdRetention-drive - -deadlock
+IdRetention IdRetention-KeepAndWorkerWrites - -deadlock
+IdRetention IdRetention-Window RunsOnce -deadlock
+IdRetention IdRetention-WorkerWrites NoBlankTurn -deadlock
+IdRetention IdRetention-OlderTakesHeld NothingLost -deadlock
+IdRetention IdRetention-OlderFromOrder RemembersTaken -deadlock
+VERDICTS
 exit "$status"

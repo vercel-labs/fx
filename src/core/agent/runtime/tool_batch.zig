@@ -6,6 +6,7 @@ const io_mod = @import("../../shared/io.zig");
 const diff = @import("../../output/diff.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const result_store = @import("../../session/result_store.zig");
 
 const runtime_config = @import("config.zig");
 const runtime_execution_memory = @import("execution_memory.zig");
@@ -16,6 +17,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
+const runtime_user_hooks = @import("user_hooks.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -28,9 +30,7 @@ pub const StepBatchState = struct {
     observer: ?*observation.Observer = null,
     step_error_count: usize = 0,
     step_total_count: usize = 0,
-    step_had_writes: bool = false,
-    /// Whether a write or edit in this step changed a file. Unlike
-    /// `step_had_writes`, a write or edit that failed does not count.
+    /// Whether a write or edit in this step succeeded and changed a file.
     step_changed_files: bool = false,
     pending_user_suffix: std.ArrayList(ChatMessage) = .empty,
     /// What the step's tools told the model on their own, held until the step's
@@ -39,6 +39,10 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
+    /// Set when a hook asked to end the turn; the turn ends after this step.
+    stop_reason: ?[]const u8 = null,
+    /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
+    user_hooks: ?*runtime_user_hooks.TurnHooks = null,
 
     pub fn allToolResultsFailed(self: StepBatchState) bool {
         return self.step_total_count > 0 and self.step_error_count == self.step_total_count;
@@ -49,8 +53,9 @@ pub const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
     record_completion: bool = false,
-    mark_write: bool = false,
     status: ?types.PersistedToolStatus = null,
+    /// The tool ran, so the user's post-tool hooks see this result.
+    post_hook: bool = false,
 };
 
 pub fn appendAssistantToolCallStep(
@@ -68,6 +73,29 @@ pub fn appendAssistantToolCallStep(
     });
 }
 
+/// The tool message that gives the model `content`, the result of
+/// `tool_call`, the call that ran, which a toolbox run carries. Borrows
+/// `content` and `memory`; allocates in `arena`.
+pub fn toolResultMessage(
+    arena: Allocator,
+    tool_call: ToolCall,
+    content: []const u8,
+    memory: ?types.ToolResultMemory,
+    status: types.PersistedToolStatus,
+) !ChatMessage {
+    return .{
+        .role = .tool,
+        .content = content,
+        .tool_call_id = tool_call.id,
+        .tool_name = tool_call.calledName(),
+        .tool_result_status = status,
+        .tool_result_memory = memory,
+        .tool_result_created_at_ms = io_mod.milliTimestamp(),
+        .user_answer = try types.isUserAnswer(arena, tool_call.name, status, content),
+        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, status, content, memory),
+    };
+}
+
 pub fn appendToolResultContent(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
@@ -80,39 +108,48 @@ pub fn appendToolResultContent(
 ) !void {
     if (accounting.increment_total) batch.step_total_count += 1;
     if (accounting.increment_error) batch.step_error_count += 1;
-    if (accounting.mark_write) batch.step_had_writes = true;
     var content = model_output;
+    var result_memory = memory;
+    var hook_replaced = false;
+    const result_status: types.PersistedToolStatus = accounting.status orelse
+        if (accounting.increment_error) .failure else .success;
+    // A post-tool hook sees the tool's own output and may replace it, before escalation.
+    if (accounting.post_hook) {
+        if (batch.user_hooks) |hooks| {
+            const applied = hooks.postToolResult(arena, batch, tool_call, model_output, result_status == .success);
+            if (applied.replaced) {
+                // The saved copy of the tool's output is dropped, so resume cannot send the original.
+                debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
+                content = applied.output;
+                result_memory = null;
+                hook_replaced = true;
+            }
+        }
+    }
     // Only well-formed calls escalate: malformed-argument rejections never
-    // execute and already have their own hard-stop path.
+    // execute and already have their own hard-stop path. Escalation adds to the
+    // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
             const failure_count = try escalation.observe(arena, tool_call, accounting.increment_error);
             if (failure_count >= 2) {
                 content = try runtime_tool_admission.appendIdenticalFailureEscalation(
                     arena,
-                    model_output,
+                    content,
                     failure_count,
                 );
             }
         }
     }
-    try within_turn_suffix.append(arena, .{
-        .role = .tool,
-        .content = content,
-        .tool_call_id = tool_call.id,
-        .tool_name = tool_call.calledName(),
-        .tool_result_status = accounting.status orelse
-            if (accounting.increment_error) .failure else .success,
-        .tool_result_memory = memory,
-        .tool_result_created_at_ms = io_mod.milliTimestamp(),
-    });
+    try within_turn_suffix.append(arena, try toolResultMessage(arena, tool_call, content, result_memory, result_status));
     if (accounting.record_completion) {
         try runtime_interruption.recordCompletedToolName(arena, completed_tool_names, tool_call.name);
     }
     if (batch.observer) |observer| observer.emit(.{ .tool_result = .{
         .call = tool_call,
         .output = content,
-        .status = accounting.status orelse if (accounting.increment_error) .failure else .success,
+        .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
 }
 
@@ -182,10 +219,55 @@ pub fn reserveCommittedFileBookkeeping(
     return try arena.dupe(u8, tool_name);
 }
 
+/// Prepares one batch result: the model text, the plain display text, and the
+/// retained memory. The caller owns no extra state; every slice lives in `arena`.
+/// A sequential permission denial prepares its output here too, so it is bounded
+/// and sanitized as a parallel one is.
+pub fn prepareParallelResult(
+    arena: Allocator,
+    config: runtime_config.Config,
+    max_tool_result_bytes: usize,
+    call: ToolCall,
+    execution: ToolExecutionResult,
+) !result_store.PreparedResult {
+    var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
+    runtime_execution_memory.applyToolResultMemory(
+        &prepared.memory,
+        execution.tool_result_memory,
+    );
+    // The parallel run's attempts are deinitialized when this scope exits,
+    // but history keeps prepared.memory. ArenaAllocator.free genuinely
+    // reclaims most-recent and dedicated-chunk allocations, so the
+    // attempt-owned slices must be transferred into the history arena
+    // before that deinit runs.
+    prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
+    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
+    return prepared;
+}
+
+/// Prepares each precomputed result once, before the batch sends any live
+/// update for it, so the update and the history show the same bounded text.
+/// Entries stay null where the result comes from a run attempt, which
+/// `assembleParallelToolResults` prepares later.
+pub fn prepareParallelPrecomputed(
+    arena: Allocator,
+    config: runtime_config.Config,
+    max_tool_result_bytes: usize,
+    parallel_calls: []const ToolCall,
+    precomputed_results: []const ?ToolExecutionResult,
+) ![]?result_store.PreparedResult {
+    const prepared = try arena.alloc(?result_store.PreparedResult, parallel_calls.len);
+    for (parallel_calls, precomputed_results, prepared) |call, precomputed, *slot| {
+        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, max_tool_result_bytes, call, execution) else null;
+    }
+    return prepared;
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
     config: runtime_config.Config,
+    max_tool_result_bytes: usize,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     completed_tool_names: *std.ArrayList([]u8),
     batch: *StepBatchState,
@@ -193,6 +275,7 @@ pub fn assembleParallelToolResults(
     provisional_alloc: Allocator,
     parallel_calls: []const ToolCall,
     precomputed_results: []const ?ToolExecutionResult,
+    precomputed_prepared: []const ?result_store.PreparedResult,
     parallel_attempts: []const runtime_parallel_execution.ParallelToolAttempt,
     parallel_status_started: []const bool,
     parallel_status_terminalized: []const bool,
@@ -225,18 +308,10 @@ pub fn assembleParallelToolResults(
                 },
             }
         };
-        var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, original_call, execution, null);
-        runtime_execution_memory.applyToolResultMemory(
-            &prepared.memory,
-            execution.tool_result_memory,
-        );
-        // The parallel run's attempts are deinitialized when this scope exits,
-        // but history keeps prepared.memory. ArenaAllocator.free genuinely
-        // reclaims most-recent and dedicated-chunk allocations, so the
-        // attempt-owned slices must be transferred into the history arena
-        // before that deinit runs.
-        prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-        try runtime_execution_memory.retainToolImages(arena, config, original_call, &prepared);
+        const prepared = if (precomputed_prepared[original_index]) |ready|
+            ready
+        else
+            try prepareParallelResult(arena, config, max_tool_result_bytes, original_call, execution);
         const safe_tool_output = prepared.model_output;
         if (precomputed == null) {
             runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, execution);
@@ -303,6 +378,8 @@ pub fn assembleParallelToolResults(
                 original_call,
                 safe_tool_output,
                 null,
+                null,
+                step_ctx,
             );
         } else if (!parallel_status_terminalized[original_index]) {
             _ = try provisional_statuses.finishExecutedCall(
@@ -335,6 +412,7 @@ pub fn assembleParallelToolResults(
             .{
                 .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
                 .record_completion = execution.status == .success,
+                .post_hook = precomputed == null,
                 .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
                     execution.status,
                     safe_tool_output,
@@ -408,22 +486,39 @@ pub fn processCommittedFileResult(
         );
         break :blk null;
     };
+    const result_status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
+        execution.status,
+        model_output,
+    );
+    // A post-tool hook sees the committed file's result and may replace it. The file is
+    // already written, so nothing before the append below may return an error.
+    var content = model_output;
+    var message_memory: ?types.ToolResultMemory = prepared_memory;
+    var hook_replaced = false;
+    if (batch.user_hooks) |user_hooks| {
+        const applied = user_hooks.postToolResult(history_allocator, batch, tool_call, model_output, result_status == .success);
+        if (applied.replaced) {
+            hook_replaced = true;
+            // The saved copy of the tool's output is dropped, so resume cannot send the original.
+            debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
+            content = applied.output;
+            message_memory = null;
+        }
+    }
     within_turn_suffix.appendAssumeCapacity(.{
         .role = .tool,
-        .content = model_output,
+        .content = content,
         .tool_call_id = tool_call.id,
         .tool_name = tool_call.calledName(),
-        .tool_result_status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
-            execution.status,
-            model_output,
-        ),
-        .tool_result_memory = prepared_memory,
+        .tool_result_status = result_status,
+        .tool_result_memory = message_memory,
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
     });
     if (batch.observer) |observer| observer.emit(.{ .tool_result = .{
         .call = tool_call,
-        .output = model_output,
-        .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(execution.status, model_output),
+        .output = content,
+        .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
     debug_trace.eventf(
         "tool",
@@ -459,6 +554,7 @@ pub fn processCommittedFileResult(
         status_started,
         display_target,
         handoff.preview,
+        handoff.tracker.raw_path,
         advertised_dynamic_tool_names,
     ) catch |err| {
         reporting_degraded = true;
@@ -496,10 +592,7 @@ pub fn processCommittedFileResult(
         }
     }
     if (reporting_degraded) {
-        hooks.push_system_notice(
-            hooks.ctx,
-            "File change committed, but some secondary reporting failed.",
-        ) catch |err| {
+        hooks.pushWarningNotice("fx saved the file change, but could not report all of it.") catch |err| {
             debug_trace.eventf(
                 "tool",
                 "committed_reporting_warning_failed",
@@ -525,7 +618,6 @@ pub fn processCommittedFileResult(
         .{ tool_call.id, tool_call.name, model_output.len },
     );
     batch.step_total_count += 1;
-    batch.step_had_writes = true;
     batch.step_changed_files = true;
     completed_tool_names.appendAssumeCapacity(committed_file_tool_name);
 }
@@ -541,7 +633,7 @@ pub fn appendOrdinaryExecutedResult(
     memory: types.ToolResultMemory,
     execution: ToolExecutionResult,
 ) !void {
-    const activity = runtime_tool_presentation.activityKindForCall(arena, tool_registry, tool_call);
+    const activity = runtime_tool_presentation.activityKindForCall(tool_registry, tool_call);
     const is_write = activity == .write or activity == .edit;
     const failed = execution.status == .failure or tool_result_errors.isToolOutputError(model_output);
     if (is_write and !failed) batch.step_changed_files = true;
@@ -556,28 +648,13 @@ pub fn appendOrdinaryExecutedResult(
         .{
             .increment_error = failed,
             .record_completion = true,
-            .mark_write = is_write,
             .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
                 execution.status,
                 model_output,
             ),
+            .post_hook = true,
         },
     );
-}
-
-/// After a step that wrote files, asks the model to look over its changes. It
-/// is fx's own message, `recovery_prompt`, so a save of the turn keeps it where
-/// the request carried it and the next request starts with this one.
-pub fn appendReviewContinuationSuffix(
-    review_enabled: bool,
-    arena: Allocator,
-    within_turn_suffix: *std.ArrayList(ChatMessage),
-    batch: *const StepBatchState,
-) !void {
-    if (review_enabled and batch.step_had_writes) {
-        const review_prompt = "Review the changes you just made. Re-read any modified files and briefly note any issues (syntax errors, missing imports, logic bugs). If everything looks correct, say so.";
-        try within_turn_suffix.append(arena, .{ .role = .user, .content = review_prompt, .recovery_prompt = true });
-    }
 }
 
 test "appendPermissionFeedback marks typed approval feedback" {

@@ -5,18 +5,53 @@ const types = @import("../shared/types.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const context_limits = @import("../config/context_limits.zig");
 const elicitation = @import("../mcp/elicitation.zig");
+const mrtr = @import("../mcp/mrtr.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
+const toolbox = @import("toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
+/// Whether the tool alias `name` names is one `Access` may use. A list it
+/// reads stops when the cancel flag is set, and the tool counts as missing.
+pub const HasToolFn = *const fn (*anyopaque, []const u8, Access, ?*std.atomic.Value(bool)) bool;
+/// The server and tool's own name behind alias `name`, for the lines that
+/// name it in words; null when no loaded list has it. Lives in the allocator.
+pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
+/// What the catalog knows of the MCP tool an alias names, for its permission
+/// checks (`types.McpPermission`).
+pub const PermissionLookup = union(enum) {
+    found: types.McpPermission,
+    /// No list has the tool, even after fx read again each list that could
+    /// have it and whose server answers; the words the model reads about why,
+    /// such as a server that is down, when fx knows them.
+    missing: ?[]const u8,
+    /// The host has no catalog to ask.
+    no_catalog,
+};
+
+/// A permission lookup fails only for memory, or when the turn is
+/// cancelled while it reads a server's list.
+pub const LookupError = Allocator.Error || error{Cancelled};
+/// `PermissionLookup` for alias `name`, under `rules` and `access`, which
+/// decide what a missing tool's words may say. A list it reads stops when
+/// the cancel flag is set, and the lookup returns `error.Cancelled`. Lives
+/// in the allocator.
+pub const PermissionFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, Access, ?*std.atomic.Value(bool)) LookupError!PermissionLookup;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
+/// What a search of MCP says when there is no MCP to search.
+pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"unavailable\"}";
+
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
-pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access) anyerror!ValidationResult;
+/// Checks a call's arguments for the tool alias `name` names; a list it
+/// reads stops when the cancel flag is set, with `error.Cancelled`.
+pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;
 pub const CallToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, usize, CallOptions) anyerror!?CallResult;
 pub const SearchRequest = capability_retrieval.Request;
 pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!SearchResult;
@@ -24,28 +59,6 @@ pub const ToolSchemaFn = *const fn (*anyopaque, Allocator, []const u8, types.Per
 
 pub const Progress = mcp_contract.Progress;
 pub const ProgressSink = mcp_contract.ProgressSink;
-
-pub const ResolvedLiveView = struct {
-    /// Generation of the MCP-specific immutable view.
-    authority_generation: u64,
-    view: access_policy.View,
-    /// Full child authority generation for final action precommit.
-    action_authority_generation: u64 = 0,
-
-    pub fn deinit(self: *ResolvedLiveView, alloc: Allocator) void {
-        self.view.deinit(alloc);
-        self.* = undefined;
-    }
-};
-
-const LiveViewProvider = struct {
-    context: *anyopaque,
-    resolve_fn: *const fn (*anyopaque, Allocator) anyerror!ResolvedLiveView,
-
-    pub fn resolve(self: LiveViewProvider, alloc: Allocator) !ResolvedLiveView {
-        return self.resolve_fn(self.context, alloc);
-    }
-};
 
 /// The MCP servers an agent may use, by name: an instance's profile.
 pub const ServerFilter = struct {
@@ -63,21 +76,10 @@ pub const Access = union(enum) {
     /// Every tool of a server the filter allows. The host, which knows each
     /// tool's server, decides.
     servers: ServerFilter,
+    /// A subagent's view of the servers: the tools and servers its parent had when it was made.
     scoped: struct {
         captured: *const access_policy.View,
-        admission_authority_generation: u64,
-        live: LiveViewProvider,
-        action_authority_generation: u64 = 0,
     },
-
-    pub fn allowsTool(self: Access, runtime_generation: u64, name: []const u8) bool {
-        return switch (self) {
-            .unrestricted, .servers => true,
-            .disabled => false,
-            .scoped => |scope| scope.captured.runtime_generation == runtime_generation and
-                scope.captured.tool(name) != null,
-        };
-    }
 };
 
 pub const DefinitionSnapshot = union(enum) {
@@ -90,6 +92,17 @@ pub const SnapshotToolFn = *const fn (*anyopaque, Allocator, []const u8, Binding
 
 pub const Binding = types.McpToolBinding;
 
+/// Who reads a call's result.
+pub const ResultView = enum {
+    /// A command, through `fx mcp call`: not an envelope but the data itself,
+    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
+    /// `commandData`).
+    as_sent,
+    /// The model: a text item that only repeats `structuredContent` goes when the
+    /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
+    model,
+};
+
 pub const CallOptions = struct {
     observer: ?*observation.Observer = null,
     call_id: ?[]const u8 = null,
@@ -101,9 +114,15 @@ pub const CallOptions = struct {
     input_responder: ?InputResponder = null,
     continuation: ?Continuation = null,
     access: Access = .unrestricted,
+    /// The model, unless the caller is `fx mcp call`'s bridge, which names `.as_sent`.
+    view: ResultView = .model,
 };
 
 pub const InputRequired = struct {
+    /// A 2026 round as the engine read it: the question's requests, in order, as slices of the server's own bytes
+    /// that stay valid while the question is asked. Empty for a 2025 question and a test, which give the text form.
+    requests: []const mrtr.RawRequest = &.{},
+    /// `{key: request, ...}` as text, read when `requests` is empty.
     input_requests_json: []const u8,
     request_state_json: ?[]const u8 = null,
     legacy_retry_without_responses: bool = false,
@@ -130,8 +149,14 @@ pub const LegacyUrlCompletionSignal = struct {
     status: std.atomic.Value(LegacyUrlCompletionStatus) = .init(.pending),
 };
 
+/// Who asked. An MCP server asks through its tool call, and its prompts name it.
+/// The host (fx itself) asks for its own setup and names no server. Only fx code
+/// that builds an origin sets the kind; a server's request data never does.
+pub const OriginKind = enum { mcp_server, host };
+
 pub const InputOrigin = struct {
     wire: elicitation.Wire,
+    kind: OriginKind = .mcp_server,
     server_name: []const u8,
     operation: elicitation.Operation,
     runtime_generation: u64 = 0,
@@ -158,10 +183,21 @@ pub const InputResponder = struct {
     legacy_url_manual_completion: bool = false,
     callback: *const fn (*anyopaque, Allocator, InputOrigin, InputRequired) anyerror![]const u8,
     continuation_terminal: ?*const fn (*anyopaque, Allocator, InputOrigin, ContinuationTerminal) void = null,
+    /// Tells the user, where this surface shows MCP warnings, that fx declined a question it could not take.
+    /// The text is fx's reason (`elicitation_interaction.declinedText`), safe for a terminal, and valid for the call.
+    declined_notice: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Set (release) once the terminal behind this responder has hung up. A reader on another task checks it
+    /// with an acquire load, so a question is not asked again on a dead terminal.
+    hung_up: ?*const std.atomic.Value(bool) = null,
 
     pub fn finish(self: InputResponder, alloc: Allocator, origin: InputOrigin, outcome: ContinuationTerminal) void {
         const callback = self.continuation_terminal orelse return;
         callback(self.context, alloc, origin, outcome);
+    }
+
+    pub fn declined(self: InputResponder, text: []const u8) void {
+        const notice = self.declined_notice orelse return;
+        notice(self.context, text);
     }
 };
 
@@ -243,34 +279,38 @@ pub const CallStatus = enum {
     success,
     tool_failure,
     protocol_failure,
-    input_required,
+    /// The tool ran, and its answer was larger than fx takes from one call
+    /// in the `as_sent` view, so fx kept none of it. A command hears so and
+    /// never gets a cut (`tool_result.tooLargeText`).
+    too_large,
 
     pub fn observed(self: CallStatus) observation.McpStatus {
         return switch (self) {
             .success => .success,
-            .tool_failure, .protocol_failure => .failure,
-            .input_required => .input_required,
+            .tool_failure, .protocol_failure, .too_large => .failure,
         };
     }
 };
 
-test "MCP hook statuses normalize tool and protocol failures" {
+test "MCP hook statuses normalize tool, protocol, and too-large failures" {
     try std.testing.expectEqual(observation.McpStatus.success, CallStatus.success.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.tool_failure.observed());
     try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.protocol_failure.observed());
-    try std.testing.expectEqual(observation.McpStatus.input_required, CallStatus.input_required.observed());
+    try std.testing.expectEqual(observation.McpStatus.failure, CallStatus.too_large.observed());
 }
 
 pub const CallResult = struct {
     model_output: []const u8,
     images: []types.ToolImage = &.{},
     status: CallStatus = .success,
-    input_required: ?InputRequired = null,
+    /// Pre-cut cause computed from the full server error when `model_output`
+    /// was truncated to fit `max_tool_result_bytes`. Owned.
+    status_detail: ?[]const u8 = null,
 
     pub fn deinit(self: *CallResult, alloc: Allocator) void {
         alloc.free(self.model_output);
         types.freeToolImages(alloc, self.images);
-        self.deinitInputRequired(alloc);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
     }
 
@@ -280,19 +320,18 @@ pub const CallResult = struct {
         return images;
     }
 
+    pub fn takeStatusDetail(self: *CallResult) ?[]u8 {
+        const detail = self.status_detail orelse return null;
+        self.status_detail = null;
+        return @constCast(detail);
+    }
+
     pub fn takeModelOutput(self: *CallResult, alloc: Allocator) []const u8 {
         const model_output = self.model_output;
         types.freeToolImages(alloc, self.images);
-        self.deinitInputRequired(alloc);
+        if (self.status_detail) |detail| alloc.free(detail);
         self.* = undefined;
         return model_output;
-    }
-
-    fn deinitInputRequired(self: *CallResult, alloc: Allocator) void {
-        if (self.input_required) |required| {
-            alloc.free(required.input_requests_json);
-            if (required.request_state_json) |state| alloc.free(state);
-        }
     }
 };
 
@@ -356,10 +395,54 @@ pub const ToolSchemaResult = union(enum) {
 pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
+    tool_name: ?ToolNameFn = null,
+    permission: ?PermissionFn = null,
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
+    /// The turn's cancel flag, which stops a permission lookup that reads a
+    /// server's list.
+    cancel: ?*std.atomic.Value(bool) = null,
 };
+
+/// The server and tool's own name of the MCP tool `call` runs or a toolbox
+/// open opens: `call.mcp_tool` when a host already named it, else what
+/// `runtime`'s catalog says. Null for any other call and for a tool no
+/// loaded list has. Lives in `arena`.
+pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!?types.McpToolName {
+    if (call.mcp_tool) |name| return name;
+    const alias = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+    const context = runtime.context orelse return null;
+    const tool_name = runtime.tool_name orelse return null;
+    return tool_name(context, arena, alias);
+}
+
+/// What `runtime`'s catalog knows of MCP tool `alias` (`PermissionLookup`).
+pub fn lookupPermission(runtime: RuntimeCapabilities, arena: Allocator, alias: []const u8, rules: types.PermissionRuleSet) LookupError!PermissionLookup {
+    const context = runtime.context orelse return .no_catalog;
+    const permission = runtime.permission orelse return .no_catalog;
+    return permission(context, arena, alias, rules, runtime.access, runtime.cancel);
+}
+
+/// The names of MCP tool `alias` when its catalog does not know it: the
+/// permission name from `named` when the host named the tool, else the
+/// alias, and never unique, so only a rule by the alias allows it. Lives in
+/// `arena`.
+pub fn fallbackPermission(arena: Allocator, alias: []const u8, named: ?types.McpToolName) Allocator.Error!types.McpPermission {
+    const tool = named orelse return .{ .name = alias, .alias = alias };
+    return .{
+        .name = try mcp_tool_names.permissionNameOf(arena, tool.server, tool.tool),
+        .alias = alias,
+        .identity = try fmt_rt.allocPrint(arena, "{d}:{s}{s}", .{ tool.server.len, tool.server, tool.tool }),
+    };
+}
+
+/// `call`, named by `callToolName`, for the lines that show it.
+pub fn withToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    var named = call;
+    named.mcp_tool = try callToolName(runtime, arena, call);
+    return named;
+}
 
 pub fn validateAdvertisedDynamicTool(
     input: AvailabilityInput,
@@ -370,7 +453,7 @@ pub fn validateAdvertisedDynamicTool(
     if (input.is_registered_tool) return .not_available;
     const context = input.runtime.context orelse return .not_available;
     const validate_tool = input.runtime.validate_tool orelse return .not_available;
-    return try validate_tool(context, arena, name, arguments_json, input.runtime.access);
+    return try validate_tool(context, arena, name, arguments_json, input.runtime.access, input.runtime.cancel);
 }
 
 const AvailabilityInput = struct {
@@ -379,12 +462,6 @@ const AvailabilityInput = struct {
     runtime: RuntimeCapabilities,
 };
 
-const CallInput = struct {
-    advertised_dynamic_tool_names: []const []const u8,
-    runtime: RuntimeCapabilities,
-    max_tool_result_bytes: usize,
-    options: CallOptions = .{},
-};
 pub fn isAdvertisedDynamicToolName(
     advertised_dynamic_tool_names: []const []const u8,
     name: []const u8,
@@ -400,83 +477,39 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return false;
     const context = input.runtime.context orelse return false;
     const has_tool = input.runtime.has_tool orelse return false;
-    return has_tool(context, name, input.runtime.access);
+    return has_tool(context, name, input.runtime.access, input.runtime.cancel);
 }
 
-fn callAdvertisedDynamicTool(
-    input: CallInput,
-    arena: Allocator,
-    name: []const u8,
-    arguments_json: []const u8,
-) !?CallResult {
-    if (!isAdvertisedDynamicToolName(input.advertised_dynamic_tool_names, name)) return null;
-    const context = input.runtime.context orelse return null;
-    const call_tool = input.runtime.call_tool orelse return null;
-    return try call_tool(
-        context,
-        arena,
-        name,
-        arguments_json,
-        input.max_tool_result_bytes,
-        input.options,
-    );
-}
-/// The result of a direct call of an MCP tool the request didn't send. The
-/// name is the model's, so it is written as visible text.
-pub fn notSelectedOutput(arena: Allocator, name: []const u8) ![]const u8 {
+/// The result of a direct call of an MCP tool the request didn't send, even
+/// one the model opened: the model hears how to run it, and the person
+/// reads the tool in words, from `mcp_tool` when the catalog names it, never
+/// its alias or the toolbox. The name is the model's, so it is written as
+/// visible text.
+pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8, mcp_tool: ?types.McpToolName) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
-    return arena.print(
+    const model = try model_context_encoding.formatModelAndDisplay(
+        arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
+    const words = try mcp_tool_words.words(arena, name, mcp_tool, "");
+    const display = try arena.print("{s} wasn't in this request's tools, so fx didn't run it.", .{words});
+    display[0] = std.ascii.toUpper(display[0]);
+    return .{ .model = model.model, .display = display };
 }
 
 test "a direct call of a tool the request didn't send names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const text = try notSelectedOutput(arena_state.allocator(), "mcp_x\x00y");
+    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
+    // The person reads the tool in words, never the alias or the toolbox.
+    const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo", null)).display.?;
+    try std.testing.expectEqualStrings("Fixture to echo wasn't in this request's tools, so fx didn't run it.", shown);
+    const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).display.?;
+    try std.testing.expectEqualStrings("An MCP tool wasn't in this request's tools, so fx didn't run it.", unsure);
+    // The catalog's names say which tool an alias the guess can't be sure of is.
+    const named = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_my_srv_echo", .{ .server = "my_srv", .tool = "echo" })).display.?;
+    try std.testing.expectEqualStrings("My_srv to echo wasn't in this request's tools, so fx didn't run it.", named);
 }
-test "MCP advertised dynamic tool executes only through its supplied capability" {
-    var fixture = Fixture.CountingContext{};
-    const advertised = [_][]const u8{"mcp_fs_read"};
-    const input = CallInput{
-        .advertised_dynamic_tool_names = &advertised,
-        .runtime = .{
-            .context = @ptrCast(&fixture),
-            .call_tool = Fixture.callCounting,
-        },
-        .max_tool_result_bytes = 1024,
-    };
-
-    const result = (try callAdvertisedDynamicTool(
-        input,
-        std.testing.allocator,
-        "mcp_fs_read",
-        "{}",
-    )).?;
-    defer std.testing.allocator.free(result.model_output);
-
-    try std.testing.expectEqualStrings("mcp ok", result.model_output);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    try std.testing.expect((try callAdvertisedDynamicTool(
-        input,
-        std.testing.allocator,
-        "mcp_other",
-        "{}",
-    )) == null);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-}
-
-const Fixture = struct {
-    const CountingContext = struct {
-        calls: usize = 0,
-    };
-
-    fn callCounting(raw_context: *anyopaque, arena: Allocator, _: []const u8, _: []const u8, _: usize, _: CallOptions) anyerror!?CallResult {
-        const context: *CountingContext = @ptrCast(@alignCast(raw_context));
-        context.calls += 1;
-        return .{ .model_output = try arena.dupe(u8, "mcp ok") };
-    }
-};

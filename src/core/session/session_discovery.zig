@@ -11,6 +11,7 @@ const migration = @import("session_migration.zig");
 const session_projection = @import("session_projection.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session_replay = @import("session_replay.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const Allocator = std.mem.Allocator;
 
 const authority = @import("session_authority.zig");
@@ -19,7 +20,7 @@ const types = @import("session_store_types.zig");
 const classifyAuthority = authority.classifyAuthority;
 const entryExistsRelative = authority.entryExistsRelative;
 const eventLogSize = authority.eventLogSize;
-const loadAuthorityMarkerOptional = authority.loadAuthorityMarkerOptional;
+const loadClassifiedAuthorityMarker = authority.loadClassifiedAuthorityMarker;
 const manifestSchemaVersion = authority.manifestSchemaVersion;
 const openSessionFile = authority.openSessionFile;
 const readOptionalSessionFile = authority.readOptionalSessionFile;
@@ -114,18 +115,25 @@ fn classifyReadOnlyCandidateWithCancellation(
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
-    if (try session_log.readConversationMetadata(alloc, session_dir)) |value| {
-        var metadata = value;
-        defer metadata.deinit();
-        return classifyConversationCandidate(alloc, session_dir, session_id, metadata.value, cancelled);
+    // One read of session.json serves both the conversation check and the
+    // schema-v3 manifest.
+    const manifest_bytes = try session_log.readConversationMetadataBytes(alloc, session_dir);
+    defer if (manifest_bytes) |bytes| alloc.free(bytes);
+    if (manifest_bytes) |bytes| {
+        if (try session_log.decodeConversationMetadata(alloc, bytes)) |value| {
+            var metadata = value;
+            defer metadata.deinit();
+            return classifyConversationCandidate(alloc, session_dir, session_id, metadata.value, cancelled);
+        }
     }
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
-    const candidate = switch (try classifyAuthority(alloc, session_dir, session_id)) {
-        .schema_v3 => classifySchemaV3Candidate(alloc, session_dir, session_id),
-        .legacy => classifyLegacyCandidateWithCancellation(alloc, session_dir, session_id, cancelled),
-    };
+    const candidate = if (try loadClassifiedAuthorityMarker(alloc, session_dir, session_id)) |marker| schema_v3: {
+        var owned_marker = marker;
+        defer owned_marker.deinit(alloc);
+        break :schema_v3 classifySchemaV3Candidate(alloc, session_dir, session_id, owned_marker, manifest_bytes);
+    } else classifyLegacyCandidateWithCancellation(alloc, session_dir, session_id, cancelled);
     var owned = try candidate;
     errdefer owned.deinit(alloc);
     if (cancelled) |stop| {
@@ -200,13 +208,7 @@ fn classifyConversationCandidate(
             .updated_at_ms = if (history_len == 0 and !has_checkpoint)
                 metadata.updated_at_ms
             else
-                @max(
-                    metadata.updated_at_ms,
-                    std.math.cast(
-                        i64,
-                        @divFloor(event_stat.mtime.nanoseconds, std.time.ns_per_ms),
-                    ) orelse std.math.maxInt(i64),
-                ),
+                @max(metadata.updated_at_ms, io_mod.fileTimeMs(event_stat.mtime)),
             .conversation_language = session.ConversationLanguage.fromSlice(
                 metadata.conversation_language,
             ) catch return error.InvalidSessionFormat,
@@ -226,33 +228,28 @@ fn classifySchemaV3Candidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
     session_id: []const u8,
+    marker: authority.AuthorityMarker,
+    known_manifest_bytes: ?[]const u8,
 ) !ReadOnlyCandidate {
-    var marker = (try loadAuthorityMarkerOptional(alloc, session_dir)) orelse
-        return error.InvalidSessionFormat;
-    defer marker.deinit(alloc);
-    if (!std.mem.eql(u8, marker.session_id, session_id)) {
-        return error.InvalidSessionFormat;
-    }
-
-    const manifest_bytes = readOptionalSessionFile(
-        alloc,
-        session_dir,
-        "session.json",
-        session_projection.manifest_max_bytes,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.SessionNotFound,
-        else => return err,
-    } orelse return error.SessionNotFound;
-    defer alloc.free(manifest_bytes);
-    if (manifestSchemaVersion(alloc, manifest_bytes)) |schema_version| {
-        if (schema_version != 3) return error.UnsupportedSessionSchema;
-    } else |_| {}
+    const reread_bytes = if (known_manifest_bytes == null) try readManifestBytes(alloc, session_dir) else null;
+    defer if (reread_bytes) |bytes| alloc.free(bytes);
+    const manifest_bytes = known_manifest_bytes orelse reread_bytes.?;
+    // The reread refuses a manifest this long, so the bytes reused from the
+    // conversation check must too.
+    if (manifest_bytes.len >= session_projection.manifest_max_bytes) return error.InvalidSessionFormat;
     var manifest = session_projection.decodeManifest(
         alloc,
         manifest_bytes,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
+        else => {
+            // Every schema but 3 fails to decode; a known other version is
+            // unsupported rather than invalid.
+            if (manifestSchemaVersion(alloc, manifest_bytes)) |schema_version| {
+                if (schema_version != 3) return error.UnsupportedSessionSchema;
+            } else |_| {}
+            return error.InvalidSessionFormat;
+        },
     };
     defer manifest.deinit(alloc);
     if (!std.mem.eql(u8, manifest.id, session_id) or
@@ -297,6 +294,19 @@ fn classifySchemaV3Candidate(
         .storage = .schema_v3,
         .projection_state = projection_state,
     };
+}
+
+fn readManifestBytes(alloc: Allocator, session_dir: *io_mod.VerifiedDir) ![]u8 {
+    const bytes = readOptionalSessionFile(
+        alloc,
+        session_dir,
+        "session.json",
+        session_projection.manifest_max_bytes,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        else => return err,
+    };
+    return bytes orelse return error.SessionNotFound;
 }
 
 /// Listing's recovery of a schema-v3 session whose manifest is missing or
@@ -650,4 +660,58 @@ fn discoveryCause(err: anyerror) DiscoveryCause {
         error.SessionPathUnsafe, error.DurablePathUnsafe => .unsafe_path,
         else => .invalid_manifest,
     };
+}
+
+test "a session whose manifest has another schema version is unsupported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111111111111111111111111111";
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "authority.json",
+        .data = "{\"schema_version\":1,\"storage_format\":\"event_log_v1\",\"session_id\":\"" ++ id ++
+            "\",\"authority_id\":\"22222222222222222222222222222222\",\"source\":\"native_create\"}",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "session.json",
+        .data = "{\"schema_version\":99,\"id\":\"" ++ id ++ "\"}",
+    });
+    var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
+    try std.testing.expectError(error.UnsupportedSessionSchema, classifyReadOnlyCandidate(alloc, &dir, id));
+}
+
+test "a session whose log has a time far in the past lists at its own time, not as the newest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-discovery-mtime");
+    defer home.deinit(alloc, io);
+    const id = "11111111111111111111111111111111";
+    const private = std.Io.File.Permissions.fromMode(0o600);
+    try home.dir.writeFile(io, .{
+        .sub_path = "session.json",
+        .flags = .{ .permissions = private },
+        .data = "{\"schema_version\":4,\"id\":\"" ++ id ++ "\",\"created_at_ms\":1,\"updated_at_ms\":5000," ++
+            "\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\"," ++
+            "\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false," ++
+            "\"title\":null,\"subagent_child\":false}",
+    });
+    try home.dir.writeFile(io, .{
+        .sub_path = "events.jsonl",
+        .flags = .{ .permissions = private },
+        .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
+            "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
+            "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n",
+    });
+    var dir = io_mod.VerifiedDir{ .dir = home.dir };
+
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_past_ns);
+    var past = try classifyReadOnlyCandidate(alloc, &dir, id);
+    defer past.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), past.summary.history_len);
+    try std.testing.expectEqual(@as(i64, 5000), past.summary.updated_at_ms);
+
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_future_ns);
+    var future = try classifyReadOnlyCandidate(alloc, &dir, id);
+    defer future.deinit(alloc);
+    try std.testing.expectEqual(std.math.maxInt(i64), future.summary.updated_at_ms);
 }

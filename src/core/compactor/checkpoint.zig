@@ -19,6 +19,7 @@ const trace = @import("trace.zig");
 const records = @import("records.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -60,6 +61,12 @@ pub const Turn = struct {
     tools: []const Tool = &.{},
 };
 
+/// The text a turn in progress keeps in a new payload, where its part
+/// records hold its text so far. An fx that knows only the text, such as one
+/// that forked the session, saves the turn with this in place of its earlier
+/// part, so the record says what it lacks and where the rest is.
+pub const open_turn_marker = "[This saved turn is partial: its earlier part is in part records that this fx could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n";
+
 /// The turn that was still running when it was compacted. Its first user
 /// message stays in the conversation right after the checkpoint.
 pub const OpenTurn = struct {
@@ -67,9 +74,14 @@ pub const OpenTurn = struct {
     users: []const []const u8 = &.{},
     /// What the assistant has done so far, summarized.
     work: []const u8 = "",
-    /// Its exact text so far, kept so the saved turn is complete once the
-    /// turn ends.
+    /// Its exact text so far, in payloads fx wrote before part records held
+    /// it. In new ones, `open_turn_marker` when `last_part` names a part, so
+    /// an fx that reads only this field saves a turn that says it is
+    /// partial, and empty when the session keeps no records.
     text: []const u8 = "",
+    /// The newest part record P<n> that holds its text so far, each part
+    /// naming the one before it; zero when `text` holds it.
+    last_part: usize = 0,
     first_tool: usize = 0,
     last_tool: usize = 0,
     tools: []const Tool = &.{},
@@ -152,7 +164,97 @@ pub const Payload = struct {
     /// False when the session is not saved, so no turn or tool call can be
     /// opened later.
     saved: bool = true,
+    /// The provider's own compaction block, when the conversation's model
+    /// wrote one: requests to that model send it in place of the compacted
+    /// turns, and requests to any other model read the rest of this payload.
+    provider: ?ProviderBlock = null,
+    /// The runtime context the requests after fx's own summary are sent
+    /// with, one system message text each, when the summary starts a new
+    /// copy. Later requests send it unchanged, so nothing after the summary
+    /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
+    /// block, or with the turn that captured it.
+    runtime_context: []const []const u8 = &.{},
+    /// The toolbox menu the conversation sent before this compaction, which
+    /// every later request sends unchanged (D103,
+    /// `tests/tla/toolbox/Toolbox.tla` MenuFixed). Null in checkpoints written
+    /// before it, and for a conversation that sent none; an older fx ignores
+    /// it.
+    toolbox_menu: ?ToolboxMenu = null,
 };
+
+/// A conversation's toolbox menu as a checkpoint keeps it.
+pub const ToolboxMenu = struct {
+    /// The lead and the menu, as the requests send them.
+    text: []const u8,
+    /// `toolbox.entriesHash` of what the menu lists.
+    entries_hash: u64,
+};
+
+/// The toolbox menu a checkpoint keeps, or null when it keeps none.
+pub fn toolboxMenu(arena: Allocator, summary: []const u8) Allocator.Error!?ToolboxMenu {
+    const payload = try parse(arena, summary) orelse return null;
+    return payload.toolbox_menu;
+}
+
+/// A compaction block a provider wrote over the turns a checkpoint replaces
+/// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
+/// WholeCompaction).
+pub const ProviderBlock = struct {
+    /// The provider authority that holds it, as `model_provider.ProviderId`
+    /// names it.
+    provider: []const u8,
+    /// The model that wrote it; only that model reads it.
+    model: []const u8,
+    /// The reply's text: Anthropic's summary, or empty for OpenAI's sealed
+    /// item.
+    text: []const u8 = "",
+    /// The reply's parts as its provider replay records them.
+    parts_json: []const u8,
+    /// How many whole turns the compaction kept right after the block. Their
+    /// reasoning from any other model goes as text: that model reads fx's
+    /// summary in place of the block, so the reasoning would follow a prefix
+    /// it was never written after (ProviderCompaction.tla KeptAfterBlock).
+    kept_turns: usize = 0,
+    /// The runtime context the turns after the block were sent with, one
+    /// system message text each. Later requests send it unchanged, so
+    /// nothing before those turns changes (D94).
+    runtime_context: []const []const u8 = &.{},
+    /// The effort the compaction request named, for a model that takes
+    /// effort changes as messages. Later requests name it too, so the block's
+    /// reasoning stays valid (D106). An older block has none.
+    reasoning_anchor: ?[]const u8 = null,
+
+    /// Leaves out an absent anchor, so a block without one keeps the bytes an
+    /// fx from before anchors wrote.
+    pub fn jsonStringify(self: ProviderBlock, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "provider", "model", "text", "parts_json", "kept_turns", "runtime_context" }) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.reasoning_anchor) |anchor| {
+            try writer.objectField("reasoning_anchor");
+            try writer.write(anchor);
+        }
+        try writer.endObject();
+    }
+};
+
+/// The provider block a checkpoint holds, or null for fx's own summary.
+pub fn providerBlock(arena: Allocator, summary: []const u8) Allocator.Error!?ProviderBlock {
+    const payload = try parse(arena, summary) orelse return null;
+    return payload.provider;
+}
+
+/// The runtime context a checkpoint keeps for the requests after it: its
+/// provider block's, or the one fx's own summary saved. Empty when it keeps
+/// none, as in a checkpoint written before either field. `arena` owns the
+/// result.
+pub fn savedRuntimeContext(arena: Allocator, summary: []const u8) Allocator.Error![]const []const u8 {
+    const payload = try parse(arena, summary) orelse return &.{};
+    if (payload.provider) |block| return block.runtime_context;
+    return payload.runtime_context;
+}
 
 /// The highest number of each kind of entry `payload` has used, in
 /// `entry_kinds` order.
@@ -196,6 +298,28 @@ pub fn replacesPriorContext(summary: []const u8) bool {
     return isPayload(summary) or std.mem.startsWith(u8, summary, legacy_handoff_open);
 }
 
+/// The index of the summary where the context of `history` starts: the
+/// newest one that stands in for everything before it, or, when none does,
+/// the oldest one, which a session saved before such checkpoints starts
+/// with. Null without a summary. A later summary that does not stand in for
+/// the turns before it, such as the note an open adds for the turns it left
+/// out of a cycle that failed to compact, is read beside this one and never
+/// takes its place.
+pub fn contextStart(history: []const types.HistoryTurn) ?usize {
+    var oldest: ?usize = null;
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (replacesPriorContext(entry.summary)) return index;
+        oldest = index;
+    }
+    return oldest;
+}
+
 /// Checkpoints written by the previous compactor name a state file in the
 /// session's tool-results store that holds the user messages word for word
 /// and the summary, as `fx-compaction-state-v1 <handle> <bytes> <sha256>`.
@@ -234,7 +358,9 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
         return null;
     }
     const State = struct { summary: []const u8, users: []const []const u8 };
-    const state = json_decode.parseFromSliceLeaky(State, arena, bytes, .{
+    // The older compactor wrote the summary and the user's words, both
+    // UTF-8, as JSON strings.
+    const state = json_decode.text_only.parseFromSliceLeaky(State, arena, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -253,7 +379,9 @@ pub fn parseLegacyState(arena: Allocator, ref: LegacyStateRef, bytes: []const u8
 /// damaged payload, which is traced. `arena` owns everything returned.
 pub fn parse(arena: Allocator, summary: []const u8) Allocator.Error!?Payload {
     if (!isPayload(summary)) return null;
-    const payload = json_decode.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
+    // `encode` writes every text as a JSON string: each is UTF-8, cut only at
+    // a character boundary, so text saved as an array of numbers is not fx's.
+    const payload = json_decode.text_only.parseFromSliceLeaky(Payload, arena, summary[marker.len..], .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -274,6 +402,16 @@ fn unreadable(summary: []const u8, reason: []const u8) ?Payload {
 
 /// What the model reads for a payload checkpoint. Caller owns it.
 pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, true);
+}
+
+/// What `render` writes for `payload` except the text of its turns
+/// (`renderTurn`), which goes after a line break inside it. Caller owns it.
+pub fn renderFrame(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, false);
+}
+
+fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     try text.appendSlice(alloc, "<compacted_conversation>\nThis is the earlier part of this conversation, compacted. The user's messages and the assistant's final replies shown here are exact. " ++
@@ -287,7 +425,7 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     } else if (payload.earlier.len > 0) {
         try text.print(alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
     }
-    for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
+    if (with_turns) for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
     if (payload.open) |open| {
         try text.appendSlice(alloc, "Turn in progress, whose first user message follows this:\n");
         for (open.users) |user| try text.print(alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
@@ -302,7 +440,8 @@ pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
     return text.toOwnedSlice(alloc);
 }
 
-fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
+/// Appends what `render` writes for `turn`, which ends at a line break.
+pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         try appendLabel(alloc, text, "User", turn.number);
@@ -638,6 +777,32 @@ test "payload checkpoints round trip and render each turn in order, then the ent
     try testing.expect(std.mem.find(u8, text, "\"turn_count\"") == null);
 }
 
+test "a provider block keeps the request effort it was written at, and an older block reads without one (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runtime_context = [_][]const u8{"ctx"};
+    const block: ProviderBlock = .{ .provider = "gateway", .model = "openai/gpt-6.1-sol", .parts_json = "[]", .kept_turns = 2, .runtime_context = &runtime_context };
+    // The bytes an fx from before the anchor wrote for this block, and still
+    // writes for a block without one.
+    const older = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"text\":\"\",\"parts_json\":\"[]\",\"kept_turns\":2,\"runtime_context\":[\"ctx\"]}";
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(block, .{}, &plain.writer);
+    try testing.expectEqualStrings(older, plain.written());
+
+    var anchored_block = block;
+    anchored_block.reasoning_anchor = "high";
+    var anchored: std.Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(anchored_block, .{}, &anchored.writer);
+    try testing.expectEqualStrings(older[0 .. older.len - 1] ++ ",\"reasoning_anchor\":\"high\"}", anchored.written());
+
+    const saved = try encode(arena, .{ .provider = anchored_block });
+    try testing.expectEqualStrings("high", (try providerBlock(arena, saved)).?.reasoning_anchor.?);
+    const older_saved = try encode(arena, .{ .provider = block });
+    try testing.expect((try providerBlock(arena, older_saved)).?.reasoning_anchor == null);
+    try testing.expectEqualStrings("ctx", (try providerBlock(arena, older_saved)).?.runtime_context[0]);
+}
+
 test "the turn in progress shows its summary, added messages and tools" {
     const alloc = testing.allocator;
     // Written before tool lines, so its tools show as a range.
@@ -742,6 +907,41 @@ test "the saved line names only what can be opened" {
     try testing.expect(std.mem.find(u8, one, "Saved word for word: turn M1. Search them by text, or open one by its ID (like M1)") != null);
 }
 
+test "a checkpoint keeps the conversation's toolbox menu, and one written before it reads as before (D103)" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tools = [_]Tool{.{ .number = 1, .line = "shell make (2 bytes)" }};
+    const without: Payload = .{
+        .turns = &.{.{ .number = 1, .users = &.{"build it"}, .final = "Built.", .first_tool = 1, .last_tool = 1, .tools = &tools }},
+        .entries = &.{.{ .id = "F1", .text = "F1 (T1): make works" }},
+        .turn_count = 1,
+        .tool_count = 1,
+        .provider = .{ .provider = "gateway", .model = "anthropic/claude-fable-5.2", .parts_json = "[]", .runtime_context = &.{"ctx"} },
+    };
+    var with = without;
+    with.toolbox_menu = .{ .text = "lead\n- review", .entries_hash = std.math.maxInt(u64) };
+
+    const saved = try encode(arena, with);
+    const kept = (try toolboxMenu(arena, saved)).?;
+    try testing.expectEqualStrings("lead\n- review", kept.text);
+    try testing.expectEqual(std.math.maxInt(u64), kept.entries_hash);
+
+    // An fx from before the field wrote the same bytes without it: it reads
+    // with no menu, and written again keeps every other field's bytes.
+    const new_bytes = try encode(arena, without);
+    const null_field = ",\"toolbox_menu\":null";
+    try testing.expect(std.mem.endsWith(u8, new_bytes, null_field ++ "}"));
+    const older = try std.mem.concat(arena, u8, &.{ new_bytes[0 .. new_bytes.len - null_field.len - 1], "}" });
+    const read = (try parse(arena, older)).?;
+    try testing.expect(read.toolbox_menu == null);
+    try testing.expectEqualStrings(new_bytes, try encode(arena, read));
+    try testing.expect(try toolboxMenu(arena, older) == null);
+    // Other checkpoints hold no menu.
+    try testing.expect(try toolboxMenu(arena, legacy_handoff_open ++ "summary") == null);
+}
+
 test "older checkpoints are recognized but not parsed" {
     const alloc = testing.allocator;
     const handoff = legacy_handoff_open ++ "\n## Conversation summary\n> earlier\n</context_handoff>";
@@ -785,4 +985,60 @@ test "older checkpoints yield their exact users from the named state file" {
     try testing.expect(try parseLegacyState(arena, ref, state[0 .. state.len - 1]) == null);
     try testing.expect(legacyStateRef(legacy_handoff_open ++ "no state here") == null);
     try testing.expect(legacyStateRef(marker ++ "{}") == null);
+}
+
+test "a payload or an older state file whose text is an array of numbers is not read" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Earlier work.", (try parse(arena, marker ++ "{\"earlier\":\"Earlier work.\"}")).?.earlier);
+    // `encode` writes every text as a JSON string.
+    for ([_][]const u8{
+        marker ++ "{\"earlier\":[27,91,50,74]}",
+        marker ++ "{\"turns\":[{\"number\":1,\"users\":[[104,105]]}],\"turn_count\":1}",
+        marker ++ "{\"entries\":[{\"id\":\"R1\",\"text\":[82,49]}]}",
+        marker ++ "{\"runtime_context\":[[109]]}",
+    }) |summary| try testing.expect(try parse(arena, summary) == null);
+    // So did the older compactor, for its state file's summary and users.
+    for ([_][]const u8{
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[\"hi\"],\"archives\":[]}",
+        "{\"version\":1,\"summary\":\"Earlier work.\",\"users\":[[104,105]],\"archives\":[]}",
+        "{\"version\":1,\"summary\":[69],\"users\":[\"hi\"],\"archives\":[]}",
+    }, [_]bool{ true, false, false }) |state, readable| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(state, &digest, .{});
+        const summary = try arena.print("{s}\n## Conversation summary\n> fx-compaction-state-v1 result-state-1-2.txt {d} {x}\n", .{ legacy_handoff_open, state.len, digest });
+        const read = try parseLegacyState(arena, legacyStateRef(summary).?, state);
+        try testing.expectEqual(readable, read != null);
+    }
+}
+
+test "a payload saved before the summary kept a runtime context reads the same, and a new one keeps its copy apart from the text" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty_field = ",\"runtime_context\":[]";
+    // fx before the field wrote these same bytes without it.
+    const current = try encode(arena, sample_payload);
+    const at = std.mem.find(u8, current, empty_field).?;
+    const older = try std.mem.concat(arena, u8, &.{ current[0..at], current[at + empty_field.len ..] });
+
+    const back = (try parse(arena, older)).?;
+    try testing.expectEqual(@as(usize, 0), back.runtime_context.len);
+    try testing.expectEqual(@as(usize, 0), (try savedRuntimeContext(arena, older)).len);
+    try testing.expectEqualStrings(current, try encode(arena, back));
+    try testing.expectEqualStrings((try modelText(arena, current)).?, (try modelText(arena, older)).?);
+
+    var with_copy = sample_payload;
+    with_copy.runtime_context = &.{ "<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>", "Runtime context: permission mode is ask." };
+    const saved = try encode(arena, with_copy);
+    try testing.expectEqualStrings(older[0..at], saved[0..at]);
+    try testing.expectEqualStrings(saved, try encode(arena, (try parse(arena, saved)).?));
+    const copy = try savedRuntimeContext(arena, saved);
+    try testing.expectEqual(@as(usize, 2), copy.len);
+    for (with_copy.runtime_context, copy) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectEqualStrings((try modelText(arena, older)).?, (try modelText(arena, saved)).?);
+    try testing.expect((try providerBlock(arena, saved)) == null);
 }

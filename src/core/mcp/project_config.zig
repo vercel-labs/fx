@@ -5,6 +5,7 @@
 //! moved into `McpRuntime`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
@@ -40,6 +41,9 @@ pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
     reject: []const u8,
     approve_all,
+    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
+    /// approved or rejected by itself, which keeps that choice.
+    revoke_all,
     reset,
 };
 
@@ -48,7 +52,7 @@ pub const ProjectMcpTransition = struct {
     authority_reduced: bool,
 };
 
-const ParsePolicy = struct {
+pub const ParsePolicy = struct {
     source: mcp_contract.ConfigSource,
     scope: mcp_contract.ConfigScope,
     force_optional: bool = false,
@@ -76,10 +80,22 @@ pub const WorkspaceDiagnosticCause = enum {
     ignored_key,
     /// A profile key that looks like a misspelling of its servers key.
     misspelled_key,
+    /// Two or more enabled mods define the same MCP server name.
+    mod_clash,
 };
 
 /// The keys fx reads but doesn't act on.
 pub const IgnoredKey = enum { required, restart_limit };
+
+/// Why fx won't read a whole config file.
+pub const FileProblem = enum {
+    /// A directory, device, FIFO, socket, symbolic link, or hard link.
+    not_regular_file,
+    /// More than 1 MiB.
+    too_large,
+    /// Any other open or read error, such as no permission.
+    unreadable,
+};
 
 pub const WorkspaceEnvironmentField = enum {
     command,
@@ -98,10 +114,9 @@ pub const EntryProblem = enum {
     url,
     /// Plain http to a host other than localhost, 127.0.0.1 and [::1].
     url_insecure,
-    /// Plain http to localhost, 127.0.0.1 or [::1] with no port.
-    url_needs_port,
     url_credentials,
     url_fragment,
+    url_space_or_control,
     url_no_host,
     /// A scheme that is neither https nor http.
     url_scheme,
@@ -112,6 +127,7 @@ pub const EntryProblem = enum {
     env,
     bearer_token_env,
     enabled,
+    shared,
     required,
     startup_timeout_ms,
     operation_timeout_ms,
@@ -133,7 +149,7 @@ fn noteInvalidEntry(alloc: Allocator, notes: *std.ArrayList(WorkspaceDiagnostic)
 /// `entryProblem`, with the URL's own reason when the entry's URL is what failed.
 /// The strict parse keeps its one error for a URL (`McpConfigInvalidUrl`), so the
 /// reason is found again here from the entry's "url".
-fn entryProblemOf(err: anyerror, value: std.json.Value) EntryProblem {
+pub fn entryProblemOf(err: anyerror, value: std.json.Value) EntryProblem {
     if (err == error.McpConfigInvalidUrl) if (urlProblem(value)) |problem| return problem;
     return entryProblem(err);
 }
@@ -144,9 +160,9 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
     if (url != .string) return null;
     http_config.validateEndpoint(url.string) catch |err| return switch (err) {
         error.InsecureEndpoint => .url_insecure,
-        error.EndpointNeedsPort => .url_needs_port,
         error.EndpointHasCredentials => .url_credentials,
         error.EndpointHasFragment => .url_fragment,
+        error.EndpointHasSpaceOrControl => .url_space_or_control,
         error.EndpointNoHost => .url_no_host,
         error.EndpointScheme => .url_scheme,
         error.InvalidEndpoint => null,
@@ -167,6 +183,7 @@ fn entryProblem(err: anyerror) EntryProblem {
         error.McpConfigInvalidEnvironment => .env,
         error.McpConfigInvalidBearerEnvironment => .bearer_token_env,
         error.McpConfigInvalidEnabled => .enabled,
+        error.McpConfigInvalidShared => .shared,
         error.McpConfigInvalidRequired => .required,
         error.McpConfigInvalidStartupTimeout => .startup_timeout_ms,
         error.McpConfigInvalidOperationTimeout => .operation_timeout_ms,
@@ -178,6 +195,8 @@ fn entryProblem(err: anyerror) EntryProblem {
 pub const WorkspaceDiagnostic = struct {
     /// About `~/.fx/mcp.json` rather than `.mcp.json`.
     profile: bool = false,
+    mod_name: ?[]u8 = null,
+    mod_list: ?[]u8 = null,
     server_name: ?[]u8 = null,
     environment_variable: ?[]u8 = null,
     environment_field: ?WorkspaceEnvironmentField = null,
@@ -187,9 +206,13 @@ pub const WorkspaceDiagnostic = struct {
     ignored_key: ?IgnoredKey = null,
     /// The key, for `.misspelled_key`.
     misspelled: ?MisspelledKey = null,
+    /// Why fx won't read the whole file, for `.invalid_entry` with no server.
+    file_problem: ?FileProblem = null,
     cause: WorkspaceDiagnosticCause,
 
     pub fn deinit(self: *WorkspaceDiagnostic, alloc: Allocator) void {
+        if (self.mod_name) |mod_name| alloc.free(mod_name);
+        if (self.mod_list) |mod_list| alloc.free(mod_list);
         if (self.server_name) |name| alloc.free(name);
         if (self.environment_variable) |name| alloc.free(name);
         self.* = undefined;
@@ -206,6 +229,8 @@ pub fn renderWorkspaceDiagnostic(
         160,
     );
     defer encoded_server.deinit(alloc);
+    const file = try diagnosticFileAlloc(alloc, diagnostic);
+    defer alloc.free(file);
     if (diagnostic.cause == .missing_environment_variable) {
         var encoded_variable = try text_utils.encodeTerminalSafe(
             alloc,
@@ -217,10 +242,11 @@ pub fn renderWorkspaceDiagnostic(
             @tagName(value)
         else
             "value";
-        return alloc.print(
+        return fmt_rt.allocPrint(
+            alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
-                diagnosticFile(diagnostic),
+                file,
                 encoded_server.bytes,
                 field,
                 encoded_variable.bytes,
@@ -228,25 +254,52 @@ pub fn renderWorkspaceDiagnostic(
             },
         );
     }
-    if (diagnostic.cause == .ignored_key) return alloc.print(
+    if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
-        .{ diagnosticFile(diagnostic), encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
+        .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
     if (diagnostic.cause == .misspelled_key) {
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return alloc.print("{s}: {s}.", .{ diagnosticFile(diagnostic), words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
     }
+    if (diagnostic.server_name == null) if (wholeFileWords(diagnostic)) |why| return fmt_rt.allocPrint(
+        alloc,
+        "{s} was skipped: {s}, so fx loads none of its servers.",
+        .{ file, why },
+    );
+    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
+        alloc,
+        "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
+        .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
+    );
     // Every reason is a constant, so this is the one `print` there is.
     const why: []const u8 = if (diagnostic.cause == .invalid_entry) entryProblemWords(diagnostic.problem orelse .other) else if (diagnostic.cause == .ignored_alias)
         "the file has both \"mcp\" and \"mcpServers\", and fx reads only \"mcp\"; merge them into one"
     else
         @tagName(diagnostic.cause);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' was skipped: {s}.",
-        .{ diagnosticFile(diagnostic), encoded_server.bytes, why },
+        .{ file, encoded_server.bytes, why },
     );
+}
+
+/// Why fx skips a whole file, for a note that names no server.
+fn wholeFileWords(diagnostic: WorkspaceDiagnostic) ?[]const u8 {
+    return switch (diagnostic.cause) {
+        .invalid_json => "it isn't valid JSON",
+        .root_must_be_object => "it isn't a JSON object",
+        .servers_must_be_object => if (diagnostic.profile) "its \"mcp\" isn't a JSON object" else "its \"mcpServers\" isn't a JSON object",
+        .invalid_entry => switch (diagnostic.file_problem orelse .unreadable) {
+            .not_regular_file => "it is a directory, device, FIFO, socket, or link, not a plain file",
+            .too_large => "it is larger than 1 MiB",
+            .unreadable => "fx can't read it",
+        },
+        else => null,
+    };
 }
 
 /// Why fx skips an entry, in words that end a sentence such as "skipped: ..."
@@ -260,9 +313,9 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .name => "its name has a character fx won't print",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
-        .url_needs_port => "a plain http address needs a port, such as http://localhost:8080/mcp",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
         .url_fragment => "its \"url\" has a #fragment; remove it",
+        .url_space_or_control => "its \"url\" has a space or control character in it; remove it, or write a space as %20",
         .url_no_host => "its \"url\" has no host name",
         .url_scheme => "its \"url\" must start with https:// (or http:// for localhost)",
         .other => "fx can't read it",
@@ -285,13 +338,20 @@ pub fn noteIgnoredKeys(
         for (keys) |maybe| if (maybe) |key| {
             const owned = try alloc.dupe(u8, c.name);
             errdefer alloc.free(owned);
-            try notes.append(alloc, .{ .profile = c.source != .workspace, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
+            const owned_mod = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
+            errdefer if (owned_mod) |m| alloc.free(m);
+            try notes.append(alloc, .{ .profile = c.source != .workspace, .mod_name = owned_mod, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
         };
     }
 }
 
-fn diagnosticFile(diagnostic: WorkspaceDiagnostic) []const u8 {
-    return if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json";
+fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Allocator.Error![]u8 {
+    if (diagnostic.mod_name) |mod_name| {
+        var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
+        defer encoded_mod.deinit(alloc);
+        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
+    }
+    return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
 }
 
 pub const WorkspaceParseResult = struct {
@@ -313,7 +373,6 @@ pub const ProfileDiagnostic = mcp_contract.ProfileConfigWarning;
 pub const ProfileParseResult = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostic: ?ProfileDiagnostic = null,
-    mutation_allowed: bool = true,
 
     pub fn deinit(self: *ProfileParseResult, alloc: Allocator) void {
         deinitConfigs(alloc, &self.configs);
@@ -373,11 +432,13 @@ pub fn misspelledWords(alloc: Allocator, misspelled: MisspelledKey) Allocator.Er
     var encoded = try text_utils.encodeTerminalSafe(alloc, misspelled.key(), max_misspelled_key_words_bytes);
     defer encoded.deinit(alloc);
     const real = misspelled.real();
-    if (misspelled.cut or encoded.truncated) return alloc.print(
+    if (misspelled.cut or encoded.truncated) return fmt_rt.allocPrint(
+        alloc,
         "the key that starts with \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete that key",
         .{ encoded.bytes, real, real },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "the key \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete \"{s}\"",
         .{ encoded.bytes, real, real, encoded.bytes },
     );
@@ -399,7 +460,7 @@ pub fn parseProfileJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(
 /// The profile's servers. With `skipped`, an entry fx can't read is left out
 /// and noted there instead of failing the file.
 pub fn parseProfileServers(alloc: Allocator, json_text: []const u8, skipped: ?*std.ArrayList(WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
-    var result = try parseProfileDocumentInto(alloc, json_text, skipped);
+    var result = try parseProfileDocument(alloc, json_text, skipped);
     defer result.deinit(alloc);
     const configs = result.configs;
     result.configs = .empty;
@@ -414,11 +475,10 @@ noinline fn failProfileParseDynamic(err: anyerror) anyerror!ProfileParseResult {
     return err;
 }
 
-pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8) !ProfileParseResult {
-    return parseProfileDocumentInto(alloc, json_text, null);
-}
-
-fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*std.ArrayList(WorkspaceDiagnostic)) !ProfileParseResult {
+/// The profile's document. With `skipped`, an entry fx can't read is left out and noted there, with the notes about
+/// a misspelled or ignored key, as the runtime reads it (`parseProfileServers`); `diagnostic` holds the warning either
+/// way. Without it, the first entry fx can't read fails the file.
+pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*std.ArrayList(WorkspaceDiagnostic)) !ProfileParseResult {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return failProfileParse(error.OutOfMemory),
         else => return failProfileParse(error.McpConfigInvalidJson),
@@ -433,7 +493,11 @@ fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*
     // keep working, and the ones under the misspelled key are not read.
     const real_is_mcp = canonical != null;
     if (canonical orelse alias) |servers| {
-        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, skipped) };
+        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, .{
+            .source = .profile,
+            .scope = .profile,
+            .allow_stored_credentials = true,
+        }, skipped) };
         errdefer result.deinit(alloc);
         switch (scanSuspiciousProfileKeys(object)) {
             .clear => if (canonical != null and alias != null and profileAliasIsNonEmpty(alias.?)) {
@@ -450,7 +514,6 @@ fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*
                     found.key,
                     found.additional_matches,
                 );
-                result.mutation_allowed = false;
                 if (skipped) |notes| try noteMisspelledKey(alloc, notes, found.key, real_is_mcp);
             },
             .indeterminate => {
@@ -459,7 +522,6 @@ fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*
                     null,
                     0,
                 );
-                result.mutation_allowed = false;
             },
         }
         return result;
@@ -475,7 +537,6 @@ fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*
                     found.key,
                     found.additional_matches,
                 ),
-                .mutation_allowed = false,
             };
         },
         .indeterminate => .{
@@ -484,14 +545,14 @@ fn parseProfileDocumentInto(alloc: Allocator, json_text: []const u8, skipped: ?*
                 null,
                 0,
             ),
-            .mutation_allowed = false,
         },
     };
 }
 
-fn parseProfileServerMap(
+pub fn parseProfileServerMap(
     alloc: Allocator,
     servers: std.json.Value,
+    policy: ParsePolicy,
     skipped: ?*std.ArrayList(WorkspaceDiagnostic),
 ) !std.ArrayList(McpServerConfig) {
     if (servers != .object) return error.McpConfigServersMustBeObject;
@@ -500,14 +561,10 @@ fn parseProfileServerMap(
     errdefer deinitConfigs(alloc, &configs);
     var it = servers.object.iterator();
     while (it.next()) |entry| {
-        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
-            .source = .profile,
-            .scope = .profile,
-            .allow_stored_credentials = true,
-        }) catch |err| {
+        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, policy) catch |err| {
             const notes = skipped orelse return err;
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            try noteInvalidEntry(alloc, notes, true, entry.key_ptr.*, err, entry.value_ptr.*);
+            try noteInvalidEntry(alloc, notes, policy.source != .workspace, entry.key_ptr.*, err, entry.value_ptr.*);
             continue;
         };
         configs.append(alloc, config) catch |err| {
@@ -652,12 +709,27 @@ fn holdsServers(value: std.json.Value) bool {
     return false;
 }
 
+/// Whether a server map has an entry named `name` with a server's shape.
+fn holdsServerNamed(value: std.json.Value, name: []const u8) bool {
+    if (value != .object) return false;
+    const entry = value.object.get(name) orelse return false;
+    return serverEntryShape(entry);
+}
+
 /// The first top-level key of the profile `text` that looks like a misspelling
 /// of its servers key, or null. It reads every key and every entry, unlike the
 /// scan fx runs as it loads the file (`scanSuspiciousProfileKeys`), which gives
 /// up on a big file: an edit must not miss a key because the file is big.
 /// Null for text that isn't a JSON object.
 pub fn misspelledKey(alloc: Allocator, text: []const u8) Allocator.Error!?MisspelledKey {
+    return misspelledKeyHolding(alloc, text, null);
+}
+
+/// `misspelledKey`, for the first such key that holds a server named `name` (a
+/// server's shape, as the scan reads it), when there is a `name`. The scan, the key
+/// limit and the cut are `misspelledKey`'s. `fx mcp remove` uses it to say where a
+/// name it can't find is, and it writes nothing.
+pub fn misspelledKeyHolding(alloc: Allocator, text: []const u8, name: ?[]const u8) Allocator.Error!?MisspelledKey {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -670,6 +742,7 @@ pub fn misspelledKey(alloc: Allocator, text: []const u8) Allocator.Error!?Misspe
         const key = entry.key_ptr.*;
         if (std.mem.eql(u8, key, "mcp") or std.mem.eql(u8, key, "mcpServers")) continue;
         if (!isSuspiciousNormalizedKey(key) or !holdsServers(entry.value_ptr.*)) continue;
+        if (name) |wanted| if (!holdsServerNamed(entry.value_ptr.*, wanted)) continue;
         return MisspelledKey.init(key, object.contains("mcp"));
     }
     return null;
@@ -825,7 +898,7 @@ fn expandConfigs(
     var index: usize = 0;
     while (index < configs.items.len) {
         const config = &configs.items[index];
-        const expands = if (profile) config.source == .profile else config.workspace_admission == .approved;
+        const expands = if (profile) (config.source == .profile or config.source == .mod) else config.workspace_admission == .approved;
         if (!expands) {
             index += 1;
             continue;
@@ -841,11 +914,14 @@ fn expandConfigs(
         };
         const server_name = try alloc.dupe(u8, config.name);
         errdefer mem_utils.free(alloc, server_name);
+        const mod_name = if (config.mod_name) |m| try alloc.dupe(u8, m) else null;
+        errdefer if (mod_name) |m| alloc.free(m);
         switch (failure) {
             .missing => |missing| {
                 errdefer mem_utils.free(alloc, missing.variable_name);
                 try diagnostics.append(alloc, .{
                     .profile = profile,
+                    .mod_name = mod_name,
                     .server_name = server_name,
                     .environment_variable = missing.variable_name,
                     .environment_field = missing.field,
@@ -854,12 +930,14 @@ fn expandConfigs(
             },
             .invalid => try diagnostics.append(alloc, .{
                 .profile = profile,
+                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .invalid_entry,
                 .problem = .variable,
             }),
             .limit_exceeded => try diagnostics.append(alloc, .{
                 .profile = profile,
+                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .environment_expansion_limit_exceeded,
             }),
@@ -904,6 +982,35 @@ const WorkspaceTemplateExpansion = union(enum) {
         self.* = undefined;
     }
 };
+
+pub fn hasValidEnvTemplates(config: *const McpServerConfig) bool {
+    if (config.command) |command| if (!validateTemplateSyntax(command)) return false;
+    for (config.args) |argument| if (!validateTemplateSyntax(argument)) return false;
+    for (config.env) |entry| if (!validateTemplateSyntax(entry.value)) return false;
+    for (config.headers) |header| if (!validateTemplateSyntax(header.value)) return false;
+    return true;
+}
+
+pub fn validateTemplateSyntax(input: []const u8) bool {
+    var cursor: usize = 0;
+    while (cursor < input.len) {
+        const relative_start = std.mem.find(u8, input[cursor..], "${") orelse return true;
+        const start = cursor + relative_start;
+        if (start > cursor and input[start - 1] == '$') {
+            cursor = start + 2;
+            continue;
+        }
+        const expression_start = start + 2;
+        const relative_end = std.mem.findScalar(u8, input[expression_start..], '}') orelse return false;
+        const end = expression_start + relative_end;
+        const expression = input[expression_start..end];
+        const default_marker = std.mem.find(u8, expression, ":-");
+        const variable_name = if (default_marker) |index| expression[0..index] else expression;
+        if (!isValidEnvName(variable_name)) return false;
+        cursor = end + 1;
+    }
+    return true;
+}
 
 fn expandWorkspaceTemplate(
     alloc: Allocator,
@@ -1124,7 +1231,7 @@ pub fn applyAction(
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all => {
+        .approve_all, .revoke_all => {
             try appendNamesExcept(alloc, &approved, current.approved, null);
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
@@ -1134,6 +1241,7 @@ pub fn applyAction(
     const authority_reduced = switch (action) {
         .approve, .approve_all => false,
         .reject => |name| current.enable_all or containsName(current.approved, name),
+        .revoke_all => current.enable_all,
         .reset => current.enable_all or current.approved.len > 0,
     };
     const approved_slice = try approved.toOwnedSlice(alloc);
@@ -1143,7 +1251,7 @@ pub fn applyAction(
         .choices = .{
             .enable_all = switch (action) {
                 .approve_all => true,
-                .reset => false,
+                .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
@@ -1167,10 +1275,31 @@ pub fn mergeNative(
     primary: *std.ArrayList(McpServerConfig),
     workspace: *std.ArrayList(McpServerConfig),
 ) !std.ArrayList(McpServerConfig) {
+    var empty_mods: std.ArrayList(McpServerConfig) = .empty;
+    return mergeNativeWithMods(alloc, primary, &empty_mods, workspace);
+}
+
+/// Merges `primary` (`~/.fx/mcp.json`), then `mod_configs` (mods in name order),
+/// then `workspace` (`.mcp.json`) into one list without changing `primary` +
+/// `workspace` semantics when `mod_configs` is empty. Consumes all three lists.
+pub fn mergeNativeWithMods(
+    alloc: Allocator,
+    primary: *std.ArrayList(McpServerConfig),
+    mod_configs: *std.ArrayList(McpServerConfig),
+    workspace: *std.ArrayList(McpServerConfig),
+) !std.ArrayList(McpServerConfig) {
     var merged: std.ArrayList(McpServerConfig) = .empty;
     errdefer deinitConfigs(alloc, &merged);
-    try merged.ensureTotalCapacity(alloc, primary.items.len + workspace.items.len);
+    try merged.ensureTotalCapacity(alloc, primary.items.len + mod_configs.items.len + workspace.items.len);
     while (primary.items.len > 0) merged.appendAssumeCapacity(primary.orderedRemove(0));
+    while (mod_configs.items.len > 0) {
+        var candidate = mod_configs.orderedRemove(0);
+        if (configNamePresent(merged.items, candidate.name)) {
+            candidate.deinit(alloc);
+            continue;
+        }
+        merged.appendAssumeCapacity(candidate);
+    }
     while (workspace.items.len > 0) {
         var candidate = workspace.orderedRemove(0);
         if (configNamePresent(merged.items, candidate.name)) {
@@ -1211,9 +1340,11 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, problem: EntryProblem }{
         .{ .url = "http://example.com/mcp", .problem = .url_insecure },
-        .{ .url = "http://localhost/mcp", .problem = .url_needs_port },
         .{ .url = "https://u:p@x.example/mcp", .problem = .url_credentials },
         .{ .url = "https://x.example/mcp#part", .problem = .url_fragment },
+        // JSON escapes, so the entry's URL holds a CR and an LF, and no space; the next one holds a space only.
+        .{ .url = "http://[::1]:4321/mcp\\r\\nX-Injected:1", .problem = .url_space_or_control },
+        .{ .url = "https://x.example/my mcp", .problem = .url_space_or_control },
         .{ .url = "https:///mcp", .problem = .url_no_host },
         .{ .url = "ftp://x.example/mcp", .problem = .url_scheme },
         .{ .url = "https://", .problem = .url },
@@ -1239,6 +1370,20 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
     }
 }
 
+test "a plain http loopback URL with no port is an entry the reader loads, with no skip note" {
+    const alloc = std.testing.allocator;
+    const json = "{\"mcpServers\":{\"web\":{\"type\":\"http\",\"url\":\"http://localhost/mcp\"}}}";
+    var notes: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (notes.items) |*note| note.deinit(alloc);
+        notes.deinit(alloc);
+    }
+    var configs = try parseProfileServers(alloc, json, &notes);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), notes.items.len);
+}
+
 test "entryProblemIn names why the reader skips an entry, and holds back none for a variable that isn't set" {
     const alloc = std.testing.allocator;
     const text =
@@ -1261,6 +1406,40 @@ test "entryProblemIn names why the reader skips an entry, and holds back none fo
     try std.testing.expectEqual(EntryProblem.other, (try entryProblemIn(alloc, true, text, "nope")).?);
 }
 
+test "misspelledKeyHolding finds the misspelled key that holds a server by that name, and no other" {
+    const alloc = std.testing.allocator;
+    const text =
+        \\{"mcpServers":{"a":{"command":"x"}},"servers":{"note":1,"c":{"command":"z"}},"mcp_servers":{"b":{"url":"https://b.example/mcp"},"d":7}}
+    ;
+    // Each name is found under the key that holds it; the first key that holds none of them is not the answer.
+    try std.testing.expectEqualStrings("mcp_servers", (try misspelledKeyHolding(alloc, text, "b")).?.key());
+    try std.testing.expectEqualStrings("servers", (try misspelledKeyHolding(alloc, text, "c")).?.key());
+    // A name that is in the real key, in no key, or under a misspelled key as something that is not a server, is not.
+    try std.testing.expect(try misspelledKeyHolding(alloc, text, "a") == null);
+    try std.testing.expect(try misspelledKeyHolding(alloc, text, "nope") == null);
+    try std.testing.expect(try misspelledKeyHolding(alloc, text, "d") == null);
+    try std.testing.expect(try misspelledKeyHolding(alloc, text, "note") == null);
+    // Without a name it is `misspelledKey`.
+    try std.testing.expectEqualStrings((try misspelledKey(alloc, text)).?.key(), (try misspelledKeyHolding(alloc, text, null)).?.key());
+    // Keys and names are read as `std.json` decodes them, so an escape does not hide either.
+    const escaped =
+        \\{"mcp\u005fservers":{"b\u0062":{"command":"y"}}}
+    ;
+    try std.testing.expectEqualStrings("mcp_servers", (try misspelledKeyHolding(alloc, escaped, "bb")).?.key());
+    // The key's bound and its cut are the scan's: a key longer than the bound is named by how it starts.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(alloc);
+    try long.appendSlice(alloc, "{\"mcp_servers");
+    for (0..70) |_| try long.appendSlice(alloc, "\u{e9}");
+    try long.appendSlice(alloc, "\":{\"b\":{\"command\":\"y\"}}}");
+    const found = (try misspelledKeyHolding(alloc, long.items, "b")).?;
+    try std.testing.expect(found.cut);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(found.key()));
+    // Text that is not an object, or not JSON, holds nothing.
+    try std.testing.expect(try misspelledKeyHolding(alloc, "[1]", "b") == null);
+    try std.testing.expect(try misspelledKeyHolding(alloc, "{ nope", "b") == null);
+}
+
 test "misspelledKey reads every key and entry, and the load scan gives the same key a note" {
     const alloc = std.testing.allocator;
     // The key's own text is longer than the buffer the load scan normalizes into.
@@ -1280,7 +1459,7 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
     for (0..64) |i| try wide.print(alloc, "\"n{d}\":{d},", .{ i, i });
     try wide.appendSlice(alloc, "\"real\":{\"command\":\"y\"}}}");
     try std.testing.expectEqualStrings("servers", (try foundKey(alloc, wide.items)).key());
-    var scanned = try parseProfileDocument(alloc, wide.items);
+    var scanned = try parseProfileDocument(alloc, wide.items, null);
     defer scanned.deinit(alloc);
     try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, scanned.diagnostic.?.cause);
 
@@ -1310,9 +1489,12 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
         "~/.fx/mcp.json: the key \"mcp_servers\" looks like a misspelling of \"mcpServers\", so fx doesn't read it. Move its servers into \"mcpServers\", then delete \"mcp_servers\".",
         said,
     );
-    var strict = try parseProfileDocument(alloc, typo);
+    // Without notes the load still flags the key, and the edit check finds the same one.
+    var strict = try parseProfileDocument(alloc, typo, null);
     defer strict.deinit(alloc);
-    try std.testing.expect(!strict.mutation_allowed);
+    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, strict.diagnostic.?.cause);
+    try std.testing.expectEqualStrings("mcp_servers", strict.diagnostic.?.key().?);
+    try std.testing.expectEqualStrings("mcp_servers", (try foundKey(alloc, typo)).key());
 }
 
 /// The misspelled key of `text`, or a failed test when the scan finds none, so a scan
@@ -1431,6 +1613,12 @@ fn parseServerEntry(
         if (field == .bool) field.bool else return failServerConfig(error.McpConfigInvalidEnabled)
     else
         true;
+    // One copy of a stdio server for every session whose config matches;
+    // a server that keeps state per client says false.
+    const shared = if (object.get("shared")) |field|
+        if (field == .bool) field.bool else return failServerConfig(error.McpConfigInvalidShared)
+    else
+        true;
     const configured_required = if (object.get("required")) |field|
         if (field == .bool) field.bool else return failServerConfig(error.McpConfigInvalidRequired)
     else
@@ -1477,6 +1665,7 @@ fn parseServerEntry(
             .auth = auth,
             .allow_stored_credentials = policy.allow_stored_credentials,
             .enabled = enabled,
+            .shared = shared,
             .workspace_admission = policy.workspace_admission,
             .startup_timeout_ms = timeouts.startup_ms,
             .operation_timeout_ms = timeouts.operation_ms,
@@ -1510,6 +1699,7 @@ fn parseServerEntry(
         .args = command.args,
         .env = env,
         .enabled = enabled,
+        .shared = shared,
         .workspace_admission = policy.workspace_admission,
         .startup_timeout_ms = timeouts.startup_ms,
         .operation_timeout_ms = timeouts.operation_ms,
@@ -1794,12 +1984,14 @@ fn containsName(values: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn configNamePresent(configs: []const McpServerConfig, name: []const u8) bool {
+/// Whether a server of `configs` has this name: the one rule for which of two servers keeps a name, in `mergeNative`,
+/// `appendWorkspaceAfterAcpPrimary`, and the host's compose (`builtins/mcp.zig`).
+pub fn configNamePresent(configs: []const McpServerConfig, name: []const u8) bool {
     for (configs) |config| if (std.mem.eql(u8, config.name, name)) return true;
     return false;
 }
 
-fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
+pub fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
     for (configs.items) |*config| config.deinit(alloc);
     configs.deinit(alloc);
 }
@@ -1872,31 +2064,29 @@ test "a server that sets required or a non-default restart_limit gets a note nam
 
 test "profile document accepts mcpServers alias and preserves strict entry parsing" {
     const alloc = std.testing.allocator;
-    var result = try parseProfileDocument(
-        alloc,
-        "{\"mcpServers\":{\"local\":{\"command\":\"node\",\"args\":[\"server.js\"]}}}",
-    );
+    const text = "{\"mcpServers\":{\"local\":{\"command\":\"node\",\"args\":[\"server.js\"]}}}";
+    var result = try parseProfileDocument(alloc, text, null);
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("local", result.configs.items[0].name);
     try std.testing.expectEqualStrings("node", result.configs.items[0].command.?);
     try std.testing.expect(result.diagnostic == null);
-    try std.testing.expect(result.mutation_allowed);
+    // The edit check flags nothing in a document that has only the real keys.
+    try std.testing.expect(try misspelledKey(alloc, text) == null);
 }
 
 test "profile document keeps canonical mcp and reports ignored nonempty alias" {
     const alloc = std.testing.allocator;
-    var result = try parseProfileDocument(
-        alloc,
-        "{\"mcp\":{\"canonical\":{\"command\":\"one\"}},\"mcpServers\":{\"ignored\":{\"command\":\"two\"}}}",
-    );
+    const text = "{\"mcp\":{\"canonical\":{\"command\":\"one\"}},\"mcpServers\":{\"ignored\":{\"command\":\"two\"}}}";
+    var result = try parseProfileDocument(alloc, text, null);
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("canonical", result.configs.items[0].name);
     try std.testing.expectEqual(ProfileDiagnosticCause.ignored_mcp_servers_alias, result.diagnostic.?.cause);
-    try std.testing.expect(result.mutation_allowed);
+    // Both keys are real ones, so the edit check flags neither.
+    try std.testing.expect(try misspelledKey(alloc, text) == null);
 }
 
 test "profile servers note each one ignored under mcpServers beside mcp" {
@@ -1928,10 +2118,8 @@ test "profile servers note each one ignored under mcpServers beside mcp" {
 
 test "profile document blocks suspicious sibling keys beside canonical mcp" {
     const alloc = std.testing.allocator;
-    var result = try parseProfileDocument(
-        alloc,
-        "{\"mcp\":{\"canonical\":{\"command\":\"one\"}},\"MCP-Servers\":{\"shadow\":{\"command\":\"two\"}},\"metadata\":{\"owner\":\"team\"}}",
-    );
+    const text = "{\"mcp\":{\"canonical\":{\"command\":\"one\"}},\"MCP-Servers\":{\"shadow\":{\"command\":\"two\"}},\"metadata\":{\"owner\":\"team\"}}";
+    var result = try parseProfileDocument(alloc, text, null);
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
@@ -1939,22 +2127,22 @@ test "profile document blocks suspicious sibling keys beside canonical mcp" {
     try std.testing.expect(result.diagnostic != null);
     try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
-    try std.testing.expect(!result.mutation_allowed);
+    // The edit check finds the same key, so a write is refused.
+    try std.testing.expectEqualStrings("MCP-Servers", (try foundKey(alloc, text)).key());
 }
 
 test "profile document reports the first exact server-like unsupported key" {
     const alloc = std.testing.allocator;
-    var result = try parseProfileDocument(
-        alloc,
-        "{\"metadata\":{\"entry\":{\"command\":\"ignored\"}},\"MCP-Servers\":{\"one\":{\"command\":\"node\"}},\"servers\":{\"two\":{\"url\":\"https://example.test/mcp\"}}}",
-    );
+    const text = "{\"metadata\":{\"entry\":{\"command\":\"ignored\"}},\"MCP-Servers\":{\"one\":{\"command\":\"node\"}},\"servers\":{\"two\":{\"url\":\"https://example.test/mcp\"}}}";
+    var result = try parseProfileDocument(alloc, text, null);
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), result.configs.items.len);
     try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
     try std.testing.expectEqual(@as(usize, 1), result.diagnostic.?.additional_matches);
-    try std.testing.expect(!result.mutation_allowed);
+    // The edit check names the same first key.
+    try std.testing.expectEqualStrings("MCP-Servers", (try foundKey(alloc, text)).key());
 }
 
 test "profile document bounds suspicious-key scans" {
@@ -1970,10 +2158,11 @@ test "profile document bounds suspicious-key scans" {
     const json = try out.toOwnedSlice();
     defer alloc.free(json);
 
-    var result = try parseProfileDocument(alloc, json);
+    var result = try parseProfileDocument(alloc, json, null);
     defer result.deinit(alloc);
     try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, result.diagnostic.?.cause);
-    try std.testing.expect(!result.mutation_allowed);
+    // The load scan gives up on a big file, but the edit check reads every key, so it decides: none here is a misspelling.
+    try std.testing.expect(try misspelledKey(alloc, json) == null);
 }
 
 test "profile parser preserves validation precedence for multiply invalid entries" {
@@ -2115,6 +2304,7 @@ test "workspace environment diagnostics isolate entries and profile values stay 
     var profile = try parseProfileDocument(
         alloc,
         "{\"mcp\":{\"literal\":{\"command\":\"${COMMAND}\"}}}",
+        null,
     );
     defer profile.deinit(alloc);
     try std.testing.expectEqualStrings("${COMMAND}", profile.configs.items[0].command.?);
@@ -2488,4 +2678,101 @@ test "a project entry fx can't read says why in words" {
         defer alloc.free(said);
         try std.testing.expectEqualStrings(words, said);
     }
+}
+
+test "a server reads \"shared\": false, and a value that isn't a bool says so" {
+    const alloc = std.testing.allocator;
+    var result = try parseWorkspaceJson(alloc,
+        \\{"mcpServers":{"own":{"command":"node","shared":false},"odd":{"command":"node","shared":"no"}}}
+    , .workspace, .{});
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
+    try std.testing.expect(!result.configs.items[0].shared);
+    try std.testing.expectEqual(@as(usize, 1), result.diagnostics.items.len);
+    const said = try renderWorkspaceDiagnostic(alloc, result.diagnostics.items[0]);
+    defer alloc.free(said);
+    try std.testing.expectEqualStrings(".mcp.json server 'odd' was skipped: its \"shared\" isn't valid.", said);
+    // A profile server with the same value fails outright, as its other fields do.
+    try std.testing.expectError(
+        error.McpConfigInvalidShared,
+        parseProfileJson(alloc, "{\"mcp\":{\"odd\":{\"command\":[\"node\"],\"shared\":\"no\"}}}"),
+    );
+}
+
+test "a profile server defaults to shared" {
+    const alloc = std.testing.allocator;
+    var result = try parseProfileDocument(alloc, "{\"mcp\":{\"default\":{\"command\":[\"node\"]},\"own\":{\"command\":[\"node\"],\"shared\":false}}}", null);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), result.configs.items.len);
+    try std.testing.expect(result.configs.items[0].shared);
+    try std.testing.expect(!result.configs.items[1].shared);
+}
+
+test "a note about a whole MCP config file names the file and why, not a server" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { diagnostic: WorkspaceDiagnostic, want: []const u8 }{
+        .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .not_regular_file }, .want = ".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .too_large }, .want = ".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .unreadable }, .want = ".mcp.json was skipped: fx can't read it, so fx loads none of its servers." },
+    };
+    for (cases) |case| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, case.diagnostic);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.want, rendered);
+    }
+}
+
+test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name the mod" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"web":{"type":"http","url":"https://example.com/mcp","bearer_token_env":"TOKEN"}}
+    , .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+
+    var configs = try parseProfileServerMap(alloc, parsed.value, .{
+        .source = .mod,
+        .scope = .profile,
+        .allow_stored_credentials = true,
+        .allow_authorization_header = false,
+        .force_optional = false,
+    }, null);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items[0].source);
+    try std.testing.expect(configs.items[0].allow_stored_credentials);
+    try std.testing.expect(hasValidEnvTemplates(&configs.items[0]));
+
+    var diag: WorkspaceDiagnostic = .{
+        .profile = true,
+        .mod_name = try alloc.dupe(u8, "alpha"),
+        .server_name = try alloc.dupe(u8, "web"),
+        .cause = .invalid_entry,
+        .problem = .authorization,
+    };
+    defer diag.deinit(alloc);
+    const rendered = try renderWorkspaceDiagnostic(alloc, diag);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
+}
+
+test "revoke_all takes back approve_all and keeps each server's own choice" {
+    const alloc = std.testing.allocator;
+    var approved = [_][]u8{@constCast("docs")};
+    var rejected = [_][]u8{@constCast("other")};
+    const current: ProjectMcpChoices = .{ .enable_all = true, .approved = &approved, .rejected = &rejected };
+    var transition = try applyAction(alloc, current, .revoke_all);
+    defer transition.choices.deinit(alloc);
+    try std.testing.expect(!transition.choices.enable_all);
+    try std.testing.expect(transition.authority_reduced);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
+    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
+    try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
+
+    var unchanged = try applyAction(alloc, .{}, .revoke_all);
+    defer unchanged.choices.deinit(alloc);
+    try std.testing.expect(!unchanged.authority_reduced);
 }

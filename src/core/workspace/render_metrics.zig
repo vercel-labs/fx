@@ -15,6 +15,8 @@ pub const Kind = enum {
     reset,
     redraw,
     resize,
+    /// The surface on top of the footer changed (`surface_frame.noteShownSurface`).
+    surface,
 };
 
 pub const Event = struct {
@@ -119,4 +121,15 @@ test "render diagnostics are bounded and reset without enabling file tracing" {
     record(.reset, "terminal_reset", .{});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
     try std.testing.expectEqual(@as(u64, 1), events[0].sequence);
+}
+
+test "render diagnostics keep the frame_error line for the crash report" {
+    reset();
+    defer reset();
+    record(.commit, "frame_error err={s} reasons={s} pending_reasons={d}", .{ "TestPreparationFailure", "footer", 2 });
+    var events: [1]Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
+    try std.testing.expectEqual(Kind.commit, events[0].kind);
+    try std.testing.expect(!events[0].truncated);
+    try std.testing.expectEqualStrings("frame_error err=TestPreparationFailure reasons=footer pending_reasons=2", events[0].detail());
 }

@@ -1,5 +1,7 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
@@ -157,6 +159,12 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
     };
 }
 
+/// How a transfer that failed ends the upgrade. A cancel the person made stays
+/// a cancel, not a failed fetch or download (RULES.md R2.4).
+fn transferFailure(err: anyerror, otherwise: UpgradeError) UpgradeError {
+    return if (err == error.Cancelled) .cancelled else otherwise;
+}
+
 fn upgradeWorker(
     alloc: Allocator,
     current: update_target.CurrentBuild,
@@ -181,8 +189,8 @@ fn upgradeWorkerInner(
     show_progress: bool,
 ) !void {
     const cdn_base = helpers.resolveCdnBase();
-    const fetched_target = helpers.fetchTarget(alloc, channel, cdn_base, .{}) catch {
-        result.err = .fetch_failed;
+    const fetched_target = helpers.fetchTarget(alloc, channel, cdn_base, .{}) catch |err| {
+        result.err = transferFailure(err, .fetch_failed);
         return;
     };
     result.target_owned = fetched_target;
@@ -196,7 +204,7 @@ fn upgradeWorkerInner(
     var rand_buf: [8]u8 = undefined;
     io_mod.getIo().random(&rand_buf);
     const rand_hex = std.fmt.bytesToHex(rand_buf, .lower);
-    const tmp_dir = try alloc.print("{s}/fx-upgrade-{s}", .{ tmp_base, rand_hex });
+    const tmp_dir = try fmt_rt.allocPrint(alloc, "{s}/fx-upgrade-{s}", .{ tmp_base, rand_hex });
     defer alloc.free(tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
@@ -205,26 +213,26 @@ fn upgradeWorkerInner(
         return;
     };
 
-    const archive_path = try alloc.print("{s}/fx.tar.gz", .{tmp_dir});
+    const archive_path = try fmt_rt.allocPrint(alloc, "{s}/fx.tar.gz", .{tmp_dir});
     defer alloc.free(archive_path);
 
-    const archive_url = try alloc.print("{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform });
+    const archive_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform });
     defer alloc.free(archive_url);
 
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
 
     helpers.downloadFileStreamingWithProgress(&client, archive_url, archive_path, .{
         .ctx = progress,
         .start = progressDownloadStart,
         .update = progressDownloadUpdate,
-    }, .{}) catch {
-        result.err = .download_failed;
+    }, .{}) catch |err| {
+        result.err = transferFailure(err, .download_failed);
         return;
     };
     progress.markFinishing();
 
-    const checksum_url = try alloc.print("{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform });
+    const checksum_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform });
     defer alloc.free(checksum_url);
 
     helpers.verifyChecksum(&client, archive_path, checksum_url, .{}) catch |err| {
@@ -241,7 +249,7 @@ fn upgradeWorkerInner(
         return;
     };
 
-    const extracted_bin = try alloc.print("{s}/fx", .{tmp_dir});
+    const extracted_bin = try fmt_rt.allocPrint(alloc, "{s}/fx", .{tmp_dir});
     defer alloc.free(extracted_bin);
 
     var self_exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -250,7 +258,7 @@ fn upgradeWorkerInner(
         return;
     };
 
-    helpers.replaceBinary(extracted_bin, self_exe) catch {
+    helpers.replaceBinary(alloc, extracted_bin, self_exe) catch {
         result.err = .replace_failed;
         return;
     };
@@ -368,7 +376,7 @@ fn formatProgressStatusLine(buf: []u8, snapshot: ProgressSnapshot, current: []co
         .found => blk: {
             const latest = latest_label orelse return null;
             var out: std.Io.Writer = .fixed(buf);
-            out.print("fx {s} -> {s}", .{ current, versionLabel(latest) }) catch return out.buffered();
+            fmt_rt.print(&out, "fx {s} -> {s}", .{ current, versionLabel(latest) }) catch return out.buffered();
             break :blk out.buffered();
         },
         .downloading_known => if (snapshot.total > 0)
@@ -385,7 +393,7 @@ fn formatProgressStatusLine(buf: []u8, snapshot: ProgressSnapshot, current: []co
 
 fn formatProgressLine(buf: []u8, percent: u8) []const u8 {
     var out: std.Io.Writer = .fixed(buf);
-    out.print("{d}%", .{percent}) catch return out.buffered();
+    fmt_rt.print(&out, "{d}%", .{percent}) catch return out.buffered();
     return out.buffered();
 }
 
@@ -409,6 +417,14 @@ const UpgradeError = enum {
 fn versionLabel(v: []const u8) []const u8 {
     if (v.len > 0 and v[0] != 'v') return v;
     return if (v.len > 1) v[1..] else v;
+}
+
+test "a canceled transfer ends the upgrade as canceled, and another failure as itself" {
+    try std.testing.expectEqual(UpgradeError.cancelled, transferFailure(error.Cancelled, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.cancelled, transferFailure(error.Cancelled, .download_failed));
+    try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.FetchFailed, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.download_failed, transferFailure(error.DownloadFailed, .download_failed));
+    try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.ProxyConnectFailed, .fetch_failed));
 }
 
 test "versionLabel strips lowercase v prefix" {

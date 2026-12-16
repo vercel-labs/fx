@@ -1,8 +1,234 @@
 # fx
 
-## 0.0.17
+## 0.0.20
 
 <!-- release:start -->
+
+**fx now runs Gemini on your Google AI Ultra plan or a Gemini API key. Long sessions use 3× less memory, and subagents auto-recover on resume.**
+
+### New Features
+
+- `fx login google` signs in with your Google AI Ultra plan, and `--api-key` or `GEMINI_API_KEY` uses a Gemini API key.
+- `/provider` offers Google sign-in and a Gemini API key next to AI Gateway.
+- `fx logout google` signs out on this device, and `--disconnect` also disconnects your Google Account from fx.
+- `fx theme set <name>` sets your theme from the command line, the same as `fx config set theme`.
+- `fx --control-dir <path> --control-key-fd <n>` lets another program send prompts and answer questions and approvals in a session through signed files, also across an update restart.
+
+### Improvements
+
+- After a closed window, `fx -c` and `--resume` continue each running subagent's turn instead of reporting it as interrupted.
+- A message you send while fx waits to retry a request goes with the next try, instead of sending a new request at once.
+- Esc during a retry wait ends the turn with `Cancelled`, without asking what fx can do differently.
+- In a turn with 600 tool steps, fx uses 3× less memory, 646 MB instead of 2.08 GB at its peak, and the screen keeps up with the model.
+- While a 600-step turn waits on a question, fx uses 6× less CPU, 9% to 16% instead of about 100%.
+- Opening a long chat uses less memory: a paged ACP load of an 11 MiB chat grows by 101.5 MiB instead of 841.2 MiB.
+- Chats that an older fx saved open faster after their first open.
+- A bare `@` lists your recent files first, then `AGENTS.md` and `CLAUDE.md`.
+- `@` search takes about 2 ms per key press instead of 40 ms in a workspace of 100,000 paths with accented or CJK names.
+- Failed edits count on their file's row, and a failed edit says why in plain words, also after a resume.
+- The activity row shows `Connecting N MCP servers` while MCP servers start.
+- An MCP server that gave up after 8 failed starts gets one more try on each new call.
+- `fx --resume <id>` asks before it opens a session that last worked in another folder.
+- ACP opens a session whose folder is gone in the folder `fx acp` runs in, and says so, instead of refusing it.
+- `fx models ls`, `/model`, and libfx's `listModels` list AI Gateway routers such as `vercel/auto`.
+- The agent knows your fx version and update channel, so it doesn't offer dev-channel options on stable.
+
+### Bug Fixes
+
+- While AI Gateway runs a search, each search row ends when its results arrive, and the answer reaches scrollback as it streams.
+- Typing right after `/trace` shows in under 100 ms instead of about 2.9 s, and `/quit` no longer waits for the trace.
+- A resumed session runs at the Fast or Ultrafast setting it was saved with, also after `/fast` or `/ultrafast`.
+- `/provider` and `/model` win over a launch's `--model`, so `fx --resume` keeps the model you picked.
+- A second instance keeps its provider and model when `/new` or `/clear` starts a fresh session.
+- `fx acp` takes each session's provider and model from `--provider`, the environment, and the settings of the session's folder, as `fx ask` does.
+- ACP answers a cancel during a model catalog load as cancelled, also for model and provider changes.
+- A prompt sent while you change a configured connection's key source goes out with that connection's key instead of failing.
+- Stopping a subagent's work stops only that work's turn, and `Cancelled` shows only on the turn it cancelled.
+- Over SSH or on a busy machine, fx starts right below the shell's text instead of leaving empty rows above it.
+- On macOS, Ctrl+C ends fx when the terminal stops reading its output.
+- fx no longer loses or repeats transcript rows after the terminal cuts a frame or a notice is rewritten.
+- Theme colors come back after prompts and resets, and a theme's inline code and links keep their background.
+- `@` with a folder that doesn't exist, such as `@ui/footer`, searches all files instead of showing `Directory unavailable`.
+- The `@` picker finds every file in repositories near its 100,000-file limit.
+- Recalling a prompt from history no longer opens the `$` skill list, so Enter sends the prompt.
+- `/model <id> <level>` keeps its spaces and works when the model list cannot load.
+- Word motion and word delete stop where macOS does, and `don't` moves as one word.
+- Ctrl+O over `/usage` or `/mcp` gives the menu back, as other menus do.
+- The Ultrafast notice shows below the reply it is about.
+- In piped `fx ask`, permission prompts, hook replies, and continued answers start on their own line.
+- Hook matchers treat a multi-byte character as one character, so `^é+$` matches `éé`.
+- MCP tool rows name the server and the tool in words, also after a resume with the servers gone.
+- When another fx drops an MCP login, this fx signs out too and asks you to log in again.
+- `fx doctor mcp` lists every configured server, names a config file it skips, and fails when it cannot read a config.
+- `/usage` and `fx usage` say when your team's plan has no usage reports, instead of saying AI Gateway refused your sign-in.
+- Typo hints for settings suggest current names, never retired or renamed ones.
+
+### Security
+
+- Programs that fx did not register, such as an inner fx's commands and hooks, no longer get the outer chat's `fx mcp call` access.
+- A launch's `--ask` applies to every instance it starts, and the picker's folder restart passes only a mode you chose.
+- A stopped turn that you resume from the session picker runs with its own session's profile.
+- fx wipes API keys and tokens from memory when a provider error or a Vercel reply quotes them, and keeps no copy of `VERCEL_TOKEN`.
+- fx masks the password in a URL that is joined to another URL without a space.
+
+### Breaking Changes
+
+- `fx acp --provider <name>` without `--model` refuses `initialize` when the settings name no model for that provider.
+
+<!-- release:end -->
+
+## 0.0.19
+
+**fx ships four new built-in themes. It now updates automatically and auto-recovers from a crashed turn. The resume picker lists a large profile 19× faster, in 0.40 s instead of 7.75 s.**
+
+### New Features
+
+- fx ships four named themes with light and dark variants, and `/theme` switches between them and your themes in `~/.fx/themes`.
+- `fx login` asks which provider to sign in to when it runs in a terminal.
+- A custom model connection can get its token from a program you name, with the `command` auth type.
+- `/trust` approves the MCP servers in a folder's `.mcp.json`, and fx says when a folder has servers that wait for it.
+- With `experimental.sandbox_execution` on, shell commands can run in a Vercel Sandbox, and fx finds the team and project itself.
+- Personal keyboard shortcuts bind a key to a command or a model preset, such as `fx config set shortcuts.ctrl+f /fast`.
+- `fx ask --stream-events` writes a JSON Lines event for each turn, tool call, and result as it happens.
+- A subagent that waits for approval asks its parent, and a wait that only you can resolve shows as a card in your view.
+- `subagent close` closes several subagents in one call.
+- `/copy` offers the commands, code blocks, tables, and other parts of your recent replies as targets.
+- With `experimental.monitor` on, the agent can watch a background command's new output, such as a CI watch, without polling.
+- ACP clients can run `/compact` and continue a turn that a crash or an upgrade restart stopped.
+- In Rex, fx sets up session resume by itself and names the Rex session after the chat title.
+- Cmd+V attaches a copied screenshot in Ghostty and kitty, and Ctrl+V pastes text when the clipboard has no image.
+- A libfx host can stop a running turn at its next safe point with `turn.yield()` and continue it later.
+
+### Improvements
+
+- The libfx Node addon ships 29% to 32% smaller on Linux.
+- On a profile with 16,105 sessions, the resume picker lists every session in 0.40 s instead of 7.75 s.
+- fx restarts for an update by itself when it is idle, and Ctrl+G can upgrade during a running turn.
+- Queued prompts and working subagents carry across a Ctrl+G restart, and a second Ctrl+G cancels a waiting restart.
+- After a crash, `fx -c` and `/resume` continue the stopped turn as the same turn, without asking first.
+- A safety review that fails for a network reason is sent again for up to two minutes before fx asks you.
+- `fx mcp call` waits its turn when fx is busy instead of failing, with up to 16 calls at once.
+- `fx acp` answers `initialize` about 180 ms sooner on AI Gateway, because it loads the model catalog in the background.
+- fx says which tools it left out of an MCP server's list, and why, and `/mcp` marks servers that are still loading.
+- `/effort` filters as you type, and `/usage` has a search like the other menus.
+- fx warns when it ignores `FX_GATEWAY_BASE_URL`.
+- `/trace` records sign-in refreshes, cache use, time to first output, and the provider of each model call.
+
+### Bug Fixes
+
+- Opening a session from the picker no longer freezes the screen.
+- A gateway connection that stops answering fails after 45 seconds and is resent, instead of waiting about 33 minutes on macOS or 15 on Linux.
+- When the terminal closes or hangs up, fx exits quietly and saves every running turn for the next launch, also during sign-in.
+- `fx ask` stopped with SIGTERM or SIGHUP continues its turn on the next launch.
+- Esc, Ctrl+C, and Ctrl+D close an open menu instead of exiting fx, and give back your draft.
+- fx no longer adds 10 blank lines when it starts or resumes a session.
+- An image stays in your draft when a subagent closes.
+
+### Security
+
+- `/trace` and crash reports mask secrets more completely, including secrets split across lines and inside URLs, tables, and quoted values.
+- fx wipes sign-in tokens, OAuth codes, and auth headers from memory before it frees them.
+- A paste can no longer answer an approval card or a sign-in prompt by accident, and sign-in pastes stay whole.
+- fx refuses deeply nested JSON from MCP servers, project files, and `fx mcp call` before it parses it.
+- A deny rule also blocks calls to the tool it takes away.
+- URLs with spaces or control characters are refused in MCP and sign-in settings.
+- Tool names, model ids, approval text, and table previews show as terminal-safe text.
+
+### Breaking Changes
+
+- The `startup_scrollback` setting is removed, and fx starts below the shell's output and leaves it on screen.
+
+## 0.0.18
+
+**Subagents are more reliable. The tool view is refreshed, with one short row per call. Your model's provider can compact long conversations, and replies show each word formatted as it arrives. Shell commands run 3.1× to 4.8× faster.**
+
+### Improvements
+
+- Subagents show what they are for, and whether they failed, stopped, or wait for you, in the agent list and `status`.
+- The main agent ends its turn after it sends work to a subagent, and the subagent's report starts its next turn.
+- Refused subagent calls tell the model what to try next.
+- Tool rows show file names instead of full paths, and a failed call fits on one line.
+- Related tool calls share one row, and a row of several commands names the newest ones.
+- A toolbox call's row names its tool while its arguments stream in.
+- The compaction row shows how much of the summary is written and counts its own time.
+- Ctrl+O opens at once after a compaction.
+- Streamed replies show each word formatted as it arrives, with the first word in a median 18.4 ms instead of 287.3 ms.
+- Shell commands run 3.1× to 4.8× faster with an MCP server configured.
+- `shell` can wait up to 5 minutes for a command when the model asks.
+- Long command output keeps its newest lines.
+- Captured shell commands return as soon as they end, and a model step no longer waits for the request watcher's 10 ms tick.
+- A shell result tells the model when its command's `fx mcp call` calls will stop working.
+- Shell results send the model an output handle only when the output was cut, so later requests carry less.
+- `fx doctor` finishes in about 7 s on a large profile where it ran for more than 14 minutes, and `--deep` keeps the full check.
+- fx resends a reply the content filter blocked up to three times before it asks you.
+- Retry reports in `fx ask --json` and ACP say why fx retried, and the session log keeps each retry.
+- `fx ask` shows a short header and a Thinking line, keeps scrollback on resize, and starts faster.
+- An MCP tool error gives the model the details the server sent, up to 8 KiB.
+- `$${VAR}` in an MCP config reaches the server as `${VAR}`.
+- MCP sign-outs that the server did not confirm keep the login and try again later.
+- fx says when it refuses an MCP server's tool list or login.
+- `read_file` reads a line field of 0 as unset.
+- A read skipped because of new folder rules tells the model to send it again.
+- The model picker leaves out a fast variant when Fast mode runs it.
+- `/trace` includes auto mode reviews, git state, settings, and skills.
+- Codex and custom `openai-responses` connections send the system prompt as the first input item, so later turns keep it in the prompt cache.
+
+### New Features
+
+- On models whose provider can compact a conversation, the provider writes the compaction, and fx keeps the newest 4 turns unchanged.
+- fx sessions in one profile share each stdio MCP server, so several terminals run one copy of it.
+- A stdio MCP server with no call for 10 minutes stops, and the next call starts it again.
+- `"shared": false` in a server's config keeps one copy per session.
+- fx saves a crash report to `~/.fx/diagnostics/last-crash.jsonl` when it stops on an error, a panic, or a segfault.
+- `fx ask --json` lists each subagent's usage in a `subagents` field.
+- `fx sessions --live --json` gives the process ID that holds each session.
+- `fx sessions ls` and `fx models ls` name the list commands, and the old forms still work.
+- `fx session fork <last|id>` copies a session into a new one and leaves the original running.
+- With `experimental.workspace_capture` on, fx saves the state of each turn's repositories at the turn's start and end.
+
+### Bug Fixes
+
+- Subagents keep working through ACP session switches, loads, and resumes, and keep their profile settings and approvals.
+- A stop or close right after a subagent finishes acts on the right work, and the main agent learns what it dropped.
+- Waits on subagents no longer hang when a subagent ends with nothing to report or cannot start.
+- Tool calls run and show when a model reuses a call ID or sends none.
+- A prompt sent right after a turn ends includes that turn.
+- fx no longer waits after every shell command, and `printf` with data that starts with `--` runs through the shell.
+- Closing the terminal while fx draws a frame saves the request for the next fx.
+- `fx ask` and ACP count usage over every main turn.
+- A waiting request continues with a login that another fx session saved.
+- Vercel login says when your team's Token Pass is active, instead of offering to buy it.
+- A content filter block that a provider sends as a stream error counts as a content filter block.
+- Tables break long words instead of widening a column, and recolor when the theme changes.
+- Rows stay in scrollback when a resumed agent opens, and cancelled calls keep their rows after a resume.
+- fx keeps running when the footer shrinks during a long turn.
+- MCP servers whose fields use JSON escapes, or send replies fx can't read, no longer stall or crash a call.
+- An MCP HTTP link that loses several calls in a row restarts.
+- `web_fetch` handles 204 and 304 responses.
+- Max effort goes to AI Gateway unchanged, and fx says when the Gateway leaves out an effort.
+- Tool calls after an answered question show in a new row below it.
+- The agent list shows how long a subagent's turn has run, not its current call.
+- `wait` no longer says no report will arrive while one is on its way.
+- A subagent status call no longer shows `Managing` for a moment.
+- A message from a subagent you typed on keeps who started its turn.
+- ACP sessions read the profile's MCP servers as the terminal app does: a bad entry is skipped and the others load.
+- `fx status` and `fx doctor` show a profile's good MCP servers when one entry is bad.
+- `fx mcp call list` and `search` say a server needs its variable, not a login.
+
+### Security
+
+- `/trace` masks secrets that a cut or a screen wrap splits.
+- fx refuses to load v1 session folders that other users can write.
+
+### Breaking Changes
+
+- `fx setup` and `/setup` are removed; use `fx login vercel --api-key` and `/provider`.
+- `fx mcp --profile` and `/allowlist user` and `local` are removed; use `--global`, `global`, and `workspace`.
+- fx no longer reads the `statusLine` and `notifications` settings; rename them to `status_line` and `sound`.
+- `"*": "deny"`, `"web_fetch": "deny"`, and `"web_fetch": "ask"` now apply to every `web_fetch` call.
+- ACP ends a prompt that the content filter blocks with `stopReason: "refused"` and a message, instead of a `ModelError` JSON-RPC error.
+
+## 0.0.17
 
 **Subagents now work alongside you: switch between agents and run several fx instances in one window. Vercel Token Pass is now first-class in fx. Tool definitions 48.0% smaller, and 82.0% of later input from the prompt cache, up from 61.3%.**
 
@@ -163,8 +389,7 @@
 - `fx ask --verbose` and `FLASH_SYNC_UPDATES` are removed; use `FX_SYNC_UPDATES`.
 - Esc during a retry ends the turn, and the separate Esc-to-pause is gone.
 - `fx ask --json` and ACP report recovery as `state`, `attempt`, `need`, and `message`.
-
-<!-- release:end -->
+- A libfx host tool now receives an argument whose `inputSchema` type is number, boolean, array, or object as that type, not as JSON text, so it must not `JSON.parse` it.
 
 ## 0.0.16
 

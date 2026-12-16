@@ -4,10 +4,11 @@ const model_provider = @import("../config/model_provider.zig");
 const session_layout = @import("../session/session_layout.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_model_bytes: usize = 256;
+pub const max_model_bytes: usize = durable_model.max_bytes;
 pub const max_prompt_bytes: usize = 64 * 1024;
 pub const max_message_bytes: usize = 64 * 1024;
 pub const max_agent_name_bytes: usize = 64;
@@ -23,6 +24,7 @@ pub const QueuedMessage = struct {
     root_user_intent_context: []u8 = &.{},
     root_user_messages: [][]u8 = &.{},
     root_user_evidence_complete: bool = false,
+    continues_yielded: bool = false,
     created_at_ms: i64,
 
     pub fn deinit(self: *QueuedMessage, alloc: Allocator) void {
@@ -54,7 +56,6 @@ pub const AdmissionSnapshot = struct {
     grants: []types.PermissionGrant,
     permission_state: session_permission_state.State = .{},
     integration_names: [][]u8,
-    authority_generation: u64 = 0,
     mcp_view: ?mcp_access.View = null,
 
     /// An owned copy, made the way `captureAdmission` makes the original.
@@ -72,7 +73,6 @@ pub const AdmissionSnapshot = struct {
             .grants = self.grants,
             .permission_state = self.permission_state,
             .integration_names = self.integration_names,
-            .authority_generation = self.authority_generation,
             .mcp_view = self.mcp_view,
         });
     }
@@ -104,7 +104,6 @@ pub const AdmissionInput = struct {
     grants: []const types.PermissionGrant = &.{},
     permission_state: session_permission_state.State = .{},
     integration_names: []const []const u8 = &.{},
-    authority_generation: u64 = 0,
     mcp_view: ?mcp_access.View = null,
 };
 
@@ -121,7 +120,7 @@ pub fn captureAdmission(
 ) AdmissionError!AdmissionSnapshot {
     validateId(input.parent_id) catch return error.InvalidAdmissionItem;
     validateId(input.source_id) catch return error.InvalidAdmissionItem;
-    validateBoundedText(input.model, max_model_bytes) catch return error.InvalidModel;
+    durable_model.validate(input.model) catch return error.InvalidModel;
     // Integration names mirror the parent's MCP catalog, which is already
     // bounded per server by the MCP tool limits, so they carry no count cap.
     if (input.tool_names.len > max_admission_items or
@@ -182,7 +181,6 @@ pub fn captureAdmission(
         .grants = grants,
         .permission_state = permission_state,
         .integration_names = integration_names,
-        .authority_generation = input.authority_generation,
         .mcp_view = mcp_view,
     };
 }
@@ -267,6 +265,52 @@ test "captured admission owns independent authority slices" {
     try std.testing.expectEqualStrings("read_file", snapshot.tool_names[0]);
 }
 
+test "a subagent model override of exactly the durable model bound is admitted" {
+    const alloc = std.testing.allocator;
+    const bound_model: [1024]u8 = @splat('m');
+    var snapshot = try captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &bound_model,
+        .effort = .auto,
+    });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(bound_model.len, snapshot.model.len);
+}
+
+test "a subagent model override up to the durable model bound is admitted and a longer one is refused" {
+    const alloc = std.testing.allocator;
+    const accepted_model: [300]u8 = @splat('m');
+    var snapshot = try captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &accepted_model,
+        .effort = .auto,
+    });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(accepted_model.len, snapshot.model.len);
+    const refused_model: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidModel, captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &refused_model,
+        .effort = .auto,
+    }));
+}
+
+test "a subagent model override with a control byte or an outer space is refused by the saved model rule" {
+    const alloc = std.testing.allocator;
+    const refused = [_][]const u8{ "x\r\ny", "x\ty", " openai/gpt-5", "openai/gpt-5\n" };
+    for (refused) |model| {
+        try std.testing.expectError(error.InvalidModel, captureAdmission(alloc, .{
+            .parent_id = "01J00000000000000000000000",
+            .source_id = "01J00000000000000000000000",
+            .model = model,
+            .effort = .auto,
+        }));
+    }
+}
+
 test "admission accepts more integration names than the admission item cap" {
     const alloc = std.testing.allocator;
     var names: [max_admission_items + 1][]const u8 = undefined;
@@ -314,7 +358,6 @@ test "a cloned admission owns copies of every field" {
         .effort = .auto,
         .permission_mode = .ask,
         .tool_names = &tools,
-        .authority_generation = 7,
     });
     var copy = try original.clone(alloc);
     defer copy.deinit(alloc);
@@ -325,5 +368,4 @@ test "a cloned admission owns copies of every field" {
     try std.testing.expectEqual(types.PermissionMode.ask, copy.permission_mode);
     try std.testing.expectEqual(@as(usize, 2), copy.tool_names.len);
     try std.testing.expectEqualStrings("grep_files", copy.tool_names[1]);
-    try std.testing.expectEqual(@as(u64, 7), copy.authority_generation);
 }

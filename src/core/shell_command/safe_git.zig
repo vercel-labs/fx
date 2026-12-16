@@ -9,10 +9,14 @@
 //! TLA+ model: `tests/tla/shell_command/GitAdmission.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const indexer = @import("../indexer/indexer.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const repo_path = @import("../shared/repo_path.zig");
 
 const Allocator = std.mem.Allocator;
@@ -194,22 +198,59 @@ pub fn appendCommand(
     });
 }
 
+const prelude_args_src = [_][]const u8{
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+};
+const prelude_args = packed_words.pack(prelude_args_src);
+
+const filter_programs_src = [_][]const u8{ "clean", "smudge", "process" };
+const filter_programs = packed_words.pack(filter_programs_src);
+
+const inherited_env_keys_src = [_][]const u8{
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+};
+const inherited_env_keys = packed_words.pack(inherited_env_keys_src);
+
+const trusted_executables_src = switch (builtin.target.os.tag) {
+    .windows => [_][]const u8{
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\bin\\git.exe",
+    },
+    else => [_][]const u8{
+        "/usr/bin/git",
+        "/bin/git",
+        "/usr/local/bin/git",
+        "/opt/homebrew/bin/git",
+        "/opt/local/bin/git",
+        "/run/current-system/sw/bin/git",
+    },
+};
+const trusted_executables = packed_words.pack(trusted_executables_src);
+
+fn appendPackedArgs(arena: Allocator, argv: *std.ArrayList([]const u8), args: []const u8) Allocator.Error!void {
+    var iter: packed_words.Iter = .{ .bytes = args };
+    while (iter.next()) |arg| try argv.append(arena, arg);
+}
+
 fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Ready) Allocator.Error!void {
-    try argv.appendSlice(arena, &.{
-        ready.executable,
-        "--no-pager",
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "log.showSignature=false",
-    });
+    try argv.append(arena, ready.executable);
+    try appendPackedArgs(arena, argv, &prelude_args);
     for (ready.filter_names) |name| {
-        for ([_][]const u8{ "clean", "smudge", "process" }) |program| {
+        var prog_iter: packed_words.Iter = .{ .bytes = &filter_programs };
+        while (prog_iter.next()) |program| {
             try argv.append(arena, "-c");
-            try argv.append(arena, try arena.print("filter.{s}.{s}=", .{ name, program }));
+            try argv.append(arena, try fmt_rt.allocPrint(arena, "filter.{s}.{s}=", .{ name, program }));
         }
     }
     try appendHooksOff(arena, argv, ready.hook_names);
@@ -244,7 +285,8 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try map.put("GIT_PAGER", "cat");
     try map.put("PAGER", "cat");
-    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM" }) |key| {
+    var key_iter: packed_words.Iter = .{ .bytes = &inherited_env_keys };
+    while (key_iter.next()) |key| {
         if (io_mod.getenv(key)) |value| try map.put(key, value);
     }
     return map;
@@ -253,21 +295,8 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
 /// The first git found at a fixed system location. git from PATH is never
 /// used, because PATH can include directories a repository controls.
 fn trustedExecutable() ?[]const u8 {
-    const candidates = switch (builtin.target.os.tag) {
-        .windows => &[_][]const u8{
-            "C:\\Program Files\\Git\\cmd\\git.exe",
-            "C:\\Program Files\\Git\\bin\\git.exe",
-        },
-        else => &[_][]const u8{
-            "/usr/bin/git",
-            "/bin/git",
-            "/usr/local/bin/git",
-            "/opt/homebrew/bin/git",
-            "/opt/local/bin/git",
-            "/run/current-system/sw/bin/git",
-        },
-    };
-    for (candidates) |candidate| {
+    var iter: packed_words.Iter = .{ .bytes = &trusted_executables };
+    while (iter.next()) |candidate| {
         const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), candidate, .{ .follow_symlinks = true }) catch continue;
         if (stat.kind == .file) return candidate;
     }
@@ -344,7 +373,11 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
 /// failed. Memory belongs to `arena`.
 fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
     var env = try environment(arena);
-    const result = std.process.run(arena, io_mod.getIo(), .{
+    // N1008: a scheduled monitor's git command is planned on the input loop,
+    // and its plan runs these checks there.
+    const known = input_loop_guard.beginKnownWait(.safe_git_check, &.{.process_run_child});
+    defer known.end();
+    const result = process_group.runChild(arena, io_mod.getIo(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
         .environ_map = &env,
@@ -428,6 +461,24 @@ pub const StoreReady = struct {
     /// Names of hooks that global or system config defines with
     /// `hook.<name>.command`; each store command turns them off.
     hook_names: []const []const u8 = &.{},
+    /// The store whose own hooks `hook_names` already holds (`scopeStore`).
+    /// A command for exactly this store skips listing them again; a command
+    /// for any other store lists its own.
+    scope: ?StoreScope = null,
+
+    fn scopedTo(self: StoreReady, store: Store) bool {
+        const scope = self.scope orelse return false;
+        return std.mem.eql(u8, scope.git_dir, store.git_dir) and
+            std.mem.eql(u8, scope.index_file, store.index_file) and
+            std.mem.eql(u8, scope.work_tree, store.work_tree);
+    }
+};
+
+/// The paths that set a store command's config context.
+const StoreScope = struct {
+    git_dir: []const u8,
+    index_file: []const u8,
+    work_tree: []const u8,
 };
 
 /// Most bytes a `git config --name-only --list` reply may have.
@@ -458,7 +509,7 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
 fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
     for (names) |name| {
         try argv.append(arena, "-c");
-        try argv.append(arena, try arena.print("hook.{s}.enabled=false", .{name}));
+        try argv.append(arena, try fmt_rt.allocPrint(arena, "hook.{s}.enabled=false", .{name}));
     }
 }
 
@@ -745,15 +796,33 @@ pub fn runStore(arena: Allocator, ready: StoreReady, store: Store, command: Stor
     return runStoreWith(arena, ready, store, command, limits, &base, capture_path);
 }
 
-fn runStoreWith(
-    arena: Allocator,
-    ready: StoreReady,
-    store: Store,
-    command: StoreCommand,
-    limits: Limits,
-    base: *std.process.Environ.Map,
-    route_path: []const u8,
-) StoreError!Outcome {
+pub const ScopedStore = union(enum) { ready: StoreReady, failed: Failure };
+
+/// `ready` with the hooks config defines for `store` listed once, in the
+/// store's own context, so a run of commands against that one store, such
+/// as one capture's, need not list them before each command. The listing is
+/// a snapshot: config written after it is not seen until the next one, so a
+/// scoped handle is meant for one short run and is not kept between them.
+/// Memory belongs to `arena`.
+pub fn scopeStore(arena: Allocator, ready: StoreReady, store: Store, limits: Limits) StoreError!ScopedStore {
+    var base = try environment(arena);
+    return scopeStoreWith(arena, ready, store, limits, &base, capture_path);
+}
+
+fn scopeStoreWith(arena: Allocator, ready: StoreReady, store: Store, limits: Limits, base: *std.process.Environ.Map, route_path: []const u8) StoreError!ScopedStore {
+    try putStoreEnvironment(base, store, route_path);
+    var scoped = ready;
+    scoped.hook_names = switch (try storeHookNames(arena, ready, store, base, limits)) {
+        .names => |names| names,
+        .failed => |failure| return .{ .failed = failure },
+    };
+    scoped.scope = .{ .git_dir = store.git_dir, .index_file = store.index_file, .work_tree = store.work_tree };
+    return .{ .ready = scoped };
+}
+
+/// Points `base` at `store` the way every store command runs: its git dir,
+/// capture index and worktree, the capture identity, and the fixed PATH.
+fn putStoreEnvironment(base: *std.process.Environ.Map, store: Store, route_path: []const u8) StoreError!void {
     try blockLazyFetch(base);
     for ([_][]const u8{ store.git_dir, store.index_file, store.work_tree, store.scratch_dir }) |dir| {
         if (!std.Io.Dir.path.isAbsolute(dir)) return error.InvalidArgument;
@@ -766,6 +835,18 @@ fn runStoreWith(
     try base.put("GIT_AUTHOR_EMAIL", capture_identity_email);
     try base.put("GIT_COMMITTER_NAME", capture_identity_name);
     try base.put("GIT_COMMITTER_EMAIL", capture_identity_email);
+}
+
+fn runStoreWith(
+    arena: Allocator,
+    ready: StoreReady,
+    store: Store,
+    command: StoreCommand,
+    limits: Limits,
+    base: *std.process.Environ.Map,
+    route_path: []const u8,
+) StoreError!Outcome {
+    try putStoreEnvironment(base, store, route_path);
     var argv: std.ArrayList([]const u8) = .empty;
     var input: std.ArrayList(u8) = .empty;
     var has_input = false;
@@ -821,7 +902,7 @@ fn runStoreWith(
                 try argv.appendSlice(arena, &.{ "-p", parent });
             }
             // The `@` form: git rejects a bare small number as an ambiguous date.
-            const date = try arena.print("@{d} +0000", .{commit.unix_seconds});
+            const date = try fmt_rt.allocPrint(arena, "@{d} +0000", .{commit.unix_seconds});
             try base.put("GIT_AUTHOR_DATE", date);
             try base.put("GIT_COMMITTER_DATE", date);
             try input.appendSlice(arena, commit.message);
@@ -880,9 +961,10 @@ fn runStoreWith(
         .repack => try argv.appendSlice(arena, &.{ "repack", "-a", "-d", "-k", "-q", "-n", "--no-write-bitmap-index" }),
     }
     // Config can define hooks for this store alone, such as through a global
-    // `includeIf "gitdir:"`, so they are listed in the store's own context.
+    // `includeIf "gitdir:"`, so they are listed in the store's own context,
+    // unless `scopeStore` already listed them there for this store.
     var store_ready = ready;
-    store_ready.hook_names = switch (try storeHookNames(arena, ready, store, base, limits)) {
+    if (!ready.scopedTo(store)) store_ready.hook_names = switch (try storeHookNames(arena, ready, store, base, limits)) {
         .names => |names| names,
         .failed => |failure| return .{ .failed = failure },
     };
@@ -906,7 +988,7 @@ fn runStoreWith(
         .gc => "--expire=now",
         // git prunes an object whose modification second is at or before
         // the expiry, so the second before the locks keeps every later one.
-        .gc_locked => |gc| try arena.print("--expire=@{d}", .{gc.locked_unix - 1}),
+        .gc_locked => |gc| try fmt_rt.allocPrint(arena, "--expire=@{d}", .{gc.locked_unix - 1}),
         else => null,
     };
     if (prune_expire != null and outcome.result == .ok) {
@@ -944,7 +1026,7 @@ fn listRepositoryWith(
         .tracked => &.{ "ls-files", "-z", "--full-name", "--stage", "-v", "--", ":/" },
         .untracked => &.{ "ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ":/" },
     });
-    if (skip_folder) |folder| try argv.append(arena, try arena.print(":(top,literal,exclude){s}", .{folder}));
+    if (skip_folder) |folder| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,literal,exclude){s}", .{folder}));
     return runBounded(arena, argv.items, cwd, base, null, null, limits);
 }
 
@@ -1180,38 +1262,41 @@ const HeadCheck = union(enum) {
     failed: Failure,
 };
 
+const store_prelude_args_src = [_][]const u8{
+    "--no-pager",
+    "--no-optional-locks",
+    "--no-replace-objects",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
+    // and protocol.allow=never makes any fetch fail before it starts a
+    // transport.
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "core.logAllRefUpdates=false",
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "index.sparse=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "log.showSignature=false",
+};
+const store_prelude_args = packed_words.pack(store_prelude_args_src);
+
 fn appendStorePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: StoreReady, conversions: Conversions) Allocator.Error!void {
-    try argv.appendSlice(arena, &.{
-        ready.executable,
-        "--no-pager",
-        "--no-optional-locks",
-        "--no-replace-objects",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
-        // and protocol.allow=never makes any fetch fail before it starts a
-        // transport.
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "core.logAllRefUpdates=false",
-        "-c",
-        "core.splitIndex=false",
-        "-c",
-        "core.untrackedCache=false",
-        "-c",
-        "index.sparse=false",
-        "-c",
-        "gc.auto=0",
-        "-c",
-        "maintenance.auto=false",
-        "-c",
-        "commit.gpgSign=false",
-        "-c",
-        "log.showSignature=false",
-    });
+    try argv.append(arena, ready.executable);
+    try appendPackedArgs(arena, argv, &store_prelude_args);
     try appendHooksOff(arena, argv, ready.hook_names);
     if (conversions.file_mode) |value| try argv.appendSlice(arena, &.{ "-c", if (value) "core.fileMode=true" else "core.fileMode=false" });
     if (conversions.symlinks) |value| try argv.appendSlice(arena, &.{ "-c", if (value) "core.symlinks=true" else "core.symlinks=false" });
@@ -1334,13 +1419,17 @@ fn runBoundedWithStderr(
         .stderr = .pipe,
     };
     if (comptime has_process_groups) options.pgid = 0;
-    var child = std.process.spawn(io, options) catch |err| switch (err) {
+    const spawned = process_group.spawn(io, options, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .result = .{ .failed = .spawn_failed } },
     };
+    var child = spawned.child;
     var finished = false;
     defer {
         if (!finished) terminateGroup(&child);
+        // Before the kill below reaps a child left running; one the wait
+        // reaped was released there.
+        process_group.release(spawned.slot);
         child.kill(io);
     }
 
@@ -1387,6 +1476,7 @@ fn runBoundedWithStderr(
         },
         else => return .{ .result = .{ .failed = .read_failed } },
     };
+    process_group.release(spawned.slot);
     finished = true;
     const stdout = try reader.toOwnedSlice(0);
     const stderr = try reader.toOwnedSlice(1);
@@ -1691,6 +1781,26 @@ test "safe git blocks a repository fsmonitor" {
     try repo.plain(repo.repo, &.{ "config", "core.fsmonitor", repo.sentinel });
     try repo.write("repo/a.txt", "one\n");
     try repo.expectBlocked(repo.repo, .status, &.{"--short"}, &.{ "status", "--short" });
+}
+
+test "safe git's own checks on the input loop stay inside their listed wait" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+
+    // As a scheduled monitor's `git status` is planned at its launch (N1008).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+    const prepared = prepare(arena_state.allocator(), repo.repo);
+    const reports_after = input_loop_guard.reportCountForTest();
+    const stale_after = input_loop_guard.staleReportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expect((try prepared) == .ready);
+    try std.testing.expectEqual(reports, reports_after);
+    try std.testing.expectEqual(stale, stale_after);
 }
 
 test "safe git blocks repository hooks" {
@@ -2242,6 +2352,98 @@ test "safe git store commands turn off a hook a global include adds only for the
     const commit = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "capture\n", .unix_seconds = 7 } });
     _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = commit, .old = null } });
     try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+}
+
+test "safe git store commands for a scoped store list its hooks once, and another store's again" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+    const head = try repo.plainOutput(repo.repo, &.{ "rev-parse", "HEAD" });
+    var fixture = try StoreFixture.init(repo);
+    try repo.write("hooks.inc", try repo.arena.print("[hook \"inc\"]\n\tcommand = {s}\n\tevent = post-index-change\n\tevent = reference-transaction\n", .{repo.sentinel}));
+    try repo.write("home/.gitconfig", try repo.arena.print("[includeIf \"gitdir:{s}\"]\n\tpath = {s}\n", .{ fixture.store.git_dir, try repo.path("hooks.inc") }));
+    // A wrapper around the trusted git that logs every run, so the test can
+    // count hook listings.
+    const calls = try repo.path("git-calls.log");
+    const wrapper = try repo.path("git-wrapper.sh");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = wrapper,
+        .data = try repo.arena.print("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{s}'\nexec '{s}' \"$@\"\n", .{ calls, fixture.ready.executable }),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    fixture.ready.executable = wrapper;
+    const listings = struct {
+        fn count(path: []const u8, arena: Allocator) !usize {
+            const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+                error.FileNotFound => return 0,
+                else => return err,
+            };
+            return std.mem.count(u8, text, "config -z --name-only --list");
+        }
+    };
+
+    var env = try repo.childEnvironment(.{ .safe = null });
+    fixture.ready = switch (try scopeStoreWith(repo.arena, fixture.ready, fixture.store, .{}, &env, fixture.path)) {
+        .ready => |value| value,
+        .failed => return error.TestUnexpectedFailure,
+    };
+    // The one listing ran in the store's own context, so it found the hook
+    // the include adds only for the store.
+    var saw_inc = false;
+    for (fixture.ready.hook_names) |name| {
+        if (std.mem.eql(u8, name, "inc")) saw_inc = true;
+    }
+    try std.testing.expect(saw_inc);
+    try std.testing.expectEqual(@as(usize, 1), try listings.count(calls, repo.arena));
+
+    _ = try fixture.ok(.{ .read_tree = head });
+    try repo.write("repo/a.txt", "ten\n");
+    _ = try fixture.ok(.{ .add_remove = &.{"a.txt"} });
+    const tree = try fixture.ok(.write_tree);
+    const commit = try fixture.ok(.{ .commit_tree = .{ .tree = tree, .parent = null, .message = "capture\n", .unix_seconds = 7 } });
+    _ = try fixture.ok(.{ .update_ref = .{ .ref = "refs/fx/sessions/s1/w", .new = commit, .old = null } });
+    // The commands listed nothing more, and the hook never ran.
+    try std.testing.expectEqual(@as(usize, 1), try listings.count(calls, repo.arena));
+    try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+
+    // A command for another store, here another capture index, lists that
+    // store's hooks itself.
+    var other = fixture;
+    other.store.index_file = try repo.path("other-index");
+    _ = try other.ok(.{ .read_tree = head });
+    try std.testing.expectEqual(@as(usize, 2), try listings.count(calls, repo.arena));
+    try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+}
+
+test "safe git scoped store handle matches only the store with the same git dir, index and worktree" {
+    const store: Store = .{
+        .git_dir = "/s/store.git",
+        .index_file = "/s/index",
+        .work_tree = "/w",
+        .scratch_dir = "/s/scratch",
+    };
+    const scoped: StoreReady = .{
+        .executable = "/usr/bin/git",
+        .scope = .{ .git_dir = "/s/store.git", .index_file = "/s/index", .work_tree = "/w" },
+    };
+    try std.testing.expect(scoped.scopedTo(store));
+
+    var other_git_dir = store;
+    other_git_dir.git_dir = "/t/store.git";
+    try std.testing.expect(!scoped.scopedTo(other_git_dir));
+
+    var other_index = store;
+    other_index.index_file = "/t/index";
+    try std.testing.expect(!scoped.scopedTo(other_index));
+
+    var other_work_tree = store;
+    other_work_tree.work_tree = "/t";
+    try std.testing.expect(!scoped.scopedTo(other_work_tree));
+
+    const unscoped: StoreReady = .{ .executable = "/usr/bin/git" };
+    try std.testing.expect(!unscoped.scopedTo(store));
 }
 
 test "safe git capture store stops a slow trusted filter at its deadline" {
@@ -3125,11 +3327,19 @@ test "safe git parses fuzzed index listings and version lines without inventing 
     });
 }
 
+test "every saved input of the safe_git_output fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").safe_git_output, safe_git_output_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzGitOutput` reads. A saved input past it
+/// reads as empty.
+const safe_git_output_buffer_bytes = 4096;
+
 fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [safe_git_output_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     _ = classifyVersionAtLeast(bytes, minimum_minor);
     const entries = parseStageListing(arena, bytes) catch return;
@@ -3148,5 +3358,21 @@ fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expectEqual(a.mode, b.mode);
         try std.testing.expectEqual(a.assume_unchanged, b.assume_unchanged);
         try std.testing.expectEqual(a.skip_worktree, b.skip_worktree);
+    }
+}
+
+test "safe_git packed argument and path tables match source lists" {
+    const cases = .{
+        .{ prelude_args_src, &prelude_args },
+        .{ filter_programs_src, &filter_programs },
+        .{ inherited_env_keys_src, &inherited_env_keys },
+        .{ trusted_executables_src, &trusted_executables },
+        .{ store_prelude_args_src, &store_prelude_args },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqual(u8, @typeInfo(@TypeOf(case[1].*)).array.child);
+        var iter: packed_words.Iter = .{ .bytes = case[1] };
+        for (case[0]) |expected| try std.testing.expectEqualStrings(expected, iter.next().?);
+        try std.testing.expect(iter.next() == null);
     }
 }

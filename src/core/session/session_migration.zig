@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -70,7 +71,7 @@ pub fn loadSchemaV3ReadOnly(
     var events = try openSessionFile(session_dir, "events.jsonl", .read_only);
     defer events.close(io_mod.getIo());
     const generation = try session_replay.readFirstGeneration(alloc, events);
-    const watermark_name = try alloc.print("commit.{s}.json", .{
+    const watermark_name = try fmt_rt.allocPrint(alloc, "commit.{s}.json", .{
         std.fmt.bytesToHex(generation, .lower),
     });
     defer alloc.free(watermark_name);

@@ -100,4 +100,35 @@ for (const cancelAt of ["permission.request", "permission.resolve"]) {
   assert.deepEqual(approvals, [], "approval escaped after callback cancellation");
   await agent.close();
 }
-console.log("core output framing passed: fragmented UTF-8, isolation, ordering, invalid and bounded records");
+// The core sends libfx no context notice, so the engine passes on every
+// text chunk as it came, also model text that starts with "[context]".
+{
+  const chunks = ["[context] is the word the model wrote", "\n\n[context] and again after a blank line"];
+  let handler, exit;
+  const runtime = {
+    exited: new Promise((resolve) => { exit = resolve; }),
+    setLineHandler(value) { handler = value; },
+    write(data) {
+      const message = JSON.parse(data);
+      const deliver = (value) => queueMicrotask(() => handler(value));
+      if (message.method === "initialize") deliver({ id: message.id, result: {} });
+      if (message.method === "libfx/new") deliver({ id: message.id, result: { sessionId: "session" } });
+      if (message.method === "session/prompt") {
+        for (const text of chunks) {
+          deliver({ method: "session/update", params: { sessionId: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+        }
+        deliver({ id: message.id, result: { stopReason: "end_turn" } });
+      }
+    },
+    abortHostEffects() {},
+    closeStdin() { exit(0); },
+  };
+  const agent = await createFxEngine({ apiKey: "text-fixture", runtimeFactory: () => runtime });
+  const turn = agent.prompt("say it");
+  const deltas = [];
+  for await (const event of turn) if (event.type === "text_delta") deltas.push(event.delta);
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.deepEqual(deltas, chunks);
+  await agent.close();
+}
+console.log("core output framing passed: fragmented UTF-8, isolation, ordering, invalid and bounded records, text as sent");

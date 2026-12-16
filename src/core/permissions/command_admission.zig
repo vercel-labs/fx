@@ -3,6 +3,8 @@ const auto_classifier = @import("auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const launch = @import("../runner/runner.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 
 pub const CommandExecutionMode = enum {
@@ -16,6 +18,23 @@ pub const CommandContext = struct {
     target_os: std.Target.Os.Tag,
     environment: command_environment.Environment = .legacy,
     execution_mode: CommandExecutionMode = .captured,
+    /// Where the command runs. Settings decide it before admission.
+    placement: command_environment.Placement = .local,
+    /// For `.isolated`, the profile that runs it. Null means the profile named `default`.
+    placement_profile: ?[]const u8 = null,
+    /// The provider launch for a placed command. It is configuration, not
+    /// identity, so `AdmissionFingerprint` leaves it out.
+    sandbox: ?*const launch.Launch = null,
+    /// The call's timeout, passed to a built-in run (spec L1). Null when the call
+    /// sets none. Like `sandbox`, it is configuration, so `AdmissionFingerprint`
+    /// leaves it out.
+    timeout_ms: ?usize = null,
+    /// Monitor recurrence bound into the admission fingerprint so single-command
+    /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
+    monitor_kind: command_environment.MonitorKind = .none,
+    monitor_every: ?[]const u8 = null,
+    /// Optional `until` pattern disclosed to ask prompts and auto review.
+    monitor_until: ?[]const u8 = null,
 };
 
 pub const AdmissionFingerprint = struct {
@@ -24,6 +43,10 @@ pub const AdmissionFingerprint = struct {
     target_os: std.Target.Os.Tag,
     environment: command_environment.Environment = .legacy,
     execution_mode: CommandExecutionMode = .captured,
+    placement: command_environment.Placement = .local,
+    placement_profile: ?[]const u8 = null,
+    monitor_kind: command_environment.MonitorKind = .none,
+    monitor_every: ?[]const u8 = null,
 
     pub fn init(ctx: CommandContext) AdmissionFingerprint {
         return .{
@@ -32,6 +55,10 @@ pub const AdmissionFingerprint = struct {
             .target_os = ctx.target_os,
             .environment = ctx.environment,
             .execution_mode = ctx.execution_mode,
+            .placement = ctx.placement,
+            .placement_profile = ctx.placement_profile,
+            .monitor_kind = ctx.monitor_kind,
+            .monitor_every = ctx.monitor_every,
         };
     }
 
@@ -40,7 +67,11 @@ pub const AdmissionFingerprint = struct {
             std.mem.eql(u8, self.resolved_cwd, ctx.resolved_cwd) and
             self.target_os == ctx.target_os and
             self.environment.eql(ctx.environment) and
-            self.execution_mode == ctx.execution_mode;
+            self.execution_mode == ctx.execution_mode and
+            self.placement == ctx.placement and
+            sameProfile(self.placement_profile, ctx.placement_profile) and
+            self.monitor_kind == ctx.monitor_kind and
+            sameOptionalSlice(self.monitor_every, ctx.monitor_every);
     }
 
     pub fn eql(self: AdmissionFingerprint, other: AdmissionFingerprint) bool {
@@ -50,9 +81,35 @@ pub const AdmissionFingerprint = struct {
             .target_os = other.target_os,
             .environment = other.environment,
             .execution_mode = other.execution_mode,
+            .placement = other.placement,
+            .placement_profile = other.placement_profile,
+            .monitor_kind = other.monitor_kind,
+            .monitor_every = other.monitor_every,
         });
     }
 };
+
+fn sameOptionalSlice(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+/// Whether a run at `placement` and `profile` keeps the placement that
+/// `fingerprint` admitted. The rest of the context is checked where the run
+/// is routed, so a cwd that resolves to another path here does not refuse it.
+pub fn keepsPlacement(
+    fingerprint: AdmissionFingerprint,
+    placement: command_environment.Placement,
+    profile: ?[]const u8,
+) bool {
+    return fingerprint.placement == placement and sameProfile(fingerprint.placement_profile, profile);
+}
+
+/// A null profile is the profile named `default`, so the two match.
+fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
+    return std.mem.eql(u8, a orelse "default", b orelse "default");
+}
 
 pub const ShellAuthorizationSource = enum {
     configured_rule,
@@ -64,6 +121,8 @@ pub const ShellAuthorizationSource = enum {
     auto_classifier,
     yolo,
     js_host,
+    /// A user's PreToolUse hook approved the call.
+    hook,
 };
 
 pub const CommandExecutionAuthority = union(enum) {
@@ -94,23 +153,42 @@ pub const ToolExecutionAuthority = union(enum) {
     vision_paths: VisionPathExecutionAuthority,
 };
 
-pub const HumanApprovalProvenance = enum {
+const HumanApprovalKind = enum {
     none,
     once,
     always,
 };
 
+/// How a person answered a permission prompt, and the shell approval epoch the
+/// answer was given under. A run-time recheck judges the approval by that
+/// epoch, so a refresh after the answer asks again.
+pub const HumanApprovalProvenance = struct {
+    kind: HumanApprovalKind,
+    shell_epoch: u64,
+};
+
+pub const no_human_approval: HumanApprovalProvenance = .{ .kind = .none, .shell_epoch = 0 };
+
 pub const PermissionOutcome = struct {
     decision: types.ToolPermissionDecision = .policy_denied,
     execution_authority: ?ToolExecutionAuthority = null,
-    human_approval: HumanApprovalProvenance = .none,
+    human_approval: HumanApprovalProvenance = no_human_approval,
     denial_reason: ?types.ToolPermissionDenialReason = null,
     requirement: ?PermissionRequirement = null,
     tool_failure: ?[]const u8 = null,
+    display_output: ?[]const u8 = null,
     feedback: ?[]const u8 = null,
     /// Owned by the allocator passed to the permission request.
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
+    /// For an unavailable review: why no decision came, in words for the
+    /// person a prompt asks. Owned by the allocator passed to the permission
+    /// request.
+    review_explanation: ?[]const u8 = null,
+    /// The permission name admission judged an MCP tool's call by
+    /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
+    /// names the same tool. Borrowed from the permission request's allocator.
+    mcp_permission: ?types.McpPermission = null,
 };
 
 pub const PermissionRequirement = enum {
@@ -123,12 +201,16 @@ pub const DefaultApproval = union(enum) {
     approval_required: command_effect.ApprovalReason,
 };
 
+/// Out of memory is returned: a plan read as a planning failure loses the
+/// plan's reason, such as `unsafe_git`, and an automatic routine command could
+/// then be approved without it.
 pub fn defaultForRunCommand(
     alloc: std.mem.Allocator,
     command_ctx: CommandContext,
     permission_mode: types.PermissionMode,
-) DefaultApproval {
+) std.mem.Allocator.Error!DefaultApproval {
     const requires_shell_authority = command_ctx.execution_mode == .tty or
+        command_ctx.monitor_kind == .scheduled or
         switch (command_ctx.environment) {
             .user => true,
             .clean => permission_mode != .auto,
@@ -137,13 +219,13 @@ pub fn defaultForRunCommand(
     if (requires_shell_authority) {
         return .{ .approval_required = .dynamic_shell };
     }
-    var admission = command_effect.plan(
+    var admission = try command_effect.plan(
         alloc,
         command_ctx.command,
         command_ctx.resolved_cwd,
         false,
         command_ctx.target_os,
-    ) catch return .{ .approval_required = .planning_failure };
+    );
     defer admission.deinit(alloc);
 
     return switch (admission) {
@@ -158,7 +240,7 @@ test "normalized default emits direct-only only for a direct plan" {
         .resolved_cwd = "/workspace",
         .target_os = .macos,
     };
-    const direct = defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
+    const direct = try defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
     switch (direct) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(direct_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
@@ -171,7 +253,7 @@ test "normalized default emits direct-only only for a direct plan" {
     };
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        defaultForRunCommand(std.testing.allocator, write_ctx, .ask).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, write_ctx, .ask)).approval_required,
     );
 }
 
@@ -185,7 +267,7 @@ test "explicit user environment always requires shell authority" {
     for ([_]types.PermissionMode{ .auto, .ask }) |permission_mode| {
         try std.testing.expectEqual(
             command_effect.ApprovalReason.dynamic_shell,
-            defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode).approval_required,
+            (try defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode)).approval_required,
         );
     }
 }
@@ -197,19 +279,63 @@ test "explicit clean environment is direct only in automatic mode" {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    const automatic = defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
+    const automatic = try defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
     switch (automatic) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(clean_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
     }
     try std.testing.expectEqual(
         command_effect.ApprovalReason.dynamic_shell,
-        defaultForRunCommand(std.testing.allocator, clean_ctx, .ask).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, clean_ctx, .ask)).approval_required,
     );
     var write_ctx = clean_ctx;
     write_ctx.command = "touch created.txt";
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        defaultForRunCommand(std.testing.allocator, write_ctx, .auto).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, write_ctx, .auto)).approval_required,
     );
+}
+
+fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
+    const clean_ctx = CommandContext{
+        .command = "pwd",
+        .resolved_cwd = "/workspace",
+        .target_os = .macos,
+        .environment = .{ .clean = "/bin/zsh" },
+    };
+    switch (try defaultForRunCommand(alloc, clean_ctx, .auto)) {
+        .direct_only => {},
+        .approval_required => return error.TestExpectedDirectOnly,
+    }
+}
+
+test "out of memory in the plan is returned, never read as a planning failure" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkCleanPlanAllocationFailures, .{});
+}
+
+test "admission fingerprint binds the placement" {
+    const local: CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
+    var remote = local;
+    remote.placement = .remote;
+    var isolated = local;
+    isolated.placement = .isolated;
+
+    const fingerprint = AdmissionFingerprint.init(local);
+    try std.testing.expect(fingerprint.matches(local));
+    try std.testing.expect(!fingerprint.matches(remote));
+    try std.testing.expect(!fingerprint.matches(isolated));
+    try std.testing.expect(!AdmissionFingerprint.init(remote).eql(AdmissionFingerprint.init(isolated)));
+
+    var media = isolated;
+    media.placement_profile = "media";
+    var open = isolated;
+    open.placement_profile = "open";
+    var named_default = isolated;
+    named_default.placement_profile = "default";
+
+    const media_fingerprint = AdmissionFingerprint.init(media);
+    try std.testing.expect(media_fingerprint.matches(media));
+    try std.testing.expect(!media_fingerprint.matches(open));
+    try std.testing.expect(!AdmissionFingerprint.init(isolated).matches(media));
+    try std.testing.expect(AdmissionFingerprint.init(isolated).matches(named_default));
 }

@@ -6,12 +6,29 @@
  *
  * Requires: tmux installed and available in PATH.
  */
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { FX_BIN, REPO_ROOT, providerVersionTestEnv } from "../evals/eval-helpers";
+import { basename, join, resolve } from "node:path";
+import {
+  CREDENTIAL_ENV_KEYS,
+  DEFAULT_UNSET_ENV_KEYS,
+  FX_BIN,
+  fxChildEnv,
+  plainEnv,
+  fxEnvChanges,
+  PANE_OWN_ENV_KEYS,
+  REPO_ROOT,
+  refuseCopiedEnv,
+  refuseFxChildEnv,
+} from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+
+// A pane inherits the tmux server's environment, which a developer's shell
+// may have filled, so a test's tmux launch drops the same names as every
+// other launcher of fx.
+export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-helpers";
 
 let sessionCounter = 0;
 
@@ -19,34 +36,11 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const AUTH_ENV_KEYS = [
-  "AI_GATEWAY_API_KEY",
-  "VERCEL_OIDC_TOKEN",
-] as const;
-const DEFAULT_UNSET_ENV_KEYS = [
-  ...AUTH_ENV_KEYS,
-  "FX_TEST_GATEWAY_CHAT_URL",
-  "FX_TEST_GATEWAY_MODELS_URL",
-  "FX_TEST_GATEWAY_CREDITS_URL",
-  "FX_TEST_UPGRADE_BASE_URL",
-  "FX_PERMISSION_MODE",
-  "FX_HOME",
-  // A pane inherits the tmux server's environment, which a developer's shell
-  // may have filled: their terminal recording would start on every test's fx,
-  // and the bridge of the fx session that started the server would point
-  // `fx mcp call` at that session.
-  "FX_DEBUG_RECORD",
-  "FX_DEBUG_RECORD_SILENT_BANNER",
-  "FX_RECORD",
-  "FX_RECORD_INPUT",
-  "FX_MCP_CALL_SOCKET",
-  "FX_MCP_CALL_TOKEN",
-] as const;
-const MIRRORED_ENV_KEYS = [
+/// Names a pane takes from this process when the test does not set them.
+/// A name on `DEFAULT_UNSET_ENV_KEYS` never belongs here.
+export const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
-  "FX_MAX_AGENT_STEPS",
-  "FX_MODEL",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {
@@ -59,6 +53,120 @@ export function terminalFixtureShell(): string {
     if (existsSync(path)) return path;
   }
   throw new Error("terminal fixtures require Bash or zsh");
+}
+
+/// The tmux option that starts a server with no config file, so a developer's
+/// tmux.conf cannot change a test's server. It acts only when the call starts
+/// the server: a server that already runs keeps the config it loaded.
+export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
+
+/// The tmux server of this test process. Every tmux command a test runs names
+/// a server of the test's own with `-L`, and tmux reads `TMUX` only for a
+/// command that names no server, so no test reaches the default server or
+/// the one `TMUX` names: a test never touches the developer's tmux. Each
+/// `TmuxSession` runs here unless it asks for a server of its own, and
+/// ci-run-files.sh keeps each file's servers under its own `TMUX_TMPDIR`.
+/// The tmux-helpers.test.ts check refuses a tmux command in `tests/` or
+/// `benchmarks/` that does not go through `tmux`, `tmuxArgv`,
+/// `tmuxShellCommand`, `tmuxStatus`, or `TmuxSession`.
+export const TEST_TMUX_SERVER = `fx-e2e-${process.pid}`;
+
+/// `server`, refused when it is tmux's own server name, `default`, or holds a
+/// slash, which `-L` would read as a path to another server's socket.
+function privateServer(server: string): string {
+  if (server === "" || server === "default" || server.includes("/")) {
+    throw new Error(`a test's tmux server needs a name of its own, not ${JSON.stringify(server)}`);
+  }
+  return server;
+}
+
+// tmux's own options that take a value.
+const TMUX_VALUE_OPTIONS = "cfLST";
+
+/// The index of tmux's command in `args`, past tmux's own options and their
+/// values, read by tmux's option rules: each letter of a cluster in turn,
+/// and a letter that takes a value takes the rest of the cluster, or the next
+/// word when it ends the cluster, so `-fList.conf` is one option with its
+/// value and `-uf /dev/null -L x` reaches `-L`. A server option, `-L` or
+/// `-S`, is refused: the server comes only from the helper's own `-L`. Every
+/// word up to the command must be plain text.
+function commandIndex(args: readonly (string | ShellWord)[]): number {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index];
+    if (typeof arg !== "string") throw new Error("a shell word may only follow tmux's command");
+    if (arg === "--") return index + 1;
+    if (!arg.startsWith("-") || arg === "-") return index;
+    index += 1;
+    for (let at = 1; at < arg.length; at += 1) {
+      const letter = arg[at];
+      if (letter === "L" || letter === "S") {
+        throw new Error(`a test names its tmux server with the server option, not with ${JSON.stringify(arg)}`);
+      }
+      if (!TMUX_VALUE_OPTIONS.includes(letter)) continue;
+      if (at === arg.length - 1) {
+        if (index < args.length && typeof args[index] !== "string") throw new Error("a shell word may only follow tmux's command");
+        index += 1;
+      }
+      break;
+    }
+  }
+  return index;
+}
+
+/// `args`, refused when an option before its command names a server
+/// (`commandIndex`).
+function commandArgs(args: readonly string[]): readonly string[] {
+  commandIndex(args);
+  return args;
+}
+
+/// `-L server` before `args`.
+function tmuxServerArgs(args: readonly string[], server: string): string[] {
+  return ["-L", privateServer(server), ...commandArgs(args)];
+}
+
+export type TmuxRunOptions = ExecFileSyncOptions & { server?: string };
+
+/// Runs tmux with `args` on `server`, this process's by default, and returns
+/// what `execFileSync` returns for `options`.
+export function tmux(args: readonly string[], options: TmuxRunOptions & { encoding: BufferEncoding }): string;
+export function tmux(args: readonly string[], options?: TmuxRunOptions): Buffer;
+export function tmux(args: readonly string[], options: TmuxRunOptions = {}): string | Buffer {
+  const { server = TEST_TMUX_SERVER, ...rest } = options;
+  return execFileSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest);
+}
+
+/// The exit status of tmux with `args` on `server`, or null when it did not
+/// exit, such as when tmux is missing.
+export function tmuxStatus(args: readonly string[], options: SpawnSyncOptions & { server?: string } = {}): number | null {
+  const { server = TEST_TMUX_SERVER, ...rest } = options;
+  return spawnSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest).status;
+}
+
+/// `tmux -L server args...` as an argv, for a spawn such as a client that
+/// attaches to a session.
+export function tmuxArgv(args: readonly string[], server: string = TEST_TMUX_SERVER): string[] {
+  return ["tmux", ...tmuxServerArgs(args, server)];
+}
+
+/// A word of a shell command line that the shell reads as written, such as
+/// `"$target"` or a caller's keys for send-keys. It may only follow tmux's
+/// command, where an option is the command's own.
+export type ShellWord = { readonly shell: string };
+
+export function shellWord(shell: string): ShellWord {
+  return { shell };
+}
+
+/// `tmux -L 'server' args...` as one shell command line, each argument quoted
+/// but a `shellWord`. The words up to the command are plain, and none names a
+/// server (`commandIndex`), so no word the shell expands can name one either.
+export function tmuxShellCommand(args: readonly (string | ShellWord)[], server: string = TEST_TMUX_SERVER): string {
+  const command = args[commandIndex(args)];
+  if (typeof command !== "string") throw new Error("a tmux shell command needs its command as a plain word");
+  const words = args.map((arg) => (typeof arg === "string" ? shellQuote(arg) : arg.shell));
+  return ["tmux", "-L", shellQuote(privateServer(server)), ...words].join(" ");
 }
 
 const TMUX_RAW_PASTE_FLAGS = (() => {
@@ -79,6 +187,48 @@ export function tmuxRawPasteFlags(): readonly string[] {
   return TMUX_RAW_PASTE_FLAGS;
 }
 
+/// Whether tmux's error says that the server it was asked about does not run:
+/// its socket refuses the connection or is not there. A test's server exits
+/// once its last session ends.
+export function tmuxReportsServerGone(stderr: string): boolean {
+  return /^no server running on |^error connecting to .* \((?:No such file or directory|Connection refused)\)$/m.test(stderr);
+}
+
+const PANE_STATUS_FORMAT = "#{pane_id}:#{pane_dead}:#{pane_dead_status}";
+
+/// What tmux answered for `PANE_STATUS_FORMAT`, or the error it printed.
+export type PaneStatusReply = { output: string } | { error: string };
+
+/// Whether the pane at `target` is dead, and its command's exit status when
+/// known, from tmux's `reply`. A pane whose session or whole server is gone
+/// is dead, with `recordedStatus()`, the status the observer wrote. Any other
+/// tmux error throws: it says nothing about the pane, so it must not read as
+/// an exit.
+export function paneStatusFromTmux(
+  target: string,
+  reply: PaneStatusReply,
+  recordedStatus: () => number | null,
+): { dead: boolean; status: number | null } {
+  if ("error" in reply) {
+    if (!tmuxReportsServerGone(reply.error)) throw new Error(`tmux could not report pane ${target}: ${reply.error}`);
+    return { dead: true, status: recordedStatus() };
+  }
+  const [paneId, dead, status] = reply.output.trim().split(":");
+  // display-message exits 0 for a target it cannot find, with no pane_id.
+  if (!paneId) return { dead: true, status: recordedStatus() };
+  const parsed = status && status.length > 0 ? parseInt(status, 10) : null;
+  const parsedStatus = parsed !== null &&
+      Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 255
+    ? parsed
+    : null;
+  return {
+    dead: dead === "1",
+    status: dead === "1" && parsedStatus === null
+      ? recordedStatus()
+      : parsedStatus,
+  };
+}
+
 export function paneExitMatches(
   pane: { dead: boolean; status: number | null },
   expectedStatus: number,
@@ -90,6 +240,91 @@ export function isVolatileTokenStatusRow(line: string): boolean {
   return /^\s*(?:(?:\d+s|\d+m \d+s|\d+h \d{2}m) )?\(↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?\)$/.test(
     line,
   );
+}
+
+/// A process tool, such as ps, pgrep or lsof, that failed in a way that says
+/// nothing about the process, such as a missing tool or exit status 2. A
+/// caller must not read that as "no process", because a check that must
+/// fail would then pass at once.
+export class ProcessToolFailed extends Error {}
+
+/// A process tool that did not answer: its deadline ended it, or a signal did.
+export class ProcessToolDidNotAnswer extends ProcessToolFailed {}
+
+/// One run of a process tool, from Bun.spawnSync or node's spawnSync.
+type ToolRun = {
+  exitCode?: number | null;
+  signalCode?: string | null;
+  exitedDueToTimeout?: boolean;
+  status?: number | null;
+  signal?: string | null;
+  error?: Error;
+};
+
+/// `run` when the tool answered with 0 or 1: pgrep's 1 for no match and
+/// ps's 1 for no such process keep their meaning. Throws
+/// ProcessToolDidNotAnswer, naming `label`, when it timed out or a signal
+/// ended it, and ProcessToolFailed for any other failure, such as a missing
+/// tool or exit status 2, which say nothing about the process either. The
+/// timeout is checked first: a tool that its deadline's SIGTERM makes exit
+/// 1 did not answer. Bun.spawnSync then gives exitCode 1 and
+/// exitedDueToTimeout, and node's spawnSync gives status 1 and ETIMEDOUT.
+/// The run's own error, if any, is the cause.
+export function answeredToolRun<T extends ToolRun>(run: T, label: string): T {
+  const failure = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  const signal = run.signalCode ?? run.signal ?? null;
+  const status = "exitCode" in run ? run.exitCode : run.status;
+  if (failure === "ETIMEDOUT" || run.exitedDueToTimeout) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ETIMEDOUT`, { cause: run.error });
+  }
+  if (signal || (!failure && (status === null || status === undefined))) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${signal ? `ended by ${signal}` : "no exit status"}`, { cause: run.error });
+  }
+  if (failure || (status !== 0 && status !== 1)) {
+    throw new ProcessToolFailed(`${label} failed: ${failure ?? `exit status ${status}`}`, { cause: run.error });
+  }
+  return run;
+}
+
+/// For an execFileSync whose catch reads a failed run as "nothing found":
+/// returns only for the tool's own "nothing found", exit status 1, so the
+/// catch keeps its meaning. Throws ProcessToolDidNotAnswer when the run
+/// timed out (ETIMEDOUT) or a signal ended it, also when the tool exited 1
+/// on its deadline's SIGTERM, and ProcessToolFailed for any other failure,
+/// such as a missing tool (ENOENT) or exit status 2. Each keeps `error` as
+/// its cause.
+export function rethrowUnlessNothingFound(error: unknown, label: string): void {
+  const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+  if (code === "ETIMEDOUT" || signal) {
+    throw new ProcessToolDidNotAnswer(`${label} did not answer: ${code === "ETIMEDOUT" ? "ETIMEDOUT" : `ended by ${signal}`}`, { cause: error });
+  }
+  if (status === 1 && code === undefined) return;
+  throw new ProcessToolFailed(`${label} failed: ${code ?? `exit status ${status}`}`, { cause: error });
+}
+
+/// Pure: whether the state letters `ps -o stat=` shows for a process say it
+/// still runs. "" is no process. A zombie (`Z`) has ended, and so has a
+/// process its parent is reaping now (`X`, or `x` on Linux 2.6.33 to 3.13),
+/// which Linux shows for a moment after `Z`, so a check that took only `Z`
+/// could see an ended process run again. fx reads the same letters
+/// (`process_tree.zig` `linuxStateHasExited`).
+export function psStateRuns(state: string): boolean {
+  const letters = state.trim();
+  return letters.length > 0 && !"ZXx".includes(letters[0]!);
+}
+
+/// Whether `pid` still runs, by its `ps -o stat=` state (`psStateRuns`): a
+/// process that ended but that no parent reaped yet counts as ended. Throws,
+/// as `answeredToolRun` does, when `ps` does not answer. It takes only the
+/// pid, so it can be a callback, as in `pids.filter(processRuns)`.
+export function processRuns(pid: number): boolean {
+  return processRunsBy("ps", pid);
+}
+
+/// `processRuns`, asking the `ps` at `ps`, for a test that plants one.
+export function processRunsBy(ps: string, pid: number): boolean {
+  const run = answeredToolRun(spawnSync(ps, ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
+  return psStateRuns(run.stdout ?? "");
 }
 
 export function parseSingleChildPid(output: string, parentPid: number): number {
@@ -113,8 +348,11 @@ function processCommandLine(pid: number): string {
     return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
     });
-  } catch {
+  } catch (error) {
+    // ps exits 1 for a process that is gone; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -ww -o args= -p ${pid}`);
     return "";
   }
 }
@@ -151,6 +389,95 @@ export function composerContains(pane: string, text: string): boolean {
 
 export function hasEmptyComposer(pane: string): boolean {
   return pane.split("\n").some(isEmptyComposerLine);
+}
+
+const LIVE_TURN_STATUS_ROW =
+  /^(?:•\s+|\s*)(?:Working|Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// The row of a prompt or a turn that waits to start, with its seconds (`Name.words` in src/core/wait/wait.zig).
+const LIVE_WAIT_ROW =
+  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+// Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
+const LIVE_TURN_RECOVERY_ROWS = [
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+];
+
+// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
+const MAX_STATUS_ROW_LINES = 3;
+// A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
+const STEERING_BANNER_LINE = /^┋(?: |$)/;
+// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
+const LIVE_CAUSE_ROW_ENDINGS = [
+  /· retrying in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
+  /· retrying \(try \d+\)/,
+];
+// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+// Rows that end the turn: the expired-wait diagnostic and the stopped row.
+const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
+
+function statusRowAboveComposer(pane: string): string[] {
+  const lines = pane.split("\n");
+  let composerTop = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (isComposerLine(lines[i]!)) {
+      composerTop = i;
+      while (composerTop > 0 && isComposerLine(lines[composerTop - 1]!)) {
+        composerTop -= 1;
+      }
+      break;
+    }
+  }
+  let end = composerTop - 1;
+  while (end >= 0) {
+    while (end >= 0 && lines[end]!.trim().length === 0) {
+      end -= 1;
+    }
+    if (end < 0) return [];
+    let start = end;
+    while (start > 0 && lines[start - 1]!.trim().length > 0) {
+      start -= 1;
+    }
+    let rowEnd = end;
+    while (rowEnd >= start && STEERING_BANNER_LINE.test(lines[rowEnd]!)) {
+      rowEnd -= 1;
+    }
+    if (rowEnd < start) {
+      end = start - 1;
+      continue;
+    }
+    if (rowEnd - start + 1 > MAX_STATUS_ROW_LINES) return [];
+    return lines.slice(start, rowEnd + 1);
+  }
+  return [];
+}
+
+function isLiveCauseStatusRow(row: string[]): boolean {
+  const first = row[0];
+  if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
+  // fx breaks a wrapped row at a space, or inside a word wider than the row, so read each break both ways.
+  let joined = [first];
+  for (const line of row.slice(1)) {
+    const continuation = line.replace(/^  /, "");
+    joined = joined.flatMap((text) => [`${text} ${continuation}`, text + continuation]);
+  }
+  if (joined.some((text) => TERMINAL_CAUSE_ROW.test(text))) return false;
+  return joined.some(
+    (text) => LIVE_EXPIRED_WAIT_START.test(text) || LIVE_CAUSE_ROW_ENDINGS.some((ending) => ending.test(text)),
+  );
+}
+
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+export function turnSettled(pane: string): boolean {
+  if (
+    LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_WAIT_ROW.test(pane) ||
+    LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
+  ) {
+    return false;
+  }
+  return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -255,9 +582,9 @@ export function reviewedActionEvidence(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  if (!instruction) throw new Error("review request has no permission_review instruction");
-  const action = instruction.slice(instruction.lastIndexOf("\naction: "));
+  const reviewData = texts.find((text) => text.includes("<review_data"));
+  if (!reviewData) throw new Error("review request has no review_data block");
+  const action = reviewData.slice(reviewData.lastIndexOf("\naction: "));
   const line = action.split("\n").find((entry) => /^(command|arguments_json|path): /.test(entry));
   if (!line) throw new Error("review request has no reviewed action line");
   return line
@@ -441,7 +768,7 @@ export type FakeGatewayOptions = {
   // Answers usage GETs (`/v1/report`, `/ai-gateway/usage-report`, ChatGPT's
   // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
   // usage-fakes.ts. Null falls through to the routes below.
-  usage?: (url: URL, request: Request) => Response | null;
+  usage?: (url: URL, request: Request) => Response | null | Promise<Response | null>;
   // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
   // the gateway). Defaults to a clear Jev decision.
   evaluationResponse?: FakeGatewayResponse;
@@ -488,85 +815,96 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  // The client port of each completion request. Requests on one TCP
+  // connection share its port, so the distinct ports count the connections
+  // that carried completions.
+  const completionPorts = new Set<number>();
+  // The replies still out, each with a way to end it. `stop()` ends them, so a
+  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // A reply leaves the set as soon as it settles, so finished replies are not kept.
+  const pending = new Set<() => void>();
+  const handle = async (req: Request): Promise<Response> => {
+    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+      modelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const models = typeof options.models === "function"
+        ? await options.models(req)
+        : options.models;
+      if (models instanceof Response) return models;
+      return Response.json({
+        data: models ?? [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+        }],
+      });
+    }
+    if (req.method === "GET" && options.usage) {
+      const answer = await options.usage(new URL(req.url), req);
+      if (answer) return answer;
+    }
+    if (
+      req.method === "POST" &&
+      new URL(req.url).pathname === "/v4/ai/evaluation-model"
+    ) {
+      evaluationRequests.push({
+        body: await req.text(),
+        headers: new Headers(req.headers),
+      });
+      // Mirrors the real AI Gateway evaluation-model envelope: camelCase
+      // usage and confidence under providerMetadata.typesafe.
+      const evaluationResponse = options.evaluationResponse ??
+        Response.json({
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "clear",
+              probabilities: { clear: 0.99, caution: 0.01 },
+            },
+          },
+          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+          usage: { inputTokens: 100, outputTokens: 10 },
+          warnings: [],
+          providerMetadata: {
+            typesafe: { confidence: { decision: 0.97 } },
+          },
+        });
+      return typeof evaluationResponse === "function"
+        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
+        : evaluationResponse;
+    }
+    if (req.method !== "POST") return new Response("not found", { status: 404 });
+    const body = await req.text();
+    const headers = new Headers(req.headers);
+    if (body.includes("\"permission_decision\"")) {
+      const confirmation = confirmations.replay(body);
+      if (confirmation) {
+        confirmationRequests.push({ body, headers });
+        return confirmation;
+      }
+      classifierRequests.push({ body, headers });
+      const next = classifierResponses.shift();
+      const response = next
+        ? typeof next === "function" ? await next(body) : next
+        : options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : fakeGatewayPermissionDecision("clear");
+      return confirmations.record(body, response);
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) {
+      titleRequests.push({ body, headers });
+      const next = titleResponses.shift();
+      if (next) return typeof next === "function" ? await next(body, headers) : next;
+      return fakeGatewayTitleDefault();
+    }
+    requests.push({ body, headers });
+    const port = server.requestIP(req)?.port;
+    if (port !== undefined) completionPorts.add(port);
+    return nextCompletion(body);
+  };
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
-        modelRequests.push({ headers: new Headers(req.headers), url: req.url });
-        const models = typeof options.models === "function"
-          ? await options.models(req)
-          : options.models;
-        if (models instanceof Response) return models;
-        return Response.json({
-          data: models ?? [{
-            id: FAKE_GATEWAY_MODEL,
-            type: "language",
-            tags: ["tool-use"],
-          }],
-        });
-      }
-      if (req.method === "GET" && options.usage) {
-        const answer = options.usage(new URL(req.url), req);
-        if (answer) return answer;
-      }
-      if (
-        req.method === "POST" &&
-        new URL(req.url).pathname === "/v4/ai/evaluation-model"
-      ) {
-        evaluationRequests.push({
-          body: await req.text(),
-          headers: new Headers(req.headers),
-        });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
-        const evaluationResponse = options.evaluationResponse ??
-          Response.json({
-            answers: {
-              decision: {
-                type: "choice",
-                choice: "clear",
-                probabilities: { clear: 0.99, caution: 0.01 },
-              },
-            },
-            rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-            usage: { inputTokens: 100, outputTokens: 10 },
-            warnings: [],
-            providerMetadata: {
-              typesafe: { confidence: { decision: 0.97 } },
-            },
-          });
-        return typeof evaluationResponse === "function"
-          ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-          : evaluationResponse;
-      }
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
-      const body = await req.text();
-      const headers = new Headers(req.headers);
-      if (body.includes("\"permission_decision\"")) {
-        const confirmation = confirmations.replay(body);
-        if (confirmation) {
-          confirmationRequests.push({ body, headers });
-          return confirmation;
-        }
-        classifierRequests.push({ body, headers });
-        const next = classifierResponses.shift();
-        const response = next
-          ? typeof next === "function" ? await next(body) : next
-          : options.classifierDecision === "caution"
-            ? fakeGatewayHeldDecision()(body)
-            : fakeGatewayPermissionDecision("clear");
-        return confirmations.record(body, response);
-      }
-      if (body.includes(TITLE_GENERATION_MARKER)) {
-        titleRequests.push({ body, headers });
-        const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body, headers) : next;
-        return fakeGatewayTitleDefault();
-      }
-      requests.push({ body, headers });
-      return nextCompletion(body);
-    },
+    fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -580,8 +918,19 @@ function serveFakeGateway(
     requestCount() {
       return requests.length;
     },
+    // How many TCP connections carried the completion requests.
+    completionConnectionCount() {
+      return completionPorts.size;
+    },
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
+    // `server.stop(true)` closes every connection at once, so fx sees a closed
+    // connection as before, and the replies ended here go nowhere.
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -635,19 +984,41 @@ export function startDynamicFakeGateway(
 
 // Serves a fake update channel whose "new" artifact is a wrapper script that
 // logs its argv to argvLogPath and execs the real FX_BIN, so upgrade relaunch
-// tests can drive the handoff without shipping a second binary.
+// tests can drive the handoff without shipping a second binary. The relaunched
+// fx, which the fake upgrade installs, runs with `relaunchEnv`'s variables,
+// such as its own FX_RECORD tape. Each dev revision's wrapper names its
+// revision in a comment, and `setRevision` publishes a newer dev build.
 export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
     revision?: string;
+    /** The dev release's build number in dev.json; left out when unset. */
+    build?: number;
+    relaunchEnv?: Record<string, string>;
   } = {},
-): { baseUrl: string; stop: () => void } {
-  const artifactDir = join(root, "release-artifact");
-  const wrapperPath = join(artifactDir, "fx");
-  const archivePath = join(root, "fx.tar.gz");
-  mkdirSync(artifactDir);
-  const script = `#!/bin/sh
+): {
+  baseUrl: string;
+  setRevision: (revision: string, build?: number) => void;
+  /** How many times fx has read dev.json. */
+  devChecks: () => number;
+  stop: () => void;
+} {
+  const relaunchExports = Object.entries(options.relaunchEnv ?? {})
+    .map(([name, value]) => {
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) throw new Error(`relaunchEnv name ${name} is not a shell variable name`);
+      return `export ${name}=${shellQuote(value)}\n`;
+    })
+    .join("");
+  const archives = new Map<string, { archive: Buffer; checksum: string }>();
+  const archiveFor = (revision: string) => {
+    const built = archives.get(revision);
+    if (built) return built;
+    const artifactDir = join(root, `release-artifact-${revision}`);
+    const archivePath = join(root, `fx-${revision}.tar.gz`);
+    mkdirSync(artifactDir);
+    const script = `#!/bin/sh
+# fake fx release ${revision}
 {
   printf '%s' "$0"
   for arg in "$@"; do
@@ -655,53 +1026,197 @@ export function startUpgradeServer(
   done
   printf '\\n'
 } >> ${shellQuote(argvLogPath)}
-exec ${shellQuote(FX_BIN)} "$@"
+${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 `;
-  writeFileSync(wrapperPath, script);
-  chmodSync(wrapperPath, 0o755);
-  const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
-  if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    writeFileSync(join(artifactDir, "fx"), script);
+    chmodSync(join(artifactDir, "fx"), 0o755);
+    const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
+    if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    const archive = readFileSync(archivePath);
+    const entry = { archive, checksum: createHash("sha256").update(archive).digest("hex") };
+    archives.set(revision, entry);
+    return entry;
+  };
 
-  const archive = readFileSync(archivePath);
-  const checksum = createHash("sha256").update(archive).digest("hex");
   const platform = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
-  const revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let build = options.build;
+  let devChecks = 0;
+  const stableRevision = revision;
+  archiveFor(revision);
   const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
-  const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
+      const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
       if (path === "/latest.txt") return new Response("v9.9.9\n");
       if (path === "/dev.json") {
-        return Response.json({ version: "9.9.9", commit: revision });
+        devChecks += 1;
+        return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
       }
-      if (path === stableArchiveRoute || path === devArchiveRoute) {
-        return new Response(archive);
-      }
-      if (path === `${stableArchiveRoute}.sha256` || path === `${devArchiveRoute}.sha256`) {
-        return new Response(`${checksum}\n`);
-      }
+      if (path === stableArchiveRoute) return new Response(archiveFor(stableRevision).archive);
+      if (path === devArchiveRoute) return new Response(archiveFor(revision).archive);
+      if (path === `${stableArchiveRoute}.sha256`) return new Response(`${archiveFor(stableRevision).checksum}\n`);
+      if (path === `${devArchiveRoute}.sha256`) return new Response(`${archiveFor(revision).checksum}\n`);
       return new Response("not found", { status: 404 });
     },
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
+    setRevision: (next: string, nextBuild?: number) => {
+      archiveFor(next);
+      revision = next;
+      build = nextBuild;
+    },
+    devChecks: () => devChecks,
     stop: () => server.stop(true),
   };
 }
 
+// Sessions that have not been killed. killLiveTmuxSessions ends them when the
+// test run ends, even when a timed-out test's body is still waiting.
+const liveSessions = new Set<TmuxSession>();
+
+/// Builds the `tmux new-session` command, credential `-e` flags, and private
+/// launcher script for a pane. Non-credential env overrides and unsets live in
+/// `launchScript` instead of `tmuxCommand`, so a large environment that a test
+/// gives TmuxSession, such as the many variables of a CI runner, never exceeds
+/// tmux's 16 KiB `MAX_IMSGSIZE` command limit. Credentials stay in
+/// `sessionEnvArgs` (`-e KEY=VALUE`) only and never appear in `launchScript`
+/// or `tmuxCommand`.
+export function buildTmuxLaunchCommand(opts: {
+  cmd: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  stderrPath?: string;
+  exitStatusPath: string;
+  launchScriptPath: string;
+  startGate?: string;
+  inheritedEnv?: Record<string, string | undefined>;
+}): {
+  sessionEnvArgs: string[];
+  launchScript: string;
+  tmuxCommand: string;
+} {
+  const inherited = opts.inheritedEnv ?? process.env;
+  refuseFxChildEnv(
+    "TmuxSession",
+    opts.env,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). TmuxSession adds the rest " +
+      "of the environment itself.",
+  );
+  refuseCopiedEnv(
+    "TmuxSession",
+    opts.env,
+    inherited,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) output is " +
+      "refused too, since it would put the whole shell environment in that file.",
+  );
+  const env = localCreditsEnv(opts.env);
+  const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
+  const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  // The pane keeps the TMUX and TMUX_PANE that its own server set.
+  const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key) || PANE_OWN_ENV_KEYS.includes(key) ? [] : ["-u", shellQuote(key)]
+  );
+  const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
+  );
+  const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key)
+      ? []
+      : [[key, inherited[key]] as const]
+  );
+  const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const defaultArgs = [
+    ["FX_DISABLE_KEYCHAIN", "1"],
+    ["FX_TEST_SKIP_ONBOARDING", "1"],
+    ...Object.entries(fxEnvChanges().set),
+    // fx panics if it makes a network request on the input loop.
+    ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
+  ].flatMap(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const envArgs = [
+    ...unsetArgs,
+    ...mirroredUnsetArgs,
+    ...defaultUnsetArgs,
+    ...defaultArgs,
+    ...mirroredAssignmentArgs,
+    ...assignmentArgs,
+  ];
+  const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
+  const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
+  // Match buildObservedCommand's prior behavior: omit `exec` when stderrPath is
+  // unset so compound commands with `;` (e.g. `fx logout ...; echo ...; sleep 60`)
+  // still run their trailing statements.
+  const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
+  const observedCmd = buildObservedCommand(
+    `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
+    opts.stderrPath,
+    opts.exitStatusPath,
+    opts.cwd,
+  );
+  const tmuxCommand = opts.startGate
+    ? `tmux wait-for ${shellQuote(opts.startGate)} && exec ${observedCmd}`
+    : observedCmd;
+  return { sessionEnvArgs, launchScript, tmuxCommand };
+}
+
 export class TmuxSession {
   readonly name: string;
-  private readonly socketName?: string;
+  /// The tmux server the session runs on: `TEST_TMUX_SERVER`, or one of
+  /// its own for `isolated` or a given `socketName`.
+  readonly server: string;
   private readonly exitStatusPath: string;
+  private readonly launchScriptPath: string;
+  private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string) {
+  private constructor(
+    name: string,
+    exitStatusPath: string,
+    launchScriptPath: string,
+    server: string,
+    stderrPath?: string,
+  ) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
-    this.socketName = socketName;
+    this.launchScriptPath = launchScriptPath;
+    this.server = server;
+    this.stderrPath = stderrPath;
+  }
+
+  /** Why a wait saw nothing: when the session is gone, the program's exit status and the end of its stderr. */
+  private endedNote(): string {
+    if (this.isAlive()) return "";
+    let status = "not recorded";
+    try {
+      status = readFileSync(this.exitStatusPath, "utf8").trim() || status;
+    } catch {}
+    let stderrTail = "";
+    if (this.stderrPath) {
+      try {
+        const stderr = readFileSync(this.stderrPath);
+        stderrTail = stderr.subarray(Math.max(0, stderr.length - 2000)).toString("utf8");
+      } catch {}
+    }
+    return `\nThe tmux session has ended; its program's exit status: ${status}.` +
+      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
@@ -716,9 +1231,11 @@ export class TmuxSession {
     startupWaitMs?: number;
     isolated?: boolean;
     socketName?: string;
+    /** The pane's background, as tmux reports it to a background query (OSC 11), set before fx starts. */
+    paneBackground?: string;
   }): Promise<TmuxSession> {
     const {
-      cmd = FX_BIN,
+      cmd = shellQuote(FX_BIN),
       cwd = REPO_ROOT,
       env: requestedEnv = {},
       width = 120,
@@ -729,8 +1246,8 @@ export class TmuxSession {
       startupWaitMs = 1000,
       isolated = false,
       socketName,
+      paneBackground,
     } = opts ?? {};
-    const env = localCreditsEnv(providerVersionTestEnv(requestedEnv));
 
     if (
       minimumHistoryLines !== undefined &&
@@ -745,80 +1262,37 @@ export class TmuxSession {
     const name = `fx-test-${process.pid}-${sequence}`;
     const resolvedSocketName = socketName ?? (isolated
       ? `fx-e2e-${process.pid}-${sequence}-${Date.now()}`
-      : undefined);
+      : TEST_TMUX_SERVER);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
+    const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
     rmSync(exitStatusPath, { force: true });
+    rmSync(launchScriptPath, { force: true });
 
-    const authEnvKeys = new Set<string>(AUTH_ENV_KEYS);
-    const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
-    );
-    const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
-    );
-    const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key)
-        ? []
-        : [[key, process.env[key]] as const]
-    );
-    const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const defaultArgs = [
-      ["FX_DISABLE_KEYCHAIN", "1"],
-      ["FX_TEST_SKIP_ONBOARDING", "1"],
-      ["FX_SOUND", "0"],
-      // fx panics if it makes a network request on the input loop.
-      ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
-    ].flatMap(([key, value]) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const envArgs = [
-      ...unsetArgs,
-      ...mirroredUnsetArgs,
-      ...defaultUnsetArgs,
-      ...defaultArgs,
-      ...mirroredAssignmentArgs,
-      ...assignmentArgs,
-    ];
-    const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
-    const command = envStr ? `${envStr} ${cmd}` : cmd;
-    const observedCmd = buildObservedCommand(
-      command,
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined || paneBackground !== undefined;
+    const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
+      cmd,
+      cwd,
+      env: requestedEnv,
       stderrPath,
       exitStatusPath,
-      cwd,
-    );
-    const processEnv = {
-      ...process.env,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_TEST_SKIP_ONBOARDING: "1",
-      FX_SOUND: process.env.FX_SOUND ?? "0",
-    };
-    for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
+      launchScriptPath,
+      startGate: gatedLaunch ? startGate : undefined,
+    });
+    // The tmux client's environment is the environment of a server it
+    // starts, which later panes start from, so it is muted as fx is.
+    // Only the string keys: on Bun 1.3, execFileSync would give the server,
+    // and so every pane, fxChildEnv's mark as `fxChildEnv=true`.
+    const processEnv = plainEnv(fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" }));
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
-    const tmuxCommand = gatedLaunch
-      ? `tmux wait-for ${shellQuote(startGate)} && exec ${observedCmd}`
-      : observedCmd;
-    const tmuxPrefix = resolvedSocketName ? ["-L", resolvedSocketName] : [];
+    const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
         execFileSync(
           "tmux",
           [...tmuxPrefix, "kill-session", "-t", setupSessionName],
-          { stdio: "pipe", env: processEnv },
+          { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
         );
       } catch {}
     };
@@ -887,6 +1361,7 @@ export class TmuxSession {
         "-t",
         setupSessionName,
       ];
+    writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
       execFileSync(
         "tmux",
@@ -918,12 +1393,12 @@ export class TmuxSession {
               "history-limit",
               String(serverHistoryLines!),
             ],
-            { stdio: "pipe", env: processEnv },
+            { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
           );
         } catch {}
         try {
           execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", name], {
-            stdio: "pipe",
+            ...TMUX_STOP_CALL_OPTIONS,
             env: processEnv,
           });
         } catch {}
@@ -936,11 +1411,19 @@ export class TmuxSession {
         }
       }
       rmSync(exitStatusPath, { force: true });
+      rmSync(launchScriptPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    const session = new TmuxSession(
+      name,
+      exitStatusPath,
+      launchScriptPath,
+      resolvedSocketName,
+      stderrPath,
+    );
+    liveSessions.add(session);
     try {
-      for (const key of AUTH_ENV_KEYS) {
+      for (const key of CREDENTIAL_ENV_KEYS) {
         try {
           execFileSync(
             "tmux",
@@ -978,6 +1461,10 @@ export class TmuxSession {
         }
       }
 
+      if (paneBackground !== undefined) {
+        execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
+      }
+
       if (gatedLaunch) {
         execFileSync("tmux", [...tmuxPrefix, "wait-for", "-S", startGate], {
           stdio: "pipe",
@@ -992,7 +1479,7 @@ export class TmuxSession {
   }
 
   async sendKeys(keys: string): Promise<void> {
-    execSync(`${this.tmuxCommand()} send-keys -t ${this.name} ${keys}`, {
+    execSync(tmuxShellCommand(["send-keys", "-t", this.name, shellWord(keys)], this.server), {
       stdio: "pipe",
     });
     await sleep(100);
@@ -1128,7 +1615,7 @@ export class TmuxSession {
 
   async capturePane(): Promise<string> {
     try {
-      return execSync(`${this.tmuxCommand()} capture-pane -t ${this.name} -p`, {
+      return this.run(["capture-pane", "-t", this.name, "-p"], {
         stdio: "pipe",
         encoding: "utf-8",
         maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
@@ -1200,7 +1687,7 @@ export class TmuxSession {
    * debounce in src/main.zig.
    */
   async resizeWindow(cols: number, rows: number, settleMs = 250): Promise<void> {
-    execSync(`${this.tmuxCommand()} resize-window -t ${this.name} -x ${cols} -y ${rows}`, {
+    this.run(["resize-window", "-t", this.name, "-x", String(cols), "-y", String(rows)], {
       stdio: "pipe",
     });
     await sleep(settleMs);
@@ -1212,7 +1699,7 @@ export class TmuxSession {
    */
   async capturePaneEscapes(): Promise<string> {
     try {
-      return execSync(`${this.tmuxCommand()} capture-pane -t ${this.name} -e -p -J`, {
+      return this.run(["capture-pane", "-t", this.name, "-e", "-p", "-J"], {
         stdio: "pipe",
         encoding: "utf-8",
         maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
@@ -1267,10 +1754,10 @@ export class TmuxSession {
    * resizeWindow().
    */
   paneSize(): { cols: number; rows: number } {
-    const raw = execSync(
-      `${this.tmuxCommand()} display-message -t ${this.name} -p "#{pane_width}x#{pane_height}"`,
-      { stdio: "pipe", encoding: "utf-8" },
-    ).trim();
+    const raw = this.run(["display-message", "-t", this.name, "-p", "#{pane_width}x#{pane_height}"], {
+      stdio: "pipe",
+      encoding: "utf-8",
+    }).trim();
     const [cols, rows] = raw.split("x").map((s) => parseInt(s, 10));
     return { cols, rows };
   }
@@ -1297,9 +1784,13 @@ export class TmuxSession {
   /// The process of the command the session runs. The watcher shell that
   /// records the exit status is not always the pane's own process: on Linux,
   /// tmux's bash stays between the pane and the watcher. Every wrapper's command
-  /// line names this session's exit status file and the command's does not, so
-  /// the command is the first child down the chain that does not name it.
+  /// line names this session's exit status file or launch script and the
+  /// command's does not, so the command is the first child down the chain that
+  /// names neither. A wrapper names them quoted once for each shell above it,
+  /// and the temp folder's name can hold a quote, so this looks for their
+  /// names in the folder, which hold no quote at any depth.
   processPid(): number {
+    const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].map((path) => basename(path));
     let parent = this.panePid();
     for (let depth = 0; depth < 4; depth += 1) {
       let children = "";
@@ -1307,10 +1798,15 @@ export class TmuxSession {
         children = execFileSync("pgrep", ["-P", String(parent)], {
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
         });
-      } catch {}
+      } catch (error) {
+        // pgrep exits 1 for no child; any other failure throws.
+        rethrowUnlessNothingFound(error, `pgrep -P ${parent}`);
+      }
       const child = parseSingleChildPid(children, parent);
-      if (!processCommandLine(child).includes(this.exitStatusPath)) return child;
+      const childCmd = processCommandLine(child);
+      if (!wrapperFiles.some((file) => childCmd.includes(file))) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);
@@ -1336,26 +1832,36 @@ export class TmuxSession {
   }
 
   paneStatus(): { dead: boolean; status: number | null } {
+    const target = `${this.name}:0.0`;
+    let reply: PaneStatusReply;
     try {
-      const raw = execSync(
-        `${this.tmuxCommand()} display-message -t ${this.name}:0.0 -p "#{pane_dead}:#{pane_dead_status}"`,
-        { stdio: "pipe", encoding: "utf-8" },
-      ).trim();
-      const [dead, status] = raw.split(":");
-      const parsed = status && status.length > 0 ? parseInt(status, 10) : null;
-      const parsedStatus = parsed !== null &&
-          Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 255
-        ? parsed
-        : null;
-      return {
-        dead: dead === "1",
-        status: dead === "1" && parsedStatus === null
-          ? this.recordedExitStatus()
-          : parsedStatus,
+      reply = {
+        output: execFileSync(
+          "tmux",
+          this.tmuxArgs(["display-message", "-t", target, "-p", PANE_STATUS_FORMAT]),
+          { stdio: "pipe", encoding: "utf-8" },
+        ),
       };
-    } catch {
-      return { dead: true, status: this.recordedExitStatus() };
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "").trim();
+      reply = { error: stderr || String(err) };
     }
+    return paneStatusFromTmux(target, reply, () => this.recordedExitStatus());
+  }
+
+  /// The pane's `remain-on-exit-format`, the text tmux expands into its
+  /// "Pane is dead" row. Throws on a tmux error, and when tmux finds no pane:
+  /// `display-message` then still exits 0, with an empty `pane_id`.
+  remainOnExitFormat(): string {
+    const target = `${this.name}:0.0`;
+    const raw = execFileSync(
+      "tmux",
+      this.tmuxArgs(["display-message", "-t", target, "-p", "#{pane_id}|#{remain-on-exit-format}"]),
+      { stdio: "pipe", encoding: "utf-8" },
+    ).replace(/\n$/, "");
+    const separator = raw.indexOf("|");
+    if (separator <= 0) throw new Error(`tmux found no pane ${target}: ${JSON.stringify(raw)}`);
+    return raw.slice(separator + 1);
   }
 
   isPaneAlive(): boolean {
@@ -1363,10 +1869,10 @@ export class TmuxSession {
   }
 
   cursorPosition(): { row: number; col: number } {
-    const raw = execSync(
-      `${this.tmuxCommand()} display-message -t ${this.name} -p "#{cursor_y} #{cursor_x}"`,
-      { stdio: "pipe", encoding: "utf-8" },
-    ).trim();
+    const raw = this.run(["display-message", "-t", this.name, "-p", "#{cursor_y} #{cursor_x}"], {
+      stdio: "pipe",
+      encoding: "utf-8",
+    }).trim();
     const values = raw.split(/\s+/).map((value) => Number.parseInt(value, 10));
     if (
       values.length !== 2 ||
@@ -1390,7 +1896,15 @@ export class TmuxSession {
     let lastObserved: { row: number; col: number } | null = null;
     let stableMatches = 0;
     while (Date.now() - start < timeoutMs) {
-      const position = this.cursorPosition();
+      let position: { row: number; col: number };
+      try {
+        position = this.cursorPosition();
+      } catch (err) {
+        // tmux cannot read the cursor of a session that has ended; say why.
+        const note = this.endedNote();
+        if (!note) throw err;
+        throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
+      }
       lastObserved = position;
       const key = `${position.row}:${position.col}`;
       if (predicate(position)) {
@@ -1404,7 +1918,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}`,
+      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}${this.endedNote()}`,
     );
   }
 
@@ -1421,7 +1935,42 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
+    );
+  }
+
+  /// As `waitForPane`, on the pane with its colors (`capturePaneEscapes`).
+  async waitForEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.capturePaneEscapes(), predicate, timeoutMs, "pane colors");
+  }
+
+  /// As `waitForEscapes`, on the scrollback and the pane
+  /// (`captureFullScrollbackEscapes`).
+  async waitForScrollbackEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.captureFullScrollbackEscapes(), predicate, timeoutMs, "scrollback colors");
+  }
+
+  private async waitForCapture(
+    capture: () => Promise<string>,
+    predicate: (captured: string) => boolean,
+    timeoutMs: number,
+    what: string,
+  ): Promise<string> {
+    const start = Date.now();
+    let last = "";
+    while (Date.now() - start < timeoutMs) {
+      last = await capture();
+      if (predicate(last)) return last;
+      await sleep(25);
+    }
+    throw new Error(
+      `Timed out waiting for ${what} in ${this.name}.\nLast capture:\n${JSON.stringify(last)}${this.endedNote()}`,
     );
   }
 
@@ -1443,7 +1992,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}`,
+      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}${this.endedNote()}`,
     );
   }
 
@@ -1455,6 +2004,42 @@ export class TmuxSession {
       (pane) => typeof pattern === "string"
         ? pane.includes(pattern)
         : pattern.test(pane),
+      timeoutMs,
+    );
+  }
+
+  /**
+   * As `waitForText`, on the scrollback and the pane: for text that can leave
+   * the pane before a look finds it. After fx ask's prompt the reply starts
+   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * can scroll a short reply into the scrollback.
+   */
+  async waitForScrollbackText(
+    pattern: string | RegExp,
+    timeoutMs = 15_000,
+  ): Promise<string> {
+    return this.waitForCapture(
+      () => this.captureFullScrollback(),
+      (captured) => typeof pattern === "string" ? captured.includes(pattern) : pattern.test(captured),
+      timeoutMs,
+      "scrollback text",
+    );
+  }
+
+  /**
+   * Waits for one capture that shows every text in `texts` and returns it. A
+   * wait for one text alone can return a pane drawn before the others, such as
+   * the cancel row while it still reads "Cancelling…", so a test that checks
+   * several texts in one capture waits for all of them here.
+   */
+  async waitForAllText(texts: readonly string[], timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
+  }
+
+  /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
+  async waitForReplyAndTurnEnd(text: string, timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane(
+      (pane) => pane.includes(text) && turnSettled(pane),
       timeoutMs,
     );
   }
@@ -1488,7 +2073,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1518,7 +2103,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}`,
+      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}${this.endedNote()}`,
     );
   }
 
@@ -1536,7 +2121,7 @@ export class TmuxSession {
 
   isAlive(): boolean {
     try {
-      execSync(`${this.tmuxCommand()} has-session -t ${this.name}`, { stdio: "pipe" });
+      this.run(["has-session", "-t", this.name], { stdio: "pipe" });
       return true;
     } catch {
       return false;
@@ -1544,11 +2129,23 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
-    if (this.killed) return;
-    this.killed = true;
+    if (this.killed) {
+      liveSessions.delete(this);
+      return;
+    }
     try {
-      execSync(`${this.tmuxCommand()} kill-session -t ${this.name}`, { stdio: "pipe" });
-    } catch {}
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
+    } catch (err) {
+      // A kill-session that hung did not end the session, so it stays live:
+      // a later kill() tries again, and the end-of-run hook ends it
+      // (`killLiveTmuxSessions`, FXC-4602). Any other failure is a session
+      // that already ended.
+      if (tmuxCallTimedOut(err)) {
+        throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
+      }
+    }
+    liveSessions.delete(this);
+    this.killed = true;
 
     const deadline = Date.now() + 1_000;
     let missingServerChecks = 0;
@@ -1557,7 +2154,7 @@ export class TmuxSession {
         execFileSync(
           "tmux",
           this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-          { stdio: "pipe" },
+          TMUX_STOP_CALL_OPTIONS,
         );
         break;
       } catch {
@@ -1567,6 +2164,58 @@ export class TmuxSession {
       }
     }
     rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  /// kill(), at the end of a run. `running` holds the session names each
+  /// server listed, read once per server, so a session that already ended,
+  /// such as one a test quit, costs no tmux call. A server whose list failed
+  /// for another reason than being gone holds null, and each of its sessions
+  /// is closed with kill().
+  async killAtRunEnd(running: Map<string, ReadonlySet<string> | null>): Promise<void> {
+    let names = running.get(this.server);
+    if (names === undefined) {
+      names = this.listedSessionNames();
+      running.set(this.server, names);
+    }
+    if (names === null || names.has(this.name)) return this.kill();
+    liveSessions.delete(this);
+    this.killed = true;
+    rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  /// Ends the session by name on its own server, for a kill() that threw.
+  /// tmux stops a server with its last session, so this stops the shared
+  /// test server or an isolated one only when nothing else runs on it.
+  endAfterFailedKill(): void {
+    liveSessions.delete(this);
+    try {
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
+    } catch {}
+    // Its files go too, as kill() removes them (FXC-4446, FXC-4602).
+    rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  /// The names of the sessions the server runs: none when the server is
+  /// gone, and null when tmux failed for another reason or listed nothing,
+  /// which say nothing about them: a server that runs no session exits.
+  private listedSessionNames(): ReadonlySet<string> | null {
+    try {
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { ...TMUX_STOP_CALL_OPTIONS, encoding: "utf8" });
+      if (listed.trim() === "") return null;
+      return new Set(listed.split("\n").filter((name) => name !== ""));
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      return tmuxReportsServerGone(stderr) ? new Set() : null;
+    }
+  }
+
+  /// Closes the session's pane, as a closed terminal window does: tmux hangs
+  /// up the pane's program.
+  killPane(): void {
+    execFileSync("tmux", this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
   }
 
   /// The fx process's exit status once the pane has ended, or null.
@@ -1579,19 +2228,86 @@ export class TmuxSession {
     }
   }
 
-  private tmuxArgs(args: string[]): string[] {
-    return this.socketName ? ["-L", this.socketName, ...args] : args;
+  /// Runs tmux with `args` on the session's server.
+  run(args: readonly string[], options: ExecFileSyncOptions & { encoding: BufferEncoding }): string;
+  run(args: readonly string[], options?: ExecFileSyncOptions): Buffer;
+  run(args: readonly string[], options: ExecFileSyncOptions = {}): string | Buffer {
+    return tmux(args, { ...options, server: this.server });
   }
 
-  private tmuxCommand(): string {
-    return this.socketName
-      ? `tmux -L ${shellQuote(this.socketName)}`
-      : "tmux";
+  private tmuxArgs(args: string[]): string[] {
+    return tmuxServerArgs(args, this.server);
+  }
+
+}
+
+/// Ends every session that is still running. The test preload calls this once
+/// per run, so a test whose body outlives its timeout cannot leave fx behind.
+/// A session a test quit stays in `liveSessions`, and a file can leave more
+/// than a hundred, so each server is listed once and only the sessions still
+/// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
+/// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
+/// A kill that throws still ends its session by name, the later sessions
+/// still end, and the errors are thrown together at the end (FXC-4349).
+export async function killLiveTmuxSessions(): Promise<void> {
+  const running = new Map<string, ReadonlySet<string> | null>();
+  const failures: unknown[] = [];
+  for (const session of [...liveSessions]) {
+    try {
+      await withinRunEndKillLimit(session.killAtRunEnd(running), session.name);
+    } catch (error) {
+      session.endAfterFailedKill();
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
+}
+
+/// How long the end-of-run hook waits for one session's kill, which takes
+/// about a second at most, before it ends the session by name and goes on, so
+/// a kill that never returns stops no later one (FXC-4446). The timer bounds
+/// only the kill's waits: each of its tmux calls is synchronous and blocks the
+/// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
+const RUN_END_KILL_LIMIT_MS = 2_000;
+
+/// The longest one tmux call that stops a session may take. These calls are
+/// synchronous, so a tmux that hangs would block the whole test process and
+/// every timer in it; past this, tmux is killed and the call throws
+/// (FXC-4446).
+const TMUX_STOP_CALL_LIMIT_MS = 2_000;
+const TMUX_STOP_CALL_OPTIONS = { stdio: "pipe", timeout: TMUX_STOP_CALL_LIMIT_MS, killSignal: "SIGKILL" } as const;
+
+/// Whether a synchronous tmux call failed because it ran past its timeout.
+function tmuxCallTimedOut(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === "ETIMEDOUT";
+}
+
+async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`the kill of tmux session ${name} did not end within ${RUN_END_KILL_LIMIT_MS} ms`)),
+      RUN_END_KILL_LIMIT_MS,
+    );
+  });
+  try {
+    await Promise.race([kill, limit]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/// `path` as a terminal pastes a dropped file, with a backslash before each
+/// space, quote, and backslash, so fx reads it as one word
+/// (`src/core/input/file_picker_path.zig` `token_end`). A test that pastes or
+/// types a path under the temp folder sends this, since the folder's name can
+/// hold any of them.
+export function droppedPath(path: string): string {
+  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1605,4 +2321,12 @@ export function tmuxAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
 }

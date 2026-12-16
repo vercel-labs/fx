@@ -28,6 +28,7 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 
 export const NONE = "none";
@@ -107,13 +108,15 @@ export function listRows(paneEscapes: string): Array<{ name: string; instance: b
 /// (the list calls that "finished"). Any other state, such as one that waits
 /// for an approval, or one whose last turn failed or was stopped, is an error
 /// here, since the drivers that read it start no such agent.
+/// A working row's time, such as "working 3s", is part of its state.
 export function listStates(paneEscapes: string): Array<{ name: string; instance: boolean; state: "working" | "idle" }> {
   const rows: Array<{ name: string; instance: boolean; state: "working" | "idle" }> = [];
   for (const line of paneEscapes.split("\n")) {
     const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
     const row = /^ {2}(?:(fx \d+|main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S(.*)$/.exec(plain);
     if (!row) continue;
-    const state = /(?: {2,})(working|idle|finished|failed|stopped|needs approval|has a question|needs you)(?: {2,}|$)/.exec(row[3] ?? "")?.[1];
+    const shown = /(?: {2,})(working(?: \d+(?:h\d+m\d+s|m\d+s|s))?|idle|finished|failed|stopped|needs approval|has a question|needs you)(?: {2,}|$)/.exec(row[3] ?? "")?.[1];
+    const state = shown?.startsWith("working") ? "working" : shown;
     if (state === undefined) continue;
     if (state !== "working" && state !== "idle" && state !== "finished") throw new Error(`the list shows a row in state "${state}": ${plain}`);
     rows.push({ name: (row[1] ?? row[2])!, instance: row[1] !== undefined, state: state === "working" ? "working" : "idle" });
@@ -176,65 +179,86 @@ export class World {
       { type: "tool-call", toolCallId: id, toolName: "subagent", input },
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]);
-    this.gateway = startDynamicFakeGateway(async (body: string) => {
-      const users = userTexts(body);
-      if (users.some((user) => user.includes("AM_USER"))) {
-        if ((users.at(-1) ?? "").includes('"child_id"')) return text("am_saw", "AM_MAIN_SAW");
+    try {
+      this.gateway = startDynamicFakeGateway(async (body: string) => {
+        const users = userTexts(body);
+        if (users.some((user) => user.includes("AM_USER"))) {
+          if ((users.at(-1) ?? "").includes('"child_id"')) return text("am_saw", "AM_MAIN_SAW");
+          for (const sub of this.subs) {
+            if (!body.includes(`"am_spawn_${sub}"`)) {
+              return toolCall(`am_spawn_${sub}`, { request: { action: "message", agent: sub, message: `AM_TASK_${sub} wait` } });
+            }
+          }
+          return text("am_ready", "AM_SEEN_i1");
+        }
         for (const sub of this.subs) {
-          if (!body.includes(`"am_spawn_${sub}"`)) {
-            return toolCall(`am_spawn_${sub}`, { request: { action: "message", agent: sub, message: `AM_TASK_${sub} wait` } });
+          if (users.some((user) => user.includes(`AM_TASK_${sub}`))) {
+            await this.holds.get(sub)!.promise;
+            return text(`am_done_${sub}`, `AM_DONE_${sub}`);
           }
         }
-        return text("am_ready", "AM_SEEN_i1");
-      }
-      for (const sub of this.subs) {
-        if (users.some((user) => user.includes(`AM_TASK_${sub}`))) {
-          await this.holds.get(sub)!.promise;
-          return text(`am_done_${sub}`, `AM_DONE_${sub}`);
-        }
-      }
-      return text("am_other", "AM_OTHER");
-    });
-    this.home = evals.createIsolatedTestHome();
-    this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-")));
-    mkdirSync(join(this.home, ".fx"), { recursive: true });
-    this.session = await TmuxSession.create({
-      cmd: binary,
-      cwd: this.workspace,
-      env: {
-        HOME: this.home,
-        AI_GATEWAY_API_KEY: "fake-agents-menu-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: this.tracePath,
-        ...(this.options.instances > 1 ? { FX_TEST_INSTANCES: String(this.options.instances) } : {}),
-      },
-      width: this.options.width ?? 120,
-      height: this.options.height ?? 50,
-    });
-    await this.session.waitForComposer(30_000);
-    if (this.subs.length > 0) {
-      await this.session.sendText("AM_USER start your subagents");
-      await this.session.waitForText("AM_SEEN_i1", 60_000);
+        return text("am_other", "AM_OTHER");
+      });
+      this.home = evals.createIsolatedTestHome();
+      this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-")));
+      mkdirSync(join(this.home, ".fx"), { recursive: true });
+      this.session = await TmuxSession.create({
+        cmd: binary,
+        cwd: this.workspace,
+        env: {
+          HOME: this.home,
+          AI_GATEWAY_API_KEY: "fake-agents-menu-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: this.tracePath,
+          ...(this.options.instances > 1 ? { FX_TEST_INSTANCES: String(this.options.instances) } : {}),
+        },
+        width: this.options.width ?? 120,
+        height: this.options.height ?? 50,
+      });
       await this.session.waitForComposer(30_000);
+      if (this.subs.length > 0) {
+        await this.session.sendText("AM_USER start your subagents");
+        await this.session.waitForText("AM_SEEN_i1", 60_000);
+        await this.session.waitForComposer(30_000);
+      }
+    } catch (err) {
+      await this.stop(true);
+      throw err;
     }
   }
 
-  async stop() {
+  async stop(bodyFailed = false) {
     for (const hold of this.holds.values()) hold.release();
-    try {
-      await this.session?.kill();
-    } finally {
-      this.gateway?.stop();
-      const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-      if (this.home) evals.cleanupIsolatedTestHome(this.home);
-      if (this.workspace) rmSync(this.workspace, { recursive: true, force: true });
-    }
+    const session = this.session;
+    const gateway = this.gateway;
+    const home = this.home;
+    const workspace = this.workspace;
+    this.session = undefined;
+    this.gateway = undefined;
+    this.home = "";
+    this.workspace = "";
+    await runTeardown(
+      [
+        ["session.kill", () => session?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "cleanupIsolatedTestHome",
+          async () => {
+            if (!home) return;
+            const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+            evals.cleanupIsolatedTestHome(home);
+          },
+        ],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 
   private trace(): string[] {
@@ -414,7 +438,7 @@ export class World {
     for (;;) {
       const plain = (await this.session.capturePane()) as string;
       const row = plain.split("\n").find((line) => new RegExp(`^ {2}[\\u251c\\u2514] ${sub} {2,}`).test(line));
-      if (row && !/ {2,}working(?: {2,}|$)/.test(row)) return;
+      if (row && !/ {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))?(?: {2,}|$)/.test(row)) return;
       if (!row && !plain.includes(LIST_HINT) && !plain.includes(ARMED_HINT)) return;
       if (Date.now() > deadline) throw new Error(`${sub} never finished:\n${plain}`);
       await Bun.sleep(40);

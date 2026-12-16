@@ -105,32 +105,12 @@ test "truecolorSupportedForValues defaults to truecolor for unknown terminals" {
     try std.testing.expect(truecolorSupportedForValues(null, "ghostty"));
 }
 
-pub fn parseColorFgBgLight(colorfgbg: []const u8) bool {
-    var last_semi: ?usize = null;
-    for (colorfgbg, 0..) |byte, i| {
-        if (byte == ';') last_semi = i;
-    }
-    const bg_str = if (last_semi) |pos| colorfgbg[pos + 1 ..] else return false;
-    const bg = std.fmt.parseUnsigned(u8, bg_str, 10) catch return false;
-    return bg >= 8;
-}
-
 fn normalizeOsc11Component(part: []const u8) ?u32 {
     if (part.len == 0 or part.len > 4) return null;
     const value = std.fmt.parseUnsigned(u32, part, 16) catch return null;
     const bits: u5 = @intCast(part.len * 4);
     const maximum = (@as(u32, 1) << bits) - 1;
     return @divTrunc(value * 0xffff, maximum);
-}
-
-test "COLORFGBG parser detects light terminal" {
-    try std.testing.expect(parseColorFgBgLight("0;15"));
-    try std.testing.expect(parseColorFgBgLight("0;8"));
-    try std.testing.expect(parseColorFgBgLight("1;3;15"));
-    try std.testing.expect(!parseColorFgBgLight("15;0"));
-    try std.testing.expect(!parseColorFgBgLight("0;7"));
-    try std.testing.expect(!parseColorFgBgLight(""));
-    try std.testing.expect(!parseColorFgBgLight("garbage"));
 }
 
 test "OSC 11 parser detects light background and extracts RGB" {

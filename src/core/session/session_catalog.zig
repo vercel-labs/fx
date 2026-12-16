@@ -1,9 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,8 +26,44 @@ pub const ResumeFailure = enum {
     /// (`config_runtime.sessionConnectionNotice`).
     connection_changed,
     connection_removed,
+    /// The session saved no model, and nothing names one for its provider
+    /// (`config_runtime.modelNotSelectedMessage`).
+    codex_model_not_selected,
+    grok_model_not_selected,
+    model_not_selected,
     unavailable,
 };
+
+/// What the picker's row says when opening its session failed with `err`.
+pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
+    return switch (err) {
+        error.SessionBusy => .open_elsewhere,
+        error.SessionAuthorityBoundaryUnavailable,
+        error.SessionCommitBoundaryUnavailable,
+        => .being_updated,
+        error.ConfiguredProviderChanged => .connection_changed,
+        error.ConfiguredProviderRemoved => .connection_removed,
+        error.CodexModelNotSelected => .codex_model_not_selected,
+        error.GrokModelNotSelected => .grok_model_not_selected,
+        error.ConfiguredModelNotSelected => .model_not_selected,
+        else => .unavailable,
+    };
+}
+
+/// What fx says when opening a session failed with `failure`: on its row,
+/// or in a notice that names it once the selection moved away.
+pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
+    return switch (failure) {
+        .open_elsewhere => "This session is open in another fx. Fork it, or close it there and retry.",
+        .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
+        .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
+        .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",
+        .codex_model_not_selected => config_runtime.modelNotSelectedMessage(error.CodexModelNotSelected).?,
+        .grok_model_not_selected => config_runtime.modelNotSelectedMessage(error.GrokModelNotSelected).?,
+        .model_not_selected => config_runtime.modelNotSelectedMessage(error.ConfiguredModelNotSelected).?,
+        .unavailable => "Unable to resume this session.",
+    };
+}
 
 pub fn filteredCount(summaries: []const session_store.SessionSummary, query: []const u8) usize {
     return pickerFilter(summaries, null, query, .any).count();
@@ -117,29 +154,29 @@ pub fn workspacePath(summary: session_store.SessionSummary) []const u8 {
 }
 
 pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
-    const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
+    const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "just now";
     if (delta_ms < std.time.ms_per_hour) {
-        return std.mem.print(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
     }
     if (delta_ms < std.time.ms_per_day) {
-        return std.mem.print(buf, "{d}h ago", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}h ago", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
     }
-    return std.mem.print(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return fmt_rt.bufPrint(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
 // Same buckets as relativeActivityAge without the " ago" suffix, for tight
 // single-line layouts: "now", "5m", "2h", "1d".
 pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
-    const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
+    const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "now";
     if (delta_ms < std.time.ms_per_hour) {
-        return std.mem.print(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
     }
     if (delta_ms < std.time.ms_per_day) {
-        return std.mem.print(buf, "{d}h", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}h", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
     }
-    return std.mem.print(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return fmt_rt.bufPrint(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
 /// A session matches by its title, or by the words of its workspace path or
@@ -250,4 +287,14 @@ test "session catalog compact activity age drops the ago suffix" {
     try std.testing.expectEqualStrings("3m", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 3 * std.time.ms_per_min));
     try std.testing.expectEqualStrings("2h", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 2 * std.time.ms_per_hour));
     try std.testing.expectEqualStrings("3d", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 3 * std.time.ms_per_day));
+}
+
+test "an activity time at either end of i64 gives an age, not an overflow" {
+    var buf: [32]u8 = undefined;
+    const now_ms: i64 = 1_800_000_000_000;
+    const longest = comptime std.fmt.comptimePrint("{d}", .{@divFloor(std.math.maxInt(i64), std.time.ms_per_day)});
+    try std.testing.expectEqualStrings(longest ++ "d ago", relativeActivityAge(&buf, std.math.minInt(i64), now_ms));
+    try std.testing.expectEqualStrings(longest ++ "d", relativeActivityAgeCompact(&buf, std.math.minInt(i64), now_ms));
+    try std.testing.expectEqualStrings("just now", relativeActivityAge(&buf, std.math.maxInt(i64), now_ms));
+    try std.testing.expectEqualStrings("now", relativeActivityAgeCompact(&buf, std.math.maxInt(i64), now_ms));
 }

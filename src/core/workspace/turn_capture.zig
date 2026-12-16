@@ -5,8 +5,11 @@
 //!
 //! A host keeps one `TurnCapture` per session. `begin` runs where the turn
 //! starts, beside the prompt's images, then the host saves the user's
-//! prompt, then `start` takes the start capture, all before the first
-//! request. `end` runs on the turn's thread before the turn's commit and
+//! prompt, then `start` takes the start capture as its own `std.Io` task,
+//! beside the turn's first request, and `settle` awaits it before the turn's
+//! first tool acts and again as the turn returns; `reach`, `end`, a fresh
+//! `begin`, and `deinit` settle first too, so the task never outlives its
+//! turn or the session it writes to. `end` runs on the turn's thread before the turn's commit and
 //! returns the token that commit uses; a host that commits on that thread
 //! may ask `token` instead. A failed commit keeps both the token and the end capture,
 //! so a retry of the same turn writes each once; `committed` ends the turn
@@ -52,23 +55,31 @@
 //! begun after the cancel is recorded as cancelled without running, so a
 //! cancelled turn's end capture is too.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const testing_threads = @import("../shared/testing_threads.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const capture_store = @import("capture_store.zig");
 const capture_retention = @import("capture_retention.zig");
 const capture_policy = @import("workspace_capture.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const repo_root = @import("repo_root.zig");
+const test_controls = @import("turn_capture_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
 
 /// Whether this build can capture: it needs processes for git and threads
-/// for the indexer, which the libfx WebAssembly builds do not have. Hosts
-/// leave the start hook unset and skip the end capture when it is false.
-pub const supported = !builtin.single_threaded and switch (builtin.target.os.tag) {
+/// for the indexer, which the libfx kernel and WebAssembly builds do not
+/// use. Hosts leave the start hook unset and skip the end capture when it
+/// is false.
+pub const supported = !build_options.libfx_kernel and !builtin.single_threaded and switch (builtin.target.os.tag) {
     .wasi, .freestanding => false,
     else => true,
 };
@@ -106,6 +117,20 @@ pub const Context = struct {
     /// `WorkerRuntime.worker_cancel_requested`. Null for a host with none.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
+
+/// The context for the session `sink` keeps, or null when its store keeps
+/// no workspace captures or the host gives no store home. The sink gives the
+/// log the captures go in, so a host never takes the log itself.
+pub fn contextFor(
+    sink: session_sink.SessionSink,
+    home: ?[]const u8,
+    path: []const u8,
+    alloc: Allocator,
+    cancel: ?*const std.atomic.Value(bool),
+) ?Context {
+    const session = sink.captureLog() orelse return null;
+    return .{ .session = session, .home = home orelse return null, .path = path, .alloc = alloc, .cancel = cancel };
+}
 
 /// Where a host's captures go: the session store's home and the folder whose
 /// repository is captured. A subagent run borrows its parent's.
@@ -147,6 +172,12 @@ pub const TurnCapture = struct {
     current: ?Session.CaptureTurn = null,
     /// `begin` ran and the turn's own start capture has not.
     start_pending: bool = false,
+    /// The task taking the turn's own start capture beside its first
+    /// request (`start`), until `settle` awaits it.
+    start_task: ?std.Io.Future(void) = null,
+    /// The start capture runs; `settle` callers that did not take
+    /// `start_task` wait on `settled` until it clears.
+    start_running: bool = false,
     /// Whether this turn's end capture is taken, so a retried commit does
     /// not take a second one.
     ended: bool = false,
@@ -182,8 +213,16 @@ pub const TurnCapture = struct {
     pub fn begin(self: *TurnCapture, context: Context, fresh: bool) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
+        if (!fresh and self.current != null and !self.ended) {
+            self.mutex.unlock(io);
+            return;
+        }
+        self.mutex.unlock(io);
+        // A start capture still running belongs to a turn that never settled
+        // it, such as one that ended before any tool or end capture.
+        self.settle();
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (!fresh and self.current != null and !self.ended) return;
         const ended_turn = if (self.ended) self.current else null;
         self.forgetLocked();
         // The session keeps the ended turn's captures for its commit.
@@ -192,7 +231,11 @@ pub const TurnCapture = struct {
         self.start_pending = true;
     }
 
-    /// Saves the start capture of the turn `begin` began, once.
+    /// Starts the start capture of the turn `begin` began, once, as a
+    /// `std.Io` task, and returns: the capture runs beside the turn's first
+    /// request, and `settle` awaits it before the turn's first tool acts,
+    /// before `reach` and `end`, and before the next turn. When no task can
+    /// start, the capture runs here.
     pub fn start(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -213,7 +256,41 @@ pub const TurnCapture = struct {
         } else if (root) |value| std.heap.c_allocator.free(value);
         self.mutex.unlock(io);
         if (private) debug_trace.logf("workspace", "event=workspace_capture_private session={s} reason=private_root", .{context.session.id()});
-        self.capture(context, turn, .start, lock, null, if (private) .private_root else null);
+        const skip: ?capture_policy.Reason = if (private) .private_root else null;
+        const job = StartJob.init(self, context, turn, lock, skip) orelse {
+            traceStartInPlace(context, "OutOfMemory");
+            return self.capture(context, turn, .start, lock, null, skip);
+        };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.start_task = io.concurrent(StartJob.run, .{job}) catch |err| {
+            self.mutex.unlock(io);
+            traceStartInPlace(context, @errorName(err));
+            job.run();
+            self.mutex.lockUncancelable(io);
+            return;
+        };
+        self.start_running = true;
+    }
+
+    /// Waits until the turn's start capture is saved, when `start` left it
+    /// running. Safe from any thread, and from several at once, such as tool
+    /// calls running in parallel: one awaits the task and the others wait.
+    pub fn settle(self: *TurnCapture) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.start_task) |task| {
+            var running = task;
+            self.start_task = null;
+            self.mutex.unlock(io);
+            running.await(io);
+            self.mutex.lockUncancelable(io);
+            self.start_running = false;
+            self.settled.broadcast(io);
+            return;
+        }
+        while (self.start_running) self.settled.waitUncancelable(io, &self.mutex);
     }
 
     /// A tool is about to act in `dir`: the first action of the turn in a
@@ -227,6 +304,9 @@ pub const TurnCapture = struct {
     /// session's own repository and one already captured.
     pub fn reach(self: *TurnCapture, context: Context, dir: []const u8, tool: []const u8, lock: *std.Io.Mutex) void {
         const io = io_mod.getIo();
+        // The session's own start capture comes before any other
+        // repository's.
+        self.settle();
         const root = worktreeRoot(dir) orelse {
             traceReachSkipped(context, tool, "no_repository");
             return;
@@ -288,6 +368,8 @@ pub const TurnCapture = struct {
     /// call returns the same token without a second capture.
     pub fn end(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) ?Session.CaptureTurn {
         const io = io_mod.getIo();
+        // The start capture comes before the end.
+        self.settle();
         self.mutex.lockUncancelable(io);
         const turn = self.current orelse {
             self.mutex.unlock(io);
@@ -353,6 +435,7 @@ pub const TurnCapture = struct {
     /// Frees what the turn's repositories hold. The owner calls it once no
     /// thread uses the captures.
     pub fn deinit(self: *TurnCapture) void {
+        self.settle();
         self.forgetLocked();
         self.reached.deinit(std.heap.c_allocator);
         self.* = .{};
@@ -384,6 +467,44 @@ pub const TurnCapture = struct {
         self.settled.broadcast(io_mod.getIo());
     }
 };
+
+/// A turn's own start capture as its task (`TurnCapture.start`). It owns
+/// copies of the context's paths, since the host's strings may change once
+/// `start` returns; the session, lock and cancel flag outlive it because
+/// every way past the turn settles it first.
+const StartJob = struct {
+    turn_capture: *const TurnCapture,
+    context: Context,
+    turn: Session.CaptureTurn,
+    lock: *std.Io.Mutex,
+    skip: ?capture_policy.Reason,
+
+    /// Null when the paths cannot be copied; the caller captures in place.
+    fn init(turn_capture: *const TurnCapture, context: Context, turn: Session.CaptureTurn, lock: *std.Io.Mutex, skip: ?capture_policy.Reason) ?StartJob {
+        const home = std.heap.c_allocator.dupe(u8, context.home) catch return null;
+        const path = std.heap.c_allocator.dupe(u8, context.path) catch {
+            std.heap.c_allocator.free(home);
+            return null;
+        };
+        var owned = context;
+        owned.home = home;
+        owned.path = path;
+        return .{ .turn_capture = turn_capture, .context = owned, .turn = turn, .lock = lock, .skip = skip };
+    }
+
+    fn run(job: StartJob) void {
+        defer std.heap.c_allocator.free(job.context.home);
+        defer std.heap.c_allocator.free(job.context.path);
+        test_controls.holdStartCapture();
+        job.turn_capture.capture(job.context, job.turn, .start, job.lock, null, job.skip);
+    }
+};
+
+/// The start capture runs on the turn's own thread, before the first
+/// request, because no task could take it.
+fn traceStartInPlace(context: Context, reason: []const u8) void {
+    debug_trace.logf("workspace", "event=workspace_capture_start_in_place session={s} reason={s}", .{ context.session.id(), reason });
+}
 
 fn traceReachSkipped(context: Context, tool: []const u8, reason: []const u8) void {
     debug_trace.logf("workspace", "event=workspace_capture_reach_skipped session={s} tool={s} reason={s}", .{ context.session.id(), tool, reason });
@@ -434,20 +555,40 @@ fn buildForkPlan(arena: Allocator, home: []const u8, source_id: []const u8, fork
 /// fork's id, and each copied subagent's under its copy's id. A failure is
 /// traced and the fork stands without those captures. Runs as a `std.Io`
 /// task, so a fork never waits on git or on a store lock another fx holds: each copy
-/// may take up to `deadline_ms`. The owner keeps it until `done`, or until
-/// its own teardown, then calls `finish`, which skips the copies not begun
-/// and waits for the one running. Only the plan is read on the caller's
-/// thread; the task touches no session.
+/// may take up to `deadline_ms`. The owner keeps it until `done`, then
+/// calls `finish`, or, at its own teardown, `leave`, which never waits for
+/// the copy running. Only the plan is read on the caller's thread; the task
+/// touches no session, so it can outlive its owner.
 pub const ForkCopy = struct {
     arena: std.heap.ArenaAllocator,
     plan: ForkPlan,
     cancel: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     future: std.Io.Future(void) = undefined,
+    /// The next copy in `left_copies`, while this one is there.
+    left_next: ?*ForkCopy = null,
+
+    /// Tests only: holds each copy's task until it is set (`TestHold`).
+    /// Atomic, since a copy's task reads it while its test sets it.
+    var test_hold: std.atomic.Value(?*std.Io.Event) = .init(null);
+
+    /// Tests only: a copy with nothing to copy, started as `start` starts one.
+    pub fn startEmptyForTest() !*ForkCopy {
+        if (comptime !builtin.is_test) @compileError("startEmptyForTest is for tests");
+        const task = try std.heap.c_allocator.create(ForkCopy);
+        task.* = .{ .arena = .init(std.heap.c_allocator), .plan = .{ .profile_root = "", .pairs = &.{} } };
+        task.future = io_mod.getIo().concurrent(run, .{task}) catch |err| {
+            task.arena.deinit();
+            std.heap.c_allocator.destroy(task);
+            return err;
+        };
+        return task;
+    }
 
     /// Starts the copy for a fork just made; null, traced, when it cannot
     /// start. Owned by the caller until `finish`.
     pub fn start(home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?*ForkCopy {
+        freeLeftCopiesDone();
         const task = std.heap.c_allocator.create(ForkCopy) catch |err| {
             debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
             return null;
@@ -469,6 +610,7 @@ pub const ForkCopy = struct {
 
     fn run(self: *ForkCopy) void {
         defer self.finished.store(true, .release);
+        if (builtin.is_test) if (test_hold.load(.acquire)) |hold| hold.waitUncancelable(io_mod.getIo());
         for (self.plan.pairs) |pair| {
             if (self.cancel.load(.acquire)) {
                 debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err=Canceled", .{ pair.from, pair.to });
@@ -489,11 +631,121 @@ pub const ForkCopy = struct {
     /// the task.
     pub fn finish(self: *ForkCopy) void {
         self.cancel.store(true, .release);
+        // A copy that has run returns at once, so on the input loop, where
+        // the next fork frees it, this is a finished wait.
+        const finished_wait = input_loop_guard.beginFinishedWait(self.finished.load(.acquire));
         self.future.await(io_mod.getIo());
+        finished_wait.end();
         self.arena.deinit();
         std.heap.c_allocator.destroy(self);
     }
+
+    /// The owner's teardown, which can run on the input loop, such as an
+    /// agent's close: skips the copies not begun, and frees the task at once
+    /// when it has run. A task still running joins `left_copies` instead of
+    /// being waited for (RULES.md R2.1): the next fork's start frees it once
+    /// it has run, and the process's end awaits it (`finishLeftForkCopies`).
+    pub fn leave(self: *ForkCopy) void {
+        self.cancel.store(true, .release);
+        if (self.done()) return self.finish();
+        const io = io_mod.getIo();
+        left_copies.mutex.lockUncancelable(io);
+        defer left_copies.mutex.unlock(io);
+        self.left_next = left_copies.first;
+        left_copies.first = self;
+    }
 };
+
+/// The fork copies whose owner went while they ran (`ForkCopy.leave`), owned
+/// here until each is awaited.
+var left_copies: struct {
+    mutex: std.Io.Mutex = .init,
+    first: ?*ForkCopy = null,
+} = .{};
+
+/// Frees each left copy that has run. Its await returns at once, so on the
+/// input loop, where a fork starts, it is a finished wait (`ForkCopy.finish`).
+fn freeLeftCopiesDone() void {
+    const io = io_mod.getIo();
+    var done: ?*ForkCopy = null;
+    left_copies.mutex.lockUncancelable(io);
+    var link = &left_copies.first;
+    while (link.*) |copy| {
+        if (copy.done()) {
+            link.* = copy.left_next;
+            copy.left_next = done;
+            done = copy;
+        } else link = &copy.left_next;
+    }
+    left_copies.mutex.unlock(io);
+    while (done) |copy| {
+        done = copy.left_next;
+        copy.finish();
+    }
+}
+
+/// Tests only: holds every fork copy's task until `release`, and lets it go at
+/// the first wait the input loop guard reports, or after `bound_ms`, so a
+/// teardown that waits for a held copy fails its test instead of hanging.
+/// Its watcher points at the hold, so a test defers `release` right after
+/// `begin`; a later `begin` fails while an earlier hold was never released.
+pub const TestHold = struct {
+    const bound_ms: i64 = 10_000;
+
+    event: std.Io.Event = .unset,
+    stop: std.atomic.Value(bool) = .init(false),
+    reports: u32 = 0,
+    watcher: ?std.Io.Future(void) = null,
+
+    pub fn begin(self: *TestHold) !void {
+        if (ForkCopy.test_hold.load(.acquire) != null) return error.TestHoldStillHeld;
+        self.reports = input_loop_guard.reportCountForTest();
+        ForkCopy.test_hold.store(&self.event, .release);
+        errdefer ForkCopy.test_hold.store(null, .release);
+        self.watcher = try io_mod.getIo().concurrent(watch, .{self});
+    }
+
+    fn watch(self: *TestHold) void {
+        const until_ms = io_mod.awakeMilliTimestamp() + bound_ms;
+        while (!self.stop.load(.acquire) and input_loop_guard.reportCountForTest() == self.reports and io_mod.awakeMilliTimestamp() < until_ms) std.atomic.spinLoopHint();
+        self.event.set(io_mod.getIo());
+    }
+
+    /// Lets every held copy go. Call it off the input loop; a second call,
+    /// or a call on a hold whose `begin` failed, does nothing.
+    pub fn release(self: *TestHold) void {
+        self.stop.store(true, .release);
+        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        self.watcher = null;
+        _ = ForkCopy.test_hold.cmpxchgStrong(&self.event, null, .release, .monotonic);
+    }
+};
+
+/// Tests only: how many fork copies wait in `left_copies`.
+pub fn leftForkCopiesForTest() usize {
+    if (comptime !builtin.is_test) @compileError("leftForkCopiesForTest is for tests");
+    const io = io_mod.getIo();
+    left_copies.mutex.lockUncancelable(io);
+    defer left_copies.mutex.unlock(io);
+    var count: usize = 0;
+    var link = left_copies.first;
+    while (link) |copy| : (link = copy.left_next) count += 1;
+    return count;
+}
+
+/// The process's end, off the input loop: awaits each fork copy its owner
+/// left, which ends within its own `deadline_ms`, and frees it.
+pub fn finishLeftForkCopies() void {
+    const io = io_mod.getIo();
+    left_copies.mutex.lockUncancelable(io);
+    var left = left_copies.first;
+    left_copies.first = null;
+    left_copies.mutex.unlock(io);
+    while (left) |copy| {
+        left = copy.left_next;
+        copy.finish();
+    }
+}
 
 fn copyRefs(arena: Allocator, profile_root: []const u8, from: []const u8, to: []const u8) void {
     const copied = capture_store.copySessionRefs(arena, .{
@@ -784,6 +1036,42 @@ pub fn finishMaintenance() void {
     process_maintenance.finish(exit_grace_ms);
 }
 
+/// Tests only: the process's maintenance, started with a run that holds until
+/// `end`, or until a finish cancels it.
+pub const HeldMaintenanceForTest = struct {
+    var release: std.atomic.Value(bool) = .init(false);
+    var entered: std.atomic.Value(bool) = .init(false);
+
+    /// Starts it for `home` and returns once its run holds.
+    pub fn start(home: []const u8) !void {
+        if (comptime !builtin.is_test) @compileError("HeldMaintenanceForTest is for tests");
+        release.store(false, .release);
+        entered.store(false, .release);
+        process_maintenance.work = &hold;
+        if (process_maintenance.start(home, home, "held") != .started) return error.TestUnexpectedResult;
+        var spins: u64 = 0;
+        while (!entered.load(.acquire) and running() and spins < 1 << 34) : (spins += 1) std.atomic.spinLoopHint();
+        if (!entered.load(.acquire)) return error.TestUnexpectedResult;
+    }
+
+    pub fn running() bool {
+        return process_maintenance.running();
+    }
+
+    /// Lets the run end, and finishes the maintenance off the input loop.
+    pub fn end() void {
+        release.store(true, .release);
+        finishMaintenance();
+        process_maintenance.work = &capture_retention.admit;
+    }
+
+    fn hold(_: Allocator, config: capture_retention.Config) Allocator.Error!capture_retention.Admission {
+        entered.store(true, .release);
+        while (!release.load(.acquire) and !config.cancel.?.load(.acquire)) std.atomic.spinLoopHint();
+        return .{ .admit = true };
+    }
+};
+
 /// One maintenance and what it needs, owned by its `Maintenance` until
 /// reaped. It opens its own session store, so it touches no host's.
 const MaintenanceTask = struct {
@@ -857,7 +1145,7 @@ const MaintenanceTask = struct {
 const SessionLookup = struct {
     store: *session_adapter.Store,
     arena: Allocator,
-    ids: std.StringHashMapUnmanaged([]const u8) = .empty,
+    ids: collections.StringArrayMap([]const u8) = .empty,
     loaded: bool = false,
     /// Whether this lookup has already listed the catalog a second time for
     /// a key the first listing lacked.
@@ -949,8 +1237,8 @@ const TestSession = struct {
     /// Makes `<tmp>/<name>` a repository and returns a folder inside it.
     fn repository(t: *TestSession, name: []const u8) ![]u8 {
         var buf: [256]u8 = undefined;
-        try t.tmp.dir.createDirPath(std.testing.io, try std.mem.print(&buf, "repos/{s}/.git", .{name}));
-        try t.tmp.dir.createDirPath(std.testing.io, try std.mem.print(&buf, "repos/{s}/src", .{name}));
+        try t.tmp.dir.createDirPath(std.testing.io, try fmt_rt.bufPrint(&buf, "repos/{s}/.git", .{name}));
+        try t.tmp.dir.createDirPath(std.testing.io, try fmt_rt.bufPrint(&buf, "repos/{s}/src", .{name}));
         return std.Io.Dir.path.join(std.testing.allocator, &.{ t.home, "repos", name, "src" });
     }
 
@@ -998,6 +1286,273 @@ const FakeRecorder = struct {
         _ = active.fetchSub(1, .seq_cst);
     }
 };
+
+/// Holds each start capture until a test opens the gate, and numbers the
+/// start and end saves, and the settles the tests run, in the order they
+/// land.
+const GateRecorder = struct {
+    var open: std.Io.Event = .unset;
+    var started: std.Io.Event = .unset;
+    /// Set just before the call under test, which must settle first.
+    var calling: std.Io.Event = .unset;
+    var order = std.atomic.Value(u32).init(0);
+    var start_at = std.atomic.Value(u32).init(0);
+    var end_at = std.atomic.Value(u32).init(0);
+
+    fn reset() void {
+        open = .unset;
+        started = .unset;
+        calling = .unset;
+        order.store(0, .seq_cst);
+        start_at.store(0, .seq_cst);
+        end_at.store(0, .seq_cst);
+    }
+
+    fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void {
+        _ = .{ context, turn, lock, trigger_tool, skip };
+        if (phase == .end) {
+            end_at.store(next(), .seq_cst);
+            return;
+        }
+        started.set(std.testing.io);
+        open.waitUncancelable(std.testing.io);
+        start_at.store(next(), .seq_cst);
+    }
+
+    fn next() u32 {
+        return order.fetchAdd(1, .seq_cst) + 1;
+    }
+
+    fn waitStarted() void {
+        started.waitUncancelable(std.testing.io);
+    }
+
+    /// Opens the gate; a test defers it so a failure never leaves the
+    /// start capture's task waiting.
+    fn release() void {
+        open.set(std.testing.io);
+    }
+};
+
+/// Three tool calls in parallel, each settling before it acts.
+const Settlers = struct {
+    var entering = std.atomic.Value(usize).init(0);
+    var all_entering: std.Io.Event = .unset;
+    var returned_at: [3]std.atomic.Value(u32) = @splat(.init(0));
+
+    fn reset() void {
+        entering.store(0, .seq_cst);
+        all_entering = .unset;
+        for (&returned_at) |*at| at.store(0, .seq_cst);
+    }
+
+    fn run(captures: *TurnCapture, index: usize) void {
+        if (entering.fetchAdd(1, .seq_cst) + 1 == returned_at.len) all_entering.set(std.testing.io);
+        captures.settle();
+        returned_at[index].store(GateRecorder.next(), .seq_cst);
+    }
+};
+
+fn endIn(captures: *TurnCapture, context: Context, lock: *std.Io.Mutex) void {
+    GateRecorder.calling.set(std.testing.io);
+    _ = captures.end(context, lock);
+}
+
+/// Opens the gate once the held capture began and the call under test is
+/// about to run.
+fn releaseOnceCalling() void {
+    GateRecorder.waitStarted();
+    GateRecorder.calling.waitUncancelable(std.testing.io);
+    GateRecorder.release();
+}
+
+/// Runs the turn's start capture beside three settlers; `starter` starts them.
+fn startCaptureBesideSettlers(starter: *testing_threads.Starter) !void {
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    GateRecorder.reset();
+    Settlers.reset();
+    var lock: std.Io.Mutex = .init;
+    var captures: TurnCapture = .{ .recorder = &GateRecorder.record };
+    defer captures.deinit();
+    defer GateRecorder.release();
+    const context = t.context();
+    captures.begin(context, true);
+    // `start` returns while the capture is held, so the first request goes
+    // out beside it.
+    captures.start(context, &lock);
+    GateRecorder.waitStarted();
+    try std.testing.expectEqual(@as(u32, 0), GateRecorder.start_at.load(.seq_cst));
+    var threads: [Settlers.returned_at.len]std.Thread = undefined;
+    // Every settler joins once when this block ends, so a failing step below
+    // cannot join one twice.
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        // A settler waits in `settle` until the release, and the release runs
+        // after this block, so a failed start must release it before the join.
+        errdefer GateRecorder.release();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try starter.spawn(Settlers.run, .{ &captures, index });
+            started += 1;
+        }
+        Settlers.all_entering.waitUncancelable(std.testing.io);
+        GateRecorder.release();
+    }
+    // Every settle returned after the start capture was saved.
+    const saved = GateRecorder.start_at.load(.seq_cst);
+    try std.testing.expect(saved > 0);
+    for (&Settlers.returned_at) |*at| try std.testing.expect(at.load(.seq_cst) > saved);
+    try std.testing.expect(captures.start_task == null and !captures.start_running);
+    // Settling again, as every later tool does, returns at once.
+    captures.settle();
+}
+
+test "the start capture runs beside the turn, and each tool's settle waits until it is saved" {
+    var starter: testing_threads.Starter = .{};
+    try startCaptureBesideSettlers(&starter);
+}
+
+test "a settler that cannot start still ends the turn's start capture" {
+    // Each settler waits in `settle` until the release, so a failed start must
+    // release it before the join, or the join never returns.
+    for ([_]usize{ 1, 2 }) |fail_at| {
+        var starter: testing_threads.Starter = .{ .fail_at = fail_at };
+        try std.testing.expectError(error.SystemResources, startCaptureBesideSettlers(&starter));
+    }
+}
+
+test "the end capture of a turn that ran no tool waits for its start capture" {
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    GateRecorder.reset();
+    var lock: std.Io.Mutex = .init;
+    var captures: TurnCapture = .{ .recorder = &GateRecorder.record };
+    defer captures.deinit();
+    defer GateRecorder.release();
+    const context = t.context();
+    captures.begin(context, true);
+    captures.start(context, &lock);
+    GateRecorder.waitStarted();
+    const ender = try std.Thread.spawn(.{}, endIn, .{ &captures, context, &lock });
+    GateRecorder.calling.waitUncancelable(std.testing.io);
+    GateRecorder.release();
+    ender.join();
+    try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 2), GateRecorder.end_at.load(.seq_cst));
+}
+
+/// Runs the next turn and the host's teardown beside a start capture the turn
+/// never settled; `starter` starts the openers.
+fn nextTurnWaitsForUnsettledStart(starter: *testing_threads.Starter) !void {
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    var lock: std.Io.Mutex = .init;
+    const context = t.context();
+    {
+        GateRecorder.reset();
+        var captures: TurnCapture = .{ .recorder = &GateRecorder.record };
+        defer captures.deinit();
+        defer GateRecorder.release();
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        const opener = try starter.spawn(releaseOnceCalling, .{});
+        defer opener.join();
+        // A fresh prompt after a turn that ended without a tool or an end
+        // capture: the old start lands before the new turn begins.
+        GateRecorder.calling.set(std.testing.io);
+        captures.begin(context, true);
+        try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
+    }
+    {
+        GateRecorder.reset();
+        var captures: TurnCapture = .{ .recorder = &GateRecorder.record };
+        defer captures.deinit();
+        defer GateRecorder.release();
+        captures.begin(context, true);
+        captures.start(context, &lock);
+        const opener = try starter.spawn(releaseOnceCalling, .{});
+        defer opener.join();
+        // The host tearing down mid-turn leaves no task behind.
+        GateRecorder.calling.set(std.testing.io);
+        captures.deinit();
+        try std.testing.expectEqual(@as(u32, 1), GateRecorder.start_at.load(.seq_cst));
+    }
+}
+
+test "the next turn and teardown wait for a start capture a turn never settled" {
+    var starter: testing_threads.Starter = .{};
+    try nextTurnWaitsForUnsettledStart(&starter);
+}
+
+test "a teardown whose opener cannot start still deinits its capture" {
+    // The second block's opener never runs, so the block's own deinit settles
+    // its capture instead of leaving it to the allocator's leak check.
+    var starter: testing_threads.Starter = .{ .fail_at = 1 };
+    try std.testing.expectError(error.SystemResources, nextTurnWaitsForUnsettledStart(&starter));
+}
+
+/// A start capture that takes `SlowCapture`'s 10 s through `runCapture` and
+/// the turn's cancel flag, the way `record` takes a real one.
+const CancellableRecorder = struct {
+    var began: std.Io.Event = .unset;
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    fn reset() void {
+        began = .unset;
+        cancelled.store(false, .seq_cst);
+        SlowCapture.saw_cancel.store(false, .seq_cst);
+    }
+
+    fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void {
+        _ = .{ turn, lock, trigger_tool, skip };
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        // An allocation failure leaves `cancelled` false, which fails the test.
+        const outcome = runCapture(arena_state.allocator(), context.cancel, .{
+            .profile_root = "/p",
+            .path = context.path,
+            .session_id = "s",
+            .phase = phase,
+            .unix_seconds = 1,
+            .deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) }),
+            .scan_allocator = std.testing.allocator,
+        }, &capture) catch return;
+        cancelled.store(outcome.status == .unavailable and outcome.reason == .cancelled, .seq_cst);
+    }
+
+    fn capture(arena: Allocator, request: capture_store.Request) Allocator.Error!capture_store.Outcome {
+        began.set(std.testing.io);
+        return SlowCapture.capture(arena, request);
+    }
+};
+
+test "a cancel ends a start capture still running beside the turn's first request" {
+    if (!supported) return error.SkipZigTest;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    CancellableRecorder.reset();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var context = t.context();
+    context.cancel = &cancel;
+    var lock: std.Io.Mutex = .init;
+    var captures: TurnCapture = .{ .recorder = &CancellableRecorder.record };
+    defer captures.deinit();
+    captures.begin(context, true);
+    // `start` returns while the capture runs, then the person cancels the
+    // turn; a capture taken in place would still hold `start` here.
+    captures.start(context, &lock);
+    CancellableRecorder.began.waitUncancelable(std.testing.io);
+    cancel.store(true, .seq_cst);
+    captures.settle();
+    try std.testing.expect(SlowCapture.saw_cancel.load(.seq_cst));
+    try std.testing.expect(CancellableRecorder.cancelled.load(.seq_cst));
+    try std.testing.expect(captures.start_task == null and !captures.start_running);
+}
 
 fn reachIn(captures: *TurnCapture, context: Context, dir: []const u8, lock: *std.Io.Mutex) void {
     captures.reach(context, dir, "write_file", lock);
@@ -1077,10 +1632,14 @@ test "parallel reaches of different repositories capture at once" {
     const b = try t.repository("b");
     defer std.testing.allocator.free(b);
     captures.begin(context, true);
-    const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
-    const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
-    first.join();
-    second.join();
+    // Both threads join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
+        defer second.join();
+    }
     // Serialized captures would each wait 2 s alone and never overlap.
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.max_active.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.starts.load(.seq_cst));
@@ -1100,12 +1659,20 @@ test "a parallel reach of the same repository waits for its one start capture" {
     const a = try t.repository("a");
     defer std.testing.allocator.free(a);
     captures.begin(context, true);
-    const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
-    while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
-    captures.reach(context, a, "write_file", &lock);
+    // The reach thread joins once when this block ends, so a failing assertion
+    // below cannot leave it running.
+    var saved_when_returned = false;
+    {
+        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        defer first.join();
+        while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
+        captures.reach(context, a, "write_file", &lock);
+        // Read before the first thread joins: an early return from the second
+        // call would show here, while the first thread saves later.
+        saved_when_returned = FakeRecorder.saved.load(.seq_cst);
+    }
     // The second call returned only after the start capture was saved.
-    try std.testing.expect(FakeRecorder.saved.load(.seq_cst));
-    first.join();
+    try std.testing.expect(saved_when_returned);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
 }
 
@@ -1176,10 +1743,12 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     const context = t.context();
     captures.begin(context, true);
     captures.start(context, &lock);
+    captures.settle();
     // Steering while the turn runs adds nothing.
     const first = captures.current.?;
     captures.begin(context, false);
     captures.start(context, &lock);
+    captures.settle();
     try std.testing.expectEqual(first, captures.current.?);
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.starts.load(.seq_cst));
     try std.testing.expectEqual(first, captures.end(context, &lock).?);
@@ -1190,6 +1759,7 @@ test "a steering message after the turn ended begins a new capture turn, and eac
     // first turn: it takes its own start capture under a new token.
     captures.begin(context, false);
     captures.start(context, &lock);
+    captures.settle();
     const second = captures.current.?;
     try std.testing.expect(second != first);
     try std.testing.expectEqual(@as(usize, 2), FakeRecorder.starts.load(.seq_cst));
@@ -1270,6 +1840,7 @@ test "two turns that end before the UI commits the first: each commit writes onl
         try t.session.appendProgress(.{ .text = @constCast(name) }, .{}, .{});
         SavingRecorder.label = name;
         captures.start(context, &lock);
+        captures.settle();
         token.* = captures.end(context, &lock).?;
     }
     // The UI commits each finished prompt in order with its own token.
@@ -1306,11 +1877,13 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     captures.begin(context, true);
     try t.session.appendProgress(.{ .text = @constCast("A") }, .{}, .{});
     captures.start(context, &lock);
+    captures.settle();
     const a = captures.end(context, &lock).?;
     SavingRecorder.label = "B";
     captures.begin(context, true);
     try t.session.appendProgress(.{ .text = @constCast("B") }, .{}, .{});
     captures.start(context, &lock);
+    captures.settle();
     const b = captures.current.?;
     try std.testing.expect(b != a);
     // `token` never lends A's token to B's turn.
@@ -1326,6 +1899,7 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     captures.begin(context, true);
     try t.session.appendProgress(.{ .text = @constCast("C") }, .{}, .{});
     captures.start(context, &lock);
+    captures.settle();
     const c = captures.end(context, &lock).?;
     {
         lock.lockUncancelable(std.testing.io);
@@ -1365,6 +1939,7 @@ test "a session whose folder lies in a private repository records its start and 
     context.path = work_dir;
     captures.begin(context, true);
     captures.start(context, &lock);
+    captures.settle();
     try std.testing.expectEqual(@as(usize, 1), FakeRecorder.skipped.load(.seq_cst));
     // A tool acting there captures nothing either.
     captures.reach(context, work_dir, "write_file", &lock);
@@ -1379,6 +1954,7 @@ test "a session whose folder lies in a private repository records its start and 
     context.path = other_dir;
     captures.begin(context, true);
     captures.start(context, &lock);
+    captures.settle();
     _ = captures.end(context, &lock);
     try std.testing.expectEqual(@as(usize, 0), FakeRecorder.skipped.load(.seq_cst));
 }
@@ -1441,6 +2017,136 @@ test "a fork copy finished at once skips what it has not begun and leaves no tas
     const profile_root = try profile_paths.rootDir(arena, t.home);
     const stores = try capture_store.listStoreDirs(arena, std.testing.io, try std.Io.Dir.path.join(arena, &.{ profile_root, "captures" }));
     try std.testing.expectEqual(@as(usize, 0), stores.len);
+}
+
+test "the next fork frees a fork copy that has run on the input loop as a finished wait" {
+    if (!supported) return error.SkipZigTest;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer fork.close();
+    const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+    var spins: u64 = 0;
+    while (!task.done() and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(task.done());
+
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    task.finish();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "an owner's teardown on the input loop leaves a fork copy still running, and the next fork frees it once it has run" {
+    if (!supported) return error.SkipZigTest;
+    var t: TestSession = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer fork.close();
+    var hold: TestHold = .{};
+    try hold.begin();
+    // The hold goes before the left copies are awaited, on every path.
+    defer {
+        hold.release();
+        finishLeftForkCopies();
+    }
+    const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+
+    // An agent's close, on the input loop, while the copy still runs.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    task.leave();
+    const after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    hold.release();
+    try std.testing.expectEqual(reports, after);
+
+    // The copy runs on; once it has run, the next fork's start frees it.
+    var spins: u64 = 0;
+    while (!task.done() and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+    try std.testing.expect(left_copies.first == task);
+    const next = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(left_copies.first == null);
+    next.finish();
+}
+
+test "a test hold begun while another still holds fails, so a test that left its hold is caught" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: TestHold = .{};
+    try first.begin();
+    defer first.release();
+    var second: TestHold = .{};
+    try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+}
+
+test "releasing a test hold whose begin failed keeps the hold that still holds" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: TestHold = .{};
+    try first.begin();
+    defer first.release();
+    var second: TestHold = .{};
+    try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+    second.release();
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == &first.event);
+}
+
+test "a test hold whose watcher cannot start leaves no hold behind" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const NoConcurrency = struct {
+        var vtable: std.Io.VTable = undefined;
+    };
+    const base = io_mod.getIo();
+    NoConcurrency.vtable = base.vtable.*;
+    NoConcurrency.vtable.concurrent = std.Io.failingConcurrent;
+    const previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &NoConcurrency.vtable });
+    var hold: TestHold = .{};
+    const began = hold.begin();
+    io_mod.restoreIoForTest(previous);
+    // A hold left behind would hold every later test's fork copies.
+    defer ForkCopy.test_hold.store(null, .release);
+    try std.testing.expectError(error.ConcurrencyUnavailable, began);
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == null);
+}
+
+test "the process's end awaits every fork copy an owner left" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var hold: TestHold = .{};
+    try hold.begin();
+    // The hold goes before the left copies are awaited, on every path.
+    defer {
+        hold.release();
+        finishLeftForkCopies();
+    }
+    const first = try ForkCopy.startEmptyForTest();
+    const second = try ForkCopy.startEmptyForTest();
+    // Owners' teardowns on the input loop leave both copies while they run.
+    // A teardown that waited for one would be reported, which lets the held
+    // copies go, so the test fails instead of hanging.
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    first.leave();
+    second.leave();
+    const reports_after = input_loop_guard.reportCountForTest();
+    input_loop_guard.leave();
+    // Read before the release, while both still run.
+    const both_left = left_copies.first == second and second.left_next == first;
+    hold.release();
+    finishLeftForkCopies();
+    try std.testing.expectEqual(reports, reports_after);
+    try std.testing.expect(both_left);
+    try std.testing.expect(left_copies.first == null);
 }
 
 test "a fork keeps the source's and a copied subagent's captures, even once the source's are evicted" {
@@ -1780,6 +2486,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
             const history = alloc.alloc(types.HistoryTurn, 0) catch return;
             const grants = alloc.alloc(types.PermissionGrant, 0) catch return;
             worker.admitInteractivePrompt(alloc, .{
+                .author = .user,
                 .prompt = alloc.dupe(u8, "follow-up") catch return,
                 .images = &.{},
                 .model = alloc.dupe(u8, "model") catch return,
@@ -1792,7 +2499,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
 
         fn cancel(worker: *worker_runtime.WorkerRuntime) void {
             io_mod.sleep(50 * std.time.ns_per_ms);
-            worker.requestInteractiveCancel();
+            worker.requestInteractiveCancel(.ask);
         }
     };
     inline for (.{ false, true }) |user_cancels| {

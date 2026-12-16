@@ -11,7 +11,7 @@
 //   FX_TLA_MAIL_STRESS=64                      adds a walk with 64 subagents whose reports join one turn, then
 //                                              a turn that lists them all; it logs the list's size and build time
 //   FX_TLA_REPEAT=3                            runs each walk 3 times
-//   FX_BIN=<binary>                            drives another build
+//   FX_TLA_BIN=<binary>                        drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -374,6 +374,9 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     `  MaxTurns = ${Math.max(1, turns)}`,
     "  Joins = TRUE",
     "  Commits = FALSE",
+    "  Cooperative = FALSE",
+    "  Handoff = FALSE",
+    "  HangUps = FALSE",
     `  Bug = "none"`,
     "INVARIANTS",
     "  NotAllMatched",

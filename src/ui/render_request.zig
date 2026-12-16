@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const paint_plan = @import("render_engine/paint_plan.zig");
+const wait = @import("../core/wait/wait.zig");
 
 pub const Reason = enum {
     first_frame,
@@ -84,6 +85,36 @@ comptime {
     );
 }
 
+/// Whether fx's working marker, the `•` of `• Thinking`, shows at animation
+/// phase `phase`: a steady on/off blink with no fade. Folding in the padding
+/// keeps the phase non-negative so the blink wraps seamlessly across the cycle.
+pub fn markerBlinkVisible(phase: i16) bool {
+    return @mod(phase + animation_padding, 2 * blink_half_period_frames) < blink_half_period_frames;
+}
+
+/// How the activity row's bullet shows in one frame. A row with a clock of
+/// its own, such as a turn's, a wait's, or a compaction's, is lit or dark on
+/// that clock. Only a row with no clock follows the animation phase.
+pub const ActivityBlink = enum {
+    lit,
+    dark,
+    /// With the frame's animation phase (`markerBlinkVisible`).
+    animation,
+
+    pub fn of(lit: bool) ActivityBlink {
+        return if (lit) .lit else .dark;
+    }
+
+    /// Whether the bullet shows at animation phase `phase`.
+    pub fn visible(self: ActivityBlink, phase: i16) bool {
+        return switch (self) {
+            .lit => true,
+            .dark => false,
+            .animation => markerBlinkVisible(phase),
+        };
+    }
+};
+
 fn nextAnimationPhase(phase: i16) i16 {
     const next = phase + 1;
     if (next > animation_max_phase) return -animation_padding;
@@ -95,10 +126,21 @@ pub const RenderRequestState = struct {
     pending_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     attempt_active: bool = false,
     attempt_has_invalidations: bool = false,
+    /// The first screen row from which the shadow does not follow the
+    /// terminal, for a repaint owed and not yet taken by an attempt, and for
+    /// the one the active attempt took: its own value, so that no collapse
+    /// of the repaint ranges into another reason loses it. Max when none
+    /// (`shadowStaleFrom`).
+    pending_shadow_stale_from: u16 = std.math.maxInt(u16),
+    attempt_shadow_stale_from: u16 = std.math.maxInt(u16),
     attempt_affects_approval: bool = false,
     frame_admission_block_depth: usize = 0,
     resize_dirty: bool = false,
     resize_apply_after_ms: i64 = 0,
+    /// A resize came, and its settled reflow is owed until the reset that
+    /// carries it is requested: a light frame drew a new size, or a signal
+    /// brought fx's own size back (`oweSettledReplay`). Whether that reset is
+    /// still queued is `resize_runtime.settledResetQueued`, not this flag.
     pending_settled_width_reflow: bool = false,
     committed_animation_phase: i16 = -8,
     animation_next_deadline_ms: i64 = 0,
@@ -108,7 +150,15 @@ pub const RenderRequestState = struct {
     animation_candidate_in_flight: bool = false,
     next_animation_generation: u64 = 1,
     consecutive_input_pending_aborts: u8 = 0,
+    /// fx read terminal input that no committed frame shows yet. The frame
+    /// that shows it does no catch-up work, so it never waits behind a
+    /// history slice (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    input_awaits_frame: bool = false,
     observed_compaction_revision: u64 = 0,
+    /// The oldest wait the wait row last asked a frame for, and when that
+    /// row next looks different (`requestWaitRowDue`).
+    wait_row_wait: ?wait.Wait = null,
+    wait_row_next_ms: i64 = 0,
 
     pub fn observeCompactionRevision(self: *RenderRequestState, revision: u64) void {
         if (self.observed_compaction_revision == revision) return;
@@ -125,10 +175,38 @@ pub const RenderRequestState = struct {
         range: paint_plan.FrameInvalidationRange,
     ) void {
         _ = self.pending_invalidations.appendOrCollapse(range);
+        self.requestRepaintFor(range);
+    }
+
+    fn requestRepaintFor(self: *RenderRequestState, range: paint_plan.FrameInvalidationRange) void {
+        self.noteShadowStale(range);
         self.request(switch (range.reason) {
             .resize => .resize,
             else => .external_damage,
         });
+    }
+
+    pub fn pendingReasons(self: RenderRequestState) ReasonSet {
+        return self.pending_reasons;
+    }
+
+    /// Puts the pending reasons back to `reasons` and drops every pending
+    /// invalidation, for a frame that paints a reset itself: the reset
+    /// leaves only its own invalidation, and what it asked since `reasons`
+    /// is this frame's work.
+    pub fn consumeResetWork(self: *RenderRequestState, reasons: ReasonSet) void {
+        self.pending_reasons = reasons;
+        self.clearPendingInvalidations();
+    }
+
+    /// A repaint for a shadow that failed to feed, for an external clear,
+    /// or for a resize, whose reflow the terminal makes and the shadow does
+    /// not, says the shadow does not follow the terminal from its top row.
+    fn noteShadowStale(self: *RenderRequestState, range: paint_plan.FrameInvalidationRange) void {
+        switch (range.reason) {
+            .shadow_feed_failure, .external_clear, .resize => self.pending_shadow_stale_from = @min(self.pending_shadow_stale_from, range.top),
+            else => {},
+        }
     }
 
     pub fn hasPending(self: RenderRequestState) bool {
@@ -143,6 +221,17 @@ pub const RenderRequestState = struct {
 
     pub fn clearReason(self: *RenderRequestState, reason: Reason) void {
         self.pending_reasons.remove(reason);
+    }
+
+    /// The first screen row from which the shadow is known not to follow the
+    /// terminal: the top of an owed repaint for a shadow that failed to feed,
+    /// for an external clear, or for a resize, pending or taken by the active
+    /// attempt, until a frame commits. No row from there down is proven
+    /// (`src/ui/transcript/screen_proof.zig`;
+    /// `tests/tla/screen_proof/ScreenProof.tla` ShadowDiverges). Max when
+    /// none is owed.
+    pub fn shadowStaleFrom(self: RenderRequestState) u16 {
+        return @min(self.pending_shadow_stale_from, if (self.attempt_active) self.attempt_shadow_stale_from else std.math.maxInt(u16));
     }
 
     pub fn attemptHasInvalidations(self: RenderRequestState) bool {
@@ -169,6 +258,10 @@ pub const RenderRequestState = struct {
         self.consecutive_input_pending_aborts = 0;
     }
 
+    pub fn noteInputRead(self: *RenderRequestState) void {
+        self.input_awaits_frame = true;
+    }
+
     pub fn settledForApproval(self: RenderRequestState) bool {
         return !reasonsAffectApproval(self.pending_reasons) and
             self.pending_invalidations.isEmpty() and
@@ -176,15 +269,18 @@ pub const RenderRequestState = struct {
             !self.resizeLifecyclePending();
     }
 
+    /// Replaces the pending ranges with `range`, the collapse of them and
+    /// `incoming`. The collapse keeps only the most severe reason, so
+    /// `incoming` still asks for its own frame, such as a resize, and notes
+    /// the shadow stale when it says so.
     pub fn replacePendingInvalidation(
         self: *RenderRequestState,
         range: paint_plan.FrameInvalidationRange,
+        incoming: paint_plan.FrameInvalidationRange,
     ) void {
         self.pending_invalidations.replaceWith(range);
-        self.request(switch (range.reason) {
-            .resize => .resize,
-            else => .external_damage,
-        });
+        self.requestRepaintFor(range);
+        self.requestRepaintFor(incoming);
     }
 
     /// Drop deferred row ranges without clearing other pending reasons.
@@ -209,7 +305,19 @@ pub const RenderRequestState = struct {
         }
     }
 
+    pub fn oweSettledReplay(self: *RenderRequestState) void {
+        self.pending_settled_width_reflow = true;
+    }
+
     pub fn acknowledgeSettledResizeCommit(self: *RenderRequestState) void {
+        self.pending_settled_width_reflow = false;
+    }
+
+    /// The terminal reset that carries the settled width reflow is
+    /// requested: the reflow is no longer owed, and its reset commits on its
+    /// own (`resize_runtime.acknowledgeFrameCommit`). One resize requests one
+    /// reset, even while the frames that would commit it are cut.
+    pub fn handSettledReflowToReset(self: *RenderRequestState) void {
         self.pending_settled_width_reflow = false;
     }
 
@@ -240,6 +348,28 @@ pub const RenderRequestState = struct {
         if (!self.animation_visible or self.animation_next_deadline_ms == 0) return false;
         if (now_ms < self.animation_next_deadline_ms) return false;
         return !self.animation_candidate_in_flight and self.animation_candidate_len == 0;
+    }
+
+    /// Asks for a frame when the wait row changes: when its oldest wait is
+    /// another one, when the waits end, or when its look next changes
+    /// (`wait.nextChangeMs`). A wait row changes only then, so it needs no
+    /// animation frames. Returns whether it asked.
+    pub fn requestWaitRowDue(self: *RenderRequestState, waits: []const ?wait.Wait, now_ms: i64) bool {
+        const oldest = wait.oldest(waits);
+        if (oldest == null and self.wait_row_wait == null) return false;
+        const changed = !std.meta.eql(oldest, self.wait_row_wait);
+        if (!changed and now_ms < self.wait_row_next_ms) return false;
+        self.request(.footer);
+        self.wait_row_wait = oldest;
+        self.wait_row_next_ms = wait.nextChangeMs(waits, now_ms) orelse 0;
+        return true;
+    }
+
+    /// How long the event loop may sleep before the wait row next changes,
+    /// or null with no wait row.
+    pub fn waitRowWakeMs(self: RenderRequestState, now_ms: i64) ?i32 {
+        if (self.wait_row_wait == null) return null;
+        return @intCast(std.math.clamp(self.wait_row_next_ms - now_ms, 0, std.math.maxInt(i32)));
     }
 
     pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
@@ -285,6 +415,8 @@ pub const RenderRequestState = struct {
             .invalidations = self.pending_invalidations,
         };
         self.attempt_has_invalidations = !snapshot.invalidations.isEmpty();
+        self.attempt_shadow_stale_from = self.pending_shadow_stale_from;
+        self.pending_shadow_stale_from = std.math.maxInt(u16);
         self.attempt_affects_approval =
             reasonsAffectApproval(snapshot.reasons) or
             self.attempt_has_invalidations;
@@ -324,8 +456,10 @@ pub const RenderRequestState = struct {
 
         self.animation_candidate_in_flight = false;
         self.attempt_has_invalidations = false;
+        self.attempt_shadow_stale_from = std.math.maxInt(u16);
         self.attempt_affects_approval = false;
         self.attempt_active = false;
+        self.input_awaits_frame = false;
         self.resetInputPendingAbortStreak();
     }
 
@@ -350,8 +484,10 @@ pub const RenderRequestState = struct {
             self.pending_reasons.insert(.animation);
         }
 
+        self.pending_shadow_stale_from = @min(self.pending_shadow_stale_from, self.attempt_shadow_stale_from);
         self.animation_candidate_in_flight = false;
         self.attempt_has_invalidations = false;
+        self.attempt_shadow_stale_from = std.math.maxInt(u16);
         self.attempt_affects_approval = false;
         self.attempt_active = false;
     }
@@ -373,6 +509,28 @@ pub const RenderRequestState = struct {
 fn reasonsAffectApproval(reasons: ReasonSet) bool {
     return reasons.contains(.modal) or reasons.contains(.resize) or
         reasons.contains(.external_damage) or reasons.contains(.first_frame);
+}
+
+test "marker blink is on and off for equal halves of the 40-frame cycle" {
+    var on: usize = 0;
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        if (markerBlinkVisible(pos)) on += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), on);
+    try std.testing.expect(!markerBlinkVisible(31));
+    try std.testing.expect(markerBlinkVisible(-8));
+}
+
+test "a bullet on a clock of its own ignores the animation phase, and only one with none follows it" {
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        try std.testing.expect(ActivityBlink.lit.visible(pos));
+        try std.testing.expect(!ActivityBlink.dark.visible(pos));
+        try std.testing.expectEqual(markerBlinkVisible(pos), ActivityBlink.animation.visible(pos));
+    }
+    try std.testing.expectEqual(ActivityBlink.lit, ActivityBlink.of(true));
+    try std.testing.expectEqual(ActivityBlink.dark, ActivityBlink.of(false));
 }
 
 test "compaction revisions request footer repaint without restarting animation" {
@@ -452,6 +610,22 @@ test "committing an attempt acknowledges only its captured work" {
 
     try std.testing.expect(!state.hasReason(.footer));
     try std.testing.expect(state.hasReason(.transcript));
+}
+
+test "a frame that paints a reset consumes what the reset asked and keeps the reasons asked before" {
+    var state: RenderRequestState = .{};
+    state.request(.footer);
+    state.requestInvalidation(.{ .reason = .external_clear, .top = 2, .bottom = 6 });
+    const reasons = state.pendingReasons();
+    state.request(.transcript);
+    state.requestInvalidation(.{ .reason = .viewport_reanchor, .top = 1, .bottom = 12 });
+    state.consumeResetWork(reasons);
+    try std.testing.expect(state.hasReason(.footer));
+    try std.testing.expect(state.hasReason(.external_damage));
+    try std.testing.expect(!state.hasReason(.transcript));
+    try std.testing.expect(state.pendingInvalidations().isEmpty());
+    // The shadow stays stale: the reset frame's commit is what proves it again.
+    try std.testing.expectEqual(@as(u16, 2), state.shadowStaleFrom());
 }
 
 test "retry restores captured work ahead of facts requested during the attempt" {
@@ -708,4 +882,95 @@ test "animation retry preserves the same candidate and later requests" {
     try std.testing.expect(retry.snapshot.reasons.contains(.animation));
     try std.testing.expect(retry.snapshot.reasons.contains(.footer));
     retry.restore();
+}
+
+test "the wait row asks for a frame only when its wait changes or its look next changes" {
+    var state: RenderRequestState = .{};
+    const skills: wait.Wait = .{ .name = .loading_skills, .started_ms = 10_000 };
+    try std.testing.expect(!state.requestWaitRowDue(&.{ null, null }, 10_000));
+    try std.testing.expectEqual(@as(?i32, null), state.waitRowWakeMs(10_000));
+
+    // A new wait: its bullet shows now, and its words when the grace ends.
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_000));
+    try std.testing.expect(state.hasReason(.footer));
+    state.clearReason(.footer);
+    try std.testing.expectEqual(@as(?i32, wait.wait_grace_ms), state.waitRowWakeMs(10_000));
+    try std.testing.expect(!state.requestWaitRowDue(&.{ skills, null }, 10_150));
+    try std.testing.expect(!state.hasReason(.footer));
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_300));
+    try std.testing.expectEqual(@as(?i32, 200), state.waitRowWakeMs(10_300));
+    try std.testing.expect(!state.requestWaitRowDue(&.{ skills, null }, 10_499));
+    try std.testing.expect(state.requestWaitRowDue(&.{ skills, null }, 10_500));
+
+    // Another wait takes over at once.
+    state.clearReason(.footer);
+    const starting: wait.Wait = .{ .name = .starting_turn, .started_ms = 10_520 };
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, starting }, 10_520));
+    try std.testing.expect(state.hasReason(.footer));
+
+    // The waits end: one frame, so the row changes at once, then none.
+    state.clearReason(.footer);
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, null }, 10_600));
+    state.clearReason(.footer);
+    try std.testing.expect(!state.requestWaitRowDue(&.{ null, null }, 10_700));
+    try std.testing.expectEqual(@as(?i32, null), state.waitRowWakeMs(10_700));
+}
+
+test "a stale shadow's rows stay unproven when more repaints than the set holds collapse into one" {
+    // A busy terminal adds a partial-write repaint for each retry; past the
+    // set's limit the ranges collapse into one range of the most severe
+    // reason, which can be `.partial_write` or `.diagnostic_wipe`. The rows
+    // the shadow does not follow are still not repainted.
+    const stale_reasons = [_]paint_plan.FrameInvalidationReason{ .resize, .external_clear, .shadow_feed_failure };
+    for (stale_reasons) |stale_reason| for ([_]paint_plan.FrameInvalidationReason{ .partial_write, .diagnostic_wipe }) |later_reason| {
+        errdefer std.debug.print("stale {t}, then {t} repaints\n", .{ stale_reason, later_reason });
+        var state = RenderRequestState{};
+        state.requestInvalidation(.{ .reason = stale_reason, .top = 3, .bottom = 12 });
+        var row: u16 = 4;
+        while (row < 4 + paint_plan.max_frame_invalidation_ranges + 1) : (row += 1) {
+            state.requestInvalidation(.{ .reason = later_reason, .top = row, .bottom = row });
+        }
+        try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+        var attempt = (try state.beginAttempt()).?;
+        try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+        attempt.restore();
+        try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+        // A replacement, as the transcript's own collapse makes, keeps it too.
+        state.replacePendingInvalidation(.{ .reason = later_reason, .top = 1, .bottom = 12 }, .{ .reason = later_reason, .top = 12, .bottom = 12 });
+        try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+        var repaint = (try state.beginAttempt()).?;
+        try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+        repaint.commit(1_000, 50, false);
+        try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+    };
+}
+
+test "a stale shadow's rows stay unproven while the attempt that repaints them runs" {
+    var state = RenderRequestState{};
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+    state.requestInvalidation(.{ .reason = .partial_write, .top = 1, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+    state.requestInvalidation(.{ .reason = .shadow_feed_failure, .top = 3, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+    var attempt = (try state.beginAttempt()).?;
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+    attempt.restore();
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+    var repaint = (try state.beginAttempt()).?;
+    repaint.commit(1_000, 50, false);
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+
+    state.requestInvalidation(.{ .reason = .external_clear, .top = 1, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 1), state.shadowStaleFrom());
+    var clear_repaint = (try state.beginAttempt()).?;
+    clear_repaint.commit(2_000, 50, false);
+
+    // A resize reflows the terminal's rows, which the shadow does not do.
+    state.requestInvalidation(.{ .reason = .resize, .top = 5, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 5), state.shadowStaleFrom());
 }

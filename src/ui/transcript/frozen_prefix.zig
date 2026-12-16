@@ -1,6 +1,6 @@
 //! The frozen prefix: the renderer's state after the entries that belong to
-//! finished turns, kept so the next preparation renders only the entries
-//! after them.
+//! finished turns and to the running turn's finished steps, kept so the next
+//! preparation renders only the entries after them.
 //!
 //! Every reuse is checked by content. A slot holds the key its entries had
 //! when it was captured: a hash of those entries, the render action each one
@@ -16,15 +16,17 @@
 
 const std = @import("std");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const user_message_card = @import("../assistant/user_message_card.zig");
 
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const EntryRenderAction = transcript_blocks.EntryRenderAction;
 const PreparationResume = transcript_blocks.PreparationResume;
 
-/// The two renders that walk every entry: the prepared flow the painter
-/// uses, and the plain transcript bytes the store keeps.
-pub const Mode = enum { prepared, plain };
+/// The renders that walk every entry: the prepared flow the painter uses,
+/// the plain transcript bytes the store keeps, and the compact bytes, with
+/// tool groups, the store keeps when a command's output changes.
+pub const Mode = enum { prepared, plain, compact };
 
 pub const Slot = struct {
     key: u64,
@@ -44,7 +46,7 @@ pub const Lines = struct {
 };
 
 pub const FrozenPrefix = struct {
-    slots: [2]?Slot = .{ null, null },
+    slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
     /// for tests and traces.
     hits: u64 = 0,
@@ -135,10 +137,23 @@ pub const FrozenPrefix = struct {
     }
 };
 
-/// The entries before this index belong to finished turns: it is just after
-/// the last turn summary, which closes a turn. No tool group spans it, since
-/// a group belongs to one step of one turn.
+/// The entries before this index belong to finished turns or to finished
+/// steps of the running turn: it is the start of the running turn's newest
+/// reply, or just after the last turn summary when the turn has none yet. A
+/// tool group can span the reply. Its projection then starts earlier, and
+/// a changed group header invalidates the prefix key.
 pub fn boundary(entries: []const TranscriptEntry) usize {
+    const turn_start = lastTurnEnd(entries);
+    var index = entries.len;
+    while (index > turn_start) {
+        index -= 1;
+        if (entries[index] == .assistant_turn) return index;
+    }
+    return turn_start;
+}
+
+/// Just after the last turn summary, which closes a turn; 0 when none has come.
+fn lastTurnEnd(entries: []const TranscriptEntry) usize {
     var index = entries.len;
     while (index > 0) {
         index -= 1;
@@ -155,7 +170,7 @@ fn actionsFor(actions: []const EntryRenderAction, count: usize) []const EntryRen
 }
 
 /// The content key of a prefix: its entries, their render actions, the width,
-/// and the styles. A key covers every entry of the finished turns and is
+/// and the styles, the sent-message card's own styles too. A key covers every entry of the finished turns and is
 /// checked on every preparation, so it folds small fields with an integer mix
 /// and hashes each byte payload once, instead of streaming every field.
 pub fn key(
@@ -169,6 +184,7 @@ pub fn key(
     h = mix(h, @backingInt(mode));
     h = mix(h, cols);
     h = mix(h, deepHash(styles));
+    h = mix(h, user_message_card.stylesGeneration());
     h = mix(h, entries.len);
     for (entries) |entry| h = hashEntry(h, entry);
     h = mix(h, actions.len);
@@ -200,12 +216,20 @@ fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
         // Most entries are tool and status lines, so these are keyed field by
         // field. A new field must be keyed here too.
         .raw_bytes => |value| {
-            comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 6);
+            comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 9);
+            // `tail_trimmed` and `trimmed_rows` only mark freed tail entries for Ctrl+O pages, not inline paint.
+            _ = value.tail_trimmed;
+            _ = value.trimmed_rows;
             h = mix(h, value.id);
             h = mix(h, @bitCast(value.created_at_ms));
             h = mix(h, flags(value.inline_hidden, value.lifecycle_pinned));
             h = mix(h, @backingInt(value.class));
             h = mix(h, bytesHash(value.bytes));
+            h = mix(h, @backingInt(std.meta.activeTag(value.turn_recap)));
+            switch (value.turn_recap) {
+                .text => |text| h = mix(h, bytesHash(text)),
+                .uncomputed, .empty => {},
+            }
         },
         // The text buffer's capacity differs between clones; only its bytes count.
         .assistant_turn => |value| {
@@ -308,6 +332,11 @@ test "the key changes with an entry, an action, the width, and the styles" {
     try testing.expect(base != key(.prepared, &entries, &actions, 81, .{}));
     try testing.expect(base != key(.prepared, &entries, &actions, 80, .{ .dim_style = "\x1b[2m" }));
     try testing.expect(base != key(.plain, &entries, &.{}, 80, .{}));
+    // A sent message draws in the card's styles, so a theme or setting
+    // change to them changes the key too.
+    defer user_message_card.setFillEnabled(false);
+    user_message_card.setFillEnabled(!user_message_card.fillEnabled());
+    try testing.expect(base != key(.prepared, &entries, &actions, 80, .{}));
     const pinned = [_]TranscriptEntry{ rawEntry(1, "one\n", .unknown_raw), .{ .raw_bytes = .{ .id = 2, .bytes = "two\n", .class = .tool_status, .lifecycle_pinned = true } } };
     try testing.expect(base != key(.prepared, &pinned, &actions, 80, .{}));
     const header = [_]transcript_blocks.LineProvenance{.{ .entry = .{ .entry_id = 2, .entry_class = .tool_status, .projection_part = .group_header } }};

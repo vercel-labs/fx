@@ -6,6 +6,7 @@
 //! a masked entry field and never reaches the composer.
 
 const std = @import("std");
+const configured_provider = @import("../config/configured_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
@@ -16,15 +17,18 @@ const types = @import("../shared/types.zig");
 pub const Method = enum {
     /// Browser sign-in that yields an fx login session.
     oauth,
-    /// A pasted AI Gateway key held in the keychain or profile.
+    /// Browser sign-in for Google AI Ultra plan.
+    plan,
+    /// A pasted AI Gateway or Gemini API key held in the keychain or profile.
     api_key,
 };
 
-pub const max_provider_options = provider_catalog.entries.len;
+pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers;
 const max_method_options = 2;
-/// The team column lists at most this many teams; accounts beyond it see the
-/// first 128 and can still change teams through the sign-in flow.
-pub const max_team_options = 128;
+/// The team column lists at most this many teams: the 10 pages of 20 teams
+/// that fx reads from `/v2/teams` (`login_flow.max_team_pages`). A longer
+/// list shows its first 200, and the default row is one of them.
+pub const max_team_options = 200;
 pub const max_column_options = @max(max_team_options, @max(max_provider_options, max_method_options));
 
 /// The API key column shows a cursor bar and one bullet per typed byte, or a
@@ -99,45 +103,56 @@ pub fn keySourceCredential(source: KeySource) ?types.CredentialSource {
 pub fn methodSlug(method: Method) []const u8 {
     return switch (method) {
         .oauth => "oauth",
+        .plan => "plan",
         .api_key => "api-key",
     };
 }
 
 pub fn parseMethod(value: []const u8) ?Method {
     if (std.ascii.eqlIgnoreCase(value, methodSlug(.oauth))) return .oauth;
+    if (std.ascii.eqlIgnoreCase(value, methodSlug(.plan))) return .plan;
     if (std.ascii.eqlIgnoreCase(value, methodSlug(.api_key))) return .api_key;
     return null;
 }
 
+/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
 fn providerVisible(id: model_provider.ProviderId) bool {
-    if (comptime host_target.is_wasm) return id != .grok;
+    if (comptime host_target.is_wasm) return id != .grok and id != .google;
     return true;
 }
 
+/// The providers a person can choose on this host, in catalog order. Every
+/// provider list reads it: `/provider`, `/login`, the `fx login` question,
+/// the setup picker, and ACP.
+pub const visible_providers: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (provider_catalog.entries) |entry| {
+        if (providerVisible(entry.id)) ids = ids ++ [_]model_provider.ProviderId{entry.id};
+    }
+    break :blk ids;
+};
+
 /// Writes the visible provider slugs into `out` and returns how many landed.
 pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
-    var count: usize = 0;
-    for (&provider_catalog.entries) |*entry| {
-        if (!providerVisible(entry.id)) continue;
-        out[count] = entry.slug;
-        count += 1;
-    }
-    return count;
+    for (visible_providers, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
+    return visible_providers.len;
 }
 
 pub fn providerMethods(id: model_provider.ProviderId) []const Method {
     return switch (id) {
         .gateway => &.{ .oauth, .api_key },
+        .google => &.{ .plan, .api_key },
         .codex, .grok, .configured => &.{},
     };
 }
 
 /// True when `source` is one of the ways `method` can be satisfied. The API key
-/// method covers every gateway key origin, not just the environment variable.
+/// method covers every key origin, not just the environment variable.
 pub fn methodMatchesSource(method: Method, source: types.CredentialSource) bool {
     return switch (method) {
         .oauth => source == .fx_login or source == .vercel_oidc_token,
-        .api_key => source == .ai_gateway_api_key or source == .stored_key,
+        .plan => source == .google_subscription,
+        .api_key => source == .ai_gateway_api_key or source == .stored_key or source == .gemini_api_key,
     };
 }
 
@@ -153,14 +168,25 @@ test "provider options expose the catalog slugs the composer accepts" {
     }
 }
 
-test "only the gateway offers a method column" {
+test "gateway and google expose method columns while direct subscription providers do not" {
     try std.testing.expectEqual(@as(usize, 2), providerMethods(.gateway).len);
+    try std.testing.expectEqualSlices(Method, &.{ .plan, .api_key }, providerMethods(.google));
     try std.testing.expectEqual(@as(usize, 0), providerMethods(.codex).len);
     try std.testing.expectEqual(@as(usize, 0), providerMethods(.grok).len);
 }
 
+test "provider options include google on native builds" {
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    var saw_google = false;
+    for (buf[0..count]) |slug| {
+        if (std.mem.eql(u8, slug, "google")) saw_google = true;
+    }
+    try std.testing.expectEqual(!host_target.is_wasm, saw_google);
+}
+
 test "method slugs round trip and stay single tokens" {
-    for ([_]Method{ .oauth, .api_key }) |method| {
+    for ([_]Method{ .oauth, .plan, .api_key }) |method| {
         const slug = methodSlug(method);
         try std.testing.expectEqual(method, parseMethod(slug).?);
         try std.testing.expect(std.mem.findScalar(u8, slug, ' ') == null);
@@ -170,9 +196,16 @@ test "method slugs round trip and stay single tokens" {
 
 test "method ownership of credential sources is disjoint" {
     try std.testing.expect(methodMatchesSource(.oauth, .fx_login));
+    try std.testing.expect(methodMatchesSource(.plan, .google_subscription));
     try std.testing.expect(methodMatchesSource(.api_key, .stored_key));
+    try std.testing.expect(methodMatchesSource(.api_key, .gemini_api_key));
     try std.testing.expect(!methodMatchesSource(.oauth, .stored_key));
+    try std.testing.expect(!methodMatchesSource(.oauth, .gemini_api_key));
+    try std.testing.expect(!methodMatchesSource(.oauth, .google_subscription));
+    try std.testing.expect(!methodMatchesSource(.plan, .gemini_api_key));
+    try std.testing.expect(!methodMatchesSource(.plan, .fx_login));
     try std.testing.expect(!methodMatchesSource(.api_key, .fx_login));
+    try std.testing.expect(!methodMatchesSource(.api_key, .google_subscription));
 }
 
 test "key field shows a placeholder when empty and one bullet per byte" {
@@ -197,4 +230,15 @@ test "key source slugs round trip and map to their credentials" {
     try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, keySourceCredential(.env).?);
     try std.testing.expectEqual(types.CredentialSource.stored_key, keySourceCredential(.saved).?);
     try std.testing.expect(keySourceCredential(.new) == null);
+}
+
+test "provider options follow the catalog order" {
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][]const u8{ "vercel", "codex" }
+    else
+        &[_][]const u8{ "vercel", "google", "codex", "grok" };
+    try std.testing.expectEqual(expected.len, count);
+    for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
 }

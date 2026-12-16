@@ -11,6 +11,7 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fxChildEnv } from "../../../../evals/eval-helpers";
 import { REPO_ROOT, outDir } from "../../lib/tlc";
 import { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "./tlc";
 import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } from "./trace";
@@ -18,8 +19,8 @@ import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } f
 // ---------------------------------------------------------------- catalog --
 
 const BOTH = "openai/gpt-6-astra"; // Fast (priority tier) and Ultrafast
-const FAST_ONLY = "openai/gpt-5.6-priority"; // Fast only
-const PLAIN = "anthropic/claude-plain"; // neither
+const FAST_ONLY = "openai/test-fast-only-model"; // Fast only
+const PLAIN = "anthropic/test-plain-model"; // neither
 const MODELS = [BOTH, FAST_ONLY, PLAIN];
 const SUP_FAST = [BOTH, FAST_ONLY];
 const SUP_ULTRA = [BOTH];
@@ -120,6 +121,21 @@ type Helpers = {
   fakeGatewayFinalText: (text: string) => Response;
 };
 
+/** One request the fake gateway answered: its number, lane, and the model its header named. */
+type GatewayRequest = { n: number; lane: string; model: string | null };
+
+/**
+ * A line for each request a prompt sent that names another model than the
+ * session shows. `priorSteps` is the number of observations before the
+ * prompt; steps count from 1, as in trace.ts, explain.ts, and
+ * AcpSpeedTrace.tla. An empty header names no model, as a missing one does.
+ */
+function promptModelMismatches(priorSteps: number, requests: GatewayRequest[], shownModel: string | null): string[] {
+  return requests
+    .filter((request) => request.model !== shownModel)
+    .map((request) => `step ${priorSteps + 1}: request ${request.n} named ${request.model || "no model"}, the session shows ${shownModel}`);
+}
+
 async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: string) {
   mkdirSync(dir, { recursive: true });
   writeJson(join(dir, "plan.json"), plan);
@@ -136,17 +152,21 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   );
 
   const acpLog: object[] = [];
-  const gatewayLog: object[] = [];
+  const gatewayLog: GatewayRequest[] = [];
+  // Each request a prompt sends must name the model the session shows.
+  const modelMismatches: string[] = [];
   let completions: string[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     completions.push(body);
-    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model: (() => { try { return JSON.parse(body).model; } catch { return null; } })() });
+    // fx names the model in the ai-language-model-id header; the body has no
+    // model field. The gateway records each request before it calls this.
+    const model = gateway.requests.at(-1)?.headers.get("ai-language-model-id") ?? null;
+    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model });
     return helpers.fakeGatewayFinalText(`reply ${gatewayLog.length}`);
   }, { models: () => CATALOG });
 
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries({
-    ...process.env,
+  for (const [key, value] of Object.entries(fxChildEnv({
     NO_COLOR: "1",
     HOME: home,
     AI_GATEWAY_API_KEY: "acp-speed-fake-key",
@@ -160,7 +180,7 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TRACE_LOG: join(dir, "fx-trace.log"),
     FX_TRACE_SCOPES: "acp,catalog",
-  })) {
+  }))) {
     if (value === undefined) continue;
     // FX_PROVIDER and FX_MODEL are process overrides: fx then resumes every
     // chat on the process's model instead of the chat's saved one, which no
@@ -209,7 +229,10 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
           break;
         case "prompt": {
           completions = [];
+          const shownModel = observations.findLast((observation) => observation.hasView)?.view.model ?? null;
+          const firstRequest = gatewayLog.length;
           const response = await acp.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "speed check" }] });
+          modelMismatches.push(...promptModelMismatches(observations.length, gatewayLog.slice(firstRequest), shownModel));
           const ok = !response.error && response.result?.stopReason === "end_turn";
           const lanes = completions.map(laneOf);
           const speed = !ok ? "none" : lanes.length === 1 ? lanes[0]! : `requests:${lanes.join(",") || "0"}`;
@@ -246,7 +269,8 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   writeFileSync(join(dir, "acp.jsonl"), acpLog.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   writeFileSync(join(dir, "gateway.jsonl"), gatewayLog.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   writeJson(join(dir, "processes.json"), processes);
-  return { observations, processes, error };
+  writeJson(join(dir, "model-mismatches.json"), modelMismatches);
+  return { observations, processes, error, modelMismatches };
 }
 
 // ---------------------------------------------------------------- controls --
@@ -260,6 +284,26 @@ function syntheticTrace(): Observation[] {
     { op: "ultrafast", arg: "true", ok: true, speed: "none", hasView: true, view: v("false", "true") },
     { op: "prompt", arg: "none", ok: true, speed: "ultrafast", hasView: false, view: NO_VIEW },
   ];
+}
+
+/**
+ * Controls for the mismatch lines, which a conforming run never prints: the
+ * step number, a missing, empty, or other model, and a prompt that sent
+ * several requests.
+ */
+function mismatchControls(): Array<{ name: string; expect: string; got: string }> {
+  const shown = "anthropic/test-plain-model";
+  const request = (n: number, model: string | null): GatewayRequest => ({ n, lane: "standard", model });
+  const cases = [
+    // `session/new` is step 1, so the first prompt after it is step 2.
+    { name: "mismatch-first-prompt", prior: 1, requests: [request(1, null)], expect: `step 2: request 1 named no model, the session shows ${shown}` },
+    { name: "mismatch-empty-header", prior: 3, requests: [request(1, "")], expect: `step 4: request 1 named no model, the session shows ${shown}` },
+    { name: "mismatch-model-0", prior: 3, requests: [request(1, "0")], expect: `step 4: request 1 named 0, the session shows ${shown}` },
+    { name: "mismatch-other-model", prior: 3, requests: [request(1, "openai/gpt-6-astra")], expect: `step 4: request 1 named openai/gpt-6-astra, the session shows ${shown}` },
+    { name: "mismatch-second-request", prior: 5, requests: [request(2, shown), request(3, "openai/gpt-6-astra")], expect: `step 6: request 3 named openai/gpt-6-astra, the session shows ${shown}` },
+    { name: "mismatch-none", prior: 3, requests: [request(1, shown), request(2, shown)], expect: "" },
+  ];
+  return cases.map((test) => ({ name: test.name, expect: test.expect, got: promptModelMismatches(test.prior, test.requests, shown).join("\n") }));
 }
 
 function tamper(observations: Observation[]): Observation[] | null {
@@ -330,9 +374,13 @@ async function main() {
     const run = await runPlan(plan, worktree, helpers, dir);
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, TRACE_CATALOG);
-    const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : checked!.verdict;
-    results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, processes: run.processes.map((proc) => proc.exit) });
-    const where = checked?.firstDivergence ? ` first divergence at step ${checked.firstDivergence.step}: ${JSON.stringify(checked.firstDivergence.observation)}` : "";
+    // A request that names another model than the session shows fails the run,
+    // even when the lanes it sent conform to the spec.
+    const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : run.modelMismatches.length > 0 ? "MODEL_MISMATCH" : checked!.verdict;
+    results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, modelMismatches: run.modelMismatches, processes: run.processes.map((proc) => proc.exit) });
+    const where = verdict === "MODEL_MISMATCH"
+      ? ` ${run.modelMismatches[0]}`
+      : checked?.firstDivergence ? ` first divergence at step ${checked.firstDivergence.step}: ${JSON.stringify(checked.firstDivergence.observation)}` : "";
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 
@@ -342,6 +390,7 @@ async function main() {
   controls.push({ name: "synthetic-conforming", expect: "ACCEPTED", got: (await validate(synthetic, join(reportDir, "controls", "synthetic-conforming"), TRACE_CATALOG)).verdict });
   controls.push({ name: "synthetic-tampered", expect: "REJECTED", got: (await validate(tamper(synthetic)!, join(reportDir, "controls", "synthetic-tampered"), TRACE_CATALOG)).verdict });
   controls.push({ name: "empty-trace", expect: "TOOL_ERROR", got: (await validate([], join(reportDir, "controls", "empty-trace"), TRACE_CATALOG)).verdict });
+  controls.push(...mismatchControls());
   const firstAccepted = results.find((result) => result.verdict === "ACCEPTED");
   if (firstAccepted) {
     const observed = (await Bun.file(join(reportDir, "traces", firstAccepted.name, "observations.json")).json()) as Observation[];

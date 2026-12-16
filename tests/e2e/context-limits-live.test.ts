@@ -85,10 +85,10 @@ describe.skipIf(!LIVE_ENABLED || !HAS_API_KEY)("live source context limits", () 
         expect(json.exit_code).toBe(0);
         expect(json.model).toBe(MODEL);
         expect(json.output.length).toBeGreaterThan(0);
-        expect(result.stderr).toContain("project instruction file");
+        expect(result.stderr).toContain("Project instructions in \"");
         expect(result.stderr).toContain("skill description");
         expect(result.stderr).toContain('name="skill_chunk_bytes" action="blocked"');
-        expect(result.stderr).toContain("source=command line");
+        expect(result.stderr).toContain("limit set on the command line");
         expect(trace).toContain("event=request_built");
         expect(trace).toContain("event=prompt_finish");
         expect(trace).toContain("outcome_kind=assistant");

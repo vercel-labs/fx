@@ -119,6 +119,8 @@ async function runScenario(name) {
   const emptyComposer = (text) => text.split("\n").some((line) => /^[ \t]*(?:┃|❯|>)[ \t]*$/.test(line));
   const records = new Map();
   const requests = [];
+  const headerMismatches = [];
+  let checkedPostHeaders = 0;
   let revision = 0, commits = 0, summaries = 0, ordinary = 0;
   let phase = "seed", hold;
   let active;
@@ -143,6 +145,19 @@ async function runScenario(name) {
   const fetch = async (_url, init = {}) => {
     if ((init.method ?? "GET") === "GET") {
       return Response.json({ data: [{ id: "fixture/test-model", type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+    }
+    checkedPostHeaders++;
+    const expectedSessionId = records.size === 1 ? [...records.keys()][0] : null;
+    const sentSessionId = init.headers?.get("x-session-id") ?? null;
+    const sentAffinity = init.headers?.get("x-session-affinity") ?? null;
+    if (expectedSessionId === null || sentSessionId !== expectedSessionId || sentAffinity !== expectedSessionId) {
+      headerMismatches.push({
+        phase,
+        request: checkedPostHeaders,
+        expected: expectedSessionId,
+        sessionId: sentSessionId,
+        affinity: sentAffinity,
+      });
     }
     const body = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
     requests.push(body);
@@ -178,7 +193,9 @@ async function runScenario(name) {
   async function start(args = []) {
     const terminal = new Terminal({ cols: 90, rows: 32, allowProposedApi: true, scrollback: 4000 });
     const adapter = xtermAdapter(terminal);
-    const state = { terminal, writes: 0, stderr: "", events: [], runtime: undefined };
+    const stderrText = new TextDecoder();
+    const outputText = new TextDecoder();
+    const state = { terminal, writes: 0, output: "", stderr: "", events: [], runtime: undefined };
     active = state;
     state.runtime = await createFxTerminal({
       backend: "wasm", wasm, args,
@@ -186,7 +203,11 @@ async function runScenario(name) {
         ...adapter,
         get cols() { return adapter.cols; },
         get rows() { return adapter.rows; },
-        write(bytes) { state.writes++; adapter.write(bytes); },
+        write(bytes) {
+          state.writes++;
+          adapter.write(bytes);
+          state.output += typeof bytes === "string" ? bytes : outputText.decode(bytes, { stream: true });
+        },
       },
       env: {
         AI_GATEWAY_API_KEY: "synthetic-host-compaction-key", FX_MODEL: "fixture/test-model",
@@ -194,10 +215,12 @@ async function runScenario(name) {
       },
       fetch, sessionStore,
       configStore: { get(id) { return id === "model" ? "fixture/test-model" : null; }, set() {} },
-      stderr(bytes) { state.stderr += new TextDecoder().decode(bytes); },
+      stderr(bytes) { state.stderr += stderrText.decode(bytes, { stream: true }); },
       onEvent(event) { state.events.push(event); },
     });
-    await waitFor(() => grid(terminal).includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");
+    // fx writes the resume notice before the saved history, and it writes that history behind the live view a frame at a time.
+    // A history longer than the scrollback then pushes the notice out of the buffer, so look for it in what fx wrote.
+    await waitFor(() => state.output.includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");
     return state;
   }
   async function stop() {
@@ -243,7 +266,8 @@ async function runScenario(name) {
     await start();
     for (let turn = 1; turn <= seedTurns; turn++) {
       active.runtime.write(`Seed ordinary historical turn ${turn}.${turn === 1 ? ` ${seedRule}` : ""}\r`);
-      await waitFor(() => commits === turn && grid(active.terminal).includes(`HOST_SEED_DONE_${turn}`) && emptyComposer(grid(active.terminal)), `saved history turn ${turn}`, 20_000);
+      // Each seed turn is one model request with no tool step: the save before the request, then the turn's end. Seeding never compacts, so nothing else commits.
+      await waitFor(() => commits === 2 * turn && grid(active.terminal).includes(`HOST_SEED_DONE_${turn}`) && emptyComposer(grid(active.terminal)), `saved history turn ${turn}`, 20_000);
       assert.equal(ordinary, turn);
       assert.equal(summaries, 0, "seed history must stay below automatic compaction");
     }
@@ -254,17 +278,24 @@ async function runScenario(name) {
     await start(["--resume", sessionId]);
     // A known context window bounds the turns kept unchanged, so older turns compact.
     active.runtime.write("/model\r");
-    await waitFor(() => grid(active.terminal).includes("128K context") && grid(active.terminal).includes("tab provider"), "model capabilities loaded");
+    await waitFor(() => grid(active.terminal).includes("128K context") && /^models\s/m.test(grid(active.terminal)), "model capabilities loaded");
     active.runtime.write("\x1b");
-    await waitFor(() => !grid(active.terminal).includes("tab provider") && emptyComposer(grid(active.terminal)), "model catalog closed");
+    await waitFor(() => !/^models\s/m.test(grid(active.terminal)) && emptyComposer(grid(active.terminal)), "model catalog closed");
     const beforeCommits = commits;
     const beforeBytes = [...records.values()][0].bytes.slice();
     const cancelledPrompt = "Cancel this automatic summary before headers.";
     active.runtime.write(automatic ? `${cancelledPrompt}\r` : "/compact\r");
     await waitFor(() => summaries === 1 && hold, "summary held before headers");
     await ticking("held headers");
-    assert.equal(commits, beforeCommits, "checkpoint before headers released");
-    assert.deepEqual([...records.values()][0].bytes, beforeBytes);
+    // An automatic turn saves its prompt as it starts, before its summary;
+    // /compact starts no turn and saves nothing.
+    const promptCommits = automatic ? 1 : 0;
+    assert.equal(commits, beforeCommits + promptCommits, "checkpoint before headers released");
+    if (automatic) {
+      assert(new TextDecoder().decode([...records.values()][0].bytes).includes(cancelledPrompt), "the prompt is saved before the summary");
+    } else {
+      assert.deepEqual([...records.values()][0].bytes, beforeBytes);
+    }
     assert.equal(ordinary, seedTurns, "manual compaction created an ordinary prompt");
     assert(JSON.stringify(requests.at(-1)).includes(automatic ? "Seed ordinary historical turn 1." : head), `summary must receive real older history: ${JSON.stringify(requests.at(-1)).slice(-4000)}`);
     if (name !== "cancel-headers" && !automatic) {
@@ -283,7 +314,10 @@ async function runScenario(name) {
       await waitFor(() => hold.aborted, "Ctrl+C reaches summary AbortSignal");
       await waitFor(() => !activity.test(grid(active.terminal)) && grid(active.terminal).includes("Compaction cancelled.") && emptyComposer(grid(active.terminal)), "scoped cancellation feedback");
       if (automatic) {
-        await waitFor(() => commits === beforeCommits + 1, "automatic interruption persisted");
+        // The turn saved its prompt as it started. No model request was sent, so no save
+        // before one; the summary's save writes no checkpoint in this host; and the
+        // cancelled turn's end is its one more commit.
+        await waitFor(() => commits === beforeCommits + promptCommits + 1, "automatic interruption persisted");
         const saved = new TextDecoder().decode(records.get(sessionId).bytes);
         assert.equal(saved.match(/"cancellation_origin"\s*:\s*"compaction"/g)?.length, 1, "save one compaction-origin interruption");
         assert(saved.includes(cancelledPrompt), "save the interrupted prompt");
@@ -311,6 +345,8 @@ async function runScenario(name) {
       await stop();
       assert.equal(summaries, 1);
       assert.equal(ordinary, seedTurns);
+      assert.deepEqual(headerMismatches, [], `${name}: session header mismatch`);
+      assert.equal(checkedPostHeaders, seedTurns + 1, `${name}: checked POST headers`);
       console.log(`term compaction ${name} passed`);
       return;
     }
@@ -341,6 +377,8 @@ async function runScenario(name) {
     // The line is not saved, so the reopened session does not show it.
     await silentTranscript();
     await stop();
+    assert.deepEqual(headerMismatches, [], `${name}: session header mismatch`);
+    assert.equal(checkedPostHeaders, seedTurns + 3, `${name}: checked POST headers`);
     console.log(`term compaction ${name} passed`);
   } finally {
     if (active) {

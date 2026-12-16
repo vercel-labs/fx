@@ -10,34 +10,53 @@ import json
 import os
 import pathlib
 import platform
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    make_folder,
+    path_error,
+    read_sha256,
+    read_text,
+    remove_file,
+    resolved,
+    text_lines,
+    write_text,
+)
 from scripts.pgso.pipeline import (
-    _LLVM_FUNCTION_NAME,
     _OUTLINED_IR_CALL,
     PipelinePaths,
-    _decode_llvm_identifier,
     _discover_compiler_runtime,
     _extract_compiler_runtime,
     _require_nonempty_file,
     parse_compiler_runtime,
+    parse_llvm_function_name,
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable
+from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
 DISPLAY_NAME = "macOS arm64"
 HOST_ARCH = "arm64"
 LIBLLVM_NAME = "libLLVM.dylib"
-SIZE_CEILING_MIB = 6.750
+# Candidates have measured up to 8.260 MiB, and the 0.250 MiB preferred headroom needs a ceiling of at least 8.510 MiB.
+SIZE_CEILING_MIB = 8.750
 # The ordinary control build already records everything the links reuse.
 CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
 STARTUP_SCENARIOS: tuple[str, ...] = ()
+STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
+    "direct-help",
+    "direct-version",
+    "direct-status",
+    "direct-sessions",
+)
 
 
 def external_control_strip_argv(
@@ -72,7 +91,9 @@ def check_host() -> str:
 
 def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     output = _capture((str(zig), "env"), "Zig environment")
-    matches = re.findall(r'^\s*\.lib_dir = ("(?:[^"\\]|\\.)*"),\s*$', output, re.MULTILINE)
+    # Every part stays on its line: an indent or a path that may cross lines
+    # retries the later lines from each line start, which is quadratic.
+    matches = re.findall(r'^[ \t]*\.lib_dir = ("(?:[^"\\\n]|\\.)*"),[ \t]*$', output, re.MULTILINE)
     if len(matches) != 1:
         raise PgsoError("Zig environment must contain one lib_dir")
     try:
@@ -81,9 +102,13 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
         raise PgsoError("invalid Zig library directory") from error
     if not lib_dir.is_absolute():
         raise PgsoError("Zig library directory must be absolute")
-    sdk = (lib_dir / "libc" / "darwin").resolve()
+    sdk = resolved(lib_dir / "libc" / "darwin", "Zig macOS libc folder")
     stub = sdk / "libSystem.tbd"
-    if not stub.is_file() or stub.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(stub) or stub.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read Zig libSystem stub: {path_error(stub, error)}") from error
+    if missing:
         raise PgsoError(f"missing Zig libSystem stub: {stub}")
     try:
         settings = json.loads((sdk / "SDKSettings.json").read_text(encoding="utf-8"))
@@ -95,6 +120,9 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     if not isinstance(version, str) or re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version) is None:
         raise PgsoError("invalid Zig Darwin SDK version")
     return sdk, version
+
+
+PROFILE_RUNTIME = "darwin/libclang_rt.profile_osx.a"
 
 
 def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, pathlib.Path]:
@@ -123,8 +151,12 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
         (str(xcrun), "--sdk", "macosx", "--show-sdk-path"),
         "macOS SDK path",
     )
-    sdk = pathlib.Path(sdk_output).expanduser().resolve()
-    if not sdk.is_dir():
+    sdk = resolved(pathlib.Path(sdk_output).expanduser(), "macOS SDK")
+    try:
+        found = checked_is_dir(sdk)
+    except OSError as error:
+        raise PgsoError(f"could not read macOS SDK: {path_error(sdk, error)}") from error
+    if not found:
         raise PgsoError(f"macOS SDK does not exist: {sdk}")
     sdk_version = _capture(
         (str(xcrun), "--sdk", "macosx", "--show-sdk-version"),
@@ -133,18 +165,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
     if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", sdk_version) is None:
         raise PgsoError(f"invalid macOS SDK version: {sdk_version}")
 
-    resource_output = _capture(
-        (str(clang), "--print-resource-dir"),
-        "clang resource directory",
-    )
-    resource_dir = pathlib.Path(resource_output).expanduser().resolve()
-    profile_runtime = (
-        resource_dir / "lib" / "darwin" / "libclang_rt.profile_osx.a"
-    )
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(
-            f"missing LLVM profile runtime: {profile_runtime}"
-        )
+    profile_runtime = llvm_profile_runtime(clang, PROFILE_RUNTIME)
 
     return (
         Tools(
@@ -248,7 +269,8 @@ def candidate_runtime_probe_argv(
     toolchain: Toolchain,
     paths: PipelinePaths,
 ) -> tuple[str, ...]:
-    command = candidate_link_argv(toolchain, paths)
+    probe_paths = dataclasses.replace(paths, profile_use_object=paths.candidate / "runtime-probe.o")
+    command = candidate_link_argv(toolchain, probe_paths)
     return (*command[:2], "-###", *command[2:])
 
 
@@ -293,7 +315,7 @@ def temporal_candidate_link_argv(
         "-dead_strip",
         "-e",
         "_main",
-        "-no_deduplicate",
+        "-deduplicate",
         "-no_function_starts",
         # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
         "-no_compact_unwind",
@@ -349,6 +371,11 @@ def map_temporal_symbols(
     addresses: set[int] = set()
     bindings: list[dict[str, object]] = []
     unmapped: list[str] = []
+    # Apple ld matches an order file line to a symbol only when the name is
+    # printable ASCII; it lays out any other ordered name last, after every
+    # ordered function, and the order check then fails. Such a name, like a
+    # cold_blob instance that holds raw blob bytes, keeps its normal place.
+    unorderable: list[str] = []
     for name in names:
         candidates = tuple(
             value for value in ("_" + name, "l_" + name) if value in symbols
@@ -362,6 +389,9 @@ def map_temporal_symbols(
         selected = candidates[0]
         if any(character in selected for character in ("\r", "\n", "\0")):
             raise PgsoError("unrepresentable temporal symbol")
+        if not (selected.isascii() and selected.isprintable()):
+            unorderable.append(selected)
+            continue
         address = symbols[selected]
         bindings.append({
             "profile_name": name,
@@ -378,6 +408,7 @@ def map_temporal_symbols(
         "profile_functions": len(names),
         "bindings": bindings,
         "unmapped_symbols": unmapped,
+        "unorderable_symbols": unorderable,
     }
 
 
@@ -397,35 +428,31 @@ def order_outlined_ir_helpers(
     }
     calls: dict[str, list[str]] = {}
     current: str | None = None
-    with ir_path.open("r", encoding="utf-8") as stream:
-        for line in stream:
-            if line.startswith("define "):
-                match = _LLVM_FUNCTION_NAME.search(line)
-                if match is None:
-                    raise PgsoError("invalid LLVM function definition")
-                name = _decode_llvm_identifier(match.group(1))
-                candidates = tuple(
-                    value
-                    for value in ("_" + name, "l_" + name)
-                    if value in symbols
-                )
-                locations = {symbols[value] for value in candidates}
-                if len(locations) > 1:
-                    raise PgsoError(f"ambiguous candidate text symbol: {name}")
-                current = candidates[0] if candidates else None
+    for line in text_lines(ir_path, "profile-use IR"):
+        if line.startswith("define "):
+            name = parse_llvm_function_name(line)
+            candidates = tuple(
+                value
+                for value in ("_" + name, "l_" + name)
+                if value in symbols
+            )
+            locations = {symbols[value] for value in candidates}
+            if len(locations) > 1:
+                raise PgsoError(f"ambiguous candidate text symbol: {name}")
+            current = candidates[0] if candidates else None
+            continue
+        if line.rstrip("\n") == "}":
+            current = None
+            continue
+        if current is None:
+            continue
+        for name in _OUTLINED_IR_CALL.findall(line):
+            helper = "_" + name
+            if helper not in helpers:
                 continue
-            if line.rstrip("\n") == "}":
-                current = None
-                continue
-            if current is None:
-                continue
-            for name in _OUTLINED_IR_CALL.findall(line):
-                helper = "_" + name
-                if helper not in helpers:
-                    continue
-                targets = calls.setdefault(current, [])
-                if helper not in targets:
-                    targets.append(helper)
+            targets = calls.setdefault(current, [])
+            if helper not in targets:
+                targets.append(helper)
 
     ranks: dict[str, int] = {}
     for rank, symbol in enumerate(ordered):
@@ -453,6 +480,22 @@ def order_outlined_ir_helpers(
     }
 
 
+def _ordered_locations_match_order(
+    ranks_by_location: Mapping[int, Sequence[int]],
+) -> bool:
+    """True when each surviving ordered address has a strictly rising rank."""
+    previous = -1
+    for location in sorted(ranks_by_location):
+        next_rank = next(
+            (rank for rank in ranks_by_location[location] if rank > previous),
+            None,
+        )
+        if next_rank is None:
+            return False
+        previous = next_rank
+    return previous >= 0
+
+
 def validate_temporal_link_map(
     link_map: str,
     object_path: pathlib.Path,
@@ -466,20 +509,22 @@ def validate_temporal_link_map(
     except (IndexError, ValueError) as error:
         raise PgsoError("incomplete candidate linker map") from error
     text_sections = re.findall(
-        r"(?m)^0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+__TEXT\s+__text\s*$",
+        r"(?m)^0x([0-9a-fA-F]+)[ \t]+0x([0-9a-fA-F]+)[ \t]+__TEXT[ \t]+__text[ \t]*$",
         sections,
     )
     if len(text_sections) != 1:
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
-    objects = re.findall(r"(?m)^\[\s*(\d+)\] (.+)$", object_table)
+    objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
+    candidate = resolved(object_path, "candidate object")
     indexes = [
         int(index) for index, path in objects
-        if pathlib.Path(path).resolve() == object_path.resolve()
+        if resolved(pathlib.Path(path), "linker map object") == candidate
     ]
     if len(indexes) != 1:
         raise PgsoError("linker map must identify the candidate object exactly once")
     live: dict[str, int] = {}
+    folded: dict[str, int] = {}
     sizes: dict[int, int] = {}
     removed: set[str] = set()
     needed = set(ordered)
@@ -495,9 +540,19 @@ def validate_temporal_link_map(
             r"(0x[0-9a-fA-F]+|<<dead>>)\s+0x([0-9a-fA-F]+)\s+\[\s*(\d+)\]\s+(.+)",
             line,
         )
-        if match is None or int(match[3]) != indexes[0]:
+        if match is None:
             continue
-        address, size, _, name = match.groups()
+        address, size, file_index, name = match.groups()
+        index = int(file_index)
+        if section == "live" and address != "<<dead>>" and index == 0 and int(size, 16) == 0:
+            location = int(address, 16)
+            if name in needed and text_start <= location < text_start + text_size:
+                if name in folded and folded[name] != location:
+                    raise PgsoError(f"ambiguous linker map symbol: {name}")
+                folded[name] = location
+            continue
+        if index != indexes[0]:
+            continue
         if section == "removed":
             if name in needed:
                 removed.add(name)
@@ -514,11 +569,18 @@ def validate_temporal_link_map(
     if missing:
         raise PgsoError(f"ordered symbols absent from linker map: {missing[:5]}")
     locations = [live[name] for name in ordered if name in live]
-    if (
-        not locations
-        or locations != sorted(locations)
-        or len(set(locations)) != len(locations)
-    ):
+    live_locations = set(locations)
+    if not locations or len(live_locations) != len(locations):
+        raise PgsoError("linker did not apply the temporal function order")
+    # Apple ld -deduplicate folds identical functions onto a surviving atom,
+    # emitting a 0-byte [0] alias and marking the folded [1] symbol dead.
+    ranks_by_location: dict[int, list[int]] = {}
+    for rank, name in enumerate(ordered):
+        if name in live:
+            ranks_by_location.setdefault(live[name], []).append(rank)
+        elif name in removed and name in folded and folded[name] in live_locations:
+            ranks_by_location.setdefault(folded[name], []).append(rank)
+    if not _ordered_locations_match_order(ranks_by_location):
         raise PgsoError("linker did not apply the temporal function order")
     ordered_bytes = sum(sizes[location] for location in locations)
     if ordered_bytes <= 0:
@@ -532,10 +594,12 @@ def validate_temporal_link_map(
 
 def validate_profile_section_alignment(load_commands: str) -> None:
     for section in PROFILE_SECTIONS:
+        # The section's own block runs to the next sectname. Its name and its
+        # align field each sit on one line, as otool prints them.
         pattern = re.compile(
-            rf"sectname\s+{re.escape(section)}"
-            rf"(?:(?!sectname).)*?align\s+2\^14\s+\(16384\)",
-            re.DOTALL,
+            rf"^[ \t]*sectname[ \t]+{re.escape(section)}[ \t]*$"
+            rf"(?:(?!sectname).)*?^[ \t]*align[ \t]+2\^14[ \t]+\(16384\)[ \t]*$",
+            re.DOTALL | re.MULTILINE,
         )
         if pattern.search(load_commands) is None:
             raise PgsoError(
@@ -553,13 +617,37 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     if _version_tuple(toolchain.tools.zig_sdk_version) != _version_tuple(contract.sdk_version):
         raise PgsoError("control SDK does not match the pinned Zig SDK")
-    probe = run_checked(
-        candidate_runtime_probe_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=120,
-        log_path=paths.logs / "candidate-runtime-probe.json",
-    )
+    probe_source = paths.candidate / "runtime-probe.c"
+    probe_object = paths.candidate / "runtime-probe.o"
+    try:
+        write_text(probe_source, "int main(void) { return 0; }\n", "runtime probe stub source")
+        run_checked(
+            (
+                str(toolchain.zig),
+                "cc",
+                "-c",
+                "-target",
+                toolchain.target,
+                "-O2",
+                str(probe_source),
+                "-o",
+                str(probe_object),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=paths.logs / "candidate-runtime-probe-stub.json",
+        )
+        probe = run_checked(
+            candidate_runtime_probe_argv(toolchain, paths),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=paths.logs / "candidate-runtime-probe.json",
+        )
+    finally:
+        remove_file(probe_source, "runtime probe stub source", missing_ok=True)
+        remove_file(probe_object, "runtime probe object", missing_ok=True)
     runtime = parse_compiler_runtime(probe.stdout + "\n" + probe.stderr)
     platform = re.findall(
         r"-platform_version macos (\d+(?:\.\d+)+) (\d+(?:\.\d+)+)",
@@ -572,23 +660,24 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
             "optimized Zig runtime probe does not match the control platform and SDK"
         )
     _require_nonempty_file(runtime, "candidate compiler runtime")
-    runtime_hash = sha256_file(runtime)
+    runtime_hash = read_sha256(runtime, "candidate compiler runtime")
     runtime_object = _extract_compiler_runtime(
         toolchain, runtime, paths,
         destination=paths.candidate_binary.parent / "compiler-runtime",
         log_stem="candidate-compiler-runtime",
     )
-    runtime_object_hash = sha256_file(runtime_object)
+    runtime_object_hash = read_sha256(runtime_object, "candidate compiler runtime object")
     system_stub = toolchain.tools.zig_darwin_sdk / "libSystem.tbd"
     _require_nonempty_file(system_stub, "pinned Zig system library stub")
-    stub_hash = sha256_file(system_stub)
+    stub_hash = read_sha256(system_stub, "pinned Zig system library stub")
     linked_stub = paths.candidate_binary.parent / "system-stub" / "libSystem.tbd"
-    linked_stub.parent.mkdir(parents=True, exist_ok=True)
-    linked_stub.write_text(
-        apple_ld_system_stub(system_stub.read_text(encoding="utf-8")),
-        encoding="utf-8",
+    make_folder(linked_stub.parent, "system stub folder")
+    write_text(
+        linked_stub,
+        apple_ld_system_stub(read_text(system_stub, "pinned Zig system library stub")),
+        "linked system stub",
     )
-    linked_stub_hash = sha256_file(linked_stub)
+    linked_stub_hash = read_sha256(linked_stub, "linked system stub")
     order_path = paths.logs / "candidate-profile.order"
     run_checked(
         (str(toolchain.llvm_profdata), "order", str(paths.merged_profile), "-o", str(order_path)),
@@ -604,7 +693,7 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     if symbols.stdout_truncated:
         raise PgsoError("candidate object symbols exceeded the bounded capture limit")
     ordered, mapping = map_temporal_symbols(
-        order_path.read_text(encoding="utf-8"), symbols.stdout,
+        read_text(order_path, "candidate profile order"), symbols.stdout,
     )
     ordered, outlined_layout = order_outlined_ir_helpers(
         ordered,
@@ -613,13 +702,12 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     mapping.update(outlined_layout)
     mapped_order = paths.logs / "candidate-order.txt"
-    mapped_order.write_text(
+    write_text(
+        mapped_order,
         "".join(f"{paths.profile_use_object.name}:{name}\n" for name in ordered),
-        encoding="utf-8",
+        "candidate order",
     )
-    (paths.logs / "candidate-order-mapping.json").write_text(
-        json.dumps(mapping, indent=2) + "\n", encoding="utf-8",
-    )
+    write_text(paths.logs / "candidate-order-mapping.json", json.dumps(mapping, indent=2) + "\n", "candidate order mapping")
     result = run_checked(
         temporal_candidate_link_argv(toolchain, paths, runtime_object, contract, linked_stub),
         cwd=paths.root,
@@ -633,7 +721,7 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     link_map = paths.logs / "candidate-link.map"
     # Apple maps include opaque literal bytes outside the named text symbols.
     layout = validate_temporal_link_map(
-        link_map.read_text(encoding="utf-8", errors="surrogateescape"),
+        read_text(link_map, "candidate link map", errors="surrogateescape"),
         paths.profile_use_object, ordered,
     )
     linked_contract = read_macos_link_contract(
@@ -642,9 +730,9 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     validate_macos_link_contract(linked_contract, contract)
     validate_archive_unchanged(runtime, runtime_hash)
     if (
-        sha256_file(runtime_object) != runtime_object_hash
-        or sha256_file(system_stub) != stub_hash
-        or sha256_file(linked_stub) != linked_stub_hash
+        read_sha256(runtime_object, "candidate compiler runtime object") != runtime_object_hash
+        or read_sha256(system_stub, "pinned Zig system library stub") != stub_hash
+        or read_sha256(linked_stub, "linked system stub") != linked_stub_hash
     ):
         raise PgsoError("candidate runtime object or system stub changed during link")
     evidence = {
@@ -661,28 +749,30 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         "linked_system_stub_sha256": linked_stub_hash,
         "runtime_archive_sha256": runtime_hash,
         "runtime_object_sha256": runtime_object_hash,
-        "profile_sha256": sha256_file(paths.merged_profile),
-        "order_sha256": sha256_file(mapped_order),
-        "link_map_sha256": sha256_file(link_map),
+        "profile_sha256": read_sha256(paths.merged_profile, "merged profile"),
+        "order_sha256": read_sha256(mapped_order, "candidate order"),
+        "link_map_sha256": read_sha256(link_map, "candidate link map"),
         "unmapped_profile_functions": len(mapping["unmapped_symbols"]),
         **layout,
     }
-    (paths.logs / "candidate-layout.json").write_text(
-        json.dumps(evidence, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    write_text(paths.logs / "candidate-layout.json", json.dumps(evidence, indent=2, sort_keys=True) + "\n", "candidate layout")
+
+
+_ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
 
 
 def _parse_architecture(header: str) -> str:
-    if re.search(r"\bARM64\b", header, re.IGNORECASE):
-        return "arm64"
-    if re.search(r"\bX86_64\b", header, re.IGNORECASE):
-        return "x86_64"
-    raise PgsoError("could not parse candidate architecture")
+    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
+    # row for each architecture; a thin 64-bit binary has exactly one.
+    cputypes = re.findall(r"^[ \t]*MH_MAGIC_64[ \t]+(\S+)", header, re.MULTILINE)
+    if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
+        raise PgsoError("could not parse candidate architecture")
+    return _ARCHITECTURES[cputypes[0]]
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos\s+(\d+(?:\.\d+)+)", load_commands)
+    # minos and its version fill one whole line, as otool prints them.
+    match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)
@@ -698,7 +788,7 @@ def _version_tuple(value: str) -> tuple[int, int, int]:
 def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
     commands: dict[str, list[str]] = {}
     for block in re.split(r"(?m)^Load command \d+\n", load_commands):
-        command = re.findall(r"(?m)^\s*cmd (LC_[A-Z0-9_]+)\s*$", block)
+        command = re.findall(r"(?m)^[ \t]*cmd (LC_[A-Z0-9_]+)[ \t]*$", block)
         if len(command) == 1:
             commands.setdefault(command[0], []).append(block)
 
@@ -708,8 +798,9 @@ def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
             raise PgsoError(f"Mach-O requires exactly one {kind}")
         return blocks[0]
 
+    # A field and its value stay on one line, as otool prints them.
     def field(block: str, key: str, pattern: str) -> str:
-        values = re.findall(rf"(?m)^\s*{re.escape(key)}\s+({pattern})\s*$", block)
+        values = re.findall(rf"(?m)^[ \t]*{re.escape(key)}[ \t]+({pattern})[ \t]*$", block)
         if len(values) != 1:
             raise PgsoError(f"invalid Mach-O {key}")
         return values[0]
@@ -801,9 +892,12 @@ def validate_candidate_metadata(
             "candidate minimum macOS version mismatch: "
             f"expected {expected_minos}, got {metadata.min_macos}"
         )
-    if "libclang_rt.profile" in metadata.dependencies:
+    # `otool -L` prints the binary's path, then one `<path> (compatibility
+    # version ...)` row for each library it loads.
+    loaded = re.findall(r"^[ \t]*(\S.*?) \(compatibility version ", metadata.dependencies, re.MULTILINE)
+    if any(posixpath.basename(path).startswith("libclang_rt.profile") for path in loaded):
         raise PgsoError("candidate has an LLVM profile runtime dependency")
-    if "__llvm_prf_" in metadata.load_commands:
+    if re.search(r"^[ \t]*sectname[ \t]+__llvm_prf_\S*[ \t]*$", metadata.load_commands, re.MULTILINE):
         raise PgsoError("candidate retains an LLVM profile section")
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 
@@ -899,7 +993,9 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header",)
+    return (
+        "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",
+    )
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

@@ -5,7 +5,7 @@
 // For each mutation the checkout is copied to a scratch folder (without build
 // output), the bug is planted by replacing one exact snippet, the copy is
 // built, and driver.ts runs the mutation's surfaces against that binary
-// (FX_BIN). A mutation is caught when the driver exits 1: some run the design
+// (FX_TLA_BIN). A mutation is caught when the driver exits 1: some run the design
 // model cannot produce.
 //
 // Usage (from the repository root):
@@ -60,7 +60,7 @@ async function main(): Promise<number> {
     const driver = await run(
       ["bun", join(REPO_ROOT, "tests/tla/drivers/session_title/driver.ts"), "--only", mutation.only, "--jobs", "4"],
       REPO_ROOT,
-      { ...process.env, FX_BIN: join(copy, "zig-out", "bin", "fx"), FX_TLA_OUT: join(out, `${mutation.id}-driver`) },
+      { ...process.env, FX_TLA_BIN: join(copy, "zig-out", "bin", "fx"), FX_TLA_OUT: join(out, `${mutation.id}-driver`) },
     );
     writeFileSync(join(out, `${mutation.id}-driver.log`), driver.output);
     const summary = /runs \d+: .*/.exec(driver.output)?.[0] ?? `driver exited ${driver.code}`;

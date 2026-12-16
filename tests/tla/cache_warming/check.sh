@@ -13,6 +13,9 @@
 #   stale-finish        a stale ping's answer stops a newer arm         NoStaleStop
 #   ping-while-sending  pings while a real request is out               NoPingWhileSending
 #   no-shutdown-cancel  a ping survives shutdown                        NoPingAfterShutdown
+#   short-ping-deadline fx gives up on a slow ping that reads the entry  NoDeadlineOnLivePing
+#   resend-stale        resends a refused ping after the session moved on NoStaleResend
+#   resend-late         resends a refused ping past the late cutoff     NoWritingPing
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -21,7 +24,7 @@
 #   ./check.sh cache-warming cache-warming-mutation-no-cap
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -35,4 +38,7 @@ CacheWarming cache-warming-mutation-no-late-check NoWritingPing
 CacheWarming cache-warming-mutation-stale-finish NoStaleStop
 CacheWarming cache-warming-mutation-ping-while-sending NoPingWhileSending
 CacheWarming cache-warming-mutation-no-shutdown-cancel NoPingAfterShutdown
+CacheWarming cache-warming-mutation-short-ping-deadline NoDeadlineOnLivePing
+CacheWarming cache-warming-mutation-resend-stale NoStaleResend
+CacheWarming cache-warming-mutation-resend-late NoWritingPing
 VERDICTS

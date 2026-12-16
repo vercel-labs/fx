@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const settings_keys = @import("settings_keys.zig");
+const settings_store = @import("settings_store.zig");
+const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 
 pub const File = enum {
     /// The profile `settings.json`.
@@ -48,6 +50,8 @@ pub fn write(writer: *std.Io.Writer, file: File) !void {
         try field(&jw, "description", "Settings for one workspace. fx reads the workspace's directories and project MCP approvals here, and any other preference it holds.");
         try writeObjectBody(&jw, .workspace);
         try jw.endObject();
+        try jw.objectField("shortcut");
+        try writeShortcutDef(&jw);
         try jw.endObject();
     }
     try jw.endObject();
@@ -90,20 +94,27 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         .boolean => try field(jw, "type", "boolean"),
         .integer => {
             try field(jw, "type", "integer");
-            if (key.minimum) |minimum| {
+            if (key.minimum()) |minimum| {
                 try jw.objectField("minimum");
                 try jw.write(minimum);
             }
-            if (key.maximum) |maximum| {
+            if (key.maximum()) |maximum| {
                 try jw.objectField("maximum");
                 try jw.write(maximum);
             }
         },
         .string => {
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
+            }
+            if (key.text == .resource_name) {
+                try jw.objectField("minLength");
+                try jw.write(@as(usize, 1));
+                try jw.objectField("maxLength");
+                try jw.write(settings_keys.max_resource_name_bytes);
+                try field(jw, "pattern", settings_keys.resource_name_pattern);
             }
         },
         .string_or_null => {
@@ -116,7 +127,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.beginObject();
             try field(jw, "type", "string");
             try jw.endObject();
-            if (key.max_items) |max_items| {
+            if (key.maxItems()) |max_items| {
                 try jw.objectField("maxItems");
                 try jw.write(max_items);
             }
@@ -126,9 +137,9 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.beginObject();
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
             }
             try jw.endObject();
         },
@@ -136,7 +147,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try field(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
-            for (key.children, key.child_descriptions) |child, description| {
+            for (key.children(), key.childDescriptions()) |child, description| {
                 try jw.objectField(child);
                 try jw.beginObject();
                 try field(jw, "description", description);
@@ -147,7 +158,30 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.write(false);
         },
-        .object => try field(jw, "type", "object"),
+        .object => {
+            try field(jw, "type", "object");
+            if (key.fields().len > 0) try writeFields(jw, key.fields());
+        },
+        .shortcuts => {
+            // Chord names are not listed here: the key grammar decides which are valid,
+            // and fx checks each name when it loads the profile.
+            try field(jw, "type", "object");
+            try jw.objectField("propertyNames");
+            try jw.beginObject();
+            try field(jw, "type", "string");
+            try jw.objectField("minLength");
+            try jw.write(@as(usize, 1));
+            try jw.objectField("maxLength");
+            try jw.write(shortcut_rules.max_key_bytes);
+            try field(jw, "description", shortcut_rules.key_grammar_description);
+            try jw.endObject();
+            try jw.objectField("maxProperties");
+            try jw.write(shortcut_rules.max_entries);
+            try jw.objectField("additionalProperties");
+            try jw.beginObject();
+            try field(jw, "$ref", "#/$defs/shortcut");
+            try jw.endObject();
+        },
         .workspaces => {
             try field(jw, "type", "object");
             try jw.objectField("additionalProperties");
@@ -165,9 +199,86 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
     try jw.endObject();
 }
 
+/// An object of fixed string members: `properties`, `required`, and no
+/// other members.
+fn writeFields(jw: *std.json.Stringify, fields: []const settings_keys.Field) !void {
+    try jw.objectField("properties");
+    try jw.beginObject();
+    for (fields) |member| {
+        try jw.objectField(member.name);
+        try jw.beginObject();
+        try field(jw, "description", member.description);
+        try field(jw, "type", "string");
+        try jw.objectField("maxLength");
+        try jw.write(member.max_length);
+        try field(jw, "pattern", member.pattern);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    for (fields) |member| if (member.required) try jw.write(member.name);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
+}
+
 fn field(jw: *std.json.Stringify, name: []const u8, value: []const u8) !void {
     try jw.objectField(name);
     try jw.write(value);
+}
+
+/// One `shortcuts` value: an fx command line as a string, or a saved model
+/// preset object with exactly the four preset fields.
+fn writeShortcutDef(jw: *std.json.Stringify) !void {
+    try jw.beginObject();
+    try field(jw, "description", "One personal key shortcut: an fx command line as a string, such as \"/fast\", or a saved model preset object.");
+    try jw.objectField("oneOf");
+    try jw.beginArray();
+    try jw.beginObject();
+    try field(jw, "type", "string");
+    try jw.objectField("minLength");
+    try jw.write(@as(usize, 2));
+    try jw.objectField("maxLength");
+    try jw.write(shortcut_rules.max_command_bytes);
+    try field(jw, "pattern", "^/");
+    try field(jw, "description", "One fx slash command and its arguments on one line, such as \"/fast\" or \"/effort low\". fx runs it through its own command router, never a shell.");
+    try jw.endObject();
+    try jw.beginObject();
+    try field(jw, "type", "object");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try jw.objectField("provider");
+    try jw.beginObject();
+    try field(jw, "type", "string");
+    try jw.objectField("minLength");
+    try jw.write(@as(usize, 1));
+    try jw.endObject();
+    try jw.objectField("model");
+    try jw.beginObject();
+    try field(jw, "type", "string");
+    try jw.objectField("minLength");
+    try jw.write(@as(usize, 1));
+    try jw.objectField("maxLength");
+    try jw.write(settings_store.max_model_bytes);
+    try jw.endObject();
+    try jw.objectField("effort");
+    try jw.beginObject();
+    try field(jw, "type", "string");
+    try jw.endObject();
+    try jw.objectField("fast_mode");
+    try jw.beginObject();
+    try field(jw, "type", "boolean");
+    try jw.endObject();
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.write(&[_][]const u8{ "provider", "model", "effort", "fast_mode" });
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
+    try field(jw, "description", "A saved model preset: the provider, model, effort, and fast mode that the shortcut selects.");
+    try jw.endObject();
+    try jw.endArray();
+    try jw.endObject();
 }
 
 fn parseSchema(alloc: std.mem.Allocator, file: File) !std.json.Parsed(std.json.Value) {
@@ -206,6 +317,40 @@ test "the settings.json schema lists every key fx reads there and nothing else" 
     try std.testing.expect(properties.get("skill_match_fuzzy").?.object.contains("not"));
 }
 
+test "the settings.json schema bounds shortcuts by count and key length, with a command or a preset" {
+    const parsed = try parseSchema(std.testing.allocator, .profile);
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const shortcuts = root.get("properties").?.object.get("shortcuts").?.object;
+    try std.testing.expectEqual(@as(i64, shortcut_rules.max_entries), shortcuts.get("maxProperties").?.integer);
+    try std.testing.expectEqualStrings("#/$defs/shortcut", shortcuts.get("additionalProperties").?.object.get("$ref").?.string);
+    const names = shortcuts.get("propertyNames").?.object;
+    try std.testing.expectEqual(@as(i64, shortcut_rules.max_key_bytes), names.get("maxLength").?.integer);
+    try std.testing.expect(names.get("description") != null);
+    const shortcut = root.get("$defs").?.object.get("shortcut").?.object;
+    const variants = shortcut.get("oneOf").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), variants.len);
+    try std.testing.expectEqualStrings("string", variants[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("^/", variants[0].object.get("pattern").?.string);
+    const preset = variants[1].object;
+    try std.testing.expectEqual(@as(usize, 4), preset.get("required").?.array.items.len);
+    try std.testing.expect(!preset.get("additionalProperties").?.bool);
+    try std.testing.expect(!preset.get("properties").?.object.contains("action"));
+}
+
+test "the settings.json schema bounds sandbox names to Vercel name characters" {
+    const parsed = try parseSchema(std.testing.allocator, .profile);
+    defer parsed.deinit();
+    const properties = parsed.value.object.get("properties").?.object;
+    for ([_][]const u8{ "sandbox_team", "sandbox_project" }) |name| {
+        const schema = properties.get(name).?.object;
+        try std.testing.expectEqualStrings("string", schema.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 1), schema.get("minLength").?.integer);
+        try std.testing.expectEqual(@as(i64, settings_keys.max_resource_name_bytes), schema.get("maxLength").?.integer);
+        try std.testing.expectEqualStrings(settings_keys.resource_name_pattern, schema.get("pattern").?.string);
+    }
+}
+
 test "the .fx.json schema lists only the project-safe keys" {
     const parsed = try parseSchema(std.testing.allocator, .project);
     defer parsed.deinit();
@@ -218,4 +363,23 @@ test "the .fx.json schema lists only the project-safe keys" {
     }
     try std.testing.expect(properties.contains("$schema"));
     try std.testing.expectEqual(@as(i64, 1024), properties.get("max_tool_result_bytes").?.object.get("minimum").?.integer);
+}
+
+test "the schema lists gateway_endpoint's members, their bounds and the required ones" {
+    const parsed = try parseSchema(std.testing.allocator, .profile);
+    defer parsed.deinit();
+    const object = parsed.value.object.get("properties").?.object.get("gateway_endpoint").?.object;
+    try std.testing.expectEqualStrings("object", object.get("type").?.string);
+    try std.testing.expect(!object.get("additionalProperties").?.bool);
+    const members = object.get("properties").?.object;
+    try std.testing.expectEqual(@as(i64, 23), members.get("base_url").?.object.get("maxLength").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), members.get("key_file").?.object.get("maxLength").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), members.count());
+    const required = object.get("required").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), required.len);
+    try std.testing.expectEqualStrings("base_url", required[0].string);
+    try std.testing.expectEqualStrings("key_file", required[1].string);
+    // Only the top level of the profile names it.
+    const workspace = parsed.value.object.get("$defs").?.object.get("workspace").?.object.get("properties").?.object;
+    try std.testing.expect(!workspace.contains("gateway_endpoint"));
 }

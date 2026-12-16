@@ -5,8 +5,9 @@
 //! that room.
 
 const std = @import("std");
-const settings = @import("settings.zig");
+const settings = @import("../config/auto_compact_percent.zig");
 const history_range = @import("../shared/history_range.zig");
+const checkpoint = @import("checkpoint.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -124,11 +125,19 @@ pub const Size = struct {
         return self.estimate(@max(most -| fixed, most / 4)) -| kept_used;
     }
 
-    /// The request has reached the automatic compaction point.
+    /// The request has reached the automatic compaction point: its
+    /// conversation, the part compaction can shrink, fills the set share of
+    /// the room the fixed part leaves, which is `compact_at_tokens`' share of
+    /// the usable input. Measuring the whole request against it would compact
+    /// at every turn once the instructions and tools fill most of the room
+    /// (FXC-1376). Without a measured fixed part, the whole request counts.
     pub fn due(self: Size) bool {
         const at = self.compact_at_tokens orelse return false;
         const request = self.request_tokens orelse return false;
-        return request >= at;
+        const usable = self.usable_tokens orelse return request >= at;
+        const fixed = self.fixed_tokens orelse return request >= at;
+        if (fixed >= usable) return request >= at;
+        return @as(u128, request -| fixed) * usable >= @as(u128, at) * (usable - fixed);
     }
 
     /// Compaction must free room: without it the request cannot be sent.
@@ -277,7 +286,8 @@ fn executionStepTokens(step: types.ToolExecutionStep, provider: ?model_provider.
 }
 
 pub const Window = struct {
-    /// The newest checkpoint before `older`.
+    /// The summary where the context before `older` starts
+    /// (`checkpoint.contextStart`).
     earlier: ?[]const u8,
     /// Raw turns to compact, oldest first.
     older: []HistoryTurn,
@@ -324,6 +334,19 @@ pub fn choose(
     }
 }
 
+/// Compacts everything: no turn stays unchanged after the checkpoint, only
+/// the first user message of a turn in progress. Null when nothing is older.
+pub fn chooseEverything(
+    arena: Allocator,
+    history: []const HistoryTurn,
+    active: ?types.AssistantHistoryTurn,
+    size: Size,
+    route: model_provider.ProviderSelection,
+) !?Window {
+    const window = try split(arena, history, active, 0, size.usable_tokens, route);
+    return if (window.older.len > 0) window else null;
+}
+
 /// Splits the context: the newest turns stay unchanged, at most
 /// `max_kept_turns` of them within `kept_tokens`; everything older is
 /// compacted. `kept_tokens == 0` keeps nothing.
@@ -353,18 +376,53 @@ fn split(
             .steering = turn.execution.steering.len,
         };
     }
-    var earlier: ?[]const u8 = null;
-    for (history) |turn| {
-        if (turn == .compacted_summary) earlier = turn.compacted_summary.summary;
-    }
+    return fromCut(arena, history, combined.items, cut, kept_tokens, recent.tokens);
+}
+
+/// `chosen` with its cut moved to where a turn starts, for a compaction the
+/// provider writes. The provider reads the older part as the conversation up
+/// to the cut, so what stays after its block starts with a user message, or
+/// is only the first message of the turn in progress: a step kept after the
+/// block would follow a block that covers it too
+/// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
+/// WholeCompaction). A cut inside a finished turn compacts that whole turn;
+/// one inside the turn in progress compacts all of its finished steps.
+pub fn atTurnStart(
+    arena: Allocator,
+    history: []const HistoryTurn,
+    active: ?types.AssistantHistoryTurn,
+    chosen: Window,
+) !Window {
+    if (chosen.cut.tool_steps == 0 and chosen.cut.steering == 0) return chosen;
+    var combined: std.ArrayList(HistoryTurn) = .empty;
+    try combined.appendSlice(arena, history);
+    if (active) |turn| try combined.append(arena, .{ .assistant = turn });
+    const active_index = history_range.rawHistoryTurnCount(history);
+    const cut: types.ContextHistoryCut = if (active != null and chosen.cut.turns == active_index) .{
+        .turns = active_index,
+        .tool_steps = active.?.execution.tool_steps.len,
+        .steering = active.?.execution.steering.len,
+    } else .{ .turns = chosen.cut.turns + 1 };
+    return fromCut(arena, history, combined.items, cut, chosen.kept_tokens, chosen.kept_used);
+}
+
+/// The window that keeps everything from `cut` on.
+fn fromCut(
+    arena: Allocator,
+    history: []const HistoryTurn,
+    combined: []const HistoryTurn,
+    cut: types.ContextHistoryCut,
+    kept_tokens: usize,
+    kept_used: usize,
+) !Window {
     return .{
-        .earlier = earlier,
-        .older = try history_range.contextHistoryRange(arena, combined.items, .{}, cut),
+        .earlier = if (checkpoint.contextStart(history)) |index| history[index].compacted_summary.summary else null,
+        .older = try history_range.contextHistoryRange(arena, combined, .{}, cut),
         .retained_history = try history_range.contextHistoryRange(arena, history, cut, null),
-        .kept = try history_range.contextHistoryRange(arena, combined.items, cut, null),
+        .kept = try history_range.contextHistoryRange(arena, combined, cut, null),
         .cut = cut,
         .kept_tokens = kept_tokens,
-        .kept_used = recent.tokens,
+        .kept_used = kept_used,
     };
 }
 
@@ -373,7 +431,8 @@ const selection: model_provider.ProviderSelection = .{ .provider = .gateway, .mo
 
 test "compactor input budget follows normal model capacity" {
     try testing.expectEqual(@as(?usize, 296_816), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 203_184 }));
-    try testing.expectEqual(@as(?usize, 500_000 - 32_768), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
+    try testing.expectEqual(@as(?usize, 500_000 - 62_500), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
     try testing.expectEqual(@as(?usize, null), usableInputTokens(.{}));
 }
 
@@ -455,6 +514,40 @@ test "automatic compaction starts at the configured share of usable input" {
     try testing.expectEqual(@as(?usize, 697_600), compactAtTokens(capabilities, 100));
     try testing.expectEqual(@as(?usize, 87_200), compactAtTokens(capabilities, 1));
     try testing.expectEqual(@as(?usize, null), compactAtTokens(.{}, 80));
+}
+
+test "automatic compaction starts when the conversation fills the set share of the room the fixed part leaves" {
+    // 7,600 usable at 80%, 5,850 of it instructions and tools (FXC-1376): the
+    // conversation may grow to 1,400 tokens, 80% of the 1,750 left, before
+    // compaction starts, though the request passes 80% of the whole room at
+    // a conversation of 230. Compacting sooner cannot free room it needs.
+    const crowded: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .fixed_tokens = 5_850, .request_tokens = 6_186 };
+    try testing.expect(!crowded.due());
+    var full = crowded;
+    full.request_tokens = 5_850 + 1_400;
+    try testing.expect(full.due());
+    full.request_tokens = 5_850 + 1_399;
+    try testing.expect(!full.due());
+    // A request past the whole room is always due.
+    full.request_tokens = 7_601;
+    try testing.expect(full.due());
+    // On a large window the point moves only by the fixed part's share:
+    // 397,952 usable at 80%, 6,000 fixed, starts at 319,562, not 318,361.
+    const large: Size = .{ .compact_at_tokens = 318_361, .usable_tokens = 397_952, .fixed_tokens = 6_000, .request_tokens = 318_361 };
+    try testing.expect(!large.due());
+    var later = large;
+    later.request_tokens = 319_562;
+    try testing.expect(later.due());
+    later.request_tokens = 319_561;
+    try testing.expect(!later.due());
+    // Without a measured fixed part, or with one that fills the room, the
+    // whole request counts, as before.
+    const unmeasured: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .request_tokens = 6_080 };
+    try testing.expect(unmeasured.due());
+    const overfull: Size = .{ .compact_at_tokens = 6_080, .usable_tokens = 7_600, .fixed_tokens = 7_600, .request_tokens = 6_080 };
+    try testing.expect(overfull.due());
+    const unknown: Size = .{ .compact_at_tokens = null, .usable_tokens = null, .request_tokens = 1_000_000 };
+    try testing.expect(!unknown.due());
 }
 
 test "the compacted text may use half the compaction point, less the fixed part and the kept turns" {

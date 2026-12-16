@@ -12,9 +12,9 @@ export const BUN = process.execPath;
 
 export interface Fixture { base: string; home: string; workspace: string; control: string; serverLog: string; traceLog: string }
 
-export function fixture(root: string, name: string): Fixture {
+export function fixture(root: string, name: string, options?: { home?: string }): Fixture {
   const base = mkdtempSync(join(root, `${name}-`));
-  const home = join(base, "home");
+  const home = options?.home ?? join(base, "home");
   const workspace = join(base, "workspace");
   const control = join(base, "control");
   for (const dir of [join(home, ".fx"), workspace, control]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -42,7 +42,11 @@ export function fxEnv(f: Fixture, extra: Record<string, string> = {}): Record<st
 
 /** A stdio server entry for mcp.json running the fixture. */
 export function stdioServer(f: Fixture, name: string, extra: Record<string, string> = {}) {
-  return { command: BUN, args: [FIXTURE], env: { FIXTURE_NAME: name, FIXTURE_LOG: f.serverLog, FIXTURE_CONTROL: f.control, ...extra } };
+  // These traces model the session's own engine (HostLifecycle.tla and its
+  // neighbors): its starts, reloads, and stops. A server shared between
+  // sessions runs in the owner instead, which SharedServers.tla and the
+  // owner's tests cover, so these servers stay in the session.
+  return { command: BUN, args: [FIXTURE], shared: false, env: { FIXTURE_NAME: name, FIXTURE_LOG: f.serverLog, FIXTURE_CONTROL: f.control, ...extra } };
 }
 
 export function writeProfile(f: Fixture, servers: Record<string, unknown>) {
@@ -162,7 +166,8 @@ export async function probe(port: number, path = "/favicon.ico"): Promise<{ resu
     await response.text();
     return { result: "open", status: response.status };
   } catch (error) {
-    const text = String((error as { code?: string }).code ?? error);
+    // A timeout's DOMException code is a number, so its name is in the message.
+    const text = `${(error as { code?: unknown }).code ?? ""} ${error}`;
     if (/ECONNREFUSED|ConnectionRefused|Unable to connect/i.test(text)) return { result: "closed" };
     if (/Timeout|abort/i.test(text)) return { result: "hang" };
     if (/ECONNRESET/i.test(text)) return { result: "reset" };

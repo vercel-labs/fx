@@ -113,6 +113,14 @@ runtime.write("\x0f");
 await waitFor(() => terminal.buffer.active.type === "normal", "full transcript close");
 
 await command("/login", "Vercel sign-in failed. The current credential is unchanged.");
+for (const text of ["/provider ", "/login "]) {
+  runtime.write(text);
+  await waitFor(() => grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} typed`);
+  await flush();
+  assert.ok(!grid().includes("no matching providers"), `${text.trimEnd()} opened an empty provider column:\n${grid()}`);
+  runtime.write("\x7f".repeat(text.length));
+  await waitFor(() => !grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} erased`);
+}
 await command("/resume", "Session resume is owned by the embedding SDK");
 await command("/mcp list", "MCP servers are unavailable in this host");
 await command("/skills list", "Skills are unavailable in this host");
@@ -120,7 +128,7 @@ await command("/skills list", "Skills are unavailable in this host");
 runtime.write("/model\r");
 await waitFor(() => grid().includes("feature-model") && grid().includes("other-model"), "model catalog menu");
 runtime.write("\x1b");
-await waitFor(() => !grid().includes("tab provider"), "model catalog close");
+await waitFor(() => !/^models\s/m.test(grid()), "model catalog close");
 
 runtime.write("/exit\r");
 const code = await Promise.race([runtime.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("exit timeout")), 5000))]);
@@ -202,7 +210,7 @@ async function runUltrafastTerminal(scenario) {
   async function prompt(text) {
     const count = posts.length + 1;
     runtime.write(`${text}\r`);
-    await waitFor(() => grid().includes(`ultra answer ${count}`) && !grid().includes("Thinking"), "completed reply");
+    await waitFor(() => grid().includes(`ultra answer ${count}`) && !grid().includes("Working") && !grid().includes("Thinking"), "completed reply");
     assert.equal(posts.length, count);
     return posts.at(-1);
   }
@@ -291,6 +299,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
   const host = xtermAdapter(terminal);
   const released = { data: 0, resize: 0, key: 0 };
   const decoder = new TextDecoder();
+  const stderrBytes = new TextDecoder();
   let output = "";
   let stderr = "";
   const adapter = {
@@ -370,7 +379,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
       set() { throw new Error("Fast must not write a host config preference"); },
     },
     sessionStore,
-    stderr(bytes) { stderr += new TextDecoder().decode(bytes); },
+    stderr(bytes) { stderr += stderrBytes.decode(bytes, { stream: true }); },
   });
   const grid = () => {
     const lines = [];
@@ -390,7 +399,7 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
   async function prompt(text) {
     const count = posts.length + 1;
     runtime.write(`${text}\r`);
-    await waitFor(() => posts.length === count && grid().includes(`${scenario} fast answer ${count}`) && !grid().includes("Thinking"), "completed reply");
+    await waitFor(() => posts.length === count && grid().includes(`${scenario} fast answer ${count}`) && !grid().includes("Working") && !grid().includes("Thinking"), "completed reply");
     assert.equal(posts.length, count);
     assert.ok(JSON.stringify(posts.at(-1).prompt).includes(text), "the reply must belong to the submitted prompt");
     return posts.at(-1);
@@ -399,7 +408,9 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
     const start = output.length;
     runtime.write("/fast\r");
     const label = `fast: ${enabled ? "on" : "off"}`;
-    await waitFor(() => output.slice(start).includes(label) && grid().includes(label), label);
+    // The notice's topic and text are colored apart, so match the output's text.
+    const text = () => output.slice(start).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    await waitFor(() => text().includes(label) && grid().includes(label), label);
   }
   function assertFast(body, enabled) {
     assert.equal(body.providerOptions?.gateway?.speed, enabled ? "fast" : undefined);

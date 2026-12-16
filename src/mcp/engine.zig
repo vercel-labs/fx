@@ -20,6 +20,7 @@ const auth_client = @import("auth/client.zig");
 const trace = @import("io/trace.zig");
 const process = @import("io/process.zig");
 const Bell = @import("io/bell.zig").Bell;
+const Wiping = @import("io/wiping.zig").Wiping;
 const Host = @import("host.zig").Host;
 
 pub const Phase = core.Phase;
@@ -39,6 +40,10 @@ pub const Config = struct {
     auth: auth_client.Options = .{},
     /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
+    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
+    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
+    /// by `same()`.
+    host_tag: u64 = 0,
 };
 
 pub const Options = struct {
@@ -48,6 +53,9 @@ pub const Options = struct {
     timeouts: request.Timeouts = .{},
     /// Listen for tool list changes on 2026 servers.
     listen_tools: bool = true,
+    /// The host's reading of each tool that passes the structure check: a tool it refuses is left out and takes no name,
+    /// so a later tool of the name can be kept. With none, the engine keeps every such tool.
+    judge: ?tools.Judge = null,
     trace: ?*trace.Writer = null,
 };
 
@@ -64,7 +72,9 @@ pub const Event = struct {
         /// `oversized`: a lost call's answer was over the message limit.
         /// `refused_bytes`, `refused_body`: the length of what fx could not read, for a `malformed`
         /// call, and whether it was an HTTP body (else a line); see `server.Event.called`.
-        called: struct { call: Handle, outcome: Outcome, maybe_ran: bool, timed_out: bool, answer: ?tools.Call, oversized: bool = false, refused_bytes: u32 = 0, refused_body: bool = false },
+        /// `lost_why` and `status` are as there. `restarted`: the call's step took the link from ready to idle.
+        /// The protocol version the call used, read before a restart clears it.
+        called: struct { call: Handle, outcome: Outcome, maybe_ran: bool, timed_out: bool, answer: ?tools.Call, oversized: bool = false, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?server_mod.LostWhy = null, status: u16 = 0, restarted: bool = false, protocol: ?[]const u8 = null },
         /// A call's server reported progress; `message` is terminal-safe and
         /// valid until the next `next`.
         progress: struct { call: Handle, progress: f64, total: ?f64, message: ?[]const u8 },
@@ -74,6 +84,9 @@ pub const Event = struct {
         /// The rest as the server says it: tool lists, sign-in,
         /// subscriptions, detection failures, and 2025 elicitations.
         server: server_mod.Event,
+        /// It held nothing for its idle limit, so its process stopped. It
+        /// starts again when something next needs it.
+        stopped_idle,
     },
 };
 
@@ -83,7 +96,24 @@ pub const Status = struct {
     phase: Phase,
     version: ?[]const u8,
     tools: usize,
+    /// fx accepted a tool list of this server at least once (`Server.hasToolList`), so `tools` counts a list the
+    /// server sent, also while it is idle. A server can list no tools, so `tools > 0` does not say it.
+    tools_known: bool = false,
     last_error: ?[]const u8,
+    /// Why fx refused the last list the server answered (`Server.listRefusal`), in the words of `tools.Refusal`,
+    /// which may name the HTTP status fx read; null when it did not. It is no failure of the server: `phase` and
+    /// `last_error` do not change. The words are lent from the server's buffer until its next refused page, so a
+    /// reader that keeps them copies them.
+    list_refusal: ?[]const u8 = null,
+    /// The HTTP status behind `list_refusal` when it says the server is temporarily unavailable (429, 503), else 0.
+    /// A number, so it copies like one. Only an HTTP server has one, and the shared owner runs stdio servers only.
+    list_unavailable: u16 = 0,
+    /// The first tool list of the server's process is on its way (`Server.listingFirstTools`): `tools` says 0 only
+    /// because none came yet.
+    tools_pending: bool = false,
+    /// How many tools of the list the server serves fx left out, by reason (`Server.droppedTools`). Plain counts: it
+    /// holds no words and copies like a number.
+    dropped: tools.Dropped = .{},
     /// How the last process ended, and the last stdout line that answered
     /// nothing since the server was last ready, until it starts again.
     exit: ?process.Exit,
@@ -113,6 +143,8 @@ const Slot = struct {
     backoff_due: ?i64 = null,
     /// When a ready server's tries start over.
     stable_due: ?i64 = null,
+    /// When a server that holds nothing stops.
+    idle_due: ?i64 = null,
     last_error: ?[]const u8 = null,
     /// Dropped by `reload`: freed once it is down and the host read its events.
     retired_at: i64 = 0,
@@ -123,6 +155,10 @@ const empty_list: tools.List = .{};
 pub const Engine = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    /// `gpa` for each slot's copy of its server's config, wiping each block
+    /// before it goes back: its headers, client secret, and saved login can
+    /// be credentials (`RULES.md` R4.8).
+    wiping: Wiping,
     host: Host,
     options: Options,
     slots: std.ArrayList(*Slot) = .empty,
@@ -138,10 +174,14 @@ pub const Engine = struct {
     event_count: usize = 0,
 
     pub fn init(e: *Engine, io: std.Io, gpa: std.mem.Allocator, host: Host, options: Options, servers: []const Config) Error!void {
-        e.* = .{ .io = io, .gpa = gpa, .host = host, .options = options, .bell = undefined };
+        e.* = .{ .io = io, .gpa = gpa, .wiping = .{ .child = gpa }, .host = host, .options = options, .bell = undefined };
         e.bell.init(io);
         errdefer e.deinit();
-        for (servers) |c| try e.slots.append(gpa, try e.newSlot(c));
+        for (servers) |c| {
+            const slot = try e.newSlot(c);
+            errdefer e.dropNewSlot(slot);
+            try e.slots.append(gpa, slot);
+        }
     }
 
     /// Stdio servers stop together; whatever is still up after 3.5 s is killed.
@@ -165,26 +205,50 @@ pub const Engine = struct {
 
     /// Takes a new list of servers. One whose config is unchanged keeps
     /// running; the rest are dropped, their calls ending cancelled, and new
-    /// ones are added, in the new order.
+    /// ones are added, in the new order. A reload that fails changes nothing,
+    /// so `slots` keeps the order the host reads it by (`status`, `stderrTail`).
     pub fn reload(e: *Engine, servers: []const Config) Error!void {
         var kept: std.ArrayList(*Slot) = .empty;
-        errdefer kept.deinit(e.gpa);
-        try kept.ensureTotalCapacity(e.gpa, servers.len);
-        for (servers) |c| {
-            const old = for (e.slots.items, 0..) |slot, i| {
-                if (same(slot.config, c)) break i;
-            } else null;
-            if (old) |i| kept.appendAssumeCapacity(e.slots.swapRemove(i)) else kept.appendAssumeCapacity(try e.newSlot(c));
+        {
+            errdefer kept.deinit(e.gpa);
+            try kept.ensureTotalCapacity(e.gpa, servers.len);
+            var made: std.ArrayList(*Slot) = .empty;
+            defer made.deinit(e.gpa);
+            try made.ensureTotalCapacity(e.gpa, servers.len);
+            errdefer for (made.items) |slot| e.dropNewSlot(slot);
+            try e.retired.ensureUnusedCapacity(e.gpa, e.slots.items.len);
+            for (servers) |c| {
+                const old = for (e.slots.items) |slot| {
+                    if (same(slot.config, c) and std.mem.findScalar(*Slot, kept.items, slot) == null) break slot;
+                } else null;
+                const slot = old orelse made: {
+                    const fresh = try e.newSlot(c);
+                    made.appendAssumeCapacity(fresh);
+                    break :made fresh;
+                };
+                kept.appendAssumeCapacity(slot);
+            }
         }
-        try e.retired.ensureUnusedCapacity(e.gpa, e.slots.items.len);
-        for (e.slots.items) |slot| {
-            try e.step(slot, .{ .drop = .{ .keep = false } });
-            if (slot.server) |s| s.close() catch {};
-            slot.retired_at = e.now();
-            e.retired.appendAssumeCapacity(slot);
-        }
-        e.slots.deinit(e.gpa);
+        // Nothing below fails: every slot is in one list, before and after.
+        var old_slots = e.slots;
+        defer old_slots.deinit(e.gpa);
         e.slots = kept;
+        for (old_slots.items) |slot| if (std.mem.findScalar(*Slot, e.slots.items, slot) == null) e.retire(slot);
+    }
+
+    /// Moves a slot `reload` dropped to `retired`, where `sweep` frees it once
+    /// its server is down.
+    fn retire(e: *Engine, slot: *Slot) void {
+        // The gate's own step cannot fail, so the drop fails only at its trace
+        // or in the server's teardown, before it ends the calls the gate let go:
+        // they end here, each once.
+        e.step(slot, .{ .drop = .{ .keep = false } }) catch {
+            for (slot.calls.items) |x| e.emit(slot, .{ .called = .{ .call = x.handle, .outcome = .cancelled, .maybe_ran = false, .timed_out = false, .answer = null } });
+        };
+        // A server that does not stop here is killed when `sweep` frees its slot, 3.5 s on at most.
+        if (slot.server) |s| s.close() catch {};
+        slot.retired_at = e.now();
+        e.retired.appendAssumeCapacity(slot);
     }
 
     /// Whether `reload` keeps a server with exactly this config running.
@@ -204,6 +268,11 @@ pub const Engine = struct {
         return e.slots.items.len;
     }
 
+    /// The config server `index` runs from, in the engine's own copy: valid until the next `reload`.
+    pub fn configOf(e: *const Engine, index: usize) Config {
+        return e.slots.items[index].config;
+    }
+
     pub fn status(e: *const Engine, index: usize) Status {
         const slot = e.slots.items[index];
         return .{
@@ -212,7 +281,12 @@ pub const Engine = struct {
             .phase = slot.gate.phase,
             .version = if (slot.server) |s| s.protocolVersion() else null,
             .tools = if (slot.server) |s| s.toolList().len() else 0,
+            .tools_known = if (slot.server) |s| s.hasToolList() else false,
             .last_error = slot.last_error,
+            .list_refusal = if (slot.server) |s| s.listRefusal() else null,
+            .list_unavailable = if (slot.server) |s| s.listUnavailable() else 0,
+            .tools_pending = if (slot.server) |s| s.listingFirstTools() else false,
+            .dropped = if (slot.server) |s| s.droppedTools() else .{},
             .exit = if (slot.server) |s| s.exitStatus() else null,
             .stray_line = if (slot.server) |s| s.strayLine() else null,
         };
@@ -258,11 +332,11 @@ pub const Engine = struct {
         const handle = e.next_handle;
         e.next_handle = if (e.next_handle == std.math.maxInt(Handle)) 1 else e.next_handle + 1;
         if (allowed) {
-            const copy: Call = .{ .handle = handle, .name = try e.gpa.dupe(u8, tool), .arguments = if (arguments) |a| try e.gpa.dupe(u8, a) else null };
-            slot.calls.append(e.gpa, copy) catch |err| {
-                free(e.gpa, copy);
-                return err;
-            };
+            const name_copy = try e.gpa.dupe(u8, tool);
+            errdefer e.gpa.free(name_copy);
+            const arguments_copy = if (arguments) |a| try e.gpa.dupe(u8, a) else null;
+            errdefer if (arguments_copy) |a| e.gpa.free(a);
+            try slot.calls.append(e.gpa, .{ .handle = handle, .name = name_copy, .arguments = arguments_copy });
         }
         e.step(slot, .{ .asked = .{ .call = handle, .allowed = allowed } }) catch |err| {
             if (allowed) free(e.gpa, slot.calls.pop().?);
@@ -374,6 +448,14 @@ pub const Engine = struct {
         return s.revocationAnswer();
     }
 
+    /// Server `name`'s `Server.lostLogin`, borrowing its buffers until the
+    /// next call into the engine: why the credential `saveCredential` no
+    /// longer writes was dropped.
+    pub fn lostLogin(e: *Engine, name: []const u8) Error!@FieldType(server_mod.Event, "auth_required") {
+        const s = (try e.find(name)).server orelse return .{ .step_up = false };
+        return s.lostLogin();
+    }
+
     /// Writes server `name`'s sign-in credential for the host to keep
     /// securely, and pass back in `Config.auth.saved`; false when there is
     /// none to keep. A `credential` event says when it changed.
@@ -430,6 +512,10 @@ pub const Engine = struct {
                     slot.stable_due = null;
                     try e.step(slot, .stable);
                 };
+                if (slot.idle_due) |due| if (due <= e.now()) {
+                    slot.idle_due = null;
+                    try e.step(slot, .idle_over);
+                };
                 // What the host should see goes out before that server is
                 // read again, so the slices in it stay valid. What the same
                 // read queued is taken with it, so the gate is current when
@@ -451,6 +537,7 @@ pub const Engine = struct {
             for (e.slots.items) |slot| {
                 if (slot.backoff_due) |due| wait = @min(wait, due);
                 if (slot.stable_due) |due| wait = @min(wait, due);
+                if (slot.idle_due) |due| wait = @min(wait, due);
                 if (slot.server) |s| {
                     if (s.dueMs()) |due| wait = @min(wait, due);
                 }
@@ -471,6 +558,9 @@ pub const Engine = struct {
                     .needs_auth => "needs_auth",
                     .auth_unavailable => "auth_unavailable",
                 };
+                // A request whose trusted roots did not load never reached the
+                // server, so that is why it failed, not what fx made of the silence.
+                if (slot.server.?.rootsError()) |err| slot.last_error = @errorName(err);
                 // One that needs a sign-in is dropped, as the host would,
                 // and what waits ends needs_auth; once signed in, the next
                 // need starts it again.
@@ -480,6 +570,12 @@ pub const Engine = struct {
             .down => {
                 slot.last_error = if (slot.server.?.spawnError()) |err| @errorName(err) else "process";
                 try e.step(slot, .down);
+            },
+            .tools => |result| {
+                // The gate waits for the list too: until it ends the server is
+                // busy and its idle timer stops nothing (Engine.tla).
+                try e.step(slot, .{ .listed = result.ok });
+                e.emit(slot, .{ .server = event });
             },
             .called => |c| {
                 const i = for (slot.calls.items, 0..) |x, i| {
@@ -496,7 +592,14 @@ pub const Engine = struct {
                 };
                 const done = slot.calls.orderedRemove(i);
                 free(e.gpa, done);
-                try e.step(slot, .{ .answered = done.handle });
+                // Only a broken or ended stream counts toward a restart: a stdio loss means a dead process, which down restarts,
+                // and a reply too large to read shows the link works.
+                const ended: core.Event = if (c.outcome == .lost and !c.oversized and slot.config.transport == .http) .{ .lost = done.handle } else .{ .answered = done.handle };
+                // A lost call has no answer, so a restart's reset frees nothing `c` reads.
+                const was_ready = slot.gate.phase == .ready;
+                const protocol = s.protocolVersion();
+                try e.step(slot, ended);
+                const restarted = was_ready and slot.gate.phase == .idle;
                 e.emit(slot, .{ .called = .{
                     .call = done.handle,
                     .outcome = switch (c.outcome) {
@@ -508,6 +611,10 @@ pub const Engine = struct {
                     .oversized = c.oversized,
                     .refused_bytes = c.refused_bytes,
                     .refused_body = c.refused_body,
+                    .lost_why = c.lost_why,
+                    .status = c.status,
+                    .restarted = restarted,
+                    .protocol = protocol,
                 } });
             },
             .input => |q| for (slot.calls.items) |x| if (x.sent != null and x.sent.? == q.handle) {
@@ -553,17 +660,24 @@ pub const Engine = struct {
                     .maybe_ran = end.end == .lost,
                     .timed_out = false,
                     .answer = null,
+                    .lost_why = if (end.end == .lost) .link_down else null,
                 } });
             },
             .list => try slot.server.?.needTools(),
             .refuse_need => e.emit(slot, .{ .server = .{ .tools = .{ .ok = false, .fresh = false, .needs_auth = why == .needs_auth } } }),
             .arm_backoff => |ms| slot.backoff_due = e.now() + ms,
             .arm_stable => |ms| slot.stable_due = e.now() + ms,
+            .arm_idle => |ms| slot.idle_due = e.now() + ms,
+            .list_kept => e.emit(slot, .{ .server = .{ .tools = .{ .ok = true, .fresh = false } } }),
             .teardown => {
                 slot.backoff_due = null;
+                slot.idle_due = null;
                 if (slot.server) |s| try s.reset();
             },
         };
+        // An idle stop is not a failure: the host hears it to log, and the
+        // server starts again when something next needs it (LazyConnect).
+        if (event == .idle_over and !out.ignored) e.emit(slot, .stopped_idle);
         if (slot.gate.phase != before) e.emit(slot, .{ .phase = slot.gate.phase });
     }
 
@@ -577,7 +691,7 @@ pub const Engine = struct {
         errdefer e.gpa.destroy(s);
         try s.init(e.io, e.gpa, .{
             .link = switch (slot.config.transport) {
-                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell } },
+                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls, .proxy = e.host.proxy } },
                 .stdio => |p| .{ .stdio = .{
                     .argv = p.argv,
                     .environ_map = p.environ_map,
@@ -585,12 +699,14 @@ pub const Engine = struct {
                     .trace = tracer,
                     .bell = &e.bell,
                     .stderr = .{ .context = slot, .line = logLine },
+                    .spawner = e.host.spawner,
                 } },
             },
             .client = e.options.client,
             .era = e.options.era,
             .auth = slot.config.auth,
             .listen_tools = e.options.listen_tools,
+            .judge = e.options.judge,
             .timeouts = slot.config.timeouts orelse e.options.timeouts,
             .trace = tracer,
         });
@@ -623,21 +739,25 @@ pub const Engine = struct {
     fn newSlot(e: *Engine, c: Config) Error!*Slot {
         const slot = try e.gpa.create(Slot);
         errdefer e.gpa.destroy(slot);
-        slot.* = .{ .engine = e, .arena = .init(e.gpa), .config = undefined, .gate = .init(e.options.gate) };
+        slot.* = .{ .engine = e, .arena = .init(e.wiping.allocator()), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
         errdefer slot.arena.deinit();
         const a = slot.arena.allocator();
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         slot.config = .{
             .name = try a.dupe(u8, c.name),
             .transport = switch (c.transport) {
+                // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                 .stdio => |p| .{ .stdio = .{ .argv = try dupeAll(a, p.argv), .environ_map = if (p.environ_map) |m| try cloneEnv(a, m) else null, .cwd = if (p.cwd) |dir| try a.dupe(u8, dir) else null } },
                 .http => |h| blk: {
                     const headers = try a.alloc(std.http.Header, h.headers.len);
+                    // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                     for (h.headers, headers) |from, *to| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
                     break :blk .{ .http = .{ .url = try a.dupe(u8, h.url), .headers = headers } };
                 },
             },
             .auth = c.auth,
             .timeouts = c.timeouts,
+            .host_tag = c.host_tag,
         };
         const auth = &slot.config.auth;
         auth.client_name = try a.dupe(u8, c.auth.client_name);
@@ -647,7 +767,16 @@ pub const Engine = struct {
         return slot;
     }
 
+    /// Frees a slot `newSlot` made that never joined `slots`: it has no
+    /// server or calls yet, and the host never heard of it. Its arena wipes
+    /// the config copy, credentials included, as it goes back (`wiping`).
+    fn dropNewSlot(e: *Engine, slot: *Slot) void {
+        slot.arena.deinit();
+        e.gpa.destroy(slot);
+    }
+
     fn destroySlot(e: *Engine, slot: *Slot) void {
+        const tag = slot.config.host_tag;
         if (slot.server) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -656,6 +785,7 @@ pub const Engine = struct {
         slot.calls.deinit(e.gpa);
         slot.arena.deinit();
         e.gpa.destroy(slot);
+        if (e.host.slot_destroyed) |cb| cb(e.host.context, tag);
     }
 
     fn find(e: *Engine, name: []const u8) Error!*Slot {
@@ -692,6 +822,15 @@ fn free(gpa: std.mem.Allocator, x: Call) void {
     if (x.arguments) |a| gpa.free(a);
 }
 
+/// The gate's limits for one server. An HTTP server never stops by idle: it
+/// holds no process, and stopping it would only drop its connection
+/// (`tests/tla/mcp/Engine.tla` IdleFire covers a server with a process).
+fn gateConfig(gate: core.Config, transport: Transport) core.Config {
+    var config = gate;
+    if (transport == .http) config.idle_ms = 0;
+    return config;
+}
+
 fn dupeAll(a: std.mem.Allocator, items: []const []const u8) ![]const []const u8 {
     const copies = try a.alloc([]const u8, items.len);
     for (items, copies) |item, *copy| copy.* = try a.dupe(u8, item);
@@ -717,7 +856,12 @@ fn sameEnv(a: ?*const std.process.Environ.Map, b: ?*const std.process.Environ.Ma
     return true;
 }
 
-fn same(a: Config, b: Config) bool {
+/// Whether two servers launch the same way: the same name, transport, argv,
+/// environment, directory, auth, and limits. A reload keeps the running one
+/// when this holds (`keeps`), and `src/core/mcp_host/share_key.zig` hashes
+/// exactly those fields, the name included, so two sessions agree on what one
+/// copy is.
+pub fn same(a: Config, b: Config) bool {
     if (!std.mem.eql(u8, a.name, b.name) or std.meta.activeTag(a.transport) != std.meta.activeTag(b.transport)) return false;
     switch (a.transport) {
         .stdio => |p| {
@@ -888,6 +1032,273 @@ test "a slot copies every auth string, so the host may free its configs" {
     };
 }
 
+test "a server's slot gives back wiped every block that held its header, its client secret, or its saved login" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var e: Engine = undefined;
+        const headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
+        const servers = [_]Config{.{
+            .name = "web",
+            .transport = .{ .http = .{ .url = "http://127.0.0.1:9/mcp", .headers = &headers } },
+            .auth = .{ .client_id = "cid", .client_secret = "SECRET_MARK-secret" },
+        }};
+        try e.init(std.testing.io, scan.allocator(), .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+            .client = .{ .info = .{ .name = "test", .version = "0" } },
+        }, &servers);
+        defer e.deinit();
+        try e.restoreCredential("web", "{\"access\":\"SECRET_MARK-saved\"}");
+    }
+    try scan.expectWiped();
+}
+
+const oom_test_host: Host = .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log };
+const oom_test_options: Options = .{ .client = .{ .info = .{ .name = "test", .version = "0" } } };
+
+test "a stdio server's slot gives back wiped every block that held a secret in its environment" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        // The host's map: the slot keeps a copy of its own.
+        var env: std.process.Environ.Map = .init(std.testing.allocator);
+        defer env.deinit();
+        try env.put("API_TOKEN", "SECRET_MARK-env");
+        const argv = [_][]const u8{"/bin/cat"};
+        const servers = [_]Config{.{ .name = "s", .transport = .{ .stdio = .{ .argv = &argv, .environ_map = &env } } }};
+        var e: Engine = undefined;
+        try e.init(std.testing.io, scan.allocator(), oom_test_host, oom_test_options, &servers);
+        defer e.deinit();
+        try std.testing.expectEqualStrings("SECRET_MARK-env", e.slots.items[0].config.transport.stdio.environ_map.?.get("API_TOKEN").?);
+    }
+    try scan.expectWiped();
+}
+const oom_test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer SECRET_MARK-header" }};
+const oom_test_web: Config = .{
+    .name = "web",
+    .transport = .{ .http = .{ .url = "http://127.0.0.1:9/mcp", .headers = &oom_test_headers } },
+    .auth = .{ .client_id = "cid", .client_secret = "SECRET_MARK-secret", .saved = "{\"access\":\"SECRET_MARK-saved\"}" },
+};
+
+test "a server's slot that init cannot list for want of memory goes back wiped, not leaked" {
+    // Safe build modes overwrite every block `free` gives back, so the scan
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    const servers = [_]Config{oom_test_web};
+    // The list's room for the slot is init's last allocation. The count runs
+    // on a scan too, which never resizes, so both runs allocate alike.
+    var count_scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var counting: std.testing.FailingAllocator = .init(count_scan.allocator(), .{});
+    var counted: Engine = undefined;
+    try counted.init(std.testing.io, counting.allocator(), oom_test_host, oom_test_options, &servers);
+    const allocations = counting.alloc_index;
+    counted.deinit();
+
+    var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{ .fail_index = allocations - 1 });
+    var e: Engine = undefined;
+    try std.testing.expectError(error.OutOfMemory, e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &servers));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try scan.expectWiped();
+}
+
+test "a reload that runs out of memory at any allocation keeps the servers it had and leaks no slot it made" {
+    const http = @import("io/http.zig");
+    const argv = [_][]const u8{"x"};
+    const running: Config = .{ .name = "running", .transport = .{ .stdio = .{ .argv = &argv } } };
+    const servers = [_]Config{ running, oom_test_web, .{ .name = "other", .transport = .{ .stdio = .{ .argv = &argv } } } };
+    // Each run refuses every allocation of the reload from the `fail_index`th
+    // on, until a reload asks for fewer and succeeds.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var e: Engine = undefined;
+        try e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &.{running});
+        failing.fail_index = failing.alloc_index + fail_index;
+        const reloaded = e.reload(&servers);
+        failing.fail_index = std.math.maxInt(usize);
+        const listed = e.len();
+        const still_running = e.keeps(running);
+        e.deinit();
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try scan.expectWiped();
+        if (reloaded) |_| {
+            try std.testing.expectEqual(@as(usize, 3), listed);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // Nothing changed: the server it had runs on, and no new one is listed.
+            try std.testing.expectEqual(@as(usize, 1), listed);
+            try std.testing.expect(still_running);
+        }
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+/// Counts how often the engine destroys each slot, by its `host_tag`.
+const DestroyCount = struct {
+    times: [5]u8 = @splat(0),
+
+    fn host(d: *DestroyCount) Host {
+        return .{ .context = d, .allow = TestHost.allow, .log = TestHost.log, .slot_destroyed = count };
+    }
+
+    fn count(context: *anyopaque, tag: u64) void {
+        const d: *DestroyCount = @ptrCast(@alignCast(context));
+        d.times[tag] += 1;
+    }
+};
+
+/// Checks that no slot is in both lists, that `slots` lists the servers
+/// `listed` in that order, and that `retired` holds each of `gone` once.
+fn expectLists(e: *const Engine, listed: []const []const u8, gone: []const []const u8) !void {
+    for (e.slots.items) |slot| try std.testing.expect(std.mem.findScalar(*Slot, e.retired.items, slot) == null);
+    try std.testing.expectEqual(listed.len, e.slots.items.len);
+    for (listed, e.slots.items) |name, slot| try std.testing.expectEqualStrings(name, slot.config.name);
+    try std.testing.expectEqual(gone.len, e.retired.items.len);
+    for (gone) |name| {
+        var times: usize = 0;
+        for (e.retired.items) |slot| times += @intFromBool(std.mem.eql(u8, slot.config.name, name));
+        try std.testing.expectEqual(@as(usize, 1), times);
+    }
+}
+
+test "a reload whose drop fails at any point retires each dropped slot once, lists the new servers in order, and ends each dropped call once" {
+    const argv = [_][]const u8{"x"};
+    const before = [_]Config{
+        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 0 },
+        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 1 },
+        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 2 },
+        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 3 },
+    };
+    const after = [_]Config{ before[3], .{ .name = "n", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 4 } };
+    // The reload keeps "d", adds "n", and drops "a", "b", and "c". "a" and "b"
+    // each have a server and a call in flight, so each drop writes the gate's
+    // trace line, then its process's in the server's teardown, before it ends
+    // the call. A trace with `room` bytes left fails the drop at the first line
+    // that does not fit; the sweep grows `room` until every line fits.
+    var room: usize = 0;
+    while (true) : (room += 1) {
+        errdefer std.debug.print("room: {d}\n", .{room});
+        var buffer: [8192]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        var tracer: trace.Writer = .init(&out);
+        var options = oom_test_options;
+        options.trace = &tracer;
+        var destroyed: DestroyCount = .{};
+        var e: Engine = undefined;
+        try e.init(std.testing.io, std.testing.allocator, destroyed.host(), options, &before);
+        for (e.slots.items[0..2], [_]Handle{ 1, 2 }) |slot, handle| {
+            _ = try e.ensureServer(slot);
+            slot.gate.phase = .ready;
+            try sendCall(&e, slot, handle, 100 + handle);
+        }
+        const start = out.end;
+        out.buffer = buffer[0 .. start + room];
+        const reloaded = e.reload(&after);
+        // A full trace fills its room, so a run that left room spare wrote every line.
+        const wrote = out.end - start;
+        out.buffer = &buffer;
+
+        try expectLists(&e, &.{ "d", "n" }, &.{ "a", "b", "c" });
+        try reloaded;
+        for ([_]Handle{ 1, 2 }) |handle| {
+            var ends: usize = 0;
+            for (e.events[0..e.event_count]) |event| if (event.kind == .called and event.kind.called.call == handle) {
+                try std.testing.expectEqual(Outcome.cancelled, event.kind.called.outcome);
+                ends += 1;
+            };
+            try std.testing.expectEqual(@as(usize, 1), ends);
+        }
+        // Once the host read the events, `sweep` frees each dropped slot, and
+        // `deinit` the listed ones, each once.
+        e.event_count = 0;
+        try e.sweep();
+        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 0, 0 }, &destroyed.times);
+        e.deinit();
+        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 1 }, &destroyed.times);
+        if (wrote < room) break;
+    }
+}
+
+test "a reload that runs out of memory at any allocation keeps the servers in the order the host reads them by" {
+    const http = @import("io/http.zig");
+    const argv = [_][]const u8{"x"};
+    const alpha: Config = .{ .name = "alpha", .transport = .{ .stdio = .{ .argv = &argv } } };
+    const beta: Config = .{ .name = "beta", .transport = .{ .stdio = .{ .argv = &argv } } };
+    const gamma: Config = .{ .name = "gamma", .transport = .{ .stdio = .{ .argv = &argv } } };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index: {d}\n", .{fail_index});
+        var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var e: Engine = undefined;
+        try e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &.{ alpha, beta });
+        failing.fail_index = failing.alloc_index + fail_index;
+        const reloaded = e.reload(&.{ alpha, gamma });
+        failing.fail_index = std.math.maxInt(usize);
+        // `status` and `stderrTail` take the index of the server in the host's list.
+        try std.testing.expectEqualStrings("alpha", e.status(0).name);
+        if (reloaded) |_| {
+            try std.testing.expectEqualStrings("gamma", e.status(1).name);
+            try expectLists(&e, &.{ "alpha", "gamma" }, &.{"beta"});
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqualStrings("beta", e.status(1).name);
+            try expectLists(&e, &.{ "alpha", "beta" }, &.{});
+        }
+        e.deinit();
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (reloaded) |_| break else |_| {}
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "init with several servers that runs out of memory at any allocation leaks nothing and wipes every secret" {
+    // Safe build modes overwrite every block `free` gives back, so the scan
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const http = @import("io/http.zig");
+    const argv = [_][]const u8{"x"};
+    const servers = [_]Config{ .{ .name = "running", .transport = .{ .stdio = .{ .argv = &argv } } }, oom_test_web, .{ .name = "other", .transport = .{ .stdio = .{ .argv = &argv } } } };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index: {d}\n", .{fail_index});
+        var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{ .fail_index = fail_index });
+        var e: Engine = undefined;
+        const started = e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &servers);
+        if (started) |_| e.deinit() else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(@as(usize, 0), scan.holding.load(.monotonic));
+        if (started) |_| break else |_| {}
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "a call that runs out of memory before it reaches its server frees its copies of the tool and the arguments" {
+    const http = @import("io/http.zig");
+    const argv = [_][]const u8{"x"};
+    // The call copies its tool, then its arguments, then grows the slot's call
+    // list; then its step makes the slot's server.
+    for (0..4) |fail_at| {
+        errdefer std.debug.print("fail_at: {d}\n", .{fail_at});
+        var scan: http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var e: Engine = undefined;
+        try e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &.{.{ .name = "s", .transport = .{ .stdio = .{ .argv = &argv } } }});
+        failing.fail_index = failing.alloc_index + fail_at;
+        try std.testing.expectError(error.OutOfMemory, e.call("s", "tool", "{}"));
+        failing.fail_index = std.math.maxInt(usize);
+        e.deinit();
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
 test "the resource is part of a server's config, so a new one restarts it" {
     const argv = [_][]const u8{"x"};
     const a: Config = .{ .name = "x", .transport = .{ .stdio = .{ .argv = &argv } }, .auth = .{ .resource = "https://a.example/" } };
@@ -908,6 +1319,24 @@ test "the scopes are part of a server's config, so new ones restart it" {
     try std.testing.expect(!same(a, b));
     b.auth.scopes = null;
     try std.testing.expect(!same(a, b));
+}
+
+test "an HTTP server never stops by idle, though a stdio server keeps the limit" {
+    var e: Engine = undefined;
+    const argv = [_][]const u8{"x"};
+    const servers = [_]Config{
+        .{ .name = "web", .transport = .{ .http = .{ .url = "https://web.example.invalid/mcp" } } },
+        .{ .name = "cli", .transport = .{ .stdio = .{ .argv = &argv } } },
+    };
+    try e.init(std.testing.io, std.testing.allocator, .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+        .gate = .{ .idle_ms = 600_000 },
+    }, &servers);
+    defer e.deinit();
+    // An idle stop saves nothing for a server with no process, and dropping
+    // its connection would only make the next call pay for it.
+    try std.testing.expectEqual(@as(u32, 0), e.slots.items[0].gate.config.idle_ms);
+    try std.testing.expectEqual(@as(u32, 600_000), e.slots.items[1].gate.config.idle_ms);
 }
 
 test "a server's own timeouts replace the engine's, and the others keep the engine's" {
@@ -933,4 +1362,81 @@ test "a server's own timeouts replace the engine's, and the others keep the engi
     try std.testing.expect(same(servers[1], servers[1]));
     try std.testing.expect(!same(servers[1], retimed));
     try std.testing.expect(!same(servers[0], .{ .name = "plain", .transport = servers[0].transport, .timeouts = .{} }));
+}
+
+/// Sends a call on a ready slot as `stepFor` does: the gate sends it at once,
+/// and the slot keeps it in flight under the server's handle.
+fn sendCall(e: *Engine, slot: *Slot, handle: Handle, sent: server_mod.Handle) !void {
+    var out: core.Output = .{};
+    try slot.gate.step(.{ .asked = .{ .call = handle, .allowed = true } }, &out);
+    try std.testing.expectEqualSlices(core.Effect, &.{.{ .send = handle }}, out.effects());
+    try slot.calls.append(e.gpa, .{ .handle = handle, .sent = sent, .name = try e.gpa.dupe(u8, "tool"), .arguments = null });
+}
+
+test "two calls lost in a row restart an HTTP link, not a stdio one" {
+    const argv = [_][]const u8{"/bin/cat"};
+    const servers = [_]Config{
+        .{ .name = "web", .transport = .{ .http = .{ .url = "https://web.example.invalid/mcp" } } },
+        .{ .name = "local", .transport = .{ .stdio = .{ .argv = &argv } } },
+    };
+    var e: Engine = undefined;
+    try e.init(std.testing.io, std.testing.allocator, .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+    }, &servers);
+    defer e.deinit();
+    const web = e.slots.items[0];
+    const local = e.slots.items[1];
+    for ([_]*Slot{ web, local }) |slot| {
+        _ = try e.ensureServer(slot);
+        slot.gate.phase = .ready;
+    }
+
+    for ([_]Handle{ 1, 2 }) |handle| {
+        try sendCall(&e, web, handle, 100 + handle);
+        try e.onServer(web, .{ .called = .{ .handle = 100 + handle, .outcome = .lost, .maybe_ran = true, .timed_out = false, .answer = null, .lost_why = .stream_broken, .status = 503 } });
+        // Only the second loss restarts the link, and the host hears it on that call.
+        try expectLastLost(&e, .stream_broken, 503, handle == 2);
+    }
+    try std.testing.expectEqual(core.Phase.idle, web.gate.phase);
+    try std.testing.expectEqual(@as(u8, 0), web.gate.lost);
+
+    for ([_]Handle{ 1, 2 }) |handle| {
+        try sendCall(&e, local, handle, 200 + handle);
+        try e.onServer(local, .{ .called = .{ .handle = 200 + handle, .outcome = .lost, .maybe_ran = true, .timed_out = false, .answer = null, .lost_why = .link_down } });
+        try expectLastLost(&e, .link_down, 0, false);
+    }
+    try std.testing.expectEqual(core.Phase.ready, local.gate.phase);
+    try std.testing.expectEqual(@as(u8, 0), local.gate.lost);
+}
+
+test "oversized replies do not restart an HTTP link" {
+    const servers = [_]Config{
+        .{ .name = "web", .transport = .{ .http = .{ .url = "https://web.example.invalid/mcp" } } },
+    };
+    var e: Engine = undefined;
+    try e.init(std.testing.io, std.testing.allocator, .{ .context = &TestHost.context, .allow = TestHost.allow, .log = TestHost.log }, .{
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+    }, &servers);
+    defer e.deinit();
+    const web = e.slots.items[0];
+    _ = try e.ensureServer(web);
+    web.gate.phase = .ready;
+
+    for ([_]Handle{ 1, 2 }) |handle| {
+        try sendCall(&e, web, handle, 100 + handle);
+        try e.onServer(web, .{ .called = .{ .handle = 100 + handle, .outcome = .lost, .maybe_ran = true, .timed_out = false, .answer = null, .oversized = true, .lost_why = .too_large, .status = 200 } });
+        try expectLastLost(&e, .too_large, 200, false);
+        try std.testing.expectEqual(core.Phase.ready, web.gate.phase);
+        try std.testing.expectEqual(@as(u8, 0), web.gate.lost);
+    }
+}
+
+/// Checks the host event the engine emitted last: a lost call with its reason, status, and restart flag.
+fn expectLastLost(e: *const Engine, why: server_mod.LostWhy, status: u16, restarted: bool) !void {
+    const last = e.events[e.event_count - 1];
+    try std.testing.expect(last.kind == .called);
+    const called = last.kind.called;
+    try std.testing.expectEqual(why, called.lost_why.?);
+    try std.testing.expectEqual(status, called.status);
+    try std.testing.expectEqual(restarted, called.restarted);
 }

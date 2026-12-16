@@ -3,6 +3,9 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
+const process_group = @import("../core/shared/process_group.zig");
+const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -13,25 +16,16 @@ const Allocator = std.mem.Allocator;
 const RootSpec = skill_contract.RootSpec;
 
 /// Roots scanned at the workspace root and each ancestor directory below
-/// home, in precedence order. `.fx/skills` and `skills/` belong to the product;
-/// the rest are compatibility roots for other agent installs.
+/// home, in precedence order: fx's own folder, then the `.agents` folder of
+/// the Agent Skills standard. fx reads no other tool's folder.
 const workspace_roots = [_]RootSpec{
     .{ .source = .workspace_fx, .path = ".fx/skills" },
-    .{ .source = .workspace_shared, .path = "skills" },
-    .{ .source = .workspace_opencode, .path = ".opencode/skills" },
-    .{ .source = .workspace_codex, .path = ".codex/skills" },
-    .{ .source = .workspace_claude, .path = ".claude/skills" },
     .{ .source = .workspace_agents, .path = ".agents/skills" },
-    .{ .source = .workspace_claw, .path = ".claw/skills" },
 };
 
-/// Home-relative compatibility roots scanned after the managed install root.
+/// Home-relative roots scanned after the managed install root.
 const global_roots = [_]RootSpec{
-    .{ .source = .global_opencode, .path = ".config/opencode/skills" },
-    .{ .source = .global_codex, .path = ".codex/skills" },
-    .{ .source = .global_claude, .path = ".claude/skills" },
     .{ .source = .global_agents, .path = ".agents/skills" },
-    .{ .source = .global_claw, .path = ".claw/skills" },
 };
 
 pub const root_policy: skill_contract.RootPolicy = .{
@@ -46,7 +40,7 @@ pub fn loadVisibleSkillsForTool(
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
     const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
-    return skill_runtime.loadVisibleSkills(
+    return skill_runtime.loadDiscoveryWithMods(
         alloc,
         workspace_root,
         home,
@@ -134,9 +128,8 @@ fn executeCommand(alloc: Allocator, command: Command, request: CommandRequest) !
         .remove => |name| removeCommandResult(alloc, request, name),
         .path => noticeFmt(
             alloc,
-            "fx workspace roots are auto-discovered from .fx/skills and skills/.\n" ++
-                "fx managed install root: {s}\n" ++
-                "compatibility roots are auto-discovered from workspace and home (.opencode/.codex/.claude/.agents/.claw).",
+            "fx reads skills from .fx/skills and .agents/skills in the workspace, and from ~/.agents/skills.\n" ++
+                "fx managed install root: {s}",
             .{request.skills_dir},
             false,
         ),
@@ -265,7 +258,7 @@ pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []con
 }
 
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
@@ -275,18 +268,14 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
-    var child = try std.process.spawn(io_mod.getIo(), .{
-        .argv = &argv,
-        .stderr = .pipe,
-        .stdout = .pipe,
-    });
-
-    var child_needs_cleanup = true;
-    errdefer if (child_needs_cleanup) child.kill(io_mod.getIo());
-
-    try drainCloneOutput(alloc, &child);
-    const term = try child.wait(io_mod.getIo());
-    child_needs_cleanup = false;
+    // N987: `/skills install` runs here on the input loop and waits for the
+    // clone, from its start through its end.
+    const known = input_loop_guard.beginKnownWait(.skills_install_clone, &.{.process_spawn});
+    var known_open = true;
+    defer if (known_open) known.end();
+    const term = try runClone(alloc, &argv);
+    known_open = false;
+    known.end();
 
     switch (term) {
         .exited => |code| if (code != 0) return error.SkillInstallFailed,
@@ -322,7 +311,7 @@ fn installFromDirectoryWithMetadataReader(
     filter: ?[]const u8,
     metadata_reader: InstallMetadataReader,
 ) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     var result = InstallResult{ .installed = .empty };
     errdefer result.deinit(alloc);
@@ -330,7 +319,8 @@ fn installFromDirectoryWithMetadataReader(
     var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), source_dir, .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
 
-    var maybe_root_file = root_dir.openFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| blk: {
+    var maybe_root_file: ?std.Io.File = io_mod.openExistingReadOnlyRegularFile(root_dir, "SKILL.md", .no_follow) catch |err| blk: {
+        if (err == error.DurablePathUnsafe) break :blk null;
         try propagateInstallOpenError(err);
         break :blk null;
     };
@@ -415,7 +405,7 @@ fn readInstallMetadataPrefix(alloc: Allocator, file: *std.Io.File) InstallMetada
     return try skill_contract.readMetadataPrefix(alloc, file, file_size);
 }
 
-fn propagateInstallOpenError(err: std.Io.File.OpenError) std.Io.File.OpenError!void {
+fn propagateInstallOpenError(err: anytype) @TypeOf(err)!void {
     return switch (err) {
         error.Canceled,
         error.Unexpected,
@@ -546,6 +536,31 @@ fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
         return alloc.dupe(u8, url);
     }
     return alloc.print("https://github.com/{s}.git", .{url});
+}
+
+/// Runs the clone in `argv` to its end, reading its output, and returns how
+/// it ended. Its listing at the process door ends before the install copies
+/// the files.
+fn runClone(alloc: Allocator, argv: []const []const u8) !std.process.Child.Term {
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
+        .argv = argv,
+        .stderr = .pipe,
+        .stdout = .pipe,
+    }, .{});
+    var child = spawned.child;
+    // A clone left running is killed while it is listed; one the wait
+    // reaped only loses its listing.
+    errdefer {
+        process_group.killAndReap(&child, spawned.slot, "skill clone");
+        if (child.stdout) |file| file.close(io_mod.getIo());
+        if (child.stderr) |file| file.close(io_mod.getIo());
+    }
+
+    try drainCloneOutput(alloc, &child);
+    const term = try child.wait(io_mod.getIo());
+    // Reaped, so its id is free.
+    process_group.release(spawned.slot);
+    return term;
 }
 
 fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
@@ -715,7 +730,7 @@ fn copySkillDirWithOptions(
     options: CopySkillDirOptions,
 ) !void {
     try skill_contract.validateManagedSkillName(skill_name);
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const dest_dir = try std.Io.Dir.path.join(alloc, &.{ skills_dir, skill_name });
     defer alloc.free(dest_dir);
@@ -756,7 +771,7 @@ fn copySkillDirWithOptions(
 }
 
 fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8) !void {
-    try ensureDir(dest_dir);
+    try io_mod.makeDirRecursive(dest_dir);
 
     var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), src_dir, .{ .iterate = true });
     defer dir.close(io_mod.getIo());
@@ -779,22 +794,8 @@ fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8)
 }
 
 fn copyFile(alloc: Allocator, src_path: []const u8, dst_path: []const u8) !void {
-    if (std.Io.Dir.path.dirname(dst_path)) |parent| try ensureDir(parent);
+    if (std.Io.Dir.path.dirname(dst_path)) |parent| try io_mod.makeDirRecursive(parent);
     try io_mod.copyFileAtomic(alloc, src_path, dst_path);
-}
-
-fn ensureDir(path: []const u8) !void {
-    std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => {
-            if (std.Io.Dir.path.dirname(path)) |parent| {
-                try ensureDir(parent);
-                try std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir);
-            } else {
-                return err;
-            }
-        },
-    };
 }
 
 fn resetInstalledSkillFixture(tmp: *std.testing.TmpDir) !void {
@@ -1171,46 +1172,58 @@ test "copySkillDir preserves the installed skill across allocation failures" {
     }
 }
 
-test "workspace skill roots scan the product root before compatibility roots" {
-    const expected = [_]RootSpec{
-        .{ .source = .workspace_fx, .path = ".fx/skills" },
-        .{ .source = .workspace_shared, .path = "skills" },
-        .{ .source = .workspace_opencode, .path = ".opencode/skills" },
-        .{ .source = .workspace_codex, .path = ".codex/skills" },
-        .{ .source = .workspace_claude, .path = ".claude/skills" },
-        .{ .source = .workspace_agents, .path = ".agents/skills" },
-        .{ .source = .workspace_claw, .path = ".claw/skills" },
+test "fx loads skills only from its own folders and the .agents folders" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const folders = [_]struct { path: []const u8, name: []const u8, loads: bool }{
+        .{ .path = "home/ws/.fx/skills", .name = "workspace-fx", .loads = true },
+        .{ .path = "home/ws/.agents/skills", .name = "workspace-agents", .loads = true },
+        .{ .path = "home/.fx/skills", .name = "home-fx", .loads = true },
+        .{ .path = "home/.agents/skills", .name = "home-agents", .loads = true },
+        .{ .path = "home/ws/skills", .name = "workspace-bare", .loads = false },
+        .{ .path = "home/ws/.claude/skills", .name = "workspace-claude", .loads = false },
+        .{ .path = "home/ws/.codex/skills", .name = "workspace-codex", .loads = false },
+        .{ .path = "home/ws/.opencode/skills", .name = "workspace-opencode", .loads = false },
+        .{ .path = "home/ws/.cursor/skills", .name = "workspace-cursor", .loads = false },
+        .{ .path = "home/ws/.claw/skills", .name = "workspace-claw", .loads = false },
+        .{ .path = "home/.claude/skills", .name = "home-claude", .loads = false },
+        .{ .path = "home/.codex/skills", .name = "home-codex", .loads = false },
+        .{ .path = "home/.config/opencode/skills", .name = "home-opencode", .loads = false },
+        .{ .path = "home/.cursor/skills", .name = "home-cursor", .loads = false },
+        .{ .path = "home/.claw/skills", .name = "home-claw", .loads = false },
     };
-
-    try std.testing.expectEqual(expected.len, workspace_roots.len);
-    for (expected, workspace_roots) |exp, actual| {
-        try std.testing.expectEqual(exp.source, actual.source);
-        try std.testing.expectEqualStrings(exp.path, actual.path);
+    for (folders) |folder| {
+        const sub_path = try alloc.print("{s}/{s}/SKILL.md", .{ folder.path, folder.name });
+        defer alloc.free(sub_path);
+        const content = try alloc.print("---\nname: {s}\ndescription: a skill\n---\nbody\n", .{folder.name});
+        defer alloc.free(content);
+        try writeTempFile(&tmp, sub_path, content);
     }
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/ws/.git");
 
-    for (workspace_roots) |spec| {
-        try std.testing.expect(spec.source != .global_fx);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/ws");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx/skills" });
+    defer alloc.free(managed);
+
+    var discovery = try skill_runtime.loadDiscoveryWithMods(alloc, workspace, home, managed, root_policy);
+    defer discovery.deinit(alloc);
+
+    for (folders) |folder| {
+        var found = false;
+        for (discovery.skills) |skill| {
+            if (std.mem.eql(u8, skill.name, folder.name)) found = true;
+        }
+        std.testing.expectEqual(folder.loads, found) catch |err| {
+            std.debug.print("skill folder {s}: loads={} found={}\n", .{ folder.path, folder.loads, found });
+            return err;
+        };
     }
-}
-
-test "global skill roots cover compatibility installs only" {
-    const expected = [_]RootSpec{
-        .{ .source = .global_opencode, .path = ".config/opencode/skills" },
-        .{ .source = .global_codex, .path = ".codex/skills" },
-        .{ .source = .global_claude, .path = ".claude/skills" },
-        .{ .source = .global_agents, .path = ".agents/skills" },
-        .{ .source = .global_claw, .path = ".claw/skills" },
-    };
-
-    try std.testing.expectEqual(expected.len, global_roots.len);
-    for (expected, global_roots) |exp, actual| {
-        try std.testing.expectEqual(exp.source, actual.source);
-        try std.testing.expectEqualStrings(exp.path, actual.path);
-    }
-
-    for (global_roots) |spec| {
-        try std.testing.expect(spec.source != .global_fx);
-    }
+    try std.testing.expectEqual(@as(usize, 4), discovery.skills.len);
 }
 
 fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) !void {
@@ -1732,6 +1745,28 @@ test "install_skill clone output drain consumes stdout and stderr" {
     }
 }
 
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var clone_kill_seen: std.atomic.Value(bool) = .init(false);
+var clone_listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordCloneListedAtKill(pid: std.posix.pid_t) void {
+    clone_listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    clone_kill_seen.store(true, .seq_cst);
+}
+
+test "a clone whose output fails to read is killed while it is still listed at the process door" {
+    clone_kill_seen.store(false, .seq_cst);
+    clone_listed_at_kill.store(false, .seq_cst);
+    process_group.test_before_kill = recordCloneListedAtKill;
+    defer process_group.test_before_kill = null;
+    // No byte of the output fits, so the read fails while the clone runs.
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }));
+    try std.testing.expect(clone_kill_seen.load(.seq_cst));
+    try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
+}
+
 test "normalizeInstallRequest rejects blank input" {
     try std.testing.expectError(error.InvalidSkillInstallSource, normalizeInstallRequest(std.testing.allocator, " \t\r\n", null));
 }
@@ -1788,6 +1823,33 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(looksLikeInstallCommand("bunx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("pnpm dlx skills add vercel-labs/agent-skills"));
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
+}
+
+test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "pack");
+    try tmp.dir.createDirPath(io_mod.getIo(), "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ pack_dir, "SKILL.md" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try installFromDirectory(alloc, dest_dir, pack_dir, "pack", null);
+    defer result.deinit(alloc);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(@as(usize, 0), result.installed.items.len);
 }
 
 test "installFromDirectory installs root skill using fallback when no frontmatter name exists" {
@@ -1979,9 +2041,8 @@ test "built-in skills path reports native workspace roots" {
 
     switch (result) {
         .notice => |notice| try std.testing.expectEqualStrings(
-            "fx workspace roots are auto-discovered from .fx/skills and skills/.\n" ++
-                "fx managed install root: /tmp/skills\n" ++
-                "compatibility roots are auto-discovered from workspace and home (.opencode/.codex/.claude/.agents/.claw).",
+            "fx reads skills from .fx/skills and .agents/skills in the workspace, and from ~/.agents/skills.\n" ++
+                "fx managed install root: /tmp/skills",
             notice.text,
         ),
         else => return error.TestExpectedEqual,
@@ -1994,7 +2055,7 @@ test "built-in skills command focuses existing skills and reports missing names"
         .name = "workspace",
         .info = .{
             .path = "/tmp/workspace/skills/workspace",
-            .source_label = "workspace skills/",
+            .source_label = "workspace .fx/skills",
             .managed_install = false,
         },
     }};
@@ -2195,7 +2256,7 @@ test "built-in skills command refuses to remove compatibility roots" {
         .name = "workspace",
         .info = .{
             .path = "/tmp/workspace/skills/workspace",
-            .source_label = "workspace skills/",
+            .source_label = "workspace .fx/skills",
             .managed_install = false,
         },
     }};
@@ -2210,5 +2271,81 @@ test "built-in skills command refuses to remove compatibility roots" {
             try std.testing.expect(!notice.reload);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a mod skill root is not a workspace root" {
+    for (workspace_roots) |root| try std.testing.expect(root.source != .mod);
+}
+
+const copy_race_threads = 8;
+const copy_race_rounds = 100;
+
+const CopyRacer = struct {
+    alloc: Allocator,
+    src_path: []const u8,
+    dst_path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *CopyRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        copyFile(self.alloc, self.src_path, self.dst_path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Copies `src_path` into `dst_dir` from several threads at once, one file
+/// each. Every thread is joined before this returns, and the first error any
+/// thread got is returned.
+fn copyFileRace(alloc: Allocator, src_path: []const u8, dst_dir: []const u8) !void {
+    var dst_paths: [copy_race_threads][]u8 = undefined;
+    var made: usize = 0;
+    defer for (dst_paths[0..made]) |dst_path| alloc.free(dst_path);
+    for (&dst_paths, 0..) |*dst_path, i| {
+        dst_path.* = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, i });
+        made += 1;
+    }
+
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [copy_race_threads]CopyRacer = undefined;
+    var threads: [copy_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads, dst_paths) |*racer, *thread, dst_path| {
+        racer.* = .{ .alloc = alloc, .src_path = src_path, .dst_path = dst_path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, CopyRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "copyFile: threads that copy into one new deep folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "src/SKILL.md", "skill\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const src_path = try std.Io.Dir.path.join(alloc, &.{ root, "src", "SKILL.md" });
+    defer alloc.free(src_path);
+
+    for (0..copy_race_rounds) |round| {
+        const dst_dir = try alloc.print("{s}/round-{d}/a/b/c", .{ root, round });
+        defer alloc.free(dst_dir);
+        try copyFileRace(alloc, src_path, dst_dir);
+        const last = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, copy_race_threads - 1 });
+        defer alloc.free(last);
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), last, .{});
+        file.close(io_mod.getIo());
     }
 }

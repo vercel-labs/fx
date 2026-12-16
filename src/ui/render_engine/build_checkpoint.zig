@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const work_quota: usize = 4096;
+/// The units of work between two polls for input.
+pub const work_quota: usize = 4096;
 
 pub const BuildCheckpoint = struct {
     context: *anyopaque,

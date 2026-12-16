@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -18,7 +19,8 @@ pub fn contentAddressedHandle(
         return error.InvalidArtifactHandle;
     }
     const digest_hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}-{s}{s}",
         .{
             source_handle[0 .. source_handle.len - suffix.len],

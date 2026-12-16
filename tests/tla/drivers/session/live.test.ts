@@ -24,6 +24,7 @@ import { artifacts, binary, targetModule, testEnvironment } from "../lib/context
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const { startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, FAKE_GATEWAY_MODEL } = await targetModule("tmux-helpers.ts");
+const { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 600_000;
 const PROCS = ["p1", "p2"] as const;
@@ -72,11 +73,13 @@ const TRACE_CFG = [
   "  Procs <- TProcs",
   "  Names <- TNames",
   "  Wait = 1",
+  "  MaxSleep = 1",
   "  InvertedProbe = FALSE",
   "  ProbeKeepsLock = FALSE",
   "  ListClosed = FALSE",
   "  ChildTakesParent = FALSE",
   "  RecentIsLive = FALSE",
+  "  CountsSleeps = FALSE",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotAllMatched",
@@ -179,12 +182,20 @@ class Profile {
     if (!existsSync(this.store())) return [];
     return readdirSync(this.store()).filter((id) => {
       const log = join(this.store(), id, "log.jsonl");
-      return existsSync(log) && JSON.parse(readFileSync(log, "utf8").split("\n", 1)[0]!).role === "root";
+      if (!existsSync(log)) return false;
+      const text = readFileSync(log, "utf8");
+      const first = firstCompleteJsonlLine(text);
+      return first !== null && first.role === "root";
     });
   }
 
   log(id: string): any[] {
-    return readFileSync(join(this.store(), id, "log.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    return parseCompleteJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
+  }
+
+  /// The log once every fx that wrote it exited 0 on its own: a torn last line is a bug.
+  endedLog(id: string): any[] {
+    return parseEndedJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
   }
 
   isHeld(key: string): boolean {
@@ -315,8 +326,13 @@ class Walk {
   async scan() {
     const listed = (await this.profile.live()).sessions.map((entry: any): Listed => {
       if (entry.state !== "working" && entry.state !== "idle") throw new Error(`state ${entry.state} for ${entry.id}`);
+      const slot = this.slotOf(entry.id);
+      // A scan runs between steps, so the process holding a listed session is always in `holders`.
+      const holder = [...this.holders.values()].find((candidate) => candidate.slot === slot);
+      if (!holder) throw new Error(`fx listed ${entry.id} at ${slot}, but no process holds ${slot}`);
+      if (entry.pid !== holder.process.child.pid) throw new Error(`fx listed pid ${entry.pid} for ${slot}, but ${holder.tag} runs as pid ${holder.process.child.pid}`);
       return {
-        id: this.slotOf(entry.id),
+        id: slot,
         working: entry.state === "working",
         agents: entry.agents.map((agent: any) => ({ name: agent.name, st: agent.state })),
       };
@@ -481,7 +497,7 @@ test("scans in a tight loop never make an open of the same sessions fail", async
     writeJson(join(artifacts, "race.json"), { rounds, scans, failures });
     expect(failures).toEqual([]);
     expect(scans).toBeGreaterThan(rounds);
-    for (const id of ids) expect(profile.log(id).filter((line) => line.kind === "turn_committed")).toHaveLength(rounds + 1);
+    for (const id of ids) expect(profile.endedLog(id).filter((line) => line.kind === "turn_committed")).toHaveLength(rounds + 1);
   } finally {
     profile.close();
   }

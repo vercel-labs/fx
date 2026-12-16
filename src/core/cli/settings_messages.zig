@@ -1,23 +1,24 @@
-//! Messages about settings keys fx doesn't know, shared by `fx doctor` and
-//! `fx config`.
+//! Messages about settings keys fx doesn't know or reads under an older name,
+//! shared by `fx doctor` and `fx config`.
 
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const cli_flags = @import("cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The known key closest to `name` within two edits, if any.
+/// The current name of the known key closest to `name` within two edits, if
+/// any. A typo of an older name, such as `statusLin`, suggests `status_line`.
 pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
     var nearest: cli_flags.Nearest = .{ .word = name };
     for (known) |candidate| nearest.offer(candidate);
-    return nearest.best;
+    return settings_keys.currentPath(nearest.best orelse return null);
 }
 
-/// `unknown setting statusLine.contxt in ~/.fx/settings.json (did you mean
-/// statusLine.context?)`, for a key found in a settings file. Caller owns the
+/// `unknown setting status_line.contxt in ~/.fx/settings.json (did you mean
+/// status_line.context?)`, for a key found in a settings file. Caller owns the
 /// result.
 pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, display_path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -25,39 +26,59 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     const writer = &out.writer;
     try writer.writeAll("unknown setting ");
     try writeDotted(writer, key.parent, key.name);
-    try writer.print(" in {s}", .{display_path});
+    try fmt_rt.print(writer, " in {s}", .{display_path});
     try writeWorkspace(writer, key.workspace);
     try writeSuggestion(writer, key.parent, closest(key.name, key.known));
     return out.toOwnedSlice();
 }
 
-/// `statusLine and status_line are both set in ~/.fx/settings.json; fx uses
-/// status_line where they differ, so remove statusLine`. Caller owns the
-/// result.
-pub fn formatOlderName(alloc: Allocator, twice: settings_keys.OlderName, display_path: []const u8) ![]u8 {
+/// `fx reads statusLine in ~/.fx/settings.json as status_line and renames it
+/// at its next save`, with `; status_line wins where both set a value` when
+/// the current name is set too. Caller owns the result.
+pub fn formatOlderName(alloc: Allocator, older: settings_keys.OlderName, display_path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    if (twice.both) {
-        try writer.print("{s} and {s} are both set in {s}", .{ twice.older, twice.current, display_path });
-        try writeWorkspace(writer, twice.workspace);
-        try writer.print("; fx uses {s} where they differ, so remove {s}", .{ twice.current, twice.older });
-    } else {
-        try writer.print("{s} in {s}", .{ twice.older, display_path });
-        try writeWorkspace(writer, twice.workspace);
-        try writer.print(" " ++ command_specs.deprecated_until ++ "; rename it to {s}", .{twice.current});
-    }
+    try fmt_rt.print(writer, "fx reads {s} in {s}", .{ older.older, display_path });
+    try writeWorkspace(writer, older.workspace);
+    try fmt_rt.print(writer, " as {s} and renames it at its next save", .{older.current});
+    if (older.both()) try fmt_rt.print(writer, "; {s} wins where both set a value", .{older.current});
     return out.toOwnedSlice();
 }
 
-/// `permission_mode yolo in ~/.fx/settings.json is deprecated and stops
-/// working in fx 0.0.18; use full-access`. Caller owns the result.
+/// `statusLine.context in ~/.fx/settings.json is text, not true or false; fx
+/// ignores it and drops it at its next save`, for a bad switch in a group
+/// saved under its older name. Caller owns the result.
+pub fn formatBadOlderSwitch(alloc: Allocator, older: settings_keys.OlderName, child: []const u8, value: std.json.Value, display_path: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writeDotted(writer, older.older, child);
+    try fmt_rt.print(writer, " in {s}", .{display_path});
+    try writeWorkspace(writer, older.workspace);
+    try fmt_rt.print(writer, " is {s}, not true or false; fx ignores it and drops it at its next save", .{jsonKindText(value)});
+    return out.toOwnedSlice();
+}
+
+fn jsonKindText(value: std.json.Value) []const u8 {
+    return switch (value) {
+        .null => "null",
+        .bool => "true or false",
+        .integer, .float, .number_string => "a number",
+        .string => "text",
+        .array => "a list",
+        .object => "an object",
+    };
+}
+
+/// `permission_mode yolo in ~/.fx/settings.json is an older name for
+/// full-access; set permission_mode to full-access`. Caller owns the result.
 pub fn formatOldYolo(alloc: Allocator, workspace: ?[]const u8, display_path: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("permission_mode yolo in {s}", .{display_path});
+    try fmt_rt.print(&out.writer, "permission_mode yolo in {s}", .{display_path});
     try writeWorkspace(&out.writer, workspace);
-    try out.writer.writeAll(" " ++ command_specs.deprecated_until ++ "; use full-access");
+    try out.writer.writeAll(" is an older name for full-access; set permission_mode to full-access");
     return out.toOwnedSlice();
 }
 
@@ -99,9 +120,9 @@ test "unknown settings name the file, the workspace, and the closest key" {
             .expected = "unknown setting fast_mdoe in ~/.fx/settings.json (did you mean fast_mode?)",
         },
         .{
-            .key = .{ .name = "contxt", .parent = "statusLine", .workspace = "/w", .known = &.{ "context", "session" } },
+            .key = .{ .name = "contxt", .parent = "status_line", .workspace = "/w", .known = &.{ "context", "session" } },
             .file = "~/.fx/settings.json",
-            .expected = "unknown setting statusLine.contxt in ~/.fx/settings.json for workspace /w (did you mean statusLine.context?)",
+            .expected = "unknown setting status_line.contxt in ~/.fx/settings.json for workspace /w (did you mean status_line.context?)",
         },
         .{
             .key = .{ .name = "colour", .known = &.{ "model", "theme" } },
@@ -116,24 +137,31 @@ test "unknown settings name the file, the workspace, and the closest key" {
     }
 }
 
-test "a setting under both its older and its current name names the one to remove" {
+test "a saved yolo names full-access as its current name, with no release" {
     const alloc = std.testing.allocator;
-    const top = try formatOlderName(alloc, .{ .older = "statusLine", .current = "status_line" }, "~/.fx/settings.json");
-    defer alloc.free(top);
-    try std.testing.expectEqualStrings("statusLine and status_line are both set in ~/.fx/settings.json; fx uses status_line where they differ, so remove statusLine", top);
-    const workspace = try formatOlderName(alloc, .{ .older = "notifications", .current = "sound", .workspace = "/w" }, "~/.fx/settings.json");
-    defer alloc.free(workspace);
-    try std.testing.expectEqualStrings("notifications and sound are both set in ~/.fx/settings.json for workspace /w; fx uses sound where they differ, so remove notifications", workspace);
-}
-
-test "an older setting name or a saved yolo names the release that drops it" {
-    const alloc = std.testing.allocator;
-    const older = try formatOlderName(alloc, .{ .older = "statusLine", .current = "status_line", .both = false }, "~/.fx/settings.json");
-    defer alloc.free(older);
-    try std.testing.expectEqualStrings("statusLine in ~/.fx/settings.json is deprecated and stops working in fx 0.0.18; rename it to status_line", older);
     const yolo = try formatOldYolo(alloc, "/w", "~/.fx/settings.json");
     defer alloc.free(yolo);
-    try std.testing.expectEqualStrings("permission_mode yolo in ~/.fx/settings.json for workspace /w is deprecated and stops working in fx 0.0.18; use full-access", yolo);
+    try std.testing.expectEqualStrings("permission_mode yolo in ~/.fx/settings.json for workspace /w is an older name for full-access; set permission_mode to full-access", yolo);
+}
+
+test "a setting under its older name says fx reads it as the current one and renames it" {
+    const alloc = std.testing.allocator;
+    const alone = try formatOlderName(alloc, .{ .older = "statusLine", .current = "status_line" }, "~/.fx/settings.json");
+    defer alloc.free(alone);
+    try std.testing.expectEqualStrings("fx reads statusLine in ~/.fx/settings.json as status_line and renames it at its next save", alone);
+    const both = try formatOlderName(alloc, .{ .older = "notifications", .current = "sound", .shadow = .empty, .workspace = "/w" }, "~/.fx/settings.json");
+    defer alloc.free(both);
+    try std.testing.expectEqualStrings("fx reads notifications in ~/.fx/settings.json for workspace /w as sound and renames it at its next save; sound wins where both set a value", both);
+}
+
+test "a bad switch under an older name names its path, its type, and what fx does" {
+    const alloc = std.testing.allocator;
+    const top = try formatBadOlderSwitch(alloc, .{ .older = "statusLine", .current = "status_line" }, "context", .{ .integer = 1 }, "~/.fx/settings.json");
+    defer alloc.free(top);
+    try std.testing.expectEqualStrings("statusLine.context in ~/.fx/settings.json is a number, not true or false; fx ignores it and drops it at its next save", top);
+    const workspace = try formatBadOlderSwitch(alloc, .{ .older = "notifications", .current = "sound", .workspace = "/w" }, "max", .{ .string = "yes" }, "~/.fx/settings.json");
+    defer alloc.free(workspace);
+    try std.testing.expectEqualStrings("notifications.max in ~/.fx/settings.json for workspace /w is text, not true or false; fx ignores it and drops it at its next save", workspace);
 }
 
 test "a mistyped key on the command line gets the closest known key" {
@@ -142,6 +170,8 @@ test "a mistyped key on the command line gets the closest known key" {
         .{ .path = "fast_mdoe", .expected = "unknown setting fast_mdoe (did you mean fast_mode?)" },
         .{ .path = "status_line.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
         .{ .path = "statusLine.sesion", .expected = "unknown setting status_line.sesion (did you mean status_line.session?)" },
+        .{ .path = "statusLin", .expected = "unknown setting statusLin (did you mean status_line?)" },
+        .{ .path = "notifictions", .expected = "unknown setting notifictions (did you mean sound?)" },
         .{ .path = "fast_mode.on", .expected = "unknown setting fast_mode.on" },
     };
     for (cases) |case| {

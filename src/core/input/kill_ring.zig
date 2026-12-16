@@ -101,7 +101,7 @@ pub const State = struct {
         var next = try capturePayload(alloc, active, actual);
         errdefer next.deinit(alloc);
 
-        active.picker.clearModelPickerFlow();
+        active.vertical_navigation.reset();
         active.picker.resetFilePickerIndex();
         removeBackingMetadata(alloc, active, actual);
         next.owns_snapshots = true;
@@ -172,6 +172,7 @@ pub const State = struct {
                     .raw_start = insertion_start + token.span.raw_start,
                     .raw_end = insertion_start + token.span.raw_end,
                 },
+                .owns_trailing_separator = token.owns_trailing_separator,
             });
         }
         for (prepared.skill_tokens.items) |token| {
@@ -257,6 +258,7 @@ pub const State = struct {
                         .raw_start = relative_start,
                         .raw_end = relative_start + placeholder.len,
                     },
+                    .owns_trailing_separator = token.owns_trailing_separator,
                 },
             );
             source_offset = token.span.raw_end;
@@ -479,6 +481,9 @@ fn capturePayload(
                 .raw_start = relative_start,
                 .raw_end = relative_end,
             },
+            .owns_trailing_separator = token.owns_trailing_separator and
+                token.span.raw_end < actual.end and
+                active.edit.input.items[token.span.raw_end] == ' ',
         });
     }
 

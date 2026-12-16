@@ -3,8 +3,6 @@
 //! Files under `src/mcp/` import only `std` and each other. The host passes in
 //! `std.Io` and everything else through `host.zig`.
 
-const std = @import("std");
-
 /// JSON-RPC message decoding and encoding.
 pub const wire = @import("protocol/wire.zig");
 
@@ -17,6 +15,8 @@ pub const mrtr = @import("protocol/mrtr.zig");
 /// Subscriptions: the listen request and what comes back on it.
 pub const subscriptions = @import("protocol/subscriptions.zig");
 pub const elicitation = @import("protocol/elicitation.zig");
+/// The one rule for the URL of an elicitation, which the host shares (`protocol/elicitation_url.zig`).
+pub const elicitation_url = @import("protocol/elicitation_url.zig");
 
 /// OAuth: discovery and the authorization code flow (pure), and the
 /// client `server` uses for one HTTP server.
@@ -31,6 +31,10 @@ pub const http_headers = @import("protocol/http_headers.zig");
 
 /// Runs one stdio server process.
 pub const stdio = @import("io/process.zig");
+
+/// Bounds the engine and the host agree on, such as the largest message
+/// either reads.
+pub const limits = @import("io/limits.zig");
 
 /// Streamable HTTP (2026) POSTs over std.http.Client.
 pub const http = @import("io/http.zig");
@@ -72,6 +76,7 @@ test {
     _ = mrtr;
     _ = subscriptions;
     _ = elicitation;
+    _ = elicitation_url;
     _ = auth.discovery;
     _ = auth.oauth;
     _ = auth.client;

@@ -17,9 +17,13 @@
 //! TLA+ model: `tests/tla/terminal/ShellSnapshot.tla`.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
+const packed_words = @import("../shared/packed_words.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shell_resolver = @import("shell_resolver.zig");
 const command_runner = @import("../execution/command_runner.zig");
@@ -31,23 +35,28 @@ const Environ = std.process.Environ;
 const capture_timeout_ms: i64 = 10_000;
 /// Largest captured payload accepted; larger states fall back to full startup.
 const max_capture_bytes: usize = 8 * 1024 * 1024;
+/// Longest command word, without its quotes, that the name check compares;
+/// a longer word counts as a redefined name.
+const max_checked_word_bytes: usize = 1024;
 
 const wait_poll_ns: u64 = 2 * std.time.ns_per_ms;
 const read_poll_ms: i64 = 100;
 pub const max_notice_bytes = 256;
+/// Starts the fallback warning every surface shows once when the startup files cannot be replayed.
+pub const fallback_notice_prefix = "shell snapshot unavailable ";
 const nonce_bytes = 16;
 
 /// zsh reads its user files from up to three directories: an inherited
 /// ZDOTDIR, HOME, and a ZDOTDIR the startup files set.
 const max_user_dirs = 3;
 const max_stamps = @max(
-    zsh_system_files.len + max_user_dirs * zsh_user_files.len,
-    bash_system_files.len + max_user_dirs * bash_user_files.len,
+    zsh_system_files_src.len + max_user_dirs * zsh_user_files_src.len,
+    bash_system_files_src.len + max_user_dirs * bash_user_files_src.len,
 );
 
 /// Environment entries a clean shell must set for itself instead of
 /// inheriting them from the capture shell.
-const shell_owned_variables = [_][]const u8{ "PWD", "OLDPWD", "SHLVL", "_" };
+const shell_owned_variables = packed_words.pack(.{ "PWD", "OLDPWD", "SHLVL", "_" });
 
 pub fn isSupported() bool {
     return comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
@@ -98,28 +107,34 @@ fn stampFile(path: []const u8) Stamp {
     };
 }
 
-const zsh_user_files = [_][]const u8{ ".zshenv", ".zprofile", ".zshrc", ".zlogin" };
-const zsh_system_files = [_][]const u8{
+const zsh_user_files_src = [_][]const u8{ ".zshenv", ".zprofile", ".zshrc", ".zlogin" };
+const zsh_system_files_src = [_][]const u8{
     "/etc/zshenv",     "/etc/zprofile",     "/etc/zshrc",     "/etc/zlogin",
     "/etc/zsh/zshenv", "/etc/zsh/zprofile", "/etc/zsh/zshrc", "/etc/zsh/zlogin",
 };
-const bash_user_files = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
-const bash_system_files = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
+const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
+const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
+
+const zsh_user_files = packed_words.pack(zsh_user_files_src);
+const zsh_system_files = packed_words.pack(zsh_system_files_src);
+const bash_user_files = packed_words.pack(bash_user_files_src);
+const bash_system_files = packed_words.pack(bash_system_files_src);
 
 /// Stamps the startup files `kind` reads. User files come from each distinct
 /// directory in `user_dirs` (HOME and any ZDOTDIR), in order.
 fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8) Fingerprint {
     std.debug.assert(user_dirs.len <= max_user_dirs);
     var result: Fingerprint = .{};
-    const system_files: []const []const u8 = switch (kind) {
+    const system_files: []const u8 = switch (kind) {
         .zsh => &zsh_system_files,
         .bash => &bash_system_files,
     };
-    const user_files: []const []const u8 = switch (kind) {
+    const user_files: []const u8 = switch (kind) {
         .zsh => &zsh_user_files,
         .bash => &bash_user_files,
     };
-    for (system_files) |path| result.add(path);
+    var sys_iter: packed_words.Iter = .{ .bytes = system_files };
+    while (sys_iter.next()) |path| result.add(path);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (user_dirs, 0..) |maybe_dir, index| {
         const dir = maybe_dir orelse continue;
@@ -130,7 +145,8 @@ fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8
             if (std.mem.eql(u8, value, dir)) repeated = true;
         }
         if (repeated) continue;
-        for (user_files) |name| {
+        var user_iter: packed_words.Iter = .{ .bytes = user_files };
+        while (user_iter.next()) |name| {
             const path = std.mem.print(&path_buffer, "{s}/{s}", .{ dir, name }) catch continue;
             result.add(path);
         }
@@ -157,7 +173,7 @@ pub const Generation = struct {
     shell_path: []const u8 = "",
     environ: Environ.Map,
     replay: []const u8 = "",
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
     zdotdir: ?[]const u8 = null,
     fingerprint: Fingerprint = .{},
     // Guarded by the owning Owner's mutex.
@@ -190,7 +206,7 @@ pub const Generation = struct {
 /// Command names an agent's shell commands often use. `/trace` names the ones
 /// a user's startup files redefine, since an alias or function there changes
 /// what those commands run and print, as `ls` running eza does.
-pub const traced_command_names = [_][]const u8{
+const traced_command_names_src = [_][]const u8{
     "awk",    "bash", "cat",    "cd",     "cp",      "curl", "diff", "echo",
     "env",    "find", "git",    "grep",   "head",    "kill", "less", "ln",
     "ls",     "make", "mkdir",  "mv",     "node",    "npm",  "npx",  "open",
@@ -198,6 +214,7 @@ pub const traced_command_names = [_][]const u8{
     "sh",     "sort", "source", "sudo",   "tail",    "tar",  "test", "time",
     "touch",  "uniq", "wc",     "which",  "xargs",   "zsh",
 };
+const traced_command_names = packed_words.pack(traced_command_names_src);
 
 pub const max_alias_target_len: usize = 64;
 
@@ -224,7 +241,7 @@ pub const TraceView = struct {
     failure: ?[]const u8 = null,
     /// Every alias and function name the snapshot holds.
     names_total: usize = 0,
-    redefined_buf: [traced_command_names.len]RedefinedCommand = undefined,
+    redefined_buf: [traced_command_names_src.len]RedefinedCommand = undefined,
     redefined_len: usize = 0,
 
     pub fn redefined(self: *const TraceView) []const RedefinedCommand {
@@ -234,15 +251,19 @@ pub const TraceView = struct {
     /// Lists each traced name the snapshot defines, reading every alias
     /// line of the replay once.
     fn collectRedefined(self: *TraceView, generation: *const Generation) void {
-        var targets: [traced_command_names.len]?[]const u8 = @splat(null);
+        var targets: [traced_command_names_src.len]?[]const u8 = @splat(null);
         var lines = std.mem.splitScalar(u8, generation.replay, '\n');
         while (lines.next()) |line| {
             const alias = parseAliasLine(line) orelse continue;
-            for (traced_command_names, 0..) |name, index| {
+            var name_iter: packed_words.Iter = .{ .bytes = &traced_command_names };
+            var index: usize = 0;
+            while (name_iter.next()) |name| : (index += 1) {
                 if (targets[index] == null and std.mem.eql(u8, name, alias.name)) targets[index] = alias.target;
             }
         }
-        for (traced_command_names, 0..) |name, index| {
+        var name_iter: packed_words.Iter = .{ .bytes = &traced_command_names };
+        var index: usize = 0;
+        while (name_iter.next()) |name| : (index += 1) {
             if (!generation.defines(name)) continue;
             var entry: RedefinedCommand = .{ .name = name, .kind = .function };
             if (targets[index]) |target| {
@@ -350,6 +371,45 @@ const WaitControl = struct {
 
 const AcquireError = error{ Cancelled, TimeoutExpired };
 
+/// What `Owner.checkNames` found.
+pub const NameCheck = union(enum) {
+    /// The startup files define none of the command's words, in the
+    /// snapshot of this approval epoch.
+    clear: u64,
+    /// An alias or function redefines one of the command's words.
+    redefined,
+    /// fx cannot tell: the capture failed, or the wait was cancelled or
+    /// timed out.
+    unknown,
+};
+
+/// Whether any word of `command` names an alias or function of
+/// `generation`. A word counts both split at quotes and with its quotes and
+/// backslashes removed, as the shell reads it, so `'ll'`, `\\ll`, and
+/// `l""l` all name `ll`: quoting stops an alias but never a function. A word
+/// too long to check counts as a name, so the command goes to review.
+fn definesAnyWord(generation: *const Generation, command: []const u8) bool {
+    var pieces = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>'\"`$\\{}!");
+    while (pieces.next()) |piece| {
+        if (generation.defines(piece)) return true;
+    }
+    var words = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>`${}!");
+    var unquoted: [max_checked_word_bytes]u8 = undefined;
+    while (words.next()) |word| {
+        var len: usize = 0;
+        for (word) |byte| switch (byte) {
+            '\'', '"', '\\' => {},
+            else => {
+                if (len == unquoted.len) return true;
+                unquoted[len] = byte;
+                len += 1;
+            },
+        };
+        if (len > 0 and generation.defines(unquoted[0..len])) return true;
+    }
+    return false;
+}
+
 pub const Lease = struct {
     owner: *Owner,
     generation: *Generation,
@@ -398,9 +458,9 @@ pub const Owner = struct {
     retired: ?*Generation = null,
     dirty: bool = false,
     epoch: u64 = 0,
-    next_id: u64 = 1,
+    next_id: u64 = 0,
     capture_thread: ?std.Thread = null,
-    capture_fn: CaptureFn = captureWithShell,
+    capture_fn: ?CaptureFn = null,
     capture_environ: ?*const Environ.Map = null,
     failed_shell: [std.Io.Dir.max_path_bytes]u8 = undefined,
     failed_shell_len: usize = 0,
@@ -408,9 +468,6 @@ pub const Owner = struct {
     /// Why the last capture failed, while `state` is `.failed`.
     last_failure: ?CaptureFailure = null,
     notice: Notice = .{},
-    /// Epoch each remembered shell command grant was made under, keyed by
-    /// the grant target. Keys are owned by `std.heap.c_allocator`.
-    shell_grants: std.StringHashMapUnmanaged(u64) = .empty,
 
     /// Returns a lease on a ready snapshot, starts or waits for the single
     /// capture, or reports that the command must use full startup. Blocks
@@ -487,54 +544,6 @@ pub const Owner = struct {
         }
     }
 
-    /// Records that a shell command grant was made under the current epoch.
-    /// On allocation failure the grant stays unrecorded, which only makes it
-    /// stop matching after the next refresh.
-    pub fn recordShellGrant(self: *Owner, target: []const u8) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const entry = self.shell_grants.getOrPut(std.heap.c_allocator, target) catch {
-            debug_trace.logf("core", "shell grant epoch not recorded err=OutOfMemory", .{});
-            return;
-        };
-        if (!entry.found_existing) {
-            entry.key_ptr.* = std.heap.c_allocator.dupe(u8, target) catch {
-                self.shell_grants.removeByPtr(entry.key_ptr);
-                debug_trace.logf("core", "shell grant epoch not recorded err=OutOfMemory", .{});
-                return;
-            };
-        }
-        entry.value_ptr.* = self.epoch;
-    }
-
-    /// Epoch a shell command grant was made under. Grants fx never recorded
-    /// count as made before the first refresh.
-    pub fn shellGrantEpoch(self: *Owner, target: []const u8) u64 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.shell_grants.get(target) orelse 0;
-    }
-
-    /// Reports whether a shell command grant was made under the current
-    /// epoch. A refresh makes every earlier grant stop matching.
-    pub fn shellGrantCurrent(self: *Owner, target: []const u8) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return (self.shell_grants.get(target) orelse 0) == self.epoch;
-    }
-
-    /// Reports whether fx fell back to full startup after a failed capture,
-    /// so it cannot tell which names the startup files redefine.
-    pub fn startupNamesUnknown(self: *Owner) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.state == .failed;
-    }
-
     /// What `/trace` shows of the snapshot: its state, why its capture failed,
     /// and which common commands the startup files redefine. It copies no
     /// alias or function body.
@@ -557,18 +566,34 @@ pub const Owner = struct {
         return view;
     }
 
-    /// Reports whether any word of `command` names an alias or function in
-    /// the current snapshot, so routine-command checks can defer to review.
-    pub fn definesAnyWord(self: *Owner, command: []const u8) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const generation = self.active orelse return false;
-        var words = std.mem.tokenizeAny(u8, command, " \t\r\n;|&()<>'\"`$\\{}!");
-        while (words.next()) |word| {
-            if (generation.defines(word)) return true;
-        }
-        return false;
+    /// Checks the words of `command` against the aliases and functions of
+    /// the snapshot the command will run with, for a routine command that
+    /// skips review unless the startup files redefine one of its words. It
+    /// starts or waits for the capture as `acquire` does, so the first
+    /// command and the first after a startup file changed see real names.
+    /// A `.clear` decision holds only under its epoch: the runner refuses the
+    /// command when the snapshot it runs with has another
+    /// (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
+    pub fn checkNames(
+        self: *Owner,
+        shell_path: []const u8,
+        cwd: []const u8,
+        control: WaitControl,
+        command: []const u8,
+    ) NameCheck {
+        const acquired = self.acquire(shell_path, cwd, control) catch |err| {
+            debug_trace.logf("core", "shell snapshot name check gave up err={s}", .{@errorName(err)});
+            return .unknown;
+        };
+        const lease = switch (acquired) {
+            .snapshot => |value| value,
+            // The startup files run in full, so fx cannot tell which names
+            // they define.
+            .full_startup => return .unknown,
+        };
+        defer lease.release();
+        if (definesAnyWord(lease.generation, command)) return .redefined;
+        return .{ .clear = lease.generation.epoch };
     }
 
     /// Takes the pending fallback notice for a user-facing surface. The
@@ -600,9 +625,6 @@ pub const Owner = struct {
     /// that are no longer shared, such as test owners.
     pub fn deinit(self: *Owner) void {
         if (self.capture_thread) |thread| thread.join();
-        var grant_keys = self.shell_grants.keyIterator();
-        while (grant_keys.next()) |key| std.heap.c_allocator.free(key.*);
-        self.shell_grants.deinit(std.heap.c_allocator);
         self.capture_thread = null;
         if (self.active) |generation| {
             std.debug.assert(generation.leases == 0);
@@ -698,8 +720,8 @@ pub const Owner = struct {
     fn finishCaptureLocked(self: *Owner, pending: *const PendingCapture, outcome: CaptureOutcome) void {
         switch (outcome) {
             .ready => |generation| {
-                generation.id = self.next_id;
                 self.next_id += 1;
+                generation.id = self.next_id;
                 generation.epoch = pending.epoch;
                 generation.fingerprint = pending.fingerprint;
                 if (generation.zdotdir) |zdotdir| {
@@ -741,7 +763,7 @@ pub const Owner = struct {
         self.failed_fingerprint = fingerprint.*;
         const text = std.mem.print(
             &self.notice.text,
-            "shell snapshot unavailable ({s}); startup files run for every command",
+            fallback_notice_prefix ++ "({s}); startup files run for every command",
             .{reason.description()},
         ) catch self.notice.text[0..0];
         self.notice.len = text.len;
@@ -781,7 +803,8 @@ pub const Owner = struct {
 
 fn runPendingCapture(pending: *PendingCapture) void {
     const owner = pending.owner;
-    const outcome = owner.capture_fn(.{
+    const capture_fn = owner.capture_fn orelse captureWithShell;
+    const outcome = capture_fn(.{
         .shell_path = pending.shell_path,
         .cwd = pending.cwd,
         .environ = owner.capture_environ,
@@ -846,7 +869,9 @@ pub fn parsePayload(generation: *Generation, payload: []const u8, nonce: []const
                 if (separator == 0) return error.InvalidEntry;
                 const key = entry[0..separator];
                 const value = entry[separator + 1 ..];
-                if (isShellOwned(key)) continue;
+                // The capture shell gets no bridge names, but a startup file
+                // can set them; a snapshot never carries them to a command.
+                if (isShellOwned(key) or child_env.isBridgeName(key)) continue;
                 if (std.mem.eql(u8, key, "ZDOTDIR") and value.len != 0) {
                     generation.zdotdir = try alloc.dupe(u8, value);
                 }
@@ -875,10 +900,7 @@ fn markerText(
 }
 
 fn isShellOwned(key: []const u8) bool {
-    for (shell_owned_variables) |name| {
-        if (std.mem.eql(u8, key, name)) return true;
-    }
-    return false;
+    return packed_words.contains(&shell_owned_variables, key);
 }
 
 /// Runs the login shell once and captures its state. Never logs payload
@@ -914,22 +936,28 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     const invocation = try shell_resolver.capturedInvocation(scratch, .{ .user = request.shell_path }, script);
     const end_marker = try markerText(scratch, &nonce, "END", "\x00", "\x00");
 
+    // The user's startup files run in this shell, so it never gets the
+    // `fx mcp call` access an outer fx's command gave this fx.
+    var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
+    child_env.removeBridgeNames(&environment);
+
     // The capture runs an interactive login shell. Without its own session
     // it would share fx's controlling terminal, stop on job control, and its
     // startup files could write over the fx interface.
-    var child = command_runner.spawnDetachedSession(
+    var session = command_runner.spawnDetachedSession(
         scratch,
         invocation.argv(),
         request.cwd,
-        request.environ,
+        &environment,
     ) catch |err| {
         debug_trace.logf("core", "shell snapshot capture spawn failed err={s}", .{@errorName(err)});
         return .{ .failed = .spawn_failed };
     };
+    const child = &session.child;
     const supervisor_pid: std.posix.pid_t = child.id orelse return .{ .failed = .spawn_failed };
     // The supervisor, not fx, stops the shell and anything its startup files
     // left running, then exits on its own.
-    defer if (command_runner.finishDetachedSession(&child)) |term| {
+    defer if (command_runner.finishDetachedSession(&session)) |term| {
         traceSupervisorExit(supervisor_pid, term);
     } else |err| {
         debug_trace.logf("core", "shell snapshot capture wait failed err={s}", .{@errorName(err)});
@@ -999,11 +1027,11 @@ fn readPayload(
         const now = io_mod.milliTimestamp();
         if (now >= deadline) return .timed_out;
         const wait_ms: i32 = @intCast(@min(deadline - now, read_poll_ms));
-        const ready = std.posix.poll(&fds, wait_ms) catch |err| {
+        const outcome = poll_once.pollOnce(&fds, wait_ms) catch |err| {
             debug_trace.logf("core", "shell snapshot capture poll failed err={s}", .{@errorName(err)});
             return .incomplete;
         };
-        if (ready == 0) continue;
+        if (outcome != .ready) continue;
         if (fds[1].revents != 0) {
             const drained = std.posix.read(stderr_fd, &chunk) catch 0;
             if (stderr_bytes == 0 and drained > 0) {
@@ -1056,6 +1084,8 @@ fn testPayload(alloc: Allocator, nonce: []const u8, chatter: []const u8) ![]u8 {
         "PATH=/opt/fx-marker/bin:/usr/bin\x00",
         "PWD=/capture/cwd\x00",
         "SHLVL=2\x00",
+        "FX_MCP_CALL_SOCKET=/tmp/fx-mcp-outer/s\x00",
+        "FX_MCP_CALL_TOKEN=outer-token\x00",
         "MULTI=line one\nline two\x00",
         "ZDOTDIR=/home/user/.config/zsh\x00",
         "FXSNAP:",
@@ -1091,6 +1121,18 @@ test "snapshot payload parsing ignores startup output and shell-owned variables"
         "alias ll='ls -l'\nfx_function () {\n\tprint ok\n}\n",
         generation.replay,
     );
+}
+
+test "snapshot payload parsing drops the fx mcp call names a startup file set" {
+    const generation = try Generation.create();
+    defer generation.destroy();
+    const nonce = "00112233445566778899aabbccddeeff";
+    const payload = try testPayload(generation.arena.allocator(), nonce, "");
+    try parsePayload(generation, payload, nonce);
+
+    try testing.expect(generation.environ.get(child_env.bridge_socket_name) == null);
+    try testing.expect(generation.environ.get(child_env.bridge_token_name) == null);
+    try testing.expectEqualStrings("/opt/fx-marker/bin:/usr/bin", generation.environ.get("PATH").?);
 }
 
 test "snapshot payload parsing rejects truncated or malformed payloads" {
@@ -1160,8 +1202,16 @@ test "snapshot owner captures once for concurrent first commands" {
     };
     var ids: [4]?u64 = @splat(null);
     var threads: [4]std.Thread = undefined;
-    for (&threads, &ids) |*thread, *id| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
-    for (threads) |thread| thread.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // owner and the ids they point at go away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &ids) |*thread, *id| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
     for (ids) |id| try testing.expectEqual(@as(?u64, 1), id);
@@ -1191,37 +1241,75 @@ test "snapshot owner keeps a leased generation alive across a refresh" {
     second.release();
 }
 
-test "snapshot owner resets remembered shell grants on refresh" {
+test "snapshot owner moves the approval epoch on refresh, once per pending refresh" {
     FakeCapture.reset(0, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
-    // Grants fx never recorded count as made before the first refresh.
-    try testing.expect(owner.shellGrantCurrent("npm test"));
-    owner.recordShellGrant("npm test");
-    try testing.expectEqual(@as(u64, 0), owner.shellGrantEpoch("npm test"));
-
+    try testing.expectEqual(@as(u64, 0), owner.approvalEpoch());
     owner.markDirty(.user_reload);
-    try testing.expect(!owner.shellGrantCurrent("npm test"));
-    try testing.expect(!owner.shellGrantCurrent("never recorded"));
-    owner.recordShellGrant("npm test");
-    try testing.expect(owner.shellGrantCurrent("npm test"));
-    try testing.expectEqual(@as(u64, 1), owner.shellGrantEpoch("npm test"));
+    try testing.expectEqual(@as(u64, 1), owner.approvalEpoch());
+    owner.markDirty(.user_reload);
+    try testing.expectEqual(@as(u64, 1), owner.approvalEpoch());
 }
 
-test "snapshot owner reports aliases and functions named in a command" {
+test "a name check waits for the first capture, so the first command sees the startup files' names" {
+    FakeCapture.reset(20, false);
+    var owner: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer owner.deinit();
+
+    // Nothing is captured yet: the check starts the capture and waits for it.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "ll -a") == .redefined);
+    try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "git status && ll") == .redefined);
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "echo $(ll)") == .redefined);
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "llama --help"));
+    // One capture served every check, and no lease is left.
+    try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
+    try testing.expectEqual(@as(u32, 0), owner.active.?.leases);
+}
+
+test "a name check reads a word as the shell does, with its quotes and backslashes removed" {
     FakeCapture.reset(0, false);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };
     defer owner.deinit();
 
-    try testing.expect(!owner.definesAnyWord("ll -a"));
-    const lease = (try owner.acquire("/bin/zsh", "/tmp", .{})).snapshot;
-    defer lease.release();
-    try testing.expect(owner.definesAnyWord("ll -a"));
-    try testing.expect(owner.definesAnyWord("git status && ll"));
-    try testing.expect(owner.definesAnyWord("echo $(ll)"));
-    try testing.expect(!owner.definesAnyWord("ls -l"));
-    try testing.expect(!owner.definesAnyWord("llama --help"));
+    // Quoting stops an alias but never a function, so each of these runs `ll`.
+    for ([_][]const u8{ "l\"\"l -a", "l''l", "'ll'", "\"ll\"", "\\ll", "l\\l", "git status && 'l'l" }) |command| {
+        try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, command) == .redefined);
+    }
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "'l l'"));
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "lll"));
+    // Any number of quotes between the letters is still the name.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, "l" ++ text_utils.repeat("\"\"", 600) ++ "l") == .redefined);
+    // A word too long to check goes to review.
+    try testing.expect(owner.checkNames("/bin/zsh", "/tmp", .{}, text_utils.repeat("a", max_checked_word_bytes + 1)) == .redefined);
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, text_utils.repeat("a", max_checked_word_bytes)));
+}
+
+test "a name check cannot tell after a failed capture or a cancelled wait" {
+    FakeCapture.reset(0, true);
+    var failed: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer failed.deinit();
+    try testing.expect(failed.checkNames("/bin/zsh", "/tmp", .{}, "ls -l") == .unknown);
+
+    FakeCapture.reset(200, false);
+    var slow: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer slow.deinit();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expect(slow.checkNames("/bin/zsh", "/tmp", .{ .cancel_flag = &cancel }, "ls -l") == .unknown);
+}
+
+test "a name check after a refresh checks the new snapshot's names under its new epoch" {
+    FakeCapture.reset(0, false);
+    var owner: Owner = .{ .capture_fn = FakeCapture.capture };
+    defer owner.deinit();
+
+    try testing.expectEqual(NameCheck{ .clear = 0 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    owner.markDirty(.user_reload);
+    try testing.expectEqual(NameCheck{ .clear = 1 }, owner.checkNames("/bin/zsh", "/tmp", .{}, "ls -l"));
+    try testing.expectEqual(@as(u32, 2), FakeCapture.calls.load(.seq_cst));
 }
 
 const TraceCapture = struct {
@@ -1355,8 +1443,16 @@ test "alias line reading stays bounded on fuzzed bytes" {
     });
 }
 
+test "every saved input of the snapshot_alias_lines fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").snapshot_alias_lines, snapshot_alias_lines_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzAliasLines` reads. A saved input past it
+/// reads as empty.
+const snapshot_alias_lines_buffer_bytes = 512;
+
 fn fuzzAliasLines(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [snapshot_alias_lines_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var lines = std.mem.splitScalar(u8, buffer[0..len], '\n');
     while (lines.next()) |line| {
@@ -1368,6 +1464,64 @@ fn fuzzAliasLines(_: void, smith: *std.testing.Smith) !void {
         try testing.expect(@intFromPtr(alias.name.ptr) >= @intFromPtr(line.ptr));
         try testing.expect(@intFromPtr(alias.target.ptr) + alias.target.len <= @intFromPtr(line.ptr) + line.len);
     }
+}
+
+test "the startup name check flags a defined name however its letters are quoted, on fuzzed commands" {
+    try testing.fuzz({}, fuzzNameWords, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "git status && l\"\"l -a",
+            "echo $(g'i't) \\fx; 'l'l",
+            "\x00\xff\"\\'\\\"",
+        }) ++ @import("fuzz_corpus").snapshot_name_words.*),
+    });
+}
+
+test "every saved input of the snapshot_name_words fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").snapshot_name_words, snapshot_name_words_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzNameWords` reads. A saved input past
+/// it reads as empty.
+const snapshot_name_words_buffer_bytes = 512;
+
+/// Names the fuzzed snapshot defines, as startup files define a function or
+/// an alias.
+const fuzzed_snapshot_names = [_][]const u8{ "ll", "git", "fx" };
+
+/// Any command reads without failing, and a defined name planted in it as
+/// one word, with quotes and backslashes put between its letters, is always
+/// found, since the shell runs the name and quoting never stops a function.
+fn fuzzNameWords(_: void, smith: *std.testing.Smith) !void {
+    const generation = try Generation.create();
+    defer generation.destroy();
+    for (fuzzed_snapshot_names) |name| try generation.names.put(generation.arena.allocator(), name, {});
+
+    var buffer: [snapshot_name_words_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    _ = definesAnyWord(generation, buffer[0..len]);
+
+    // The same bytes with a quoted defined name added as its own word.
+    var command: [snapshot_name_words_buffer_bytes * 2]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&command);
+    out.writeAll(buffer[0..@min(len, snapshot_name_words_buffer_bytes / 2)]) catch return;
+    out.writeAll(" ; ") catch return;
+    const name = fuzzed_snapshot_names[smith.index(fuzzed_snapshot_names.len)];
+    for (name, 0..) |letter, index| {
+        if (index > 0) {
+            for (0..smith.valueRangeAtMost(u8, 0, 3)) |_| {
+                const quote: []const u8 = switch (smith.valueRangeAtMost(u8, 0, 2)) {
+                    0 => "\"\"",
+                    1 => "''",
+                    else => "\\",
+                };
+                out.writeAll(quote) catch return;
+            }
+        }
+        out.writeByte(letter) catch return;
+    }
+    out.writeAll(" ;") catch return;
+    try testing.expect(definesAnyWord(generation, out.buffered()));
 }
 
 test "snapshot owner falls back with one notice and recovers after reload" {
@@ -1437,7 +1591,22 @@ test "snapshot fingerprint changes when a startup file changes" {
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".zshrc", .data = "alias ll='ls -l'\n" });
     const after = fingerprintFor(.zsh, &dirs);
     try testing.expect(!before.eql(&after));
-    try testing.expectEqual(zsh_system_files.len + zsh_user_files.len, after.len);
+    try testing.expectEqual(zsh_system_files_src.len + zsh_user_files_src.len, after.len);
+}
+
+test "packed startup and traced command word tables match source lists" {
+    const cases = .{
+        .{ zsh_user_files_src, &zsh_user_files },
+        .{ zsh_system_files_src, &zsh_system_files },
+        .{ bash_user_files_src, &bash_user_files },
+        .{ bash_system_files_src, &bash_system_files },
+        .{ traced_command_names_src, &traced_command_names },
+    };
+    inline for (cases) |case| {
+        var iter: packed_words.Iter = .{ .bytes = case[1] };
+        for (case[0]) |expected| try testing.expectEqualStrings(expected, iter.next().?);
+        try testing.expect(iter.next() == null);
+    }
 }
 
 test "snapshot fingerprint stamps every startup directory zsh can read" {
@@ -1454,7 +1623,7 @@ test "snapshot fingerprint stamps every startup directory zsh can read" {
     };
 
     const before = fingerprintFor(.zsh, &dirs);
-    try testing.expectEqual(zsh_system_files.len + max_user_dirs * zsh_user_files.len, before.len);
+    try testing.expectEqual(zsh_system_files_src.len + max_user_dirs * zsh_user_files_src.len, before.len);
     // The last directory's files are watched like the first's.
     try writeTestFile(tmp.dir, "moved/.zshrc", "alias ll='ls -l'\n");
     try testing.expect(!before.eql(&fingerprintFor(.zsh, &dirs)));
@@ -1475,7 +1644,7 @@ test "a moved ZDOTDIR keeps the stamps taken before the capture" {
     // An edit while the capture runs, then the capture reports the move.
     try writeTestFile(tmp.dir, "home/.zshrc", "export ZDOTDIR=moved\n");
     const merged = withMovedZdotdir(before_capture, fingerprintFor(.zsh, &now));
-    try testing.expectEqual(before_capture.len + zsh_user_files.len, merged.len);
+    try testing.expectEqual(before_capture.len + zsh_user_files_src.len, merged.len);
     try testing.expect(!merged.eql(&fingerprintFor(.zsh, &now)));
 
     // Without an edit during the capture, the merged stamps match.

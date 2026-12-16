@@ -9,7 +9,7 @@ the agent calls in its entry point. Start with the one that matches your runtime
 - [Nuxt](nuxt-agent): a Vue form and a streaming Nitro route.
 
 Use Node.js 24 and an [AI Gateway API key](https://vercel.com/docs/ai-gateway/authentication-and-byok).
-The examples pin libfx 0.0.17 and use `createFxEngine()` for one conversation.
+The examples pin libfx 0.0.18 and use `createFxEngine()` for one conversation.
 They do not use the CLI's built-in tools.
 
 ## Run an example
@@ -67,11 +67,11 @@ and usage policy when adapting the examples.
 
 ## Tests
 
-From the repository root:
+Run `npm install` in each example directory, then run the tests from the
+repository root:
 
 ```sh
-node --test examples/shared/*.test.mjs
-node --experimental-vm-modules --test examples/browser-agent/main.test.mjs
+node --experimental-vm-modules --test examples/*/*.test.mjs
 ```
 
 Build the browser, Next.js, and Nuxt examples with `npm run build` in their

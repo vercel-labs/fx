@@ -7,7 +7,7 @@
 import { tokenString } from "./subscription.js";
 
 const encoder = new TextEncoder();
-const reservedNames = new Set(["gateway", "codex", "grok"]);
+const reservedNames = new Set(["gateway", "google", "codex", "grok"]);
 const namePattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const providerFields = new Set(["name", "baseUrl", "models", "modelDefaults", "titleModel", "visionModel"]);
@@ -22,6 +22,8 @@ const modelFields = {
   reasoningEfforts: "reasoning_efforts",
 };
 const outputLimitFields = new Set(["max_tokens", "max_completion_tokens"]);
+// The definitions customProviderDefinition() returned.
+const definitions = new WeakSet();
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -79,7 +81,10 @@ function modelEntry(model, where) {
     }
     entry[name] = value;
   }
-  if (model.contextWindow !== undefined && model.maxOutputTokens !== undefined && model.maxOutputTokens >= model.contextWindow) {
+  // Checked on the copy, as each field is read once.
+  const contextWindow = entry[modelFields.contextWindow];
+  const maxOutputTokens = entry[modelFields.maxOutputTokens];
+  if (contextWindow !== undefined && maxOutputTokens !== undefined && maxOutputTokens >= contextWindow) {
     throw new RangeError(`${where}.maxOutputTokens must be less than contextWindow`);
   }
   return entry;
@@ -111,13 +116,16 @@ function helperModel(value, field) {
  * mistakes early with a clearer message.
  */
 export function customProviderDefinition(provider) {
+  // A definition this module made is already checked: options normalized
+  // twice read the caller's provider once. No caller can add to the set.
+  if (definitions.has(provider)) return provider;
   if (!isPlainObject(provider)) throw new TypeError("a custom provider must be an object { name, baseUrl, models? }");
   for (const field of Object.keys(provider)) {
     if (!providerFields.has(field)) throw new TypeError(`a custom provider has unknown field ${field}`);
   }
   const { name, baseUrl, models, modelDefaults, titleModel, visionModel } = provider;
   if (typeof name !== "string" || !namePattern.test(name) || reservedNames.has(name.toLowerCase())) {
-    throw new TypeError("provider.name must be a letter followed by letters, digits, _ or -, at most 64 characters, and not gateway, codex or grok");
+    throw new TypeError("provider.name must be a letter followed by letters, digits, _ or -, at most 64 characters, and not gateway, google, codex or grok");
   }
   const chatUrl = chatUrlOf(baseUrl);
   const definition = {
@@ -130,7 +138,9 @@ export function customProviderDefinition(provider) {
     ...(modelDefaults === undefined ? {} : { model_defaults: modelEntry(modelDefaults, "provider.modelDefaults") }),
     ...(models === undefined ? {} : { model_metadata: modelMetadata(models) }),
   };
-  return { name, chatUrl, json: JSON.stringify({ [name]: definition }) };
+  const checked = Object.freeze({ name, chatUrl, json: JSON.stringify({ [name]: definition }) });
+  definitions.add(checked);
+  return checked;
 }
 
 /**

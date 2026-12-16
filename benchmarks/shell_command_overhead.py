@@ -14,22 +14,30 @@ by CI with jq; this script fails only when the run itself fails.
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import secrets
-import signal
 import statistics
 import subprocess
 import threading
 import time
 
+FIRST_FRAME_SPEC = importlib.util.spec_from_file_location("first_frame", Path(__file__).with_name("first_frame.py"))
+assert FIRST_FRAME_SPEC is not None and FIRST_FRAME_SPEC.loader is not None
+first_frame = importlib.util.module_from_spec(FIRST_FRAME_SPEC)
+FIRST_FRAME_SPEC.loader.exec_module(first_frame)
+
 ALIASES = 400
 FUNCTIONS = 300
 PATH_EDITS = 40
 FINAL_TEXT = "SHELL_OVERHEAD_COMPLETE"
+TRACE_SCOPES = "mcp-call,mcp-owner,mcp"
+BRIDGE_START_MARKER = "[mcp-call] bridge listening socket="
+MCP_OWNER_START_MARKER = "[mcp-owner] owner started pid="
 
 
 def startup_file(kind, marker, delay):
@@ -48,11 +56,13 @@ def startup_file(kind, marker, delay):
     return "\n".join(lines) + "\n"
 
 
-def write_home(home, marker, delay):
+def write_home(home, marker, delay, with_mcp=False):
     (home / ".fx").mkdir(parents=True, mode=0o700)
     # Background title generation would consume one fixture response and shift
     # the call accounting, so the fixture profile keeps titles off.
     (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "openai/gpt-5.5", "max_agent_steps": 0, "session_titles": False}))
+    if with_mcp:
+        (home / ".fx/mcp.json").write_text(json.dumps({"mcpServers": {"bench": {"command": "/bin/true"}}}))
     for index in range(PATH_EDITS):
         (home / f"bench-path/d{index:02d}").mkdir(parents=True)
     (home / marker).mkdir()
@@ -69,6 +79,32 @@ def line_count(path):
         return len(path.read_text().splitlines())
     except FileNotFoundError:
         return 0
+
+
+def count_bridge_coverage(trace_path):
+    if not trace_path.exists():
+        return {"bridge_registrations": 0, "mcp_owner_starts": 0}
+    bridge_registrations = 0
+    mcp_owner_starts = 0
+    for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if BRIDGE_START_MARKER in line:
+            bridge_registrations += 1
+        if MCP_OWNER_START_MARKER in line:
+            mcp_owner_starts += 1
+    return {
+        "bridge_registrations": bridge_registrations,
+        "mcp_owner_starts": mcp_owner_starts,
+    }
+
+
+def check_bridge_coverage(coverage, calls):
+    expected = calls + 1
+    if coverage["bridge_registrations"] == expected:
+        return True, None
+    return False, (
+        f"expected {expected} bridge_registrations in trace, "
+        f"got {coverage['bridge_registrations']}"
+    )
 
 
 def tool_result(body, call_id):
@@ -108,11 +144,16 @@ def main():
     parser.add_argument("--calls", type=int, default=100)
     parser.add_argument("--rc-delay", type=float, default=0.2, help="seconds each startup-file load sleeps")
     parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--with-mcp", action="store_true", help="configure an MCP server in ~/.fx/mcp.json and verify the fx mcp call bridge runs")
     args = parser.parse_args()
     if args.calls < 1:
         parser.error("--calls must be at least 1")
-    if args.rc_delay < 0:
-        parser.error("--rc-delay must not be negative")
+    if not (math.isfinite(args.rc_delay) and args.rc_delay >= 0):
+        parser.error("--rc-delay must be a finite number of seconds, 0 or more")
+    if args.timeout < 1:
+        parser.error("--timeout must be at least 1 second")
+    if os.path.lexists(args.output):
+        parser.error(f"--output {args.output} already exists; name a folder that does not exist yet")
     binary = str(Path(args.binary).resolve())
     binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     root = Path(args.output).resolve()
@@ -120,12 +161,14 @@ def main():
     home, workspace = root / "home", root / "workspace"
     marker = f"fx-bench-marker-{secrets.token_hex(4)}"
     marker_dir = str(home / marker)
-    write_home(home, marker, args.rc_delay)
+    write_home(home, marker, args.rc_delay, with_mcp=args.with_mcp)
     workspace.mkdir()
     (workspace / "README.txt").write_text("shell command overhead fixture\n")
     (workspace / "src").mkdir()
     rc_log = home / "rc-loads.log"
 
+    # Handler threads write these; main reads them once fx has exited.
+    lock = threading.Lock()
     arrivals = []
     results = []
     rc_loads_after_ls = None
@@ -153,12 +196,13 @@ def main():
             nonlocal rc_loads_after_ls
             arrival = time.monotonic()
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            index = len(arrivals)
-            arrivals.append(arrival)
-            if index > 0:
-                results.append(tool_result(body, f"shell_{index}"))
-            if index == args.calls:
-                rc_loads_after_ls = line_count(rc_log)
+            with lock:
+                index = len(arrivals)
+                arrivals.append(arrival)
+                if index > 0:
+                    results.append(tool_result(body, f"shell_{index}"))
+                if index == args.calls:
+                    rc_loads_after_ls = line_count(rc_log)
             if index <= args.calls:
                 command = "ls" if index < args.calls else "printenv PATH"
                 request = {"action": "run", "command": command, "yield_time_ms": 30000}
@@ -171,34 +215,47 @@ def main():
             self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
     # These would redirect or add startup files outside the isolated HOME.
     for key in ("ZDOTDIR", "BASH_ENV", "ENV"):
         env.pop(key, None)
     base_url = f"http://127.0.0.1:{server.server_port}"
     env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
+    trace_log = root / "fx-trace.log"
+    if args.with_mcp:
+        env.update(FX_TRACE_LOG=str(trace_log), FX_TRACE_SCOPES=TRACE_SCOPES)
 
     timed_out = False
-    with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
-        started = time.monotonic()
-        proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "--no-save", "Run the scripted shell commands until the fixture finishes."], cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-        try:
-            code = proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
-            code = proc.wait()
-        finished = time.monotonic()
-    server.shutdown()
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    proc = None
+    try:
+        with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
+            started = time.monotonic()
+            proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "--no-save", "Run the scripted shell commands until the fixture finishes."], cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            try:
+                code = proc.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                first_frame.kill_process_group(proc)
+                code = proc.wait()
+            finished = time.monotonic()
+    finally:
+        if proc is not None:
+            first_frame.stop_process_group(proc)
+        server.shutdown()
+        serving.join()
+        server.server_close()
+    with lock:
+        arrived, shell_results, rc_loads = list(arrivals), list(results), rc_loads_after_ls
 
     try:
         result = json.loads((root / "stdout.json").read_text())
     except json.JSONDecodeError:
         result = {}
     calls = result.get("tool_calls", [])
-    ls_results = results[: args.calls]
-    probe = results[args.calls] if len(results) > args.calls else None
+    ls_results = shell_results[: args.calls]
+    probe = shell_results[args.calls] if len(shell_results) > args.calls else None
     ls_failures = sum(1 for item in ls_results if not (isinstance(item, dict) and item.get("state") == "completed" and item.get("exit_code") == 0))
     ls_failures += args.calls - len(ls_results)
     marker_present = isinstance(probe, dict) and probe.get("exit_code") == 0 and marker_dir in str(probe.get("output_delta", ""))
@@ -208,21 +265,29 @@ def main():
         and [call.get("command_result", {}).get("command") for call in calls] == expected_commands
         and all(call.get("name") == "shell" and call.get("status") == "success" and call.get("command_result", {}).get("exit_code") == 0 for call in calls)
     )
+    expected_calls = args.calls + 1
+    coverage = count_bridge_coverage(trace_log) if args.with_mcp else None
+    coverage_ok = True
+    coverage_error = None
+    if args.with_mcp:
+        coverage_ok, coverage_error = check_bridge_coverage(coverage, args.calls)
     completed = (
         not timed_out
         and code == 0
-        and len(arrivals) == args.calls + 2
+        and len(arrived) == args.calls + 2
         and result.get("final_output") == FINAL_TEXT
         and ls_failures == 0
         and marker_present
         and reported_ok
+        and coverage_ok
     )
 
     kinds = sorted({line.split(" ", 1)[0] for line in rc_log.read_text().splitlines()}) if rc_log.exists() else []
-    per_call = [(arrivals[i] - arrivals[i - 1]) * 1000 for i in range(1, min(len(arrivals), args.calls + 1))]
+    per_call = [(arrived[i] - arrived[i - 1]) * 1000 for i in range(1, min(len(arrived), args.calls + 1))]
     report = {
         "binary": binary,
         "binary_sha256": binary_sha256,
+        "with_mcp": args.with_mcp,
         "calls": args.calls,
         "rc_delay_ms": round(args.rc_delay * 1000, 3),
         "startup_file_contents": {"aliases": ALIASES, "functions": FUNCTIONS, "path_edits": PATH_EDITS},
@@ -231,17 +296,23 @@ def main():
         "code": code,
         "timed_out": timed_out,
         "completed": completed,
-        "requests": len(arrivals),
-        "rc_loads": rc_loads_after_ls,
+        "requests": len(arrived),
+        "rc_loads": rc_loads,
         "rc_loads_total": line_count(rc_log),
         "ls_failures": ls_failures,
         "path_marker": marker_dir,
         "path_marker_present": marker_present,
         "total_ms": round((finished - started) * 1000, 3),
-        "first_request_ms": round((arrivals[0] - started) * 1000, 3) if arrivals else None,
+        "first_request_ms": round((arrived[0] - started) * 1000, 3) if arrived else None,
         "per_call_ms": summarize(per_call),
-        "path_probe_ms": round((arrivals[args.calls + 1] - arrivals[args.calls]) * 1000, 3) if len(arrivals) > args.calls + 1 else None,
+        "path_probe_ms": round((arrived[args.calls + 1] - arrived[args.calls]) * 1000, 3) if len(arrived) > args.calls + 1 else None,
     }
+    if args.with_mcp:
+        report["expected_bridge_registrations"] = expected_calls
+        report["bridge_registrations"] = coverage["bridge_registrations"]
+        report["mcp_owner_starts"] = coverage["mcp_owner_starts"]
+        if coverage_error is not None:
+            report["coverage_error"] = coverage_error
     (root / "measurements.json").write_text(json.dumps(report, indent=2))
     printed = dict(report, per_call_ms={k: v for k, v in report["per_call_ms"].items() if k != "samples"})
     print(json.dumps(printed, indent=2))
