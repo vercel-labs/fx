@@ -535,7 +535,9 @@ fn extractRedactedRefusalDetail(
     // so none of them can split the key and leave its first bytes.
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
-    const bounded = masked_body[0..@min(masked_body.len, max_refusal_parse_bytes)];
+    // The bound and the cut keep no start of a key fx does not hold, which
+    // only a mask of the shown text can find, and only whole (R4.8).
+    const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can
     // still spell the key.
     var wiping: secret.Wiping = .init(alloc);
@@ -549,7 +551,7 @@ fn extractRedactedRefusalDetail(
     defer secret.zeroAndFree(alloc, masked);
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const prefix = text_utils.utf8PrefixByBytes(trimmed, max_refusal_detail_bytes);
+    const prefix = trimmed[0..text_utils.secretSafePrefixLen(trimmed, max_refusal_detail_bytes)];
     if (prefix.len == 0) return null;
     const owned = try alloc.dupe(u8, prefix);
     const redacted = try chat_completions_protocol.redactOwnedErrorBody(alloc, owned, credential_secret);
@@ -1742,7 +1744,6 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
 test "Google Gemini's refusal detail shows none of the bytes of a key that its cut splits" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    const stars: [key.len]u8 = @splat('*');
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, key.len - 1 }) |before_cut| {
         const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, escaped, 40);
         defer alloc.free(message);
@@ -1750,40 +1751,68 @@ test "Google Gemini's refusal detail shows none of the bytes of a key that its c
         defer alloc.free(body);
         const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
         defer secret.zeroAndFree(alloc, detail);
-        try std.testing.expectEqual(max_refusal_detail_bytes, detail.len);
-        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
-        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+        // The masked key is a run the cut splits, so the cut leaves it out.
+        try std.testing.expectEqualStrings(message[0 .. max_refusal_detail_bytes - before_cut], detail);
+        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - 1]);
     };
 }
 
 test "Google Gemini's refusal detail with no key near its cut keeps every byte" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    const message = try raw_answer_testing.messageQuotingAt(alloc, key, 40, false, 400);
-    defer alloc.free(message);
-    const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
-    defer alloc.free(body);
-    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
-    defer secret.zeroAndFree(alloc, detail);
     const filler: [39]u8 = @splat('x');
     const stars: [key.len]u8 = @splat('*');
     const head = &filler ++ " " ++ &stars ++ " ";
     const tail: [max_refusal_detail_bytes - head.len]u8 = @splat('y');
+    // The cut falls between words, so it splits no run that could be a key.
+    const message = &filler ++ " " ++ key ++ " " ++ &tail ++ " and more of the message";
+    const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+    defer alloc.free(body);
+    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+    defer secret.zeroAndFree(alloc, detail);
     try std.testing.expectEqualStrings(head ++ &tail, detail);
 }
 
 test "Google Gemini's plain-text refusal shows none of a key that its parse bound splits" {
     const alloc = std.testing.allocator;
     const key = "AIza-hostile-key-0123456789abcdef";
-    // The key runs from byte 8185 across the parse bound at 8192, and the
-    // spaces before it trim away, so the bound's 7 bytes of the key lead the
-    // detail.
+    // The key runs from byte 8185 across the parse bound at 8192, so the
+    // bound leaves out its 7 masked bytes, and only spaces are left.
     const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
     const body = &spaces ++ key;
-    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
-    defer secret.zeroAndFree(alloc, detail);
-    try stream_fuzz.expectNoPieceOf(detail, key);
-    try std.testing.expectEqualStrings("*******", detail);
+    const detail = try extractRedactedRefusalDetail(alloc, body, key);
+    defer if (detail) |text| secret.zeroAndFree(alloc, text);
+    try std.testing.expectEqual(@as(?[]u8, null), detail);
+}
+
+test "Google Gemini's refusal detail keeps no start of a key fx does not hold that its cut splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const alloc = std.testing.allocator;
+    // Neither key is the one fx sent, so only the shown text's mask can find
+    // them: the first whole, the second by the `...` the provider cut it with.
+    for ([_][]const u8{ "AIzaSyLeakWhole0123456789abcdefghijklm", "AIzaLeakCut..." }) |key| {
+        for (1..key.len) |before_cut| {
+            const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, false, 40);
+            defer alloc.free(message);
+            const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+            defer alloc.free(body);
+            const detail = (try extractRedactedRefusalDetail(alloc, body, "held-gemini-key")).?;
+            defer secret.zeroAndFree(alloc, detail);
+            const shown = try text_utils.maskSecretsCutShort(arena, detail);
+            try std.testing.expect(std.mem.find(u8, shown, "Leak") == null);
+            try std.testing.expect(std.mem.startsWith(u8, detail, "xxxx"));
+        }
+    }
+
+    // The parse bound splits a key the plain-text body leads with, and only
+    // spaces come before it.
+    const key = "AIzaSyLeakBound0123456789abcdefghijklm";
+    const spaces: [max_refusal_parse_bytes - 7]u8 = @splat(' ');
+    const detail = try extractRedactedRefusalDetail(alloc, &spaces ++ key, "held-gemini-key");
+    defer if (detail) |text| secret.zeroAndFree(alloc, text);
+    try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
 
 test "a Gemini API key refusal masks a JSON-escaped key with an edge space before it trims the message" {
