@@ -1063,11 +1063,26 @@ pub fn Runtime(comptime App: type) type {
         fn endStalledPaste(app: *App, now: i64) !void {
             if (!app.input_runtime.paste.stalled(now)) return;
             if (terminalInputWaiting(app)) return;
+            try dropOpenPaste(app, now, .stalled);
+        }
+
+        /// Why `dropOpenPaste` ends a paste before its end marker.
+        pub const OpenPasteDrop = enum { stalled, session_switch };
+
+        /// Ends the open paste before its end marker: its text is only part
+        /// of the paste, so it is dropped, and what its sender still sends is
+        /// dropped up to the end marker (`paste_framing.LateRest`), so none of
+        /// it arrives as keys. A session switch ends it the same way, since
+        /// the composer it was for goes with the session.
+        pub fn dropOpenPaste(app: *App, now: i64, why: OpenPasteDrop) !void {
             // A paste with nowhere to go, such as one over a device sign-in,
             // gets the notice it gets when it ends: pasting again won't help.
             const owner = app.input_runtime.paste.owner;
             const takes_text = paste_rt.captureTakesText(app, owner);
-            app.input_runtime.paste.resetWithTrace(.stalled);
+            app.input_runtime.paste.resetWithTrace(switch (why) {
+                .stalled => .stalled,
+                .session_switch => .session_reset,
+            });
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
@@ -1086,10 +1101,10 @@ pub fn Runtime(comptime App: type) type {
                 // (`holdToEndMarker`), so it says what a decision's hold says.
                 .body = if (app.input_runtime.late_paste.holdsDecisionPaste())
                     input_paste_runtime.decision_paste_open_notice
-                else if (takes_text)
-                    "The paste stopped before it finished, so fx dropped it. Paste again."
-                else
-                    input_paste_runtime.droppedPasteNotice(owner),
+                else if (takes_text) switch (why) {
+                    .stalled => "The paste stopped before it finished, so fx dropped it. Paste again.",
+                    .session_switch => "The session changed before the paste finished, so fx dropped it. Paste again.",
+                } else input_paste_runtime.droppedPasteNotice(owner),
             });
         }
 
@@ -29260,4 +29275,95 @@ test "a lone Esc that waits in the terminal's input when a paste event's text la
     try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "a bracketed paste whose start marker a slow read splits at any byte for longer than the escape timeout lands as text and sends nothing" {
+    const alloc = std.testing.allocator;
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        errdefer std.log.err("split after {d} bytes of the marker", .{split});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        // 200 ms pass before the rest: past the escape timeout, within a stall.
+        try passRoutingEscapeTimeout(&app);
+        try feedRoutingBytes(&app, marker[split..]);
+        // Read as keys, the carriage return would send the prompt.
+        try feedRoutingBytes(&app, "hello\rworld\x1b[201~");
+
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        try std.testing.expect(!app.input_runtime.paste.active());
+        try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "a lone Esc's timeout keeps what the person types next, after a stall's time or within it" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |after_window| {
+        errdefer std.log.err("after_window={}", .{after_window});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+        try passRoutingEscapeTimeout(&app);
+        if (after_window) app.terminal_input_runtime.terminal_action_decoder.late_marker.until_ms -= 60_000;
+        // `[2` may be the rest of a paste's start marker; `x` is not.
+        try feedRoutingBytes(&app, "[2x");
+
+        try std.testing.expectEqualStrings("[2x", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    }
+}
+
+test "the rest of a paste's start marker that a stall's time cuts short goes back as the keys it was" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try passRoutingEscapeTimeout(&app);
+    try feedRoutingBytes(&app, "[20");
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    app.terminal_input_runtime.terminal_action_decoder.late_marker.until_ms -= 60_000;
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+    try std.testing.expectEqualStrings("[20", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+}
+
+test "a bracketed paste that starts while a legacy mouse report waits for its bytes answers no approval" {
+    const alloc = std.testing.allocator;
+    // `ESC [ M` with none, one, or two of its three report bytes.
+    for ([_][]const u8{ "\x1b[M", "\x1b[Ma", "\x1b[Mab" }) |prefix| {
+        errdefer std.log.err("prefix={f}", .{std.ascii.hexEscape(prefix, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        for (prefix) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+        try feedRoutingBytes(&app, "\x1b[200~1\r\x1b[201~");
+
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {
+    const alloc = std.testing.allocator;
+    const Case = struct { bytes: []const u8, draft: []const u8 };
+    const cases = [_]Case{
+        // Column 251, then a row byte that would be Backspace or `d` after an Esc.
+        .{ .bytes = "\x1b[M \x1b\x7f", .draft = "abc def" },
+        .{ .bytes = "\x1b[M \x1bd", .draft = "abc def" },
+        // Row 251, then a typed `d`.
+        .{ .bytes = "\x1b[M !\x1bd", .draft = "abc defd" },
+    };
+    for (cases) |case| {
+        errdefer std.log.err("bytes={f}", .{std.ascii.hexEscape(case.bytes, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "abc def");
+        try feedRoutingBytes(&app, case.bytes);
+        try std.testing.expectEqualStrings(case.draft, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    }
 }

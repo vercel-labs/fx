@@ -1527,7 +1527,7 @@ const App = struct {
     /// thread blocked on the network or a disk scan cannot hold the prompt.
     /// The caller must end the process without further teardown; the returned
     /// handoff is owned by the caller.
-    pub fn shutdownForProcessExit(self: *App) app_session_runtime.ShutdownOutcome {
+    pub fn shutdownForProcessExit(self: *App, upgrade: ?app_entry_runtime.Upgrade) app_session_runtime.ShutdownOutcome {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
@@ -1564,6 +1564,10 @@ const App = struct {
             AgentsAppRuntime.discardChildSubmissions(self);
         InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
+        const resume_id = self.exitResumeId();
+        var restart_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer restart_arena.deinit();
+        const restart = app_entry_runtime.deadlineRestart(restart_arena.allocator(), upgrade, resume_id, main_agent.session_persistence.shutdown_failure);
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
@@ -1575,7 +1579,8 @@ const App = struct {
         app_lifecycle.beginExit(.{
             .owed_notices = owed_notices,
             .dropped_prompts = dropped_prompts,
-            .resume_line = self.exitResumeLine(&resume_line_buffer),
+            .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
+            .restart = restart,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
@@ -1929,15 +1934,9 @@ const App = struct {
         );
     }
 
-    /// The resume line a cut of the exit writes, formatted into `buffer`:
-    /// the saved session of the instance that holds the resume request, as
-    /// its own close would name it, in fx's own theme, as the exit prints it
-    /// once it released a named one (`releaseAppliedThemes`). Null when that
-    /// close would name none.
-    fn exitResumeLine(self: *App, buffer: []u8) ?[]const u8 {
+    fn exitResumeId(self: *App) ?[]const u8 {
         const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
-        const id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null;
-        return ui_render.formatOwnResumeHandoff(buffer, id) catch null;
+        return SessionAppRuntime.exitResumeSessionId(holder);
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
@@ -2131,6 +2130,7 @@ const App = struct {
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
+                self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
@@ -2177,9 +2177,13 @@ const App = struct {
     /// a sleep that a key or the timeout ended gives the next event one byte,
     /// and no more (OneWakePerArm).
     fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
-        if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
+        const picker_load = &self.screenAgent().session_persistence.session_picker_load;
+        // A `/resume` first page wakes the loop as soon as it is read, so it
+        // shows within S4.10's 5 ms however long the loop would sleep
+        // (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
+        if (timeout_ms <= loop_timeout.active_ms and !picker_load.firstPagePending()) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasNewWork()) {
+        if (self.anyAgentHasNewWork() or picker_load.firstPageReady()) {
             loop_wake.disarm();
             return 0;
         }
@@ -6399,6 +6403,36 @@ test "a ready frame with the last word of a reply skips only this poll's wait" {
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
 }
 
+test "a reply that finishes after its text is out skips only this poll's wait" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(std.heap.c_allocator);
+    defer agent.session_persistence.deinit(app.alloc);
+    defer agent.session.deinit(app.alloc);
+    defer agent.session_title.deinit(app.alloc);
+    try app.pacer.enqueue(app.alloc, "done ");
+    try app.pacer.tick(app.alloc, 0, app.pacerCallbacks());
+    try app.pacer.tick(app.alloc, assistant_pacer.reveal_frame_ns, app.pacerCallbacks());
+    try std.testing.expect(!app.pacer.hasPending());
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("ask") }, .assistant = @constCast("done") } };
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
+        .turn = turn,
+        .summary = .{ .token_progress = .{ .output_tokens = 1 } },
+        .terminal_outcome = .completed,
+    } });
+    try App.tickAgentInContext({}, app, agent);
+    try std.testing.expect(!agent.worker.hasPendingEvents());
+    app.shell.render_requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+    try App.tickAgentInContext({}, app, agent);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
 test "polling for a frame does not start the file picker's wait before input" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
@@ -8177,6 +8211,45 @@ test "a session switch that comes while a bracketed paste's start marker is half
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expect(app.main_agent.submission.pending == null);
     try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+}
+
+test "a session switch that comes while a bracketed paste is open drops the paste's rest, so none of it lands or is sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // A paste opens before the switch begins.
+    for ("\x1b[200~hel") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.input_runtime.paste.active());
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    // The rest waits for the switch. Read as keys, its carriage return
+    // would send the prompt.
+    for ("lo\rworld\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+
+    // The paste was for the old session's composer: none of it lands, and
+    // its end marker ends the drop, so the keys after it are the person's.
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "stalled fresh-session handoff replays Ctrl+C after timeout" {
@@ -11450,7 +11523,7 @@ test "after the first instance closes, a cue left in its slot never visits its c
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -11557,7 +11630,7 @@ test "after the first instance closes, any other event left in its slot is dropp
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -11987,7 +12060,7 @@ test "one loop pass shares its drain budget among every agent, and each hidden a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12024,7 +12097,7 @@ test "the loop polls at once after a pass leaves a hidden agent's events, though
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12048,7 +12121,7 @@ test "a hidden main agent's assistant tail lands in its own transcript while a c
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12073,7 +12146,7 @@ test "a hidden child with only a due tail is visited and its tail is applied" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12102,7 +12175,7 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
@@ -12133,7 +12206,7 @@ test "a hidden agent's failed prompt goes back to its own draft, and the screen'
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12172,7 +12245,7 @@ test "undo after a hidden agent's failed prompt comes back does not bring back a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12196,7 +12269,7 @@ test "down after a hidden agent's failed prompt comes back keeps the prompt when
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12221,7 +12294,7 @@ test "a hidden agent's failed prompt leaves a draft its history browsing set asi
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12261,7 +12334,7 @@ test "down after main's failed prompt comes back on screen keeps the prompt when
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12293,7 +12366,7 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12321,7 +12394,7 @@ test "main's failed prompt over /usage leaves a draft its history browsing set a
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12346,7 +12419,7 @@ test "main's failed prompt on screen drops a separator left pending from before"
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12372,7 +12445,7 @@ test "a failed prompt for a hidden agent with no kept draft traces only its size
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12467,7 +12540,7 @@ test "the shown tail stays until the committed text replaces it in the same tick
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
 
@@ -12524,7 +12597,7 @@ test "active approval prompt flushes pending reply text before draining queued t
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -12567,7 +12640,7 @@ test "newly opened approval prompt flushes pending reply text and drains tool_li
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -12610,7 +12683,7 @@ test "open question prompt keeps later turn streamed text paused in pacer until 
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -12654,7 +12727,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -12716,7 +12789,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.main_agent.worker.deinit(gpa);
@@ -13711,7 +13784,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -19332,7 +19405,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -22030,7 +22103,7 @@ test "a failed prompt that lands while help holds a set-aside draft meets the dr
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -22721,7 +22794,7 @@ test "a failed prompt that lands while a key field takes keys leaves the field o
     for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -23629,7 +23702,7 @@ test "a failed or launch prompt that fx puts in the composer opens the $ list of
     for (cases) |case| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -23659,7 +23732,7 @@ test "a failed prompt that closes a model picker over a $ draft gives the draft 
     for ([_]bool{ false, true }) |esc_hid_list| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
@@ -23964,7 +24037,7 @@ test "a failed prompt of the agent the agent list opened on stays with it while 
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);
@@ -24772,7 +24845,7 @@ test "a hidden agent's worker model picker, opened as its events run in its visi
     for ([_]agents.Role{ .subagent, .instance }) |role| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
         defer sink.close(io_mod.getIo());
-        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
         defer app.shell.deinit(alloc);
         defer app.pacer.deinit(alloc);
         defer app.input_runtime.deinit(alloc);
