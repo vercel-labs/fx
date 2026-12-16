@@ -2154,6 +2154,37 @@ describe("/mcp in the shell", () => {
     }
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: long tool names show whole where the row has room, and lose their middle where it doesn't", async () => {
+    const listed = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+    const root = createRoot();
+    const toolsFile = join(root.workspace, "tools.json");
+    writeFileSync(toolsFile, JSON.stringify(["export_quarterly_report_pdf", "export_quarterly_report_csv", "echo"]));
+    writeFileSync(
+      root.profilePath,
+      JSON.stringify({ mcpServers: { reports: { command: process.execPath, args: [listed], env: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: join(root.workspace, "calls.log") } } } }),
+    );
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 160,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+    await tui.sendKeys("Enter");
+    // The name column is as wide as the widest name, so the two exports stay apart.
+    await tui.waitForText("  export_quarterly_report_pdf  The export_quarterly_report_pdf tool of the listed-tools fixture", 15_000);
+    await tui.waitForText("  export_quarterly_report_csv  The export_quarterly_report_csv tool of the listed-tools fixture", 5_000);
+    await tui.waitForText("  echo                         The echo tool of the listed-tools fixture", 5_000);
+    // At 50 columns the column takes half the row and the names keep both ends.
+    await tui.resizeWindow(50, 36);
+    await tui.waitForText("  export_quart…_report_pdf  The export_quarterly_…", 5_000);
+    await tui.waitForText("  export_quart…_report_csv  The export_quarterly_…", 5_000);
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
     // An HTTP server that answers initialize, then tools/list, only when the test lets it.
     let answerInitialize = () => {};

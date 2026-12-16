@@ -55,11 +55,10 @@ const fact_col: usize = 12;
 /// sign-in link, a confirmation's question and detail, and every message,
 /// such as `no matching servers.`.
 const row_indent: usize = 2;
-/// The most columns a tool's name takes before its description.
+/// The fewest columns a tool's name column has (`toolNameWidth`).
 const tool_name_width: usize = 20;
-/// The column a tool's description starts at, two columns after the widest
-/// name, and below which it has no room.
-const tool_description_col: usize = row_indent + tool_name_width + 2;
+/// The columns between a tool's name column and its description.
+const tool_name_gap: usize = 2;
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -124,7 +123,7 @@ pub const Projection = struct {
         const address = try p.addressRows(arena, r, width);
         var l = p.layout(r);
         l.waiting = address.len;
-        return .{ .row = r, .layout = l, .address = address };
+        return .{ .row = r, .layout = l, .address = address, .tool_name_width = toolNameWidth(menu.toolsFor(r, p.tools), width) };
     }
 
     /// The sign-in address while the open server waits for the browser; null
@@ -216,7 +215,32 @@ const ServerScreen = struct {
     layout: menu.Layout,
     /// The waiting address's rows below the heading (`Projection.addressRows`).
     address: []const []const u8,
+    /// The tools' name column (`toolNameWidth`).
+    tool_name_width: usize = tool_name_width,
 };
+
+/// The most bytes of a tool's name measured for its column. A name that
+/// long is wider than any column, which is at most half a row.
+const tool_name_measured_bytes: usize = 4096;
+
+/// The columns of a server screen's tool name column at `width`: its widest
+/// tool name as a row draws it, at least `tool_name_width` and at most half
+/// the row after its indent. Every tool counts, so typing a filter never
+/// moves the descriptions. A name wider than the column is cut in its
+/// middle (`toolRow`).
+fn toolNameWidth(tools: menu.Tools, width: u16) usize {
+    const most = (@as(usize, width) -| row_indent) / 2;
+    var widest: usize = 0;
+    switch (tools) {
+        .ready => |all| for (all) |tool| {
+            const measured = tool.name[0..@min(tool.name.len, tool_name_measured_bytes)];
+            widest = @max(widest, text_utils.terminalSafeVisibleWidth(measured));
+            if (widest >= most) break;
+        },
+        else => {},
+    }
+    return @max(tool_name_width, @min(widest, most));
+}
 
 /// Test builds only: how many times `Projection.addressRows` wrapped an address.
 var test_address_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
@@ -700,7 +724,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     };
     const ti = after - 2 - l.waiting;
     const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
-    return toolRow(alloc, tool, std.meta.eql(l.selected(p.state.selection), menu.Item{ .tool = ti }), width);
+    return toolRow(alloc, tool, std.meta.eql(l.selected(p.state.selection), menu.Item{ .tool = ti }), width, s.tool_name_width);
 }
 
 /// The question of an in-place confirmation, then its answers, after the
@@ -726,17 +750,19 @@ fn appendInPlaceConfirmation(alloc: Allocator, arena: Allocator, row: *Row, p: P
     if (room < answers_width) try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-/// A tool's row: its name, and its description from `tool_description_col`.
-/// Below that column the description has no room, and the name takes what
-/// the row has after its indent.
-fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16) !Row {
+/// A tool's row: its name in a column `name_width` wide (`toolNameWidth`),
+/// cut in its middle when wider, so tools that differ only at the end stay
+/// apart, then its description. Where the row ends before the description's
+/// column, the name takes what the row has after its indent.
+fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16, name_width: usize) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
+    const description_col = row_indent + name_width + tool_name_gap;
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row.appendNTimes(alloc, ' ', @min(row_indent, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, @min(tool_name_width, @as(usize, width) -| row_indent));
-    try row_text.appendSpacesToColumn(alloc, &row, @min(tool_description_col, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| tool_description_col);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, tool.name, @min(name_width, @as(usize, width) -| row_indent));
+    try row_text.appendSpacesToColumn(alloc, &row, @min(description_col, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| description_col);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -2218,6 +2244,96 @@ test "a tool's description starts two columns after the widest name" {
     }
 }
 
+/// The tool rows of a server's screen: the rows after its `Tools` heading.
+fn toolRowsOf(text: []const u8) []const u8 {
+    const heading = "\n  Tools\n";
+    return text[std.mem.find(u8, text, heading).? + heading.len ..];
+}
+
+test "a tool's name column grows to the widest name, up to half the row, and cuts a longer name in its middle" {
+    var rep = testStatus("reports", .ready);
+    rep.tools = 3;
+    const rows = [_]menu.Row{.{ .status = rep, .target = "https://r/mcp" }};
+    const tools = [_]menu.Tool{
+        .{ .name = "export_quarterly_report_pdf", .description = "Export the quarterly report as a PDF." },
+        .{ .name = "export_quarterly_report_csv", .description = "Export the quarterly report as CSV." },
+        .{ .name = "echo", .description = "Echo text." },
+    };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const Case = struct { width: u16, tools: []const u8 };
+    const cases = [_]Case{
+        // Wide, the names show whole: the column is 27, the widest name.
+        .{ .width = 160, .tools =
+        \\  export_quarterly_report_pdf  Export the quarterly report as a PDF.
+        \\  export_quarterly_report_csv  Export the quarterly report as CSV.
+        \\  echo                         Echo text.
+        \\
+        },
+        // Half of the 48 columns after the indent is 24, so the names lose
+        // their middle and keep the ends that tell them apart.
+        .{ .width = 50, .tools =
+        \\  export_quart…_report_pdf  Export the quarterly …
+        \\  export_quart…_report_csv  Export the quarterly …
+        \\  echo                      Echo text.
+        \\
+        },
+        // The column never takes fewer than 20.
+        .{ .width = 40, .tools =
+        \\  export_qua…eport_pdf  Export the quar…
+        \\  export_qua…eport_csv  Export the quar…
+        \\  echo                  Echo text.
+        \\
+        },
+    };
+    for (cases) |case| {
+        const text = try render(p, case.width);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(case.tools, toolRowsOf(text));
+    }
+    // A filter keeps the column of every tool, so the descriptions stay put.
+    p.filter = "echo";
+    const filtered = try render(p, 160);
+    defer testing.allocator.free(filtered);
+    try testing.expectEqualStrings("  echo                         Echo text.", std.mem.trimEnd(u8, toolRowsOf(filtered), "\n"));
+}
+
+test "a tool's name column measures each name as its row draws it" {
+    var srv = testStatus("odd", .ready);
+    srv.tools = 3;
+    const rows = [_]menu.Row{.{ .status = srv, .target = "https://o/mcp" }};
+    // 26 columns: 3 wide characters, then 20 ASCII ones. A control byte
+    // draws as its escape, wider than the byte, and a name too long to
+    // measure whole is wider than any column.
+    const wide = [_]menu.Tool{ .{ .name = "検索ツ" ++ text_utils.repeat("x", 20), .description = "wide" }, .{ .name = "a\x1bb", .description = "escaped" } };
+    const huge = wide ++ [_]menu.Tool{.{ .name = text_utils.repeat("y", 5000), .description = "huge" }};
+    const Case = struct { tools: []const menu.Tool, widest: usize };
+    for ([_]Case{ .{ .tools = &wide, .widest = 26 }, .{ .tools = &huge, .widest = std.math.maxInt(u16) } }) |case| {
+        var p: Projection = .{ .rows = &rows, .tools = .{ .ready = case.tools } };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        var width: u16 = 1;
+        while (width <= 200) : (width += 1) {
+            const text = try render(p, width);
+            defer testing.allocator.free(text);
+            if (std.mem.find(u8, text, "\n  Tools\n") == null) continue;
+            // Every description starts two columns after the name column:
+            // the widest name, at least 20 and at most half the row after
+            // its indent.
+            const half = (@as(usize, width) - row_indent) / 2;
+            const column = row_indent + @max(tool_name_width, @min(case.widest, half)) + tool_name_gap;
+            var lines = std.mem.splitScalar(u8, toolRowsOf(text), '\n');
+            while (lines.next()) |line| {
+                for ([_][]const u8{ "wide", "escaped", "huge" }) |description| {
+                    const at = std.mem.find(u8, line, description) orelse continue;
+                    try testing.expectEqual(column, display_width.visibleWidth(line[0..at]));
+                }
+            }
+        }
+    }
+}
+
 test "the menu's messages start at the rows' indent" {
     // An empty list: what it has, and how to add one.
     var empty: Projection = .{};
@@ -2639,7 +2755,8 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     try testing.expect(std.mem.find(u8, narrow_list, "\n  project…\n") != null);
     const narrow_screen = try renderIn(screen, 6, 40);
     defer testing.allocator.free(narrow_screen);
-    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cre…\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
+    // A tool's name loses its middle, as on a wide row (`toolRow`).
+    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cr…e\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
     // Too narrow for the question, the answers are cut at the row's edge.
     const narrow_question = try renderIn(removing, 8, 40);
     defer testing.allocator.free(narrow_question);
