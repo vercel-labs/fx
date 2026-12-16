@@ -3750,7 +3750,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nReading skill resource references/contract-design.md\n`,
+        `Loading skill ${skillName}\nReading skill resource references/contract-design.md\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(withoutCallDetails(json.tool_calls)).toEqual([
@@ -3816,14 +3816,15 @@ describe("gateway stream lifecycle", () => {
       await tui.sendText("Read the workflow and its supporting rules.");
       await tui.waitForPane((pane) => pane.includes("SKILL_LABEL_CHECK_COMPLETE") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
       const scrollback = await tui.captureFullScrollback();
-      expect(scrollback).toContain(`Opened ${skillName}`);
+      expect(scrollback).toContain(`Loaded skill ${skillName}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
       // The group's header counts what the calls opened as skills.
-      expect(scrollback).toContain("● Opened skills");
-      expect(scrollback).not.toContain("pened tools");
+      expect(scrollback).toContain("● Loaded skills");
+      expect(scrollback).not.toContain("loaded a tool");
+      expect(scrollback).not.toContain("Opened ");
       expect(scrollback).not.toContain("Loaded skill skill");
       expect(scrollback).not.toContain("Loaded skill different-directory");
-      for (const name of additionalSkills) expect(scrollback).toContain(`Opened ${name}`);
+      for (const name of additionalSkills) expect(scrollback).toContain(`Loaded skill ${name}`);
       expect(scrollback).not.toContain("Failed");
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
@@ -3845,7 +3846,8 @@ describe("gateway stream lifecycle", () => {
       await tui.waitForComposer(15_000);
       await tui.waitForText("SKILL_LABEL_CHECK_COMPLETE", 15_000);
       const restored = await tui.captureFullScrollback();
-      expect(restored).toContain(`Opened ${skillName}`);
+      expect(restored).toContain(`Loaded skill ${skillName}`);
+      expect(restored).not.toContain("loaded a tool");
       expect(restored).toContain("Read skill resource references/rules.md");
       expect(restored).not.toContain("Loaded skill skill");
       expect(gateway.requestCount()).toBe(2);
@@ -4012,7 +4014,7 @@ describe("gateway stream lifecycle", () => {
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
             expect(completed).not.toMatch(/skill:[0-9a-f]{16}:/);
-            if (!attached) expect(completed).toContain(`Opened ${skillName}`);
+            if (!attached) expect(completed).toContain(`Loaded skill ${skillName}`);
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
@@ -4108,7 +4110,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nOpening ${skillName}\n`,
+        `Loading skill ${skillName}\nLoading skill ${skillName}\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
@@ -14215,7 +14217,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
 
         expect(result.code).toBe(0);
-        expect(result.stderr).toContain("Opening Fixture to echo\n");
+        expect(result.stderr).toContain("Loading Fixture echo tool\n");
         expect(json.output).toContain("MCP argument handling complete.");
         // The open, then the run. A run whose arguments don't parse never
         // reaches the tool, so it stays toolbox's; one the server refuses is
