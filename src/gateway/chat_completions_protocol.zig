@@ -116,15 +116,15 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-/// Takes ownership of `body` and returns the caller-owned copy with
-/// `credential` masked, as `redact_error_detail` masks it: the detail reaches
-/// the turn, its events, and the saved session, so a server that quotes the
-/// request's own key back must not put it there. With no credential, returns
-/// `body` itself.
+/// Takes ownership of `body`, wipes it, and returns the caller-owned copy
+/// that `redact_error_detail` makes, with `credential` masked when there is
+/// one: the detail reaches the turn, its events, and the saved session, so a
+/// server that quotes a key back must not put it there. A host-managed
+/// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    const secret = credential orelse return body;
     defer secret_wipe.zeroAndFree(alloc, body);
-    return redact_error_detail(alloc, body, &.{secret});
+    var slot: [1][]const u8 = undefined;
+    return redact_error_detail(alloc, body, secretList(&slot, credential));
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -140,11 +140,6 @@ pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelC
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
-    const raw = try alloc.dupe(u8, "refused secret-token");
-    const kept = try redactOwnedErrorBody(alloc, raw, null);
-    defer alloc.free(kept);
-    try std.testing.expectEqual(raw.ptr, kept.ptr);
-
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused secret-token\"}}");
     const masked = try redactOwnedErrorBody(alloc, echoed, "secret-token");
     defer alloc.free(masked);
@@ -161,6 +156,26 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     const empty = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, ""), "");
     defer alloc.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "an owned error body with no credential still loses every known token shape, and stays bounded" {
+    // A host-managed request holds no credential, and its refusal can quote
+    // tokens JSON-escaped in any field.
+    const alloc = std.testing.allocator;
+    const quoting = "{\"detail\":\"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde\"}";
+    const masked = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, quoting), null);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings("{\"detail\":\"rejected [redacted] and [redacted]\"}", masked);
+
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused AIzaSyHostCustomLeak0123456789abcdefghij"), null);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("refused [redacted]", plain);
+
+    const huge = try alloc.alloc(u8, 1 << 20);
+    @memset(huge, 'x');
+    const bounded = try redactOwnedErrorBody(alloc, huge, null);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len < 128);
 }
 
 /// The longest provider error detail fx decodes and masks; a longer one
