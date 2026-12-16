@@ -4193,9 +4193,9 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     };
   }
 
-  /// Like `NONBLOCKING_TTY`, for stdout only: it opens the terminal again, so
-  /// stdin, which an outside prompt reads, keeps reads that wait.
-  const NONBLOCKING_OWN_STDOUT = "use Fcntl; open(STDOUT, '>', '/dev/tty') or die; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+  // Reopen the pane's device so stdin stays blocking. On macOS poll reports
+  // POLLNVAL for /dev/tty even when the pane is still open.
+  const NONBLOCKING_OWN_STDOUT = `use POSIX qw(ttyname); my $tty = ttyname(fileno(STDOUT)) or die; open(STDOUT, '>', $tty) or die; ${NONBLOCKING_TTY}`;
 
   /// After fx ask exits, reads what waits in the terminal's input, as the
   /// shell's next read would get it, and shows it as hex between
