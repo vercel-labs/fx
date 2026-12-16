@@ -314,11 +314,13 @@ pub const AgentRuntimeDeps = struct {
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
     /// Whether synthesized early tool-request notices (without a separate wire
-    /// start event) enter the live provisional lifecycle. `fx ask` sets this
-    /// false so its non-interactive stdout, stderr, redaction, and terminal
-    /// prose-break contracts stay on authoritative lifecycle events while
-    /// preserving prior streamed `tool-input-start` receipts.
-    early_tool_request_notices: bool = true,
+    /// start event, such as standalone AI Gateway `tool-call` or Chat
+    /// Completions tool deltas) enter the live provisional lifecycle. Only
+    /// interactive TUI hosts enable this alongside `pending_tool_headers`;
+    /// non-TUI hosts (`fx ask`, ACP, libfx) keep it false while preserving
+    /// genuine wire start events (`tool-input-start`, Responses, Anthropic,
+    /// Gemini).
+    early_tool_request_notices: bool = false,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,
@@ -414,6 +416,11 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    /// Interactive TUI hosts enable immediate `Pending ...` provisional rows
+    /// for every known tool call before arguments finish streaming. Non-TUI
+    /// hosts (`fx ask`, ACP, libfx) leave this false to keep their existing
+    /// output and event contracts.
+    pending_tool_headers: bool = false,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     /// The names of the MCP tool `call` runs, directly or through a toolbox
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
