@@ -11,6 +11,7 @@
     "preloaded-libraries.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
     "process-alive.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "pty-hangup.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
+    "real-path-corpus.test.ts": "The suite validates the real-path corpus runner rather than fx runtime behavior.",
     "runner.test.ts": "The suite exercises the dev-only experimental.sandbox_execution feature and /runner that stable builds omit.",
     "sandbox-provider.test.ts": "The suite exercises the dev-only experimental.sandbox_execution feature that stable builds omit.",
     "tmux-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",

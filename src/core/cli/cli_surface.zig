@@ -747,7 +747,7 @@ const LaunchFlagMode = enum {
     around_prompt,
 };
 
-fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode: LaunchFlagMode) !GlobalLaunchArgs {
+fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFlagMode) !GlobalLaunchArgs {
     var overrides: std.ArrayList(config_runtime.context_limits.Override) = .empty;
     errdefer overrides.deinit(alloc);
     var placements: std.ArrayList(config_runtime.tool_placement.Override) = .empty;
