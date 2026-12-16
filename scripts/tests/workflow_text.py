@@ -13,12 +13,13 @@ WORKFLOW_SUFFIXES = (".yml", ".yaml")
 # A step ends at the start of the next step line, named or not (`- run:`,
 # `- uses:`, or a bare `-`), the next job header, or a top-level key. Matching at
 # the start of a line keeps the step's last newline, and matches an empty step.
-# A header may have a trailing space or a comment after its colon.
+# A header may have a trailing space or tab, or a comment after either, as
+# header_line reads it.
 STEP_END = re.compile(
-    r"^(?:      -(?: |$)|  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE
+    r"^(?:      -(?:[ \t]|$)|  [A-Za-z0-9_-]+:(?:[ \t]|$)|[A-Za-z0-9_-]+:(?:[ \t]|$))", re.MULTILINE
 )
-TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?: |$)", re.MULTILINE)
-JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?: |$)|[A-Za-z0-9_-]+:(?: |$))", re.MULTILINE)
+TOP_LEVEL_KEY = re.compile(r"^[A-Za-z0-9_-]+:(?:[ \t]|$)", re.MULTILINE)
+JOB_END = re.compile(r"^(?:  [A-Za-z0-9_-]+:(?:[ \t]|$)|[A-Za-z0-9_-]+:(?:[ \t]|$))", re.MULTILINE)
 JOB_HEADER = re.compile(r"^  ([A-Za-z0-9_-]+):(?:[ \t]+(?:#.*)?)?(?:\n|\Z)", re.MULTILINE)
 # A whole job header line: a plain id at two spaces, its colon, and maybe a
 # comment after whitespace. A `#` glued to the colon is part of the key.
@@ -73,6 +74,7 @@ def trigger_blocks(workflow: str) -> dict[str, str]:
         raise AssertionError("on: must be a block mapping")
     found: dict[str, str] = {}
     current: str | None = None
+    holds_none = False
     for line in top_level_block(workflow, "on").splitlines(keepends=True):
         text = line.rstrip("\n")
         if text.strip() and not text.lstrip().startswith("#") and len(text) - len(text.lstrip(" ")) < 4:
@@ -80,8 +82,12 @@ def trigger_blocks(workflow: str) -> dict[str, str]:
             if header is None or header.group(1) in found:
                 raise AssertionError(f"on: has a line that is no trigger header: {text!r}")
             current = header.group(1)
+            holds_none = header.group(2) is not None
             found[current] = ""
         elif current is not None:
+            if holds_none and text.strip() and not text.lstrip().startswith("#"):
+                # YAML refuses a block under a one-line value.
+                raise AssertionError(f"on: has a line under '{current}: {{}}': {text!r}")
             found[current] += line
         elif text.strip() and not text.lstrip().startswith("#"):
             raise AssertionError(f"on: has a setting before any trigger: {text!r}")
@@ -134,7 +140,9 @@ def run_script(step: str, key_indent: str) -> str:
     deeper copy of the line, such as one in another key's block scalar, and a
     commented-out one do not count, so a step that lost its `run:` raises
     ValueError instead of reading another block. A line left of the block's
-    own indent but right of `key_indent`, which YAML refuses, raises too."""
+    own indent but right of `key_indent`, which YAML refuses, raises too, and
+    so does a tab in the indent at or left of `key_indent`. A tab past the
+    block's indent is part of the script."""
     header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|(?:[ \t]+(?:#.*)?)?\n", step)
     if header is None:
         raise ValueError(f"no step line {key_indent + 'run: |'!r}")
@@ -142,6 +150,7 @@ def run_script(step: str, key_indent: str) -> str:
     block_indent: int | None = None
     for line in step[header.end() :].splitlines():
         if line.strip() and not line.startswith(f"{key_indent} "):
+            space_indent(line)
             break
         if line.strip():
             indent = len(line) - len(line.lstrip(" "))
@@ -177,9 +186,11 @@ def first_code_line(text: str, needle: str, start: int = 0, end: int | None = No
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:
-    """Match the line `key:` at `indent`, with an optional space and text after
-    the colon, and its newline if it has one."""
-    return re.compile(rf"^{indent}{re.escape(key)}:(?: .*)?$\n?", re.MULTILINE)
+    """Match the line `key:` at `indent` that opens a block, maybe with a
+    comment after whitespace, and its newline if it has one. A one-line value,
+    such as `concurrency: my-group`, opens no block, since YAML refuses a
+    block under it, and a `#` glued to the colon is part of the key."""
+    return re.compile(rf"^{indent}{re.escape(key)}:(?:[ \t]+(?:#.*)?)?$\n?", re.MULTILINE)
 
 
 def top_level_span(workflow: str, key: str) -> tuple[int, int]:
@@ -237,6 +248,77 @@ def space_indent(line: str) -> int:
     return len(lead)
 
 
+def _split_quoted(text: str) -> tuple[str, str] | None:
+    """(value, rest after the closing quote) for `text`, which starts with a
+    single or double quote, or None when the quote does not close in `text`.
+    `''` in single quotes is one quote, and a backslash in double quotes
+    keeps the next character, as YAML reads them."""
+    quote = text[0]
+    i = 1
+    out: list[str] = []
+    while i < len(text):
+        ch = text[i]
+        if quote == "'" and ch == "'":
+            if text[i + 1 : i + 2] == "'":
+                out.append("'")
+                i += 2
+                continue
+            return "".join(out), text[i + 1 :]
+        if quote == '"' and ch == "\\":
+            if i + 1 >= len(text):
+                return None
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if quote == '"' and ch == '"':
+            return "".join(out), text[i + 1 :]
+        out.append(ch)
+        i += 1
+    return None
+
+
+def _key_line_value(line: str, indent: str, key: str, what: str) -> str:
+    """The value of `line`, a whole `key:` line at `indent`, with a comment
+    after whitespace left out, so `key: # note` and `key: ` are empty. A `#`
+    glued to a word stays in the value, as YAML reads it, and so does a `#`
+    inside a quoted value, which keeps its quotes. A plain value ends at ` #`
+    even inside quote marks, as YAML reads it. A line with more after the
+    colon, such as `key:#note`, which YAML does not read as the key, a quote
+    that does not close on the line, and text after the closing quote that is
+    no comment, raise, naming the line as a `what`."""
+    whole = re.fullmatch(rf"{re.escape(indent)}{re.escape(key)}:(?:[ \t]+(.*?))?[ \t]*", line)
+    if whole is None:
+        raise AssertionError(f"not a whole {key}: {what}: {line!r}")
+    value = whole.group(1) or ""
+    if value[:1] in ("'", '"'):
+        quoted = _split_quoted(value)
+        if quoted is None:
+            raise AssertionError(f"an unclosed quote in a {key}: {what}: {line!r}")
+        after = quoted[1]
+        if after and re.match(r"[ \t]+#", after) is None:
+            raise AssertionError(f"text after a quoted {key}: {what}: {line!r}")
+        return value[: len(value) - len(after)]
+    return "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
+
+
+def key_value(text: str, indent: str, key: str) -> str | None:
+    """The one-line value of the `key:` line at exactly `indent` in `text`,
+    or None when there is none. It is empty when YAML reads no value there,
+    as after `name: # shown`; it never reads the next line. A deeper copy of
+    the key is not it. A line that starts with the key but is no whole key
+    line, such as `name:#note`, and a second `key:` line, both of which YAML
+    reads otherwise or refuses, raise."""
+    found: str | None = None
+    for line in text.splitlines():
+        if not line.startswith(f"{indent}{key}:"):
+            continue
+        value = _key_line_value(line, indent, key, "line")
+        if found is not None:
+            raise AssertionError(f"a second {key}: key: {line!r}")
+        found = value
+    return found
+
+
 def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     """The `permissions:` key at exactly `indent` in `text`, or None when there
     is none: its one-line value under `""`, or each `key: value` line of its
@@ -253,13 +335,9 @@ def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     for index, line in enumerate(lines):
         if not line.startswith(f"{indent}permissions:"):
             continue
-        header = re.fullmatch(rf"{indent}permissions:(?:[ \t]+(.*?))?[ \t]*", line)
-        if header is None:
-            raise AssertionError(f"not a whole permissions: header: {line!r}")
+        value = _key_line_value(line, indent, "permissions", "header")
         if found is not None:
             raise AssertionError(f"a second permissions: key: {line!r}")
-        value = header.group(1) or ""
-        value = "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
         found = {"": value} if value else {}
         for entry in lines[index + 1 :]:
             if not entry.strip() or entry.lstrip().startswith("#"):
@@ -465,28 +543,10 @@ class _Reader:
 
     def quoted(self, text: str) -> tuple[str, str]:
         """(value, rest after the closing quote) for a quoted scalar."""
-        quote = text[0]
-        i = 1
-        out: list[str] = []
-        while i < len(text):
-            ch = text[i]
-            if quote == "'" and ch == "'":
-                if text[i + 1 : i + 2] == "'":
-                    out.append("'")
-                    i += 2
-                    continue
-                return "".join(out), text[i + 1 :]
-            if quote == '"' and ch == "\\":
-                if i + 1 >= len(text):
-                    break
-                out.append(text[i : i + 2])
-                i += 2
-                continue
-            if quote == '"' and ch == '"':
-                return "".join(out), text[i + 1 :]
-            out.append(ch)
-            i += 1
-        raise self.fail("an unclosed quote (a quoted scalar must close on its line here)")
+        found = _split_quoted(text)
+        if found is None:
+            raise self.fail("an unclosed quote (a quoted scalar must close on its line here)")
+        return found
 
     def scalar(self, text: str, line: int) -> object:
         if text[:1] in ("'", '"'):

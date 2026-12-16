@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -336,6 +337,9 @@ fn noteBlock(shell: anytype, index: usize) void {
 /// of order.
 pub var entry_index_maps_for_test: usize = 0;
 
+/// In test builds, the walks over the entries that `EntryIndex.init` made.
+threadlocal var entry_index_builds_for_test: usize = 0;
+
 /// Every entry id a block's compact render can show a line on: its first
 /// entry, its live and source entries, its lines' own entries, and its
 /// pruned ranges' anchors (`renderCompactCommandOutputWithProcessPresentation`).
@@ -439,6 +443,7 @@ pub const EntryIndex = struct {
         start: usize,
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !EntryIndex {
+        if (builtin.is_test) entry_index_builds_for_test += 1;
         var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
         var previous: ?u32 = null;
         for (entries[start..]) |entry| {
@@ -738,9 +743,10 @@ fn applyPreparedCommandOutputMutationAt(
         ),
         .overflow_fragment => |block_index| blk: {
             std.debug.assert(block_index < shell.notebook.command_output_blocks.items.len);
-            noteBlock(shell, block_index);
-            shell.notebook.command_output_blocks.items[block_index]
-                .overflow_record_visible[commandStreamIndex(stream)] = true;
+            const visible = &shell.notebook.command_output_blocks.items[block_index]
+                .overflow_record_visible[commandStreamIndex(stream)];
+            if (!visible.*) noteBlock(shell, block_index);
+            visible.* = true;
             requestTranscriptPaint(
                 shell,
                 commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
@@ -1023,7 +1029,6 @@ fn decodeCommandOutput(
     setCommandOutputRenderPolicy(shell, styles);
 
     const command_block_index = try ensureOpenCommandOutputBlock(shell, alloc, lifecycle_id);
-    noteBlock(shell, command_block_index);
     const Shell = @TypeOf(shell.*);
     var sink = CommandOutputRecordSink(Shell){
         .shell = shell,
@@ -1353,6 +1358,36 @@ pub fn flushCommandOutputSummaryDetached(
     if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
     if (was_displayed) shell.notebook.command_output_display = .{};
+    // The block's entries wait for the resume's finish step to sync them.
+    markCommandEntriesUnsynced(shell);
+}
+
+/// Notes that some block's entries no longer show what it renders, so the
+/// next sync syncs every block.
+fn markCommandEntriesUnsynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = null;
+}
+
+/// What every block's entries were last rendered for: the columns and the
+/// styles. A change to either changes every block's render.
+fn commandEntriesSyncKey(shell: anytype) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    std.hash.autoHash(&hasher, cols);
+    std.hash.autoHashStrat(&hasher, shell.command_output_render, .Deep);
+    return hasher.final();
+}
+
+fn noteCommandEntriesSynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = commandEntriesSyncKey(shell);
+}
+
+/// Whether every block's entries show what it renders now, so a write that
+/// changed one block needs to sync only that block.
+fn commandEntriesSynced(shell: anytype) bool {
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) return false;
+    const key = shell.notebook.command_entries_sync_key orelse return false;
+    return key == commandEntriesSyncKey(shell);
 }
 
 fn finishCommandOutputBlock(
@@ -1364,11 +1399,8 @@ fn finishCommandOutputBlock(
 ) !void {
     const Shell = @TypeOf(shell.*);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
-        // The decoder's finish changes the block as it goes, with no undo,
-        // so the note comes before it.
-        if (streamHasSomethingToFinish(&shell.notebook.command_output_blocks.items[block_index], stream)) {
-            noteBlock(shell, block_index);
-        }
+        // The decoder's finish changes the block as it goes, with no undo;
+        // the sink notes the block before its first change.
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
             .alloc = alloc,
@@ -1393,26 +1425,26 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
-        var block = &shell.notebook.command_output_blocks.items[block_index];
-        block.open_line_indices[stream_index] = null;
-        if (block.overflow_open_records[stream_index] and
-            !block.overflow_record_visible[stream_index])
-        {
-            block.total_lines -|= 1;
-        }
-        block.overflow_open_records[stream_index] = false;
-        block.overflow_record_visible[stream_index] = false;
+        closeOpenRecord(shell, block_index, stream_index);
     }
 }
 
-/// True when finishing `stream` changes `block`: its decoder holds bytes, or
-/// one of its records is still open.
-fn streamHasSomethingToFinish(block: *const CommandOutputBlock, stream: command_output_content.Stream) bool {
-    const index = commandStreamIndex(stream);
-    return !block.decoders[streamIndex(stream)].isIdle() or
-        block.open_line_indices[index] != null or
-        block.overflow_open_records[index] or
-        block.overflow_record_visible[index];
+/// Ends the stream's open record, and notes the block only when it had one.
+fn closeOpenRecord(shell: anytype, block_index: usize, stream_index: usize) void {
+    var block = &shell.notebook.command_output_blocks.items[block_index];
+    const has_open_record = block.open_line_indices[stream_index] != null or
+        block.overflow_open_records[stream_index] or
+        block.overflow_record_visible[stream_index];
+    if (!has_open_record) return;
+    noteBlock(shell, block_index);
+    block.open_line_indices[stream_index] = null;
+    if (block.overflow_open_records[stream_index] and
+        !block.overflow_record_visible[stream_index])
+    {
+        block.total_lines -|= 1;
+    }
+    block.overflow_open_records[stream_index] = false;
+    block.overflow_record_visible[stream_index] = false;
 }
 
 fn discardEmptyProvisionalRecord(
@@ -1455,9 +1487,82 @@ fn discardEmptyProvisionalRecord(
     }
 }
 
+/// The ids a trim takes out of a block's two id lists: one use of each id
+/// for each dropped line, sorted, with a flag for each use and list.
+const IdRemovals = struct {
+    ids: []u32,
+    taken: std.EnumArray(IdList, []bool),
+
+    const IdList = enum { live, source };
+
+    fn init(alloc: Allocator, dropped: []const ?u32) !IdRemovals {
+        var count: usize = 0;
+        for (dropped) |id| count += @intFromBool(id != null);
+        const ids = try alloc.alloc(u32, count);
+        errdefer alloc.free(ids);
+        const live_taken = try alloc.alloc(bool, count);
+        errdefer alloc.free(live_taken);
+        const source_taken = try alloc.alloc(bool, count);
+        var filled: usize = 0;
+        for (dropped) |maybe_id| if (maybe_id) |id| {
+            ids[filled] = id;
+            filled += 1;
+        };
+        sort_utils.sort(u32, ids, {}, std.sort.asc(u32));
+        @memset(live_taken, false);
+        @memset(source_taken, false);
+        return .{ .ids = ids, .taken = .init(.{ .live = live_taken, .source = source_taken }) };
+    }
+
+    fn deinit(self: *IdRemovals, alloc: Allocator) void {
+        alloc.free(self.ids);
+        for (self.taken.values) |taken| alloc.free(taken);
+    }
+
+    /// Takes one use of `id` for list `which`, when one is left.
+    fn take(self: *IdRemovals, id: u32, which: IdList) bool {
+        const taken = self.taken.get(which);
+        var low: usize = 0;
+        var high = self.ids.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.ids[middle] < id) low = middle + 1 else high = middle;
+        }
+        while (low < self.ids.len and self.ids[low] == id) : (low += 1) {
+            if (taken[low]) continue;
+            taken[low] = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// Removes from `ids`, in one pass, the first uses of each id that
+/// `removals` holds for list `which`: what calling `removeEntryId` once for
+/// each use does, without a scan and a shift for each call. It allocates
+/// nothing.
+fn removeEachIdsFirstUses(ids: *std.ArrayList(u32), removals: *IdRemovals, which: IdRemovals.IdList) void {
+    if (removals.ids.len == 0) return;
+    var kept: usize = 0;
+    for (ids.items) |id| {
+        if (builtin.is_test) id_list_steps_for_test += 1;
+        if (removals.take(id, which)) continue;
+        ids.items[kept] = id;
+        kept += 1;
+    }
+    ids.shrinkRetainingCapacity(kept);
+}
+
+/// Id list elements read or moved by `removeEachIdsFirstUses` and
+/// `removeEntryId`, in tests.
+threadlocal var id_list_steps_for_test: usize = 0;
+
 fn removeEntryId(ids: *std.ArrayList(u32), entry_id: u32) void {
     for (ids.items, 0..) |candidate, index| {
+        if (builtin.is_test) id_list_steps_for_test += 1;
         if (candidate != entry_id) continue;
+        // The removal shifts every id after it.
+        if (builtin.is_test) id_list_steps_for_test += ids.items.len - index - 1;
         _ = ids.orderedRemove(index);
         return;
     }
@@ -1580,6 +1685,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
         pending_line_index: ?usize = null,
         pending_bytes: std.ArrayList(u8) = .empty,
         undo: ?*DecodeUndo = null,
+        block_noted: bool = false,
 
         const Self = @This();
         const RecordTarget = union(enum) {
@@ -1592,13 +1698,16 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const target = try self.ensureOpenRecord();
             switch (target) {
                 .dropped => {
-                    self.shell.notebook.command_output_blocks.items[self.block_index]
-                        .overflow_record_visible[commandStreamIndex(self.stream)] = true;
+                    const visible = &self.shell.notebook.command_output_blocks.items[self.block_index]
+                        .overflow_record_visible[commandStreamIndex(self.stream)];
+                    if (!visible.*) self.noteChange();
+                    visible.* = true;
                     return;
                 },
                 .retained => |line_index| {
                     var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
                     const stream_index = commandStreamIndex(self.stream);
+                    if (!block.lines.items[line_index].visible) self.noteChange();
                     block.lines.items[line_index].visible = true;
                     if (block.overflow_open_records[stream_index]) return;
                     if (self.pending_line_index != null and
@@ -1614,6 +1723,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                     );
                     if (!self.canRetain(pending_len)) {
                         try self.flushPending();
+                        self.noteChange();
                         self.traceOverflowTransition(block.retention_overflow);
                         block.retention_overflow = true;
                         block.overflow_line_index = if (block.overflow_line_index) |index|
@@ -1632,6 +1742,9 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const target = try self.ensureOpenRecord();
             const stream_index = commandStreamIndex(self.stream);
             try self.flushPending();
+            // An open record always ends here: a retained one clears its line
+            // index, and a dropped one its overflow mark.
+            self.noteChange();
             switch (target) {
                 .retained => |line_index| {
                     const line = &self.shell.notebook.command_output_blocks.items[self.block_index]
@@ -1658,6 +1771,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 // but it is still the same logical record after a bare CR.
                 // Keep the open marker so the replacement bytes do not count
                 // a second record.
+                if (block.overflow_record_visible[stream_index]) self.noteChange();
                 block.overflow_record_visible[stream_index] = false;
                 return;
             };
@@ -1669,6 +1783,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             }
             const old_text = block.lines.items[line_index].text;
             const replacement = try self.alloc.alloc(u8, 0);
+            self.noteChange();
             block.lines.items[line_index].text = replacement;
             self.releaseText(old_text);
             block.lines.items[line_index].terminated = false;
@@ -1692,7 +1807,9 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             if (block.overflow_open_records[stream_index]) return .dropped;
 
             const record_ordinal = block.total_lines;
-            block.total_lines = try std.math.add(usize, block.total_lines, 1);
+            const total_lines = try std.math.add(usize, block.total_lines, 1);
+            self.noteChange();
+            block.total_lines = total_lines;
             const entry_descriptor_bytes: usize = if (self.record)
                 command_output_entry_descriptor_bytes +|
                     command_output_source_id_descriptor_bytes
@@ -1770,6 +1887,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             );
             @memcpy(replacement[0..old_text.len], old_text);
             @memcpy(replacement[old_text.len..], self.pending_bytes.items);
+            self.noteChange();
             self.releaseText(old_text);
             block.lines.items[line_index].text = replacement;
             block.retained_text_bytes = try std.math.add(
@@ -1777,6 +1895,17 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 block.retained_text_bytes,
                 self.pending_bytes.items.len,
             );
+        }
+
+        /// Notes the block before the sink's first change to it, so a decode
+        /// that changes nothing, or fails before it does, leaves the dirty
+        /// floor as it was
+        /// (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
+        /// `Fail`).
+        fn noteChange(self: *Self) void {
+            if (self.block_noted) return;
+            self.block_noted = true;
+            noteBlock(self.shell, self.block_index);
         }
 
         fn releaseText(self: *Self, text: []u8) void {
@@ -1898,7 +2027,7 @@ fn consolidateCommandOutputBlock(
 
     try sealCommandOutputBlock(shell, alloc, index);
 
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    _ = try syncCommandOutputBlockEntriesAt(shell, alloc, index);
 
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(
@@ -1924,10 +2053,12 @@ fn sealCommandOutputBlock(
 ) !void {
     var block = &shell.notebook.command_output_blocks.items[index];
     try block.source_entry_ids.ensureUnusedCapacity(alloc, block.live_entry_ids.items.len);
-    noteBlock(shell, index);
+    const entry_id = firstHeldSourceEntryId(shell, block.*) orelse
+        firstHeldEntryId(shell, block.live_entry_ids.items) orelse
+        firstHeldPrunedAnchor(shell, block.*);
+    if (block.live_entry_ids.items.len > 0 or block.entry_id != entry_id) noteBlock(shell, index);
     block.source_entry_ids.appendSliceAssumeCapacity(block.live_entry_ids.items);
     block.live_entry_ids.clearRetainingCapacity();
-    const entry_id = firstHeldSourceEntryId(shell, block.*) orelse firstHeldPrunedAnchor(shell, block.*);
     block.entry_id = entry_id;
     if (entry_id) |id| {
         if (comptime @hasDecl(@TypeOf(shell.*), "attachCommandOutputEntryForLifecycle")) {
@@ -1950,7 +2081,11 @@ fn sealCommandOutputBlock(
 }
 
 fn firstHeldSourceEntryId(shell: anytype, block: CommandOutputBlock) ?u32 {
-    for (block.source_entry_ids.items) |entry_id| {
+    return firstHeldEntryId(shell, block.source_entry_ids.items);
+}
+
+fn firstHeldEntryId(shell: anytype, entry_ids: []const u32) ?u32 {
+    for (entry_ids) |entry_id| {
         if (rawEntryIndex(shell, entry_id) != null) return entry_id;
     }
     return null;
@@ -2013,6 +2148,14 @@ pub fn commandBlockOwnsEntry(block: CommandOutputBlock, entry_id: u32) bool {
 pub fn commandBlockOwnsDetailOutput(block: CommandOutputBlock, detail: transcript_blocks.ToolDetailRecord) bool {
     const entry_id = detail.command_output_entry_id orelse return false;
     return commandBlockOwnsEntry(block, entry_id);
+}
+
+/// Whether `detail` is `block`'s tool detail: the one with the block's
+/// lifecycle, or, for a block that no lifecycle owns, one that names an
+/// entry of the block as its output.
+pub fn isCommandBlockDetail(block: CommandOutputBlock, detail: transcript_blocks.ToolDetailRecord) bool {
+    if (block.lifecycle_id) |lifecycle_id| return sameLifecycleId(detail.lifecycle_id, lifecycle_id);
+    return commandBlockOwnsDetailOutput(block, detail);
 }
 
 fn commandEntriesShareRun(
@@ -2949,39 +3092,35 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     }
     if (keep_end == 0 or keep_end >= block.lines.items.len) return false;
 
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    for (shell.notebook.entries.items, 0..) |entry, entry_idx| {
-        if (entry != .raw_bytes) continue;
-        const res = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
-        if (!res.found_existing) res.value_ptr.* = entry_idx;
-    }
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
 
     const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
     defer alloc.free(tail_entry_ids);
     for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
         tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
     }
+    // Every allocation comes before the block changes.
+    var removals = try IdRemovals.init(alloc, tail_entry_ids);
+    defer removals.deinit(alloc);
 
     noteBlock(shell, index);
     for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
         std.debug.assert(block.retained_text_bytes >= line.text.len);
         block.retained_text_bytes -= line.text.len;
         alloc.free(line.text);
-        if (entry_id) |id| {
-            if (entry_indices.get(id)) |entry_idx| {
-                var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
-                raw.tail_trimmed = true;
-                raw.trimmed_rows +|= 1;
-                if (raw.bytes.len > 0) {
-                    alloc.free(raw.bytes);
-                    raw.bytes = &.{};
-                }
-            }
-            removeEntryId(&block.live_entry_ids, id);
-            removeEntryId(&block.source_entry_ids, id);
-        }
+        const id = entry_id orelse continue;
+        const entry_idx = entry_index.get(id) orelse continue;
+        if (shell.notebook.entries.items[entry_idx] != .raw_bytes) continue;
+        var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
+        raw.tail_trimmed = true;
+        raw.trimmed_rows +|= 1;
+        if (raw.bytes.len == 0) continue;
+        alloc.free(raw.bytes);
+        raw.bytes = &.{};
     }
+    removeEachIdsFirstUses(&block.live_entry_ids, &removals, .live);
+    removeEachIdsFirstUses(&block.source_entry_ids, &removals, .source);
     for (&block.open_line_indices) |*open_index| {
         if (open_index.*) |open| {
             if (open >= keep_end) open_index.* = null;
@@ -2994,7 +3133,8 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     block.lines.shrinkAndFree(alloc, keep_end);
     block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
     block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    // The trim changed entries' bytes only, so the index still holds.
+    _ = try syncBlockEntriesAt(shell, alloc, index, &entry_index);
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "trim finished command output");
     } else {
@@ -3006,44 +3146,75 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
 }
 
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
-    if (shell.notebook.command_output_blocks.items.len == 0) return false;
-    var changed = false;
-    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    for (shell.notebook.entries.items, 0..) |entry, index| {
-        if (entry != .raw_bytes) continue;
-        const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
-        if (!result.found_existing) result.value_ptr.* = index;
+    if (shell.notebook.command_output_blocks.items.len == 0) {
+        noteCommandEntriesSynced(shell);
+        return false;
     }
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
+    return syncEveryBlockEntries(shell, alloc, &entry_index);
+}
+
+fn syncEveryBlockEntries(shell: anytype, alloc: Allocator, entry_index: *const EntryIndex) !bool {
+    var changed = false;
     for (shell.notebook.command_output_blocks.items) |block| {
-        var projection = try renderCompactCommandOutputWithProcessPresentation(
-            alloc,
-            block,
-            shell.command_output_render,
-            cols,
-            processPresentationForBlock(shell, block),
-        );
-        defer projection.deinit(alloc);
-        for (block.lines.items, 0..) |_, line_index| {
-            const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                entry_id,
-                &entry_indices,
-            ) or changed;
-        }
-        for (block.pruned_ranges.items) |range| {
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                range.anchor_entry_id,
-                &entry_indices,
-            ) or changed;
-        }
+        changed = try syncBlockEntries(shell, alloc, block, entry_index) or changed;
+    }
+    noteCommandEntriesSynced(shell);
+    return changed;
+}
+
+/// `syncCommandOutputBlockEntries` for the one block at `index`, after a
+/// write that changed only that block: every other block's entries already
+/// show what it renders, unless the columns or styles changed since the
+/// last full sync or a write noted otherwise (`markCommandEntriesUnsynced`),
+/// and then it syncs every block. Test builds check that with a full sync.
+pub fn syncCommandOutputBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize) !bool {
+    if (index >= shell.notebook.command_output_blocks.items.len) {
+        return if (commandEntriesSynced(shell)) false else syncCommandOutputBlockEntries(shell, alloc);
+    }
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
+    return syncBlockEntriesAt(shell, alloc, index, &entry_index);
+}
+
+/// `syncCommandOutputBlockEntriesAt` for a block that exists, with an index
+/// of the notebook's entries the caller built and has not moved since.
+fn syncBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize, entry_index: *const EntryIndex) !bool {
+    if (!commandEntriesSynced(shell)) return syncEveryBlockEntries(shell, alloc, entry_index);
+    const changed = try syncBlockEntries(shell, alloc, shell.notebook.command_output_blocks.items[index], entry_index);
+    if (builtin.is_test) {
+        const counted = block_syncs_for_test;
+        defer block_syncs_for_test = counted;
+        const builds = entry_index_builds_for_test;
+        defer entry_index_builds_for_test = builds;
+        if (try syncCommandOutputBlockEntries(shell, alloc)) return error.TestOtherBlockOutOfSync;
+    }
+    return changed;
+}
+
+/// Blocks `syncBlockEntries` rendered, in tests, leaving out the full sync
+/// that checks `syncCommandOutputBlockEntriesAt`.
+threadlocal var block_syncs_for_test: usize = 0;
+
+fn syncBlockEntries(shell: anytype, alloc: Allocator, block: CommandOutputBlock, entry_index: *const EntryIndex) !bool {
+    if (builtin.is_test) block_syncs_for_test += 1;
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    var projection = try renderCompactCommandOutputWithProcessPresentation(
+        alloc,
+        block,
+        shell.command_output_render,
+        cols,
+        processPresentationForBlock(shell, block),
+    );
+    defer projection.deinit(alloc);
+    var changed = false;
+    for (block.lines.items, 0..) |_, line_index| {
+        const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
+        changed = try syncCommandOutputEntry(shell, alloc, projection, entry_id, entry_index) or changed;
+    }
+    for (block.pruned_ranges.items) |range| {
+        changed = try syncCommandOutputEntry(shell, alloc, projection, range.anchor_entry_id, entry_index) or changed;
     }
     return changed;
 }
@@ -3053,19 +3224,20 @@ fn syncCommandOutputEntry(
     alloc: Allocator,
     projection: CommandOutputProjection,
     entry_id: u32,
-    entry_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    entry_index: *const EntryIndex,
 ) !bool {
     const desired = projection.bytesForEntry(entry_id) orelse "";
-    const entry_index = entry_indices.get(entry_id) orelse return false;
-    var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    const index = entry_index.get(entry_id) orelse return false;
+    if (shell.notebook.entries.items[index] != .raw_bytes) return false;
+    var raw = &shell.notebook.entries.items[index].raw_bytes;
     const bytes_change = !std.mem.eql(u8, raw.bytes, desired);
     // The copy is the only step that can fail, so it comes before the
     // entry or its notes change.
     const replacement: ?[]u8 = if (bytes_change) try alloc.dupe(u8, desired) else null;
-    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
+    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, index);
     raw.class = .command_output;
     const bytes = replacement orelse return false;
-    derived.noteRowsAt(&shell.notebook, entry_index);
+    derived.noteRowsAt(&shell.notebook, index);
     alloc.free(raw.bytes);
     raw.bytes = bytes;
     return true;
@@ -3239,13 +3411,12 @@ test "a command output entry's sync that fails an allocation leaves its class, i
     defer projection.deinit(alloc);
     try projection.bytes.appendSlice(alloc, "new\n");
     try projection.entries.append(alloc, .{ .entry_id = 1, .byte_start = 0, .byte_end = 4 });
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    try entry_indices.put(alloc, 1, 0);
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
     shell.notebook.derived.settle();
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_indices));
+    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_index));
     const raw = shell.notebook.entries.items[0].raw_bytes;
     try std.testing.expectEqual(transcript_blocks.RawEntryClass.tool_status, raw.class);
     try std.testing.expectEqualStrings("old\n", raw.bytes);
@@ -3380,6 +3551,7 @@ fn testNotebookText(runtime: *const FloorTestRuntime, alloc: Allocator) ![]u8 {
     }
     for (runtime.notebook.command_output_blocks.items) |block| {
         try writer.print("block {?d} total={d} retained={d} open={any} trimmed={} live={any} source={any}\n", .{ block.entry_id, block.total_lines, block.retained_text_bytes, block.open_line_indices, block.tail_trimmed, block.live_entry_ids.items, block.source_entry_ids.items });
+        try writer.print("overflow open={any} visible={any} retention={} at={?d}\n", .{ block.overflow_open_records, block.overflow_record_visible, block.retention_overflow, block.overflow_line_index });
         for (block.lines.items) |line| try writer.print("line {s} {} {} {?d}\n", .{ line.text, line.visible, line.terminated, line.entry_id });
         for (block.pruned_ranges.items) |range| try writer.print("pruned {d} {d}..{d}\n", .{ range.anchor_entry_id, range.start_record, range.end_record });
     }
@@ -3510,6 +3682,50 @@ fn finishFirstBlock(runtime: *FloorTestRuntime, alloc: Allocator) !void {
     try finishCommandOutputBlock(runtime, alloc, 0, true, null);
 }
 
+fn writePartWithNoUndo(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    var metrics: Metrics = .{};
+    _ = try writeCommandOutputChunkUncommitted(runtime, alloc, &metrics, floor_test_styles, null, .stdout, "o", true);
+}
+
+/// Writes past the block's cap with an open record of a line the block drops,
+/// whose fragment already shows.
+fn writeVisibleDroppedFragment(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try writeTestOutput(runtime, alloc, "kept\n");
+    runtime.notebook.command_output_block_cap = commandOutputBlockRetainedBytes(runtime.notebook.command_output_blocks.items[0]);
+    try writeTestOutput(runtime, alloc, "dropped\rreplacement");
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expect(block.overflow_open_records[0] and block.overflow_record_visible[0]);
+}
+
+fn writeDroppedFragment(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    var metrics: Metrics = .{};
+    _ = try writeCommandOutputChunkUncommitted(runtime, alloc, &metrics, floor_test_styles, null, .stdout, "more", true);
+}
+
+test "a seal of a block sealed before leaves the dirty floor as it was" {
+    // #6578's deep review: the seal noted the block when it had nothing
+    // left to move.
+    try expectWriteNotesOnlyChanges(finishThreeLines, sealFirstBlock);
+}
+
+test "a finish of a block with no open record leaves the dirty floor as it was" {
+    // #6578's deep review: the finish noted the block before its decoders'
+    // finish and again after each stream, whether or not either changed it.
+    try expectWriteNotesOnlyChanges(writeThreeLines, finishFirstBlock);
+}
+
+test "a decoded write that fails an allocation before it changes the block leaves the dirty floor as it was" {
+    // #6578's deep review: the write with no undo noted the block before the
+    // sink's first allocation.
+    try expectWriteNotesOnlyChanges(writeLineAndPart, writePartWithNoUndo);
+}
+
+test "a fragment of a dropped line that already shows leaves the dirty floor as it was" {
+    // #6578's deep review: the fragment noted the block when its record
+    // already showed.
+    try expectWriteNotesOnlyChanges(writeVisibleDroppedFragment, writeDroppedFragment);
+}
+
 test "a finish of a block whose streams finished already leaves the dirty floor as it was" {
     // #6571's deep review: the finish noted the block before it knew that a
     // stream had anything to finish.
@@ -3604,4 +3820,111 @@ test "every line with an entry makes the bound exact" {
     for (0..5) |index| try block.lines.append(alloc, .{ .stream = .stderr, .text = &bound_test_empty_text, .entry_id = @intCast(index) });
     block.retained_text_bytes = 17;
     try std.testing.expectEqual(commandOutputBlockRetainedBytes(block), commandOutputBlockRetainedBytesBound(block));
+}
+
+test "a command's end syncs only its own block's entries" {
+    const alloc = testing_allocator.no_resize;
+    var runtime: FloorTestRuntime = .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    for (0..30) |_| try finishThreeLines(&runtime, alloc);
+    try writeTestOutput(&runtime, alloc, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const blocks = runtime.notebook.command_output_blocks.items.len;
+    try std.testing.expect(blocks >= 2);
+
+    block_syncs_for_test = 0;
+    var metrics: Metrics = .{};
+    try runtime.flushCommandOutputSummary(alloc, &metrics, floor_test_styles, true);
+    try std.testing.expectEqual(@as(usize, 1), block_syncs_for_test);
+
+    block_syncs_for_test = 0;
+    _ = try trimFinishedCommandOutputBlock(&runtime, alloc, runtime.notebook.command_output_blocks.items.len - 1);
+    try std.testing.expect(block_syncs_for_test <= 1);
+}
+
+test "a finished command's trim takes its dropped lines' ids out in one pass" {
+    const alloc = testing_allocator.no_resize;
+    var runtime: FloorTestRuntime = .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    const line_count = 2_000;
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    for (0..line_count) |index| try text.writer.print("line-{d}\n", .{index});
+    try finishOutput(&runtime, alloc, text.written());
+
+    // What removing each dropped line's id one call at a time leaves.
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    var expected_live: std.ArrayList(u32) = .empty;
+    defer expected_live.deinit(std.testing.allocator);
+    try expected_live.appendSlice(std.testing.allocator, block.live_entry_ids.items);
+    var expected_source: std.ArrayList(u32) = .empty;
+    defer expected_source.deinit(std.testing.allocator);
+    try expected_source.appendSlice(std.testing.allocator, block.source_entry_ids.items);
+    for (compact_output_row_limit..block.lines.items.len) |line_index| {
+        const id = commandOutputLineEntryId(block.*, line_index) orelse continue;
+        removeEntryId(&expected_live, id);
+        removeEntryId(&expected_source, id);
+    }
+
+    id_list_steps_for_test = 0;
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&runtime, alloc, 0));
+    const trimmed = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.lines.items.len);
+    try std.testing.expectEqualSlices(u32, expected_live.items, trimmed.live_entry_ids.items);
+    try std.testing.expectEqualSlices(u32, expected_source.items, trimmed.source_entry_ids.items);
+    // Each list is read once, not shifted once for each dropped line.
+    try std.testing.expect(id_list_steps_for_test <= 2 * (line_count + compact_output_row_limit));
+}
+
+test "removing ids in one pass matches removing them one at a time" {
+    const alloc = std.testing.allocator;
+    const start = [_]u32{ 4, 7, 7, 9, 4, 12, 7, 15 };
+    var removals = try IdRemovals.init(alloc, &.{ 7, 99, 4, 7 });
+    defer removals.deinit(alloc);
+
+    var one_pass: std.ArrayList(u32) = .empty;
+    defer one_pass.deinit(alloc);
+    try one_pass.appendSlice(alloc, &start);
+    removeEachIdsFirstUses(&one_pass, &removals, .live);
+
+    var one_at_a_time: std.ArrayList(u32) = .empty;
+    defer one_at_a_time.deinit(alloc);
+    try one_at_a_time.appendSlice(alloc, &start);
+    for ([_]u32{ 7, 7, 4, 99 }) |id| removeEntryId(&one_at_a_time, id);
+
+    try std.testing.expectEqualSlices(u32, one_at_a_time.items, one_pass.items);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 4, 12, 7, 15 }, one_pass.items);
+}
+
+test "each id list takes its own uses of a dropped id" {
+    const alloc = std.testing.allocator;
+    var removals = try IdRemovals.init(alloc, &.{ 7, null, 7 });
+    defer removals.deinit(alloc);
+
+    try std.testing.expect(removals.take(7, .live));
+    try std.testing.expect(removals.take(7, .live));
+    try std.testing.expect(!removals.take(7, .live));
+    try std.testing.expect(removals.take(7, .source));
+    try std.testing.expect(removals.take(7, .source));
+    try std.testing.expect(!removals.take(7, .source));
+    try std.testing.expect(!removals.take(8, .source));
+}
+
+test "a finished command's trim walks the notebook's entries once" {
+    const alloc = testing_allocator.no_resize;
+    for ([_]bool{ true, false }) |synced| {
+        var runtime: FloorTestRuntime = .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+        defer runtime.deinit(alloc);
+        try finishThreeLines(&runtime, alloc);
+        try finishEightLines(&runtime, alloc);
+        // A block other than the trimmed one makes the sync of every block
+        // read the index for a block the trim did not build it for.
+        if (!synced) markCommandEntriesUnsynced(&runtime);
+        try std.testing.expectEqual(synced, commandEntriesSynced(&runtime));
+
+        entry_index_builds_for_test = 0;
+        try std.testing.expect(try trimFinishedCommandOutputBlock(&runtime, alloc, 1));
+        try std.testing.expectEqual(@as(usize, 1), entry_index_builds_for_test);
+        try std.testing.expect(commandEntriesSynced(&runtime));
+        try std.testing.expect(!try syncCommandOutputBlockEntries(&runtime, alloc));
+    }
 }

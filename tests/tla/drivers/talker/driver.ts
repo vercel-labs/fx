@@ -71,7 +71,7 @@ const defects: { name: string; rule: string; patches: Patch[] }[] = [
   },
   {
     name: "drops-strict", rule: "RequestKept",
-    patches: [{ file: join(talkerDir, "talker.zig"), target: "const routing = model_capabilities.GatewayRouting.on(session.provider_id, session.provider_order, session.provider_strict);", planted: "const routing: model_capabilities.GatewayRouting = .{};" }],
+    patches: [{ file: join(talkerDir, "talker.zig"), target: "const routing = model_capabilities.GatewayRouting.on(connection.provider_id, connection.provider_order, connection.provider_strict);", planted: "const routing: model_capabilities.GatewayRouting = .{};" }],
   },
   {
     name: "malformed-no-usage", rule: "UsageOnce",

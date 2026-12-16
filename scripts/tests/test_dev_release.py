@@ -10,7 +10,17 @@ import textwrap
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import comment_out, has_line, step_start, top_level_block, trigger_blocks, workflow_jobs
+from scripts.tests.test_pgso_concurrency import concurrency
+from scripts.tests.workflow_text import (
+    comment_out,
+    has_line,
+    key_value,
+    permissions_entries,
+    step_start,
+    top_level_block,
+    trigger_blocks,
+    workflow_jobs,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -136,6 +146,30 @@ def has_dev_gate_input(workflow: str) -> bool:
 def job_key(job: str, key: str) -> str:
     match = re.search(rf"^    {re.escape(key)}:(.*(?:\n      .*)*)", job, re.MULTILINE)
     return "" if match is None else match.group(1).strip()
+
+
+def job_permissions(job: str) -> dict[str, str]:
+    """The scopes of the job's own `permissions:` block, read with
+    permissions_entries, or none when the job has no such key."""
+    return permissions_entries(job, "    ") or {}
+
+
+def job_name(job: str) -> str:
+    """The job's own `name:`, read with key_value, so a comment is never part
+    of it, or "" when it has none."""
+    return key_value(job, "    ", "name") or ""
+
+
+def separates_dev_gate_runs(workflow: str) -> bool:
+    """Whether the workflow's top-level concurrency gives a dev gate run a
+    group of its own and never cancels one. The group and cancel-in-progress
+    are read with concurrency, so a comment is never part of a value."""
+    group, cancel = concurrency(workflow)
+    return (
+        re.search(r"inputs\.dev_gate && format\('ci-dev-gate-\{0\}', github\.run_id\)", group) is not None
+        and "github.event_name == 'pull_request'" in cancel
+        and "!inputs.dev_gate" in cancel
+    )
 
 
 def needs(job: str) -> set[str]:
@@ -268,7 +302,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
         self.assertIn("python3 -m scripts.green_main pick", select)
-        self.assertTrue(has_line(job_key(select, "permissions"), "actions: read"))
+        self.assertEqual("read", job_permissions(select).get("actions"))
         self.assertIn("fetch-depth: 0", select)
 
     def test_the_green_build_waits_for_a_successful_pick(self) -> None:
@@ -319,7 +353,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_publish_names_and_publishes_the_commit_it_built(self) -> None:
         publish = self.jobs["publish"]
         self.assertTrue(has_line(publish, f"RELEASE_SHA: ${{{{ {HEAD_OR_GREEN} }}}}"))
-        self.assertEqual(job_key(publish, "name"), f"publish ${{{{ {HEAD_OR_GREEN} }}}}")
+        self.assertEqual(job_name(publish), f"publish ${{{{ {HEAD_OR_GREEN} }}}}")
         # The publish job runs this workflow's own scripts and reads the
         # version and the build number from the commit it publishes.
         self.assertNotIn("ref:", publish)
@@ -392,9 +426,9 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
-        permissions = job_key(publish, "permissions")
-        self.assertTrue(has_line(permissions, "actions: read"))
-        self.assertTrue(has_line(permissions, "contents: read"))
+        permissions = job_permissions(publish)
+        self.assertEqual("read", permissions.get("actions"))
+        self.assertEqual("read", permissions.get("contents"))
         decide = step_script(publish, DECIDE_STEP)
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
@@ -432,7 +466,19 @@ class DevReleaseScheduleTests(unittest.TestCase):
             with self.subTest(scope):
                 # Comment out the publish job's own line, not an earlier one.
                 broken = comment_out(publish, scope)
-                self.assertFalse(has_line(job_key(broken, "permissions"), scope))
+                self.assertNotIn(scope.split(":")[0], job_permissions(broken))
+
+    def test_the_permissions_reader_refuses_what_yaml_refuses(self) -> None:
+        # The deep review of #6524: job_key read the permissions as text, so a
+        # scope under a one-line value or a scope given twice counted.
+        self.assertEqual({"actions": "read"}, job_permissions("    permissions: # least\n      actions: read # why\n    steps:\n"))
+        self.assertEqual({}, job_permissions("    runs-on: x\n"))
+        for job, message in (
+            ("    permissions: read-all\n      actions: read\n", "under a one-line value"),
+            ("    permissions:\n      actions: write\n      actions: read\n", "appears twice"),
+        ):
+            with self.subTest(job=job), self.assertRaisesRegex(AssertionError, message):
+                job_permissions(job)
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         self.assertEqual(artifact_names(self.workflow, "actions/upload-artifact@v4"), [])
@@ -526,20 +572,32 @@ class CiDevGateTests(unittest.TestCase):
             self.assertLessEqual(needs(self.jobs[name]), DEV_GATE_JOBS, name)
 
     def test_required_checks_keep_their_names(self) -> None:
-        names = {job_key(job, "name") for job in self.jobs.values()}
+        names = {job_name(job) for job in self.jobs.values()}
         for required in ("Build & Test", "E2E (deterministic)", "Shellcheck"):
             self.assertIn(required, names)
+
+    def test_the_name_reader_reads_the_name_without_its_comment(self) -> None:
+        # The deep review of #6760: a comment after a job's `name:` read as
+        # part of the check name.
+        self.assertEqual("Build & Test", job_name("    name: Build & Test # required\n    runs-on: x\n"))
+        self.assertEqual("", job_name("    name: # none\n    runs-on: x\n"))
+        self.assertEqual("", job_name("    runs-on: x\n    steps:\n      - name: deeper\n"))
 
     def test_dev_gate_gets_its_own_concurrency_group(self) -> None:
         # A called workflow's concurrency uses the caller's github context, so
         # without its own group a scheduled gate would join the queue of the
         # push runs on main and replace the one that waits.
-        concurrency = top_level_block(self.workflow, "concurrency")
-        group = re.search(r"group: (.*)", concurrency).group(1)
-        self.assertRegex(group, r"inputs\.dev_gate && format\('ci-dev-gate-\{0\}', github\.run_id\)")
-        cancel = re.search(r"cancel-in-progress: (.*)", concurrency).group(1)
-        self.assertIn("github.event_name == 'pull_request'", cancel)
-        self.assertIn("!inputs.dev_gate", cancel)
+        self.assertTrue(separates_dev_gate_runs(self.workflow))
+
+    def test_the_concurrency_reader_reads_no_comment_as_part_of_a_value(self) -> None:
+        # The deep review of #6760: `group: (.*)` read a comment as part of
+        # the group, so a group that names the dev gate only in a comment
+        # passed.
+        group = re.search(r"(?m)^  group: .*$", self.workflow)
+        self.assertIsNotNone(group)
+        dev_gate = "inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id)"
+        broken = f"{self.workflow[: group.start()]}  group: ci-${{{{ github.ref }}}} # {dev_gate}{self.workflow[group.end() :]}"
+        self.assertFalse(separates_dev_gate_runs(broken))
 
     def test_unit_job_runs_this_test(self) -> None:
         self.assertTrue(ci_runs_module("scripts.tests.test_dev_release"), "ci.yml must run this test")

@@ -65,6 +65,7 @@ const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
+const store_file = @import("../auth/store.zig");
 const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const secret = @import("../auth/secret.zig");
@@ -745,7 +746,7 @@ const LaunchFlagMode = enum {
     around_prompt,
 };
 
-fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode: LaunchFlagMode) !GlobalLaunchArgs {
+fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, mode: LaunchFlagMode) !GlobalLaunchArgs {
     var overrides: std.ArrayList(config_runtime.context_limits.Override) = .empty;
     errdefer overrides.deinit(alloc);
     var placements: std.ArrayList(config_runtime.tool_placement.Override) = .empty;
@@ -1887,10 +1888,26 @@ fn configureCommandTrace(alloc: Allocator) void {
 /// transport would replace the runtime's cancel flag on each request
 /// (`oauth_transport.Cancellable`), so they keep the plain one. A granted
 /// login that the sign-in did not save stays kept to revoke.
-fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch) !void {
+/// A Vercel sign-in that keeps the saved login, because AI Gateway refuses
+/// the new login's team, ends with `error.NewLoginKept` and sets `kept_text`
+/// to why. The caller owns the text.
+fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch, kept_text: ?*?[]u8) !void {
     var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    // While the gateway endpoint is set, the login goes to no Gateway
+    // address, so no team is checked: the new login is saved for when the
+    // endpoint is removed, and `runLoginCommand` says the endpoint is in use.
+    const team_check: ?auth_runtime.GatewayTeamCheck = if (credentials.gatewayEndpointRefuses(.fx_login))
+        null
+    else if (cfg.provider_set.gateway.model_catalog) |catalog|
+        .{ .catalog_provider = catalog, .models_path = cfg.models_path }
+    else
+        null;
     const signed_in = switch (provider) {
-        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener),
+        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener, .{
+            .checker = if (team_check) |*check| check.checker() else null,
+            .cancel_flag = &hangup_watch.cancel,
+            .kept_text = kept_text,
+        }),
         .codex => chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .grok => grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .google => return error.GoogleLoginUsesDedicatedRunner,
@@ -1901,11 +1918,11 @@ fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.Prov
 
 /// `runProviderLogin` for `fx login`, which runs no watch of its own: stdout
 /// is watched only while the sign-in waits.
-fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
+fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, kept_text: *?[]u8) !void {
     var hangup_watch: StdoutHangupWatch = .{};
     hangup_watch.start();
     defer hangup_watch.stop();
-    try runProviderLogin(alloc, cfg, provider, &hangup_watch);
+    try runProviderLogin(alloc, cfg, provider, &hangup_watch, kept_text);
 }
 
 /// The error a sign-in that failed with `err` ends with. Once the terminal
@@ -2156,7 +2173,7 @@ fn activateProviderSelectionFallible(
         // sign-outs that earlier stopped logins kept are sent first.
         try failIfLoginTerminalHungUp();
         try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, target);
-        runProviderLogin(alloc, cfg, target, &hangup_watch) catch |err| {
+        runProviderLogin(alloc, cfg, target, &hangup_watch, null) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
@@ -3684,15 +3701,12 @@ fn runPasteSetup(
         try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(
-                alloc,
-                deps,
-                command,
-                if (err == error.StoredKeyUnsupportedForKeychain)
-                    credentials.keychain_gateway_key_unsupported_message
-                else
-                    "API key was not saved",
-            );
+            if (err == error.StoredKeyUnsupportedForKeychain) {
+                try writePasteFailure(alloc, deps, command, credentials.keychain_gateway_key_unsupported_message);
+            } else {
+                var buffer: [store_file.fix_text_bytes]u8 = undefined;
+                try writeKeyNotSaved(alloc, deps, command, credentials.storedKeyRefusalText(&buffer));
+            }
             return false;
         };
     }
@@ -3704,6 +3718,15 @@ fn runPasteSetup(
     defer alloc.free(message);
     try writeStdout(deps, message);
     return true;
+}
+
+/// A pasted key that was not saved, with why when the profile store refused
+/// the file in its place, which fx never replaces.
+fn writeKeyNotSaved(alloc: Allocator, deps: RunDeps, command: []const u8, refusal: ?[]const u8) !void {
+    const why = refusal orelse return writePasteFailure(alloc, deps, command, "API key was not saved");
+    const detail = try alloc.print("API key was not saved. {s}", .{why});
+    defer alloc.free(detail);
+    try writePasteFailure(alloc, deps, command, detail);
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
@@ -3805,8 +3828,18 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
         return runGooglePlanLogin(alloc, cfg, deps);
     }
     // Preserve the original `fx login` behavior for scripts and users.
-    runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
+    var kept_text: ?[]u8 = null;
+    defer if (kept_text) |text| alloc.free(text);
+    runProviderLoginWatched(alloc, cfg, login_provider, &kept_text) catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
+        // A Ctrl+C during the team check kept the saved login.
+        if (err == error.Interrupted) return .{ .handled_exit = 130 };
+        if (err == error.NewLoginKept) {
+            const line = try alloc.print("fx login: {s}\n", .{kept_text orelse "fx kept your earlier login."});
+            defer alloc.free(line);
+            try writeStderr(deps, line);
+            return .handled_failure;
+        }
         try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
         return .handled_failure;
     };
@@ -4026,15 +4059,12 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         try writeStderr(deps, "\n");
         deps.store_gemini_key(deps.setup_ctx, alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(
-                alloc,
-                deps,
-                command,
-                if (err == error.StoredKeyUnsupportedForKeychain)
-                    credentials.keychain_gemini_key_unsupported_message
-                else
-                    "API key was not saved",
-            );
+            if (err == error.StoredKeyUnsupportedForKeychain) {
+                try writePasteFailure(alloc, deps, command, credentials.keychain_gemini_key_unsupported_message);
+            } else {
+                var buffer: [store_file.fix_text_bytes]u8 = undefined;
+                try writeKeyNotSaved(alloc, deps, command, gemini_api_key.refusalText(&buffer));
+            }
             return false;
         };
     }
@@ -4048,6 +4078,19 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
 
 /// `fx logout google`. `revocation_transport` carries `hangup_watch`'s cancel,
 /// so a hang-up stops the disconnect's revocation, which stays kept.
+/// Why `fx logout google` left the saved Gemini API key: the file and the
+/// fix when the profile store refuses it, as fx never deletes such a file.
+fn writeGeminiKeyDeleteFailure(alloc: Allocator, deps: RunDeps) !void {
+    var buffer: [store_file.fix_text_bytes]u8 = undefined;
+    const why = gemini_api_key.refusalText(&buffer) orelse {
+        try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+        return;
+    };
+    const line = try alloc.print("fx logout: kept the saved Gemini API key. {s}\n", .{why});
+    defer alloc.free(line);
+    try writeStderr(deps, line);
+}
+
 fn runGoogleLogout(
     alloc: Allocator,
     cfg: Config,
@@ -4064,7 +4107,7 @@ fn runGoogleLogout(
             return .handled_failure;
         };
         const key_deleted = gemini_api_key.delete(alloc) catch {
-            try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+            try writeGeminiKeyDeleteFailure(alloc, deps);
             return .handled_failure;
         };
         if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -4094,7 +4137,7 @@ fn runGoogleLogout(
         return .handled_failure;
     };
     const key_deleted = gemini_api_key.delete(alloc) catch {
-        try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+        try writeGeminiKeyDeleteFailure(alloc, deps);
         return .handled_failure;
     };
     // Sign-outs that an earlier disconnect or a stopped sign-in kept are
