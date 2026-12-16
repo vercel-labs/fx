@@ -7561,7 +7561,8 @@ pub fn Runtime(comptime App: type) type {
             // it, as its rows did live.
             var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer shown_arena.deinit();
-            const call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            var call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
 
