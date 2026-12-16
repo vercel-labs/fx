@@ -53,7 +53,7 @@ const fastTalker = join("core", "config", "fast_talker.zig");
 const defects: { name: string; rule: string; graph: string; patches: Patch[] }[] = [
   {
     name: "foreign-entry", rule: "ModelRule", graph: "model",
-    patches: [{ file: join(talkerDir, "route.zig"), target: "const entry = settings.entryFor(provider);", planted: "const entry = settings.entryFor(if (provider == .codex) .grok else .codex);" }],
+    patches: [{ file: join(talkerDir, "route.zig"), target: "const entry = settings.entryFor(connection.provider_id);", planted: "const entry = settings.entryFor(if (connection.provider_id == .codex) .grok else .codex);" }],
   },
   {
     name: "unlisted-sends", rule: "UnlistedSendsNothing", graph: "gone",
