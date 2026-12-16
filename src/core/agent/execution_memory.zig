@@ -149,10 +149,11 @@ pub fn dupeCompletedPersistedToolCalls(
 }
 
 /// Display-only projection: masks secret-shaped spans, whole or ended by a
-/// cut marker, and returns an owned copy. Persisted history must use
-/// verbatim copies instead.
+/// cut marker, and each URL whose host holds a key
+/// (`url_reader.hideUrlsWithKeyHosts`), and returns an owned copy. Persisted
+/// history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    return text_utils.maskSecretsCutShortOwned(alloc, text);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 fn dupeCommittedFilePresentation(
@@ -882,7 +883,7 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = try text_utils.maskSecretsCutShortOwned(alloc, text);
+    const masked = try url_reader.maskForDisplayOwned(alloc, text);
     defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
@@ -995,9 +996,10 @@ pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, value);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const masked = try text_utils.maskSecretsCutShort(arena_state.allocator(), value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
-    defer alloc.free(@constCast(masked));
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
@@ -1082,6 +1084,18 @@ test "execution memory removes token-shaped call ids from JSON" {
     try std.testing.expect(std.mem.find(u8, json.written(), secret_id) == null);
 }
 
+test "a durable tool call id that holds a key, whole or ended by a cut marker, is replaced" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "call ghp_SplitValue123456...", "call sk-proj-abc\u{2026}", "sk-abcdefghijklmnopqrstuvwxyz123456" }) |id| {
+        const result = try makePersistedToolResult(alloc, id, "web_fetch", .success, "ok", null);
+        defer freeTransientPersistedToolResult(alloc, result);
+        try std.testing.expect(std.mem.startsWith(u8, result.tool_call_id, "redacted-"));
+    }
+    const plain = try makePersistedToolResult(alloc, "call_abc123...", "web_fetch", .success, "ok", null);
+    defer freeTransientPersistedToolResult(alloc, plain);
+    try std.testing.expectEqualStrings("call_abc123...", plain.tool_call_id);
+}
+
 test "durable execution memory persists token-shaped values verbatim" {
     const alloc = std.testing.allocator;
     const arguments_json =
@@ -1145,6 +1159,44 @@ test "display masking and masked arguments hide a key that a cut marker ends" {
     defer alloc.free(arguments);
     try std.testing.expect(std.mem.find(u8, arguments, "SplitValue") == null);
     try std.testing.expect(std.mem.find(u8, arguments, "sk-proj") == null);
+}
+
+test "display masking hides a URL whose host holds a key that a dot starts, and shows a host that only starts like one" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "Opening Fixture to https://api.sk-proj-abc\u{2026}/v1: done",
+        "Opening Fixture to https://api.ghp_SplitValue123456.../v1: done",
+        "Opening Fixture to https://AKIAIOSFODNN7EXAMPLE.example.com/v1: done",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        // A URL runs to whitespace, so its `:` goes with it.
+        try std.testing.expectEqualStrings("Opening Fixture to [redacted URL] done", shown);
+    }
+    // A URL in another URL's path, or the authority after a `//` in its
+    // path, hides by the same rule.
+    for ([_][]const u8{
+        "Searching https://example.com/p/https://api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://aizasydfake0fake1fake2fake3fake4fake56.example.com/x now",
+        "Searching https://example.com/p/https://YA29.a0AfBfake....example.com/x now",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        for ([_][]const u8{ "sk-proj", "IOSFODNN7", "fake0fake1", "a0AfBfake" }) |secret| {
+            if (std.mem.find(u8, shown, secret) != null) {
+                std.debug.print("\nshown: {s}\n", .{shown});
+                return error.SecretShown;
+            }
+        }
+        try std.testing.expect(std.mem.startsWith(u8, shown, "Searching https://example.com/"));
+        try std.testing.expect(std.mem.endsWith(u8, shown, " now"));
+    }
+    const benign = try maskTextForDisplay(alloc, "Fetching https://sk-docs.example.com/v1");
+    defer alloc.free(benign);
+    try std.testing.expectEqualStrings("Fetching https://sk-docs.example.com/v1", benign);
 }
 
 test "display masking preserves benign secret-like words" {
@@ -1218,6 +1270,22 @@ test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeD
         defer alloc.free(shown);
         try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
         try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
+    }
+}
+
+test "redactToolArgumentsJson hides a web_fetch URL whose host holds a key in any of its labels, a dotted Google token included" {
+    // ACP's rawInput and the Ctrl+O detail show this projection as it is.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x",
+        "https://api.sk-proj-abc.../x",
+        "https://AKIAIOSFODNN7EXAMPLE.example.com/x",
+    }) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("{\"url\":\"" ++ url_reader.unreadable_text ++ "\"}", redacted);
     }
 }
 
