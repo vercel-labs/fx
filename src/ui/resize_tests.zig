@@ -9240,6 +9240,50 @@ test "file picker moves its status row and results left together so the status i
     }
 }
 
+test "file picker with room for one row hides its status and keeps results under @" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 6, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const status = "Selection unavailable. navigate to choose; tab to retry.";
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completion_status = status;
+    ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
+    try h.shell.initViewport(&h.metrics, 1);
+    const anchored = 2 + prefix.len;
+    // Six rows leave one picker row, so the status is hidden; seven rows
+    // leave two, so the status shows and moves the results left with it.
+    for ([_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 80, .rows = 6 },
+        .{ .cols = 44, .rows = 6 },
+        .{ .cols = 80, .rows = 7 },
+        .{ .cols = 120, .rows = 6 },
+    }) |size| {
+        try h.driveResize(size.cols, size.rows, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        if (size.rows == 6) {
+            try expectGridNotContains(&h, status);
+            try expectFilePickerTextAt(&h, "sources.js", anchored);
+        } else {
+            const indent = size.cols - status.len;
+            try expectFilePickerTextAt(&h, status, indent);
+            try expectFilePickerTextAt(&h, "sources.js", indent);
+        }
+    }
+}
+
 test "file picker status rows without results move left instead of being cut off" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 44, 24, 4);
