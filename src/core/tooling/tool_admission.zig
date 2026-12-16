@@ -452,6 +452,7 @@ pub const PreparedFileMutationCall = struct {
 /// without retaining decoded tool inputs or filesystem proof allocations.
 pub const FileMutationActionIdentity = struct {
     kind: file_mutation_contract.Kind,
+    edit_target_kind: enum { none, old_string, edit_range } = .none,
     target_hash: types.ContentHash,
     first_argument_hash: types.ContentHash,
     second_argument_hash: types.ContentHash,
@@ -474,7 +475,16 @@ pub const FileMutationActionIdentity = struct {
                 );
             },
             .edit => |edit| {
-                identity.first_argument_hash = hashIdentityField(edit.old_string);
+                switch (edit.target) {
+                    .old_string => |old_string| {
+                        identity.edit_target_kind = .old_string;
+                        identity.first_argument_hash = hashIdentityField(old_string);
+                    },
+                    .edit_range => |range| {
+                        identity.edit_target_kind = .edit_range;
+                        identity.first_argument_hash = hashIdentityField(range);
+                    },
+                }
                 identity.second_argument_hash = hashIdentityField(edit.new_string);
             },
         }

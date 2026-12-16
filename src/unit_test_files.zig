@@ -698,6 +698,7 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/command_result_mapping.zig");
     _ = @import("core/tooling/control_names.zig");
+    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");

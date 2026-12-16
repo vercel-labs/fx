@@ -3905,6 +3905,67 @@ test "stored result projection yields a terminal-safe source window for the shar
     try std.testing.expect(std.mem.find(u8, source, "\\x0a") == null);
 }
 
+test "stored tool result unwraps canonical edit_range envelope and keeps malformed edit_range literal" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "results");
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+    defer alloc.free(result_dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .writable,
+    );
+    defer capability.deinit();
+
+    const valid_handle = try result_store.storeLargeResultManaged(
+        alloc,
+        &capability,
+        "valid-range",
+        "read_file",
+        "<path>README.md</path>\n<content>\n1\tALPHA_RANGE_LINE\n2\tBETA_RANGE_LINE\n</content>\n<edit_range>v1:1:2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</edit_range>",
+    );
+    defer alloc.free(valid_handle);
+
+    const malformed_handle = try result_store.storeLargeResultManaged(
+        alloc,
+        &capability,
+        "bad-range",
+        "read_file",
+        "<path>README.md</path>\n<content>\n1\tLITERAL_LINE\n</content>\n<edit_range>bad-token</edit_range>",
+    );
+    defer alloc.free(malformed_handle);
+
+    var valid_projection = Projection{ .styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    } };
+    defer valid_projection.deinit(alloc);
+    try valid_projection.segments.append(alloc, .{ .stored_result = .{ .handle = valid_handle, .preview = null } });
+    const rendered_valid = try renderProjectionViewportSource(alloc, &valid_projection, &capability, 120, 8, 0);
+    defer alloc.free(rendered_valid);
+    try std.testing.expect(std.mem.find(u8, rendered_valid, "ALPHA_RANGE_LINE") != null);
+    try std.testing.expect(std.mem.find(u8, rendered_valid, "BETA_RANGE_LINE") != null);
+    try std.testing.expect(std.mem.find(u8, rendered_valid, "<path>") == null);
+    try std.testing.expect(std.mem.find(u8, rendered_valid, "<edit_range>") == null);
+
+    var bad_projection = Projection{ .styles = valid_projection.styles };
+    defer bad_projection.deinit(alloc);
+    try bad_projection.segments.append(alloc, .{ .stored_result = .{ .handle = malformed_handle, .preview = null } });
+    const rendered_bad = try renderProjectionViewportSource(alloc, &bad_projection, &capability, 120, 8, 0);
+    defer alloc.free(rendered_bad);
+    try std.testing.expect(std.mem.find(u8, rendered_bad, "<path>README.md</path>") != null);
+    try std.testing.expect(std.mem.find(u8, rendered_bad, "<edit_range>bad-token</edit_range>") != null);
+
+    try result_store.deleteManaged(&capability, valid_handle);
+    try result_store.deleteManaged(&capability, malformed_handle);
+}
+
 test "stored tool result indents every physical row and keeps it secondary" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8420,16 +8481,12 @@ fn storedResultPresentationRange(
     defer alloc.free(prefix);
     const start = contentEnvelopeStart(prefix) orelse return .{ .start = 0, .end = reader.size() };
 
-    const suffix_len = @min(reader.size(), "</content>\n".len);
+    const suffix_len = @min(reader.size(), tool_result_display.max_content_suffix_bytes);
     const suffix_start = reader.size() - suffix_len;
     const suffix = try reader.readPage(alloc, suffix_start, suffix_len);
     defer alloc.free(suffix);
-    if (!std.mem.endsWith(u8, suffix, "</content>")) return .{ .start = 0, .end = reader.size() };
-
-    var suffix_end = suffix.len - "</content>".len;
-    while (suffix_end > 0 and (suffix[suffix_end - 1] == '\n' or suffix[suffix_end - 1] == '\r')) {
-        suffix_end -= 1;
-    }
+    const suffix_end = tool_result_display.contentEnvelopeSuffixEnd(suffix) orelse
+        return .{ .start = 0, .end = reader.size() };
     const end = suffix_start + suffix_end;
     return if (end >= start) .{ .start = start, .end = end } else .{ .start = 0, .end = reader.size() };
 }

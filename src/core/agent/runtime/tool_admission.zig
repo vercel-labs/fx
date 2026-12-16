@@ -1727,7 +1727,7 @@ test "FXC-2592: a grant offer fallback traces edit_file without the target path"
     try expectGrantOfferFallbackTrace(
         .{ .edit = .{
             .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
-            .old_string = @constCast(@as([]const u8, "before")),
+            .target = .{ .old_string = @constCast(@as([]const u8, "before")) },
             .new_string = @constCast(@as([]const u8, "after")),
         } },
         "edit_file",
