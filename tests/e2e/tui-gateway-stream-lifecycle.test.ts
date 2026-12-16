@@ -9201,9 +9201,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(lastUser(prompts[3]!)).not.toContain("project-rules");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      // A new process gathers the instructions again. A file an update note
-      // covers that changed while fx was closed comes whole, so the older
-      // note does not contradict the instructions.
+      // A new process sends the instructions the session saved, so the
+      // provider's cached prefix stays (PromptCache.tla closed_edit). A file
+      // that changed while fx was closed rides on the turn's message, whole,
+      // since fx kept only its stamp from the earlier note.
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -9220,7 +9221,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await turn("Go on after the resume.", "RULE_UPDATE_DONE_4");
       const resumed = promptOf(ruleGateway.requests[4]!.body);
-      expect(instructions(resumed)).toContain(rootEditWhileClosed);
+      expect(instructions(resumed)).toBe(instructions(prompts[0]!));
+      expect(instructions(resumed)).not.toContain(rootEditWhileClosed);
       const resumedTurn = lastUser(resumed);
       expect(resumedTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
       expect(resumedTurn).toContain("The rules below replace the earlier copy from the same file.");

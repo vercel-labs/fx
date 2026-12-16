@@ -3,9 +3,9 @@
 
 A target with no report, such as one whose base did not build, is unknown,
 never 0. So is a report whose base is not the first parent of the merge
-commit it measured: binary-size.yml compares the merge commit with the pull
-request's recorded base, and when main moved since then, the delta includes
-main's own changes.
+commit it measured, since its delta would include main's own changes.
+binary-size.yml measures a pull request against that first parent, so such a
+report comes only from a run of an older binary-size.yml.
 """
 
 from __future__ import annotations

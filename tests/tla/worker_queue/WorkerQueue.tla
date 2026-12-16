@@ -3,8 +3,10 @@
 \* (`src/core/agent/event_queue.zig`, `src/core/agent/worker_runtime.zig`
 \* `worker_events`). The worker pushes events; a drain on the UI loop
 \* (`src/core/app/app_worker_runtime.zig` `drainEvents`) takes them, handles
-\* one to `Budget` of them, as a time budget or a blocked event stops it, and
-\* gives back the rest for the next drain.
+\* zero to `Budget` of them, as a time budget or a blocked event stops it, and
+\* gives back the rest for the next drain. A drain handles none when its
+\* pass does not guarantee it an event and the first one's cost estimate
+\* does not fit the budget left (`DrainAllowance.fitting_ns`).
 \*
 \* A drain decides whether to drop each event of a turn segment the user
 \* cancelled from what its take saw (`segmentInterrupted`): the segment's
@@ -19,6 +21,12 @@
 \*              during the drain after them. A drain scans only the events no
 \*              earlier drain scanned (`HeadSegmentProgress`).
 \*   "bounded"  take at most Budget events from the head of the queue.
+\*
+\* Mutant:
+\*   "first-stop-drops-scan"  a drain that handles none gives back no scan,
+\*              so the next drain scans the whole batch again: fx before
+\*              `SegmentScan.progressFrom` carried a scan that began at the
+\*              first event, when that event begins a prompt.
 \*
 \* `work` is what the last give-back copied, and `scanWork` what the last
 \* take scanned, in events. A segment that starts inside a batch is scanned
@@ -81,18 +89,18 @@ Take ==
     /\ act' = [name |-> "Take"]
     /\ UNCHANGED <<pushed, done>>
 
-\* Handle k events of the batch (at least one, at most the budget), then give
-\* back the rest ahead of the events pushed during the drain.
+\* Handle k events of the batch (none, or up to the budget), then give back
+\* the rest ahead of the events pushed during the drain.
 Handle(k) ==
     /\ batch # <<>>
-    /\ k >= 1 /\ k <= Budget /\ k <= Len(batch)
+    /\ k <= Budget /\ k <= Len(batch)
     /\ done' = done \o [m \in 1..k |->
                    <<batch[m], Cancelled(SegOf(batch[m]), seen),
                      Cancelled(SegOf(batch[m]), seenAll)>>]
     /\ LET rest == SubSeq(batch, k + 1, Len(batch))
        IN /\ queue' = IF Mutant = "append-back" THEN queue \o rest ELSE rest \o queue
           /\ work' = IF Design = "held" THEN Len(queue) ELSE Len(rest)
-          /\ scanned' = scanned - k
+          /\ scanned' = IF Mutant = "first-stop-drops-scan" /\ k = 0 THEN 0 ELSE scanned - k
     /\ batch' = <<>>
     /\ act' = [name |-> "Handle", k |-> k]
     /\ UNCHANGED <<pushed, seen, seenAll, scanWork, pushes>>
@@ -100,7 +108,7 @@ Handle(k) ==
 Next ==
     \/ \E kind \in Kinds : Push(kind)
     \/ Take
-    \/ \E k \in 1..Budget : Handle(k)
+    \/ \E k \in 0..Budget : Handle(k)
     \* The worker is done and the queue is empty: nothing more happens.
     \/ UNCHANGED vars
 

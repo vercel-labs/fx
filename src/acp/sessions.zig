@@ -2005,6 +2005,7 @@ pub fn sendHistoryTurnAsUpdates(
         .interrupted => |i| {
             try sendExecutionHistory(out, alloc, session_id, sources, i.execution);
             if (i.assistant) |assistant| try sendAgentHistoryChunkTo(out, alloc, session_id, assistant);
+            if (i.steering_handoff) return;
             try sendAgentHistoryChunkTo(
                 out,
                 alloc,
