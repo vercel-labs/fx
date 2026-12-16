@@ -2567,7 +2567,9 @@ fn appendHistoryMessagesImpl(
                 });
                 try appendExecutionMemoryMessages(alloc, messages, entry.execution);
                 if (entry.steering_handoff) {
-                    if (entry.assistant) |text| try messages.append(alloc, message.Message.assistantBorrowed(text, &.{}));
+                    if (entry.assistant) |text| {
+                        if (text.len > 0) try messages.append(alloc, message.Message.assistantBorrowed(text, &.{}));
+                    }
                     continue;
                 }
                 if (entry.tool_call) |tool_call| {
@@ -4036,6 +4038,31 @@ test "a steering handoff preserves partial text but only a real cancel closes th
     var chat: std.ArrayList(core_types.ChatMessage) = .empty;
     try appendHistoryChatMessages(arena.allocator(), &chat, &history);
     const expected = [_][]const u8{ "start", "redirect", "partial", "stop", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
+}
+
+// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
+// an empty assistant text, and the session's messages gained an empty
+// assistant message that the model's request never had.
+test "a steering handoff with an empty partial reply adds no assistant message" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .assistant = @constCast(""), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("next") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "next", interrupted_before_completion_output, interrupted_turn_context };
     try std.testing.expectEqual(expected.len, messages.items.len);
     try std.testing.expectEqual(expected.len, chat.items.len);
     for (expected, messages.items, chat.items) |text, item, sent| {

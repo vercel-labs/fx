@@ -351,6 +351,7 @@
 //!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
 //!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
 //!   left out when no review started and the call's arguments stand in for
 //!   the action), `action` (masked; the first 240 bytes of the
@@ -2859,10 +2860,6 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         try mcp_tool_result.invalidParamsCause(r.arena, call.result)
     else
         null;
-    // The provider's ID, the `call_id` of the call's session-log records. A cut
-    // one says how long it was and keeps a key of the whole ID.
-    const cut = call.call_id.isCut();
-    const key = std.fmt.bytesToHex(call.call_id.key, .lower);
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
         .name = traceToolDisplayName(call.name),
@@ -2873,8 +2870,18 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         .step_id = nzU64(call.step_id),
         .cause = cause,
         .call_id = optText(call.call_id.prefix()),
-        .call_id_bytes = optU64(if (cut) call.call_id.total_bytes else null),
-        .call_id_sha256 = optText(if (cut) &key else ""),
+    });
+    try writeCutCallIdFields(r, call.call_id);
+}
+
+/// The provider's ID is the `call_id` of the call's session-log records. A cut
+/// one says how long it was and keeps a key of the whole ID.
+fn writeCutCallIdFields(r: *Records, call_id: *const diagnostics.KeptCallId) !void {
+    if (!call_id.isCut()) return;
+    const key = std.fmt.bytesToHex(call_id.key, .lower);
+    try r.writeFields(.{
+        .call_id_bytes = call_id.total_bytes,
+        .call_id_sha256 = @as([]const u8, &key),
     });
 }
 
@@ -3162,6 +3169,49 @@ test "trace tool arguments mask netrc and password fields in double and single s
     }
 }
 
+test "trace tool arguments mask a URL password that a shell-escaped apostrophe splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
+    // A shell joins the escaped apostrophe and the reopened part to the
+    // value, so the whole URL is masked, and the command after it stays.
+    try std.testing.expect(std.mem.endsWith(u8, masked, " ./deploy\"}"));
+}
+
+test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "TOKEN=\\\"abc API_KEY=\"N3trcPassw0rd\" done");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool results mask a Set-Cookie header that a password value runs into" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "password: \"abc Set-Cookie: \"sid=N3trcPassw0rd\"");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool text masks the part a shell joins to a quoted cookie value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
+        "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
+        "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
+        "MY_TOKEN='a\\token=\"b'\"N3trcPassw0rd\" done",
+    }) |text| {
+        const masked = try maskToolText(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
 test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
     const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3315,8 +3365,9 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
     try r.writeFields(.{
         .attempts_omitted = nzU64(review.attempts_omitted),
         .call_id = review.callId(),
-        .action_kind = optText(review.actionKind()),
     });
+    try writeCutCallIdFields(r, &review.call_id);
+    try r.writeFields(.{ .action_kind = optText(review.actionKind()) });
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
@@ -9303,8 +9354,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
 
 fn testAutoReview(outcome: diagnostics.AutoReviewOutcome, call_id: []const u8, action: []const u8, rationale: []const u8) diagnostics.AutoReview {
     var review: diagnostics.AutoReview = .{ .at_ms = 1000, .elapsed_ms = 42, .outcome = outcome, .risk = if (outcome == .caution) .high else .none };
-    @memcpy(review.call_id_buf[0..call_id.len], call_id);
-    review.call_id_len = @intCast(call_id.len);
+    review.call_id = .of(call_id);
     @memcpy(review.tool_name_buf[0.."shell".len], "shell");
     review.tool_name_len = "shell".len;
     const kept_action = action[0..@min(action.len, review.action_buf.len)];
@@ -9415,6 +9465,59 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     // A recent review that did not clear carries its detail too.
     try std.testing.expectEqualStrings("call_held", try testString(try trace.nth("auto_review", 1), "call_id"));
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
+}
+
+test "trace auto reviews mark a cut call ID as its tool call row does" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, and a short one kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = "{}",
+            .model_output = "held",
+            .outcome = .rejected,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+        diagnostics.recordAutoReview(.{
+            .outcome = .caution,
+            .call_id = id,
+            .tool_name = "shell",
+            .at_ms = 1_700_000_000_000,
+        });
+    }
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeAutoReviews(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for (ids, 0..) |id, index| {
+        const call = try trace.nth("tool_call", index);
+        for ([_][]const u8{ "held_auto_review", "auto_review" }) |kind| {
+            const review = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(try testString(call, "call_id"), try testString(review, "call_id"));
+            if (index == 2) {
+                try std.testing.expectEqualStrings(id, try testString(review, "call_id"));
+                try expectAbsent(review, "call_id_bytes");
+                try expectAbsent(review, "call_id_sha256");
+                continue;
+            }
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(review, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(review, "call_id_bytes"));
+            try std.testing.expectEqualStrings(try testString(call, "call_id_sha256"), try testString(review, "call_id_sha256"));
+        }
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        try testString(try trace.nth("auto_review", 0), "call_id_sha256"),
+        try testString(try trace.nth("auto_review", 1), "call_id_sha256"),
+    ));
 }
 
 test "a review record masks a secret in AI Gateway's reason" {
@@ -10797,8 +10900,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     ar.tool_name_len = "shell".len;
     @memcpy(ar.reason_buf[0.."rm command".len], "rm command");
     ar.reason_len = "rm command".len;
-    @memcpy(ar.call_id_buf[0.."call_99".len], "call_99");
-    ar.call_id_len = "call_99".len;
+    ar.call_id = .of("call_99");
     @memcpy(ar.action_kind_buf[0.."shell".len], "shell");
     ar.action_kind_len = "shell".len;
     @memcpy(ar.action_buf[0.."rm -rf /tmp/x".len], "rm -rf /tmp/x");

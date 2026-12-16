@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFxEngine, supportsJspi } from "../node.js";
+import { createFxEngine, createMemoryPersistence, supportsJspi } from "../node.js";
 import { createFxEngine as createSharedAgent } from "../fx-sdk.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
@@ -319,6 +319,7 @@ for (const resizeImage of [undefined, (image) => image]) {
     resizeImage({ bytes, mimeType }) {
       if (mode === "throw") throw new Error("resize failed");
       if (mode === "invalid") return { bytes: "not bytes", mimeType };
+      if (mode === "long-mime") return { bytes, mimeType: "x".repeat(129) };
       if (mode === "oversized") return { bytes: new Uint8Array(4 * 1024 * 1024), mimeType };
       if (mode === "fill") return { bytes: new Uint8Array(3 * 1024 * 1024), mimeType };
       return { bytes, mimeType };
@@ -334,6 +335,11 @@ for (const resizeImage of [undefined, (image) => image]) {
   mode = "throw";
   await assert.rejects(agent.prompt(image).result, /resize failed/);
   mode = "invalid";
+  await assert.rejects(
+    agent.prompt(image).result,
+    (error) => error instanceof TypeError && /resizeImage must return/.test(error.message),
+  );
+  mode = "long-mime";
   await assert.rejects(
     agent.prompt(image).result,
     (error) => error instanceof TypeError && /resizeImage must return/.test(error.message),
@@ -1390,6 +1396,50 @@ for (const [index, mimeType] of mediaTypes.entries()) {
   await agent.close();
 }
 
+// With an image store, as every durable session has, the typed result is
+// still read once: its images are stored, and the result that names them is
+// built from what was read, not from the tool's object again.
+{
+  const model = "sdk/vision-only-model";
+  const modelCatalog = [{ id: model, type: "language", tags: ["tool-use", "vision"] }];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const result = () => Object.defineProperties({ type: "libfx.tool-result" }, {
+    text: once("text", "first text", 42),
+    images: once("images", [Object.defineProperties({ type: "image" }, {
+      data: once("data", pngData, "later data"),
+      mimeType: once("mimeType", "image/png", ""),
+    })], []),
+  });
+  const images = new Map();
+  const persistence = Object.assign(createMemoryPersistence(), {
+    [Symbol.for("libfx.persistenceImages")]: {
+      put: async (name, bytes) => { images.set(name, bytes.slice()); },
+      get: async (name) => images.get(name)?.slice(),
+    },
+  });
+  const gateway = mockGateway((body, step) => {
+    if (step === 1) return toolResponse("load_image", {});
+  });
+  const agent = await createAgent(gateway, {
+    model,
+    modelCatalog,
+    persistence,
+    tools: [{ name: "load_image", description: "Load the host image", inputSchema: { type: "object" }, execute: result }],
+  });
+  assert.equal((await runPrompt(agent, "load the image")).stopReason, "end_turn");
+  const followup = gateway.state.chatBodies[1];
+  assert.ok(JSON.stringify(followup.prompt).includes("first text"), "the model gets the text that was checked");
+  assert.doesNotMatch(JSON.stringify(followup.prompt), /invalid typed tool result/);
+  assert.deepEqual(fileParts(followup), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.equal(images.size, 1, "the image went to the store");
+  assert.deepEqual(reads, { text: 1, images: 1, data: 1, mimeType: 1 });
+  await agent.close();
+}
+
 // Rich host results share the existing data/count/frame limits. Referenced
 // overflow falls back to metadata; no-ref and malformed results remain errors.
 {
@@ -1405,6 +1455,7 @@ for (const [index, mimeType] of mediaTypes.entries()) {
     { images: [image(half), image(half)], error: /tool images exceed the result limit/ },
     { images: [image(quarter), image(quarter)], error: /typed tool result exceeds the result limit/ },
     { images: [image(undefined)], error: /invalid tool image/ },
+    { images: [{ ...image(undefined, "host:long-mime"), mimeType: "x".repeat(129) }], error: /invalid tool image/ },
     ...["", "host\x00bad", "é".repeat(257), "\ud800"].map((sourceRef) => ({ images: [image(undefined, sourceRef)], error: /sourceRef/ })),
     { images: Array.from({ length: 9 }, () => image(undefined, "host:ninth")), error: /invalid typed tool result/ },
   ];

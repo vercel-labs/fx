@@ -971,10 +971,10 @@ pub fn composeFooterFrame(
             const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
             const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
             const items = input.file_picker_items[window.start..window.end];
-            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shell.layout.cols);
             const status_rows = input.picker_rows - visible_rows;
-            if (status_rows > 0) {
-                const status = ctx.file_completion_status.?;
+            const shown_status = if (status_rows > 0) ctx.file_completion_status else null;
+            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shown_status, shell.layout.cols);
+            if (shown_status) |status| {
                 var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &status_row);
                 row += 1;
@@ -1006,11 +1006,13 @@ pub fn composeFooterFrame(
                     row += 1;
                 }
             }
+        } else if (input.picker_kind == .file) {
+            const status = ctx.file_completion_status orelse picker_presentation.filePickerStatusLabel(input.picker_loading, input.picker_failed);
+            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, &.{}, status, shell.layout.cols);
+            var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
+            try pushFooterBandRow(alloc, &frame, plan, rows.picker_start, &status_row);
         } else {
-            var status_row = if (input.picker_kind == .file and ctx.file_completion_status != null)
-                try picker_presentation.composePickerOptionRow(alloc, .file, input.picker_start_col, ctx.file_completion_status.?, false, shell.layout.cols)
-            else
-                try picker_presentation.composePickerStatusRowWithProvider(alloc, input.picker_kind, ctx.model_picker_stage, ctx.provider_picker_stage, input.picker_loading, input.picker_failed, input.picker_start_col, shell.layout.cols);
+            var status_row = try picker_presentation.composePickerStatusRowWithProvider(alloc, input.picker_kind, ctx.model_picker_stage, ctx.provider_picker_stage, input.picker_loading, input.picker_failed, input.picker_start_col, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_start, &status_row);
         }
     }

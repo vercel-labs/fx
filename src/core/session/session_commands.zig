@@ -1928,14 +1928,15 @@ pub fn Commands(comptime App: type) type {
             app.token_pass_check.settle("model_choice");
         }
 
-        /// Puts `agent` on `model` at `speeds` for this run, without a notice
-        /// and without saving any of them: the model a new session starts on
-        /// for its team, at the speeds `token_pass.runSpeeds` gives it
-        /// (`src/core/app/token_pass_runtime.zig`). The launch's flags stay
-        /// the person's choice.
+        /// Puts `agent` on `model` at `speeds`, without a notice: the model a
+        /// new session starts on for its team, at the speeds
+        /// `token_pass.runSpeeds` gives it (`src/core/app/token_pass_runtime.zig`).
+        /// The session saves the model and no setting changes. The launch's
+        /// flags stay the person's choice.
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, speeds: token_pass.Speeds) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
+            app_session_runtime.Runtime(App).saveStartModel(app, agent, model);
             if (fastModeOf(app, agent) != speeds.fast_mode) try changeFastModeFrom(app, agent, speeds.fast_mode, fastAvailabilityOf(app, agent), false, false);
             if (agent.worker.ultrafastMode() != speeds.ultrafast_mode) {
                 agent.worker.syncQueuedPromptUltrafastMode(speeds.ultrafast_mode);

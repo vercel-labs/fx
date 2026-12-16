@@ -353,6 +353,7 @@ pub const Context = struct {
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
             .permission_review_turn = self.permission_review_turn,
+            .may_suggest_siblings = self.lifecycle_scope.kind != .subagent,
             .trace_chat = self.trace_chat,
             .permission_grants = self.permission_grants,
             .permission_rules = self.permission_rules,
@@ -413,6 +414,8 @@ pub const Context = struct {
     ) tool_admission.Input {
         var input = self.admissionInput();
         if (authority) |live| {
+            // A child inherits the registry, but its profile can exclude either tool.
+            input.may_suggest_siblings = containsName(live.tools, "read_file") and containsName(live.tools, "glob_files");
             input.permission_grants = live.grants;
             input.permission_rules = live.rules;
             input.session_permission_state = live.permission_state;
@@ -10587,4 +10590,39 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
     );
     try std.testing.expect(!outcome.decision.isDenied());
     try std.testing.expect(outcome.human_approval.kind == .none);
+}
+
+test "sibling hints require the child's live glob_files tool in every permission mode" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "branch_store.rs", .data = "" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runtime: TestRuntime = .{ .workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".") };
+    defer runtime.deinit(alloc);
+    var ctx = runtime.context();
+    ctx.lifecycle_scope.kind = .subagent;
+    const call: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"store.rs\"}" };
+    for ([_]PermissionMode{ .auto, .yolo }) |mode| {
+        var live: tool_contracts.LiveToolAuthority = .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"read_file"},
+            .integrations = &.{},
+            .rules = .{},
+            .grants = &.{},
+            .permission_mode = mode,
+        };
+        const unknown = try tool_admission.requestPermissionOutcome(ctx.admissionInputWithLiveAuthority(null), arena, call, mode, &.{});
+        try std.testing.expectEqualStrings("Path not found: store.rs", unknown.tool_failure.?);
+        const restricted = try tool_admission.requestPermissionOutcome(ctx.admissionInputWithLiveAuthority(live), arena, call, mode, &.{});
+        try std.testing.expectEqualStrings("Path not found: store.rs", restricted.tool_failure.?);
+        try std.testing.expect(restricted.display_output == null);
+
+        live.tools = &.{ "read_file", "glob_files" };
+        const permitted = try tool_admission.requestPermissionOutcome(ctx.admissionInputWithLiveAuthority(live), arena, call, mode, &.{});
+        try std.testing.expect(std.mem.find(u8, permitted.tool_failure.?, "branch_store.rs") != null);
+    }
 }

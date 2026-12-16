@@ -599,16 +599,14 @@ test "the trace names the provider of a finished and a failed call" {
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with
-/// the credential this call sent masked. Not every provider masks its error
-/// body, a provider can quote the request's key back, and trace output gets
-/// pasted into chats, so this masks it for every provider, in the whole
-/// body, with its JSON escapes decoded, before the clip. The caller owns the
-/// result.
+/// the credential this call sent masked, when it sent one, and every token
+/// of a known shape. Not every provider masks its error body, a provider can
+/// quote a key back, and trace output gets pasted into chats, so this masks
+/// it for every provider, in the whole body, with its JSON escapes decoded,
+/// before the clip. The caller owns the result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
     var key_slot: [1][]const u8 = undefined;
-    const secrets = chat_completions_protocol.secretList(&key_slot, credential);
-    if (secrets.len == 0) return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, detail);
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, secrets);
+    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
     defer secret.zeroAndFree(alloc, masked);
     return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
 }
@@ -629,6 +627,26 @@ test "the trace's error message masks the key before clipping and after decoding
     defer alloc.free(clipped);
     try std.testing.expect(clipped.len < long.len);
     try std.testing.expect(std.mem.find(u8, clipped, "fixture") == null);
+}
+
+test "the trace's error message with no credential still masks a token of a known shape, decoded and before the clip" {
+    const alloc = std.testing.allocator;
+    // A body with no `error.message` is shown whole, escapes and all, so only
+    // a mask after decoding finds these.
+    const escaped = try traceErrorMessage(alloc, .unauthorized, "{\"detail\":\"token \\u0076ck_TraceLeak0123456789 and 1\\/\\/0gTraceRefresh0123456789abcdefg refused\"}", null);
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceLeak") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceRefresh") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "token [redacted] and [redacted] refused") != null);
+    // A token across the clip shows none of its bytes.
+    var long: [700]u8 = @splat('x');
+    const token = "vck_TraceClipLeak0123456789";
+    long[580] = ' ';
+    @memcpy(long[581..][0..token.len], token);
+    long[581 + token.len] = ' ';
+    const clipped = try traceErrorMessage(alloc, .unauthorized, &long, null);
+    defer alloc.free(clipped);
+    try std.testing.expect(std.mem.find(u8, clipped, "vck_") == null);
 }
 
 test "the trace's error message masks a JSON-escaped key before the clip of the decoded message splits it" {
