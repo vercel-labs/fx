@@ -1288,7 +1288,7 @@ pub const State = struct {
             .run => |run| {
                 // A confirmed Remove went back to the list already.
                 if (self.host_menu.screen == .list) self.stopMenuTools();
-                try self.startVerbs(home, workspace_root, &.{ run.choice.verb(), run.server }, .warnings_only);
+                try self.startVerbs(home, workspace_root, run.command.words(), .warnings_only);
                 // The status follows sooner than the next refresh would show it.
                 self.host_menu_at_ms = 0;
             },

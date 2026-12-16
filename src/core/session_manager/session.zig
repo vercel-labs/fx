@@ -909,6 +909,13 @@ pub const Session = struct {
             // open turn's mark still fits in its reserve (D117). Read before
             // `markFailed`, which moves the phase and so `live` with it.
             const clean = err == error.NoSpace and live.log.status == .open and !mark;
+            // A write that tore is cut back to where its batch began, so a
+            // later open finds none of the batch's lines: a prompt's item
+            // never lands without its delivered marker (D123,
+            // `tests/tla/session/AcceptedInput.tla` FailDelivery). A cut
+            // that fails too leaves the log down, and the next open cuts
+            // only the torn last line, as before.
+            if (live.log.status != .open) _ = live.log.cutBack();
             const fault = storage.ioFault(err);
             session.markFailed(fault);
             if (clean) session.cancel_room = true;
@@ -4094,7 +4101,7 @@ const session_tests = struct {
         try testing.expect(std.mem.findScalar(schema.Kind, kinds, .turn_cancelling) == null);
     }
 
-    test "a write the full disk tore leaves the log's end unknown, so the session takes no mark after it (D40, D117)" {
+    test "a write the full disk tore is cut back, and the session takes no mark after it (D40, D117, D123)" {
         if (!hooks) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
@@ -4110,6 +4117,70 @@ const session_tests = struct {
         try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_cancelling}));
         crash(&t, s);
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item });
+    }
+
+    /// A session with one committed turn and one accepted prompt, id 2.
+    fn newRootWithAcceptedPrompt(t: *TestEnv) !*Session {
+        const s = try newRoot(t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "two" } }});
+        return s;
+    }
+
+    test "a prompt's batch that a file-size limit tears at any byte is cut back, so an open finds none of its lines and the prompt still open (D123)" {
+        if (!hooks) return error.SkipZigTest;
+        const batch = [_]fold.Event{ .turn_started, item, .{ .input_delivered = .{ .id = 2 } } };
+        const batch_len = probe: {
+            var t: TestEnv = undefined;
+            t.init(.{});
+            defer t.deinit();
+            const s = try newRootWithAcceptedPrompt(&t);
+            const before = try logLen(&t, s.id());
+            _ = try s.append(&batch);
+            const after = try logLen(&t, s.id());
+            try closeAndDestroy(s);
+            break :probe after - before;
+        };
+        // From no byte to every byte: a write can fail after all of it landed.
+        var keep: usize = 0;
+        while (keep <= batch_len) : (keep += 1) {
+            var t: TestEnv = undefined;
+            t.init(.{});
+            defer t.deinit();
+            const s = try newRootWithAcceptedPrompt(&t);
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            t.fault.fail_error = error.TooBig;
+            t.fault.next_write = .{ .keep = keep, .then = .fail };
+            try testing.expectError(error.FileTooBig, s.append(&batch));
+            crash(&t, s);
+            try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed, .input_accepted });
+            const r = try resumeRoot(&t, id);
+            var state = try r.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expectEqual(@as(?u64, null), state.open_turn);
+            try testing.expectEqual(@as(usize, 1), state.open_inputs.items.len);
+            try testing.expectEqual(@as(u64, 2), state.open_inputs.items[0].id);
+            try closeAndDestroy(r);
+        }
+    }
+
+    test "a torn prompt's batch whose cut back fails too fails the session, and the next open cuts only the torn line, as before (D123)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRootWithAcceptedPrompt(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        // The turn's start lands whole, the item only in part.
+        t.fault.fail_error = error.TooBig;
+        t.fault.next_write = .{ .keep = 100, .then = .fail };
+        t.fault.fail_next_set_length = true;
+        try testing.expectError(error.FileTooBig, s.append(&.{ .turn_started, item, .{ .input_delivered = .{ .id = 2 } } }));
+        try testing.expectError(error.FileTooBig, s.append(&.{item}));
+        crash(&t, s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed, .input_accepted, .turn_started });
     }
 
     test "close ends a turn the person cancelled as a cancel, not as closed (D108)" {
