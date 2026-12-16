@@ -183,10 +183,11 @@ EnterSlot(r) ==
 \* Client r sends `fx tool ask` (AskReqs, takes bridge.prompt) or `fx mcp call`
 \* elicitation (ElicitReqs, enters slot directly without bridge.prompt).
 \* A request sent while the program runs is served, before or after its bash call
-\* yields. A request sent after the program ended is refused.
+\* yields. A request sent when no program has run, or after the program ended, is
+\* refused: no registration is live then.
 Send(r) ==
     /\ req[r] = "none"
-    /\ \/ /\ prog = "gone"
+    /\ \/ /\ prog \in {"none", "gone"}
           /\ End(r, "unavailable")
           /\ UNCHANGED crashed
        \/ /\ prog = "running"
