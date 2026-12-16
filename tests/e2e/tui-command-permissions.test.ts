@@ -2250,6 +2250,68 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI Cmd+X pressed while a Cmd+C copy runs cuts once that copy lands, and a press past it is refused with a note",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // Each copy notes its start, waits while the test holds it (well under
+      // fx's 2 second limit), then appends what it read and a line break.
+      const started = join(root.root, "started.txt");
+      const hold = join(root.root, "hold");
+      const copied = join(root.root, "copied.txt");
+      writeFileSync(hold, "");
+      installClipboardFixture(root, [
+        "#!/bin/sh",
+        `echo started >> '${started}'`,
+        `i=0; while [ -f '${hold}' ] && [ $i -lt 150 ]; do sleep 0.01; i=$((i+1)); done`,
+        `cat >> '${copied}'; printf '\\n' >> '${copied}'`,
+      ].join("\n") + "\n");
+      const gateway = startDynamicFakeGateway(async () => finalText("unused"));
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      const starts = () => (existsSync(started) ? readFileSync(started, "utf8").split("\n").filter(Boolean).length : 0);
+      const copies = () => (existsSync(copied) ? readFileSync(copied, "utf8") : "");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("composer selection text");
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+C, whose copy the test holds.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      expect(await waitForCondition(() => starts() === 1, TIMEOUT)).toBe(true);
+
+      // Cmd+A and Cmd+X while that copy runs: the cut waits for it. A third
+      // press, Cmd+C, finds one press waiting and is refused, and its note
+      // shows that fx read the keys before it while the copy still ran.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      await activeSession.waitForText("already copying to clipboard", TIMEOUT);
+      expect(starts()).toBe(1);
+
+      // Once the copy lands, the cut copies the same text and leaves the composer empty.
+      rmSync(hold);
+      expect(await waitForCondition(() => copies() === "composer selection text\ncomposer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForPane((pane) => !pane.includes("composer selection text"), TIMEOUT);
+      expect(starts()).toBe(2);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps a failed call whole after later calls fill the window",
     async () => {
       const configuredShell = userInfo().shell ?? "";

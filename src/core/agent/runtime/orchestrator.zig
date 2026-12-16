@@ -17,6 +17,8 @@ const model_provider = @import("../../config/model_provider.zig");
 const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
+const experiments = @import("../../config/experiments.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
@@ -794,8 +796,9 @@ fn continue_steering_after_stop(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, .finalizing);
+    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, kind);
     if (action != .continued) return false;
     stop_state.retained_candidate = null;
     stop_state.latest_partial = null;
@@ -839,7 +842,12 @@ fn continueAfterFxStopAllowed(
     reply: []const u8,
     can_continue: bool,
 ) !bool {
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    // While the user's Stop hooks can still continue the turn, this is not its final boundary, so it keeps the turn
+    // open to steering and mail (`tests/tla/subagent/MainMail.tla`: only a final boundary closes the turn).
+    const user_stop_may_continue = user_stop_message != null or
+        user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
+    const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -853,7 +861,31 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+}
+
+/// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
+/// run. A steer that can join joins now, as one typed during those hooks stops them. A prompt that cannot join, such
+/// as an image, leaves the hooks to judge the reply, and the turn then ends completed so the prompt runs next. With
+/// no step left nothing joins: the cancel is spent, and the prompt waits for the next turn (RULES.md R3.8). True
+/// when steering joined the turn, which goes on to its next step.
+fn settleSteeringAfterReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+    reply: []const u8,
+    provider_replay: ?types.ProviderReplay,
+    step_left: bool,
+) !bool {
+    if (!cancel_flag.load(.seq_cst)) return false;
+    if (!step_left) {
+        _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
+        return false;
+    }
+    return append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model);
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -7404,6 +7436,25 @@ fn streamCompletion(result: runtime_gateway_step.StreamResult) types.ModelComple
     };
 }
 
+/// Records one request of the turn under the provider and account that
+/// billed it. A failed write is traced and never ends the turn.
+fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt) void {
+    const record = deps.record_usage orelse return;
+    record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source))) catch |err| {
+        debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
+    };
+}
+
+/// Records a request that a stop ended after its reply confirmed a price
+/// (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed). Only
+/// the providers record keeps it: with `experimental.provider_usage` off,
+/// fx saves the same totals as before.
+fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, evidence: *const runtime_gateway_step.AttemptEvidence) void {
+    const receipt = &(evidence.stopped_receipt orelse return);
+    if (!experiments.on(.provider_usage)) return;
+    recordReply(deps, job, receipt);
+}
+
 fn streamCompletionPtr(result: *runtime_gateway_step.StreamResult) ?*types.ModelCompletion {
     return switch (result.*) {
         .completed => |*completed| &completed.completion,
@@ -13599,6 +13650,7 @@ fn processQueuedPromptLoop(
                     debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
                 };
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
+                if (cancel_requested) recordStoppedReply(deps, &job, &gateway_attempt_evidence);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
                 if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
@@ -13885,7 +13937,10 @@ fn processQueuedPromptLoop(
                     model_request.attempt_evidence = &replay_evidence;
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
-                    stream_result = try streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+                    stream_result = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null) catch |err| {
+                        if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
+                        return err;
+                    };
                     noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
@@ -13905,13 +13960,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
-                    .provider = job.provider.label(),
-                    .billing = types.billingOf(job.credential_source),
-                    .request_id = completion.generation_id,
-                } }) catch |err| {
-                    debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
-                };
+                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -15530,6 +15579,10 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.
@@ -18568,6 +18621,10 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, raw_final, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.

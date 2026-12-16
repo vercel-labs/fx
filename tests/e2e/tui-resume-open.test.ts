@@ -2537,6 +2537,60 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// From #6627's deep review: the held `/theme` choice applied without the
+// check `/theme` makes, so a theme file that broke while the choice waited
+// took the place of the current theme and showed as a theme of the other
+// mode, and the held note stayed in the footer.
+test.skipIf(!tmuxAvailable())(
+  "a held /theme choice whose file broke while it waited keeps the current theme and says why once",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    try {
+      writeFileSync(fixture.release, "");
+      const themeFile = join(fixture.home, ".fx", "themes", "holdme.json");
+      mkdirSync(join(fixture.home, ".fx", "themes"), { recursive: true });
+      writeFileSync(themeFile, JSON.stringify({ type: "dark", background: "#0b3d0b" }));
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,input_loop",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      await active.sendText("/theme holdme");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("holdme · applies once the session open ends"), TIMEOUT);
+      writeFileSync(themeFile, '{"type":"dark","colors":');
+
+      writeFileSync(finalizeRelease, "");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("holdme.json is not valid JSON, so fx keeps"), TIMEOUT);
+      expect(readFileSync(fixture.tracePath, "utf8")).toContain("event=theme_choice_refused reason=does_not_load");
+      const pane = stripAnsi(await active.capturePane());
+      expect(pane).not.toContain("not a dark theme");
+      expect(pane).not.toContain("applies once the session open ends");
+      // The current theme stays, so nothing draws in another.
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("event=theme_change_redraw");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      writeFileSync(finalizeRelease, "");
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
 // From #6064's deep review: past the exit's handover a closed instance's
 // finalize still ran, and the exit freed the named theme it read.
 test.skipIf(!tmuxAvailable())(

@@ -6,8 +6,10 @@
 //! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
 const status_words = @import("status_words.zig");
@@ -65,6 +67,39 @@ pub fn rowsOf(a: std.mem.Allocator, statuses: []const runtime.Status) std.mem.Al
     const out = try a.alloc(Row, statuses.len);
     for (statuses, out) |status, *row| row.* = .{ .status = status, .target = status.target };
     return out;
+}
+
+/// The words of the `/mcp` command a choice runs on a server, after `/mcp`:
+/// the verb, for Remove the file it edits, and the server's name. The
+/// server's screen shows them and the menu runs them (`commandOf`), so the
+/// two never differ.
+pub const Command = struct {
+    buf: [3][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn words(c: *const Command) []const []const u8 {
+        return c.buf[0..c.len];
+    }
+
+    fn add(c: *Command, word: []const u8) void {
+        c.buf[c.len] = word;
+        c.len += 1;
+    }
+};
+
+/// The command `choice` runs on `row`. Remove names the file the server
+/// comes from, which its question names too, so it removes that entry also
+/// when both files have the server.
+pub fn commandOf(choice: Choice, row: Row) Command {
+    var c: Command = .{};
+    c.add(choice.verb());
+    if (choice == .remove) switch (row.status.source) {
+        .profile => c.add("--global"),
+        .workspace => c.add("--project"),
+        .acp, .mod => {},
+    };
+    c.add(row.status.name);
+    return c;
 }
 
 pub const max_choices = 4;
@@ -275,7 +310,9 @@ pub const Effect = union(enum) {
     open: []const u8,
     /// Back to the list: its tools aren't needed any more.
     back,
-    run: struct { choice: Choice, server: []const u8 },
+    /// A choice ran: `command` holds its words, the ones the server's
+    /// screen shows beside it.
+    run: struct { choice: Choice, server: []const u8, command: Command },
 };
 
 pub const View = struct {
@@ -322,7 +359,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
             buf[n] = r;
             n += 1;
         }
-        std.sort.insertion(Row, buf[group_start..n], {}, byName);
+        sort_utils.sort(Row, buf[group_start..n], {}, byName);
     }
     var v: View = .{ .rows = buf[0..n], .attention_len = attention_len, .open = open_row };
     if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
@@ -331,8 +368,12 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
 
 /// Alphabetical, ignoring case, like a directory listing.
 fn byName(_: void, a: Row, b: Row) bool {
+    if (builtin.is_test) test_name_compares += 1;
     return std.ascii.lessThanIgnoreCase(a.status.name, b.status.name);
 }
+
+/// Test builds only: how many times `byName` compared two servers.
+var test_name_compares: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 /// A new tool filter on a server's screen selects the first tool it keeps,
 /// so Enter can't run a choice by surprise; with no filter, or no tool
@@ -403,7 +444,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     const cs = choices(r, &buf);
                     if (s.cursor >= cs.len) return .none;
                     const c = cs[s.cursor];
-                    if (!c.asks()) return .{ .run = .{ .choice = c, .server = r.status.name } };
+                    if (!c.asks()) return .{ .run = .{ .choice = c, .server = r.status.name, .command = commandOf(c, r) } };
                     s.screen = .confirm;
                     s.confirm = c;
                     s.answer_no = false;
@@ -443,7 +484,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                         s.cursor = 0;
                         s.top = 0;
                     }
-                    return .{ .run = .{ .choice = c, .server = r.status.name } };
+                    return .{ .run = .{ .choice = c, .server = r.status.name, .command = commandOf(c, r) } };
                 },
                 .escape => {
                     s.screen = .server;
@@ -486,13 +527,14 @@ pub const max_sign_in_text_bytes: usize = 16 * 1024;
 pub const startup_quiet_ms: i64 = 10_000;
 
 /// Whether servers started `since_start_ms` ago are done starting: none is
-/// still idle, connecting, or retrying, or `startup_quiet_ms` passed. Until
+/// still connecting or retrying, or `startup_quiet_ms` passed. An idle server
+/// waits until something needs it, so it holds nothing back. Until
 /// then the count of servers that need the user would climb while they
 /// report in, so the status line waits and shows the total once.
 pub fn startupSettled(statuses: []const runtime.Status, since_start_ms: i64) bool {
     if (since_start_ms >= startup_quiet_ms) return true;
     for (statuses) |s| switch (s.state) {
-        .idle, .connecting, .retrying => if (!needsAttention(s)) return false,
+        .connecting, .retrying => if (!needsAttention(s)) return false,
         else => {},
     };
     return true;
@@ -686,10 +728,11 @@ test "the status line waits for servers to finish starting, at most startup_quie
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
-    const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    const waits_for_need: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
     // A server still starting holds the line back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
-    try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
+    // One that waits until something needs it does not.
+    try testing.expect(startupSettled(&.{ ready, waits_for_need }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
     // A slow server doesn't hold it back for long.
@@ -846,6 +889,26 @@ test "the list shows the servers that need attention first, then the ones that w
     try testing.expectEqual(@as(usize, 0), viewOf(&s, &rows, "doc", .loading, &buf).attention_len);
 }
 
+test "the list sorts thousands of servers by name in n log n comparisons" {
+    // In config order s4999 down to s0000, the worst order for an insertion sort.
+    const count: usize = 5000;
+    const rows = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(rows);
+    const names = try testing.allocator.alloc([5]u8, count);
+    defer testing.allocator.free(names);
+    for (rows, names, 0..) |*r, *n, i| r.* = testRow(try std.mem.print(n, "s{d:0>4}", .{count - 1 - i}), .ready, .{});
+    const buf = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(buf);
+    var s: State = .{};
+    open(&s);
+    test_name_compares = 0;
+    const v = viewOf(&s, rows, "", .loading, buf);
+    const compares = test_name_compares;
+    try testing.expectEqual(count, v.rows.len);
+    for (v.rows[0 .. count - 1], v.rows[1..]) |a, b| try testing.expect(byName({}, a, b));
+    try testing.expect(compares <= 2 * count * std.math.log2_int_ceil(usize, count));
+}
+
 test "the list opens on the first server that needs attention, and Enter, Enter logs it in" {
     const rows = [_]Row{
         testRow("aws", .ready, .{}),
@@ -944,6 +1007,32 @@ test "a question on its row chooses yes or no with left and right" {
     _ = press(&a, approval, .right);
     try testing.expect(!a.answer_no);
     try testing.expectEqual(Choice.approve, press(&a, approval, .enter).run.choice);
+}
+
+test "Remove runs on the file its server comes from, so a name in both files still goes" {
+    // `/mcp remove NAME` alone refuses a name that both files define.
+    const cases = [_]struct { row: Row, words: []const []const u8 }{
+        .{ .row = testRow("dup", .ready, .{}), .words = &.{ "remove", "--global", "dup" } },
+        .{ .row = testRow("dup", .ready, .{ .source = .workspace }), .words = &.{ "remove", "--project", "dup" } },
+        .{ .row = testRow("dup", .ready, .{ .source = .acp }), .words = &.{ "remove", "dup" } },
+    };
+    for (cases) |case| {
+        var s: State = .{ .active = true, .screen = .confirm, .confirm = .remove };
+        const view: View = .{ .rows = &.{}, .open = case.row, .layout = serverLayout(case.row, .loading, "", 9) };
+        const run = press(&s, view, .enter).run;
+        try testing.expectEqual(Choice.remove, run.choice);
+        const words = run.command.words();
+        try testing.expectEqual(case.words.len, words.len);
+        for (case.words, words) |want, got| try testing.expectEqualStrings(want, got);
+    }
+    // Every other choice runs its verb on the name alone.
+    const r = testRow("linear", .failed, .{ .needs_login = true });
+    var s: State = .{ .active = true, .screen = .server };
+    const run = press(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .needs_login, "", 9) }, .enter).run;
+    const words = run.command.words();
+    try testing.expectEqual(@as(usize, 2), words.len);
+    try testing.expectEqualStrings("login", words[0]);
+    try testing.expectEqualStrings("linear", words[1]);
 }
 
 test "the selection moves on from the choices through the tools, and the screen scrolls" {
