@@ -212,6 +212,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             outcome.failed.renews_credential_on_replay = failure.renews_credential_on_replay;
             outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure) or
                 agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(mask_arena.allocator(), detail),
                     .window_unknown = request.window_unknown,
                     .request_bytes = requestTextBytes(request),
                     .last_taken_bytes = request.last_taken_bytes,

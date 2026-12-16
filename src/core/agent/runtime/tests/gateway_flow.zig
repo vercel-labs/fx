@@ -4875,6 +4875,7 @@ test "a bare refusal of a request larger than the last one the model took compac
     ;
     const Case = struct {
         name: []const u8,
+        err_body: []const u8 = bare_refusal,
         context_window: ?u32 = null,
         /// The saved turn records a request the model took, smaller than the next one.
         took_smaller_request: bool = true,
@@ -4882,13 +4883,14 @@ test "a bare refusal of a request larger than the last one the model took compac
     };
     const cases = [_]Case{
         .{ .name = "grown past what worked", .recovers = true },
+        .{ .name = "a refusal that gives a reason", .err_body = "{\"error\":{\"message\":\"refused for the test\"}}", .recovers = false },
         .{ .name = "nothing known to have worked", .took_smaller_request = false, .recovers = false },
         .{ .name = "known context window", .context_window = 1_000_000, .recovers = false },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
         const completions = [_]FakeCompletion{
-            .{ .status = .bad_request, .err_body = bare_refusal },
+            .{ .status = .bad_request, .err_body = case.err_body },
             .{ .content = "Retain the completed prior turn and continue from it." },
             .{ .content = "UNKNOWN_WINDOW_RECOVERED" },
         };
@@ -5012,6 +5014,47 @@ test "a resumed conversation compacts before it sends when its saved calls show 
     try expectBodyContains(&gateway, 1, "compacted_conversation");
     try expectBodyNotContains(&gateway, 1, "UNKNOWN_WINDOW_PRIOR_TOOL_OUTPUT");
     try std.testing.expectEqualStrings("RESUMED_COMPACTED_FIRST", hooks.finish_assistant_text.?);
+}
+
+test "a learned context window never stops a send that compaction cannot bring under it" {
+    const alloc = std.testing.allocator;
+    const model = "private/unknown-window";
+    const completions = [_]FakeCompletion{
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = "LARGE_PROMPT_SENT" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{} }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    // The new prompt alone is larger than the window an earlier process learned.
+    job.prompt = @constCast("LARGE_PROMPT " ++ text_utils.repeat("p", 20_000));
+    const refused = prompt_context.estimateOf(.{ .serialized_bytes = 4_000, .text_tokens = 1_000, .estimated_input_tokens = 1_000 });
+    const taken = prompt_context.estimateOf(.{ .serialized_bytes = 1_000, .text_tokens = 250, .estimated_input_tokens = 250 });
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = model, .outcome = .failed, .failure = "invalid_request", .request_estimate = refused },
+        .{ .at_ms = 2, .provider = "gateway", .model = model, .purpose = .compaction },
+        .{ .at_ms = 3, .provider = "gateway", .model = model, .finish = "stop", .input_tokens = 250, .request_estimate = taken },
+    };
+    var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
+    var prior_results = unknownWindowPriorResults();
+    var prior_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prior_calls, .tool_results = &prior_results }};
+    var history = [_]HistoryTurn{takenRequestHistory(&calls, &prior_steps)};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyContains(&gateway, 1, "LARGE_PROMPT");
+    try std.testing.expectEqualStrings("LARGE_PROMPT_SENT", hooks.finish_assistant_text.?);
+    try std.testing.expect(hooks.http_status == null);
 }
 
 test "a turn's compaction renews a rejected login once and the turn sends the renewed one after it" {

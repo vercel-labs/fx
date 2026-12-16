@@ -786,6 +786,8 @@ pub fn isContextOverflow(failure: Failure) bool {
 
 /// What tells whether a refusal that names no cause refused the request's length.
 pub const LengthEvidence = struct {
+    /// The error body gives no reason (`gateway_error_format.namesNoCause`).
+    names_no_cause: bool,
     /// The catalog gives the model no context window.
     window_unknown: bool,
     request_bytes: usize,
@@ -803,6 +805,7 @@ pub const LengthEvidence = struct {
 /// cannot tell.
 pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
     if (failure.kind != .invalid_request or failure.daily_limit or failure.needs_account_change) return false;
+    if (!evidence.names_no_cause) return false;
     if (!evidence.window_unknown or evidence.untried_images > 0 or evidence.out_of_credits) return false;
     const taken = evidence.last_taken_bytes orelse return false;
     return evidence.request_bytes > taken;
@@ -810,8 +813,12 @@ pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
 
 test "a bare refusal counts as too long only when it outgrew what the model took and its window is unknown" {
     const bare: Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
-    const grown: LengthEvidence = .{ .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
+    const grown: LengthEvidence = .{ .names_no_cause = true, .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
     try std.testing.expect(refusedForLength(bare, grown));
+
+    var gave_a_reason = grown;
+    gave_a_reason.names_no_cause = false;
+    try std.testing.expect(!refusedForLength(bare, gave_a_reason));
 
     var not_grown = grown;
     not_grown.request_bytes = 450_000;

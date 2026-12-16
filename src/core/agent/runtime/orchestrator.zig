@@ -11466,7 +11466,8 @@ test "compaction stays below a learned context window only where the catalog giv
     agent.learnContextWindow("gateway\x00private/model", 100_000);
     const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
     try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
-    try std.testing.expectEqual(@as(?usize, 100_000), learned.usable_tokens);
+    // It sets when to compact, never a size that stops a send.
+    try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
     // The catalog's window wins, and another model learned nothing.
     try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
@@ -11477,11 +11478,15 @@ test "compaction stays below a learned context window only where the catalog giv
 /// far fx's token estimate ran from the provider's count, and the context
 /// window it learned when the catalog gives none.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
-    var known = capabilities;
-    if (known.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
-        known.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+    var size = compactor.Size.of(capabilities, percent);
+    // A learned window only says when to compact. It never stops a send:
+    // only a request the model takes can show it was wrong
+    // (`runtime_agent.Agent.noteTakenRequest`).
+    if (capabilities.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
+        var learned = capabilities;
+        learned.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+        size.compact_at_tokens = compactor.Size.of(learned, percent).compact_at_tokens;
     };
-    var size = compactor.Size.of(known, percent);
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
@@ -14304,6 +14309,7 @@ fn processQueuedPromptLoop(
                 };
                 const window_unknown = request_capabilities.context_window == null;
                 const refused_for_length = if (request_cost_for_attempt) |cost| agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(overlay_arena, failure.detail orelse ""),
                     .window_unknown = window_unknown,
                     .request_bytes = cost.serialized_bytes,
                     .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
