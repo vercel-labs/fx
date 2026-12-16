@@ -86,8 +86,8 @@ pub fn recordCommand(board: *Board, at: u64, command: Command) task_snapshot.Out
     const verdict = commandResult(command.state);
     var text_buffer: [task_snapshot.max_text_bytes * masked_growth]u8 = undefined;
     var output_buffer: [task_snapshot.max_output_bytes * masked_growth]u8 = undefined;
-    const text = maskedHead(&text_buffer, command.command, task_snapshot.max_text_bytes);
-    const output = maskedTail(&output_buffer, command.output, task_snapshot.max_output_bytes);
+    const text = maskedHead(text_buffer.len, &text_buffer, command.command, task_snapshot.max_text_bytes);
+    const output = maskedTail(output_buffer.len, &output_buffer, command.output, task_snapshot.max_output_bytes);
     return noted("command", board.record(.{
         .conversation = board.view.conversation,
         .at = at,
@@ -120,8 +120,8 @@ pub fn recordSubagent(board: *Board, at: u64, subagent: Subagent) ?task_snapshot
     const work = workOf(subagent.child) orelse return null;
     var text_buffer: [task_snapshot.max_text_bytes * masked_growth]u8 = undefined;
     var output_buffer: [task_snapshot.max_output_bytes * masked_growth]u8 = undefined;
-    const text = maskedHead(&text_buffer, subagent.task, task_snapshot.max_text_bytes);
-    const report = maskedTail(&output_buffer, subagent.report, task_snapshot.max_output_bytes);
+    const text = maskedHead(text_buffer.len, &text_buffer, subagent.task, task_snapshot.max_text_bytes);
+    const report = maskedTail(output_buffer.len, &output_buffer, subagent.report, task_snapshot.max_output_bytes);
     return noted("subagent", board.record(.{
         .conversation = board.view.conversation,
         .at = at,
@@ -141,7 +141,7 @@ pub fn recordSubagent(board: *Board, at: u64, subagent: Subagent) ?task_snapshot
 /// conversation (`parent`), as the host received it.
 pub fn recordRequest(board: *Board, at: u64, source: task_snapshot.Source, text: []const u8) task_snapshot.Outcome {
     var buffer: [task_snapshot.max_request_bytes * masked_growth]u8 = undefined;
-    const masked = maskedHead(&buffer, text, task_snapshot.max_request_bytes);
+    const masked = maskedHead(buffer.len, &buffer, text, task_snapshot.max_request_bytes);
     return noted("request", board.request(.{
         .conversation = board.view.conversation,
         .at = at,
@@ -205,7 +205,7 @@ fn recordTool(board: *Board, at: u64, call: types.ToolCall, result: Result, outp
     const described = describeCall(&described_buffer, call);
     var text_buffer: [task_snapshot.max_text_bytes * masked_growth]u8 = undefined;
     var output_buffer: [task_snapshot.max_output_bytes * masked_growth]u8 = undefined;
-    const masked_output = maskedTail(&output_buffer, output, task_snapshot.max_output_bytes);
+    const masked_output = maskedTail(output_buffer.len, &output_buffer, output, task_snapshot.max_output_bytes);
     _ = noted("tool", board.record(.{
         .conversation = board.view.conversation,
         .at = at,
@@ -213,7 +213,7 @@ fn recordTool(board: *Board, at: u64, call: types.ToolCall, result: Result, outp
         .source = .agent,
         .key = call.id,
         .result = result,
-        .text = text_utils.maskSecretsInto(&text_buffer, described.text),
+        .text = text_utils.maskSecretsCutShortInto(text_buffer.len, &text_buffer, described.text),
         .text_cut = described.cut,
         .output = masked_output.text,
         .output_cut = masked_output.cut,
@@ -247,9 +247,9 @@ fn safeHeadLen(text: []const u8, cap: usize) usize {
     return text_utils.secretSafePrefixLen(window, cap);
 }
 
-fn maskedHead(buffer: []u8, text: []const u8, cap: usize) Cut {
+fn maskedHead(comptime len: usize, buffer: *[len]u8, text: []const u8, cap: usize) Cut {
     const kept = text[0..safeHeadLen(text, cap)];
-    return .{ .text = text_utils.maskSecretsInto(buffer, kept), .cut = kept.len < text.len };
+    return .{ .text = text_utils.maskSecretsCutShortInto(len, buffer, kept), .cut = kept.len < text.len };
 }
 
 /// The end of `text` within `cap` bytes, as `safeHeadLen` cuts a start,
@@ -257,13 +257,13 @@ fn maskedHead(buffer: []u8, text: []const u8, cap: usize) Cut {
 /// so a secret the rules find by words before the cut, such as `mysql`'s
 /// `-p` password, stays masked. `buffer` keeps the end of a mask longer
 /// than it, so the result always ends where `text` ends.
-fn maskedTail(buffer: []u8, text: []const u8, cap: usize) Cut {
+fn maskedTail(comptime len: usize, buffer: *[len]u8, text: []const u8, cap: usize) Cut {
     const window = text[text.len -| (cap + text_utils.max_secret_lookback)..];
     var start = window.len -| cap;
     while (start < window.len and window[start] & 0b1100_0000 == 0b1000_0000) start += 1;
     start = text_utils.secretSafeSuffixStart(window, start);
     // The board marks a cut of its own when the masked end is over its cap.
-    return .{ .text = text_utils.maskSecretsTailInto(buffer, window, start), .cut = window.len - start < text.len };
+    return .{ .text = text_utils.maskSecretsCutShortTailInto(len, buffer, window, start), .cut = window.len - start < text.len };
 }
 
 const testing = std.testing;
@@ -387,6 +387,49 @@ test "credentials never reach the board" {
     try testing.expect(std.mem.find(u8, factOf(&board, .command, "exec-1").?.text.text(), "[redacted]") != null);
     try testing.expect(factOf(&board, .command, "exec-1").?.output.cut);
     try testing.expectEqual(@as(usize, 3), snapshot.fact_count);
+}
+
+test "a key that a cut marker ends never reaches the board" {
+    var board: Board = .init(conversation);
+    var feed: Feed = .{};
+    const cut_key = "ghp_SplitValue123456...";
+    _ = recordCommand(&board, 1, .{ .id = "exec-1", .command = "gh auth login --with-token " ++ cut_key, .state = .running, .output = "token " ++ cut_key ++ " saved" });
+    const tool_call: types.ToolCall = .{ .id = "call-1", .name = "web_fetch", .arguments_json = "{\"q\":\"" ++ cut_key ++ "\"}" };
+    feed.observe(&board, 2, .{ .tool_end = .{ .call = tool_call, .output = "sk-proj-abc\u{2026} done", .status = "success" } });
+    _ = recordRequest(&board, 3, .user, "Use this key: " ++ cut_key);
+    const finished = childWith(.finished, null, "work-1", .completed);
+    _ = recordSubagent(&board, 4, .{ .child = &finished, .task = "use " ++ cut_key, .report = "used " ++ cut_key });
+
+    const snapshot = board.snapshot();
+    try testing.expectEqual(@as(usize, 3), snapshot.fact_count);
+    for (snapshot.listed()) |fact| {
+        for ([_][]const u8{ fact.text.text(), fact.output.text() }) |text| {
+            try testing.expect(std.mem.find(u8, text, "SplitValue") == null);
+            try testing.expect(std.mem.find(u8, text, "sk-proj") == null);
+        }
+    }
+    try testing.expect(std.mem.find(u8, snapshot.goal.?.text.text(), "SplitValue") == null);
+    try testing.expectEqualStrings("token [redacted]... saved", factOf(&board, .command, "exec-1").?.output.text());
+}
+
+test "a key that a cut marker ends right at the output cap never reaches the board" {
+    const cut_key = "ghp_SplitValue123456...";
+    var output: [task_snapshot.max_output_bytes * 3]u8 = undefined;
+    for (0..cut_key.len + 1) |shift| {
+        var board: Board = .init(conversation);
+        @memset(&output, 'o');
+        var at = shift;
+        while (at + cut_key.len + 1 <= output.len) : (at += cut_key.len + 1) {
+            output[at] = ' ';
+            @memcpy(output[at + 1 ..][0..cut_key.len], cut_key);
+        }
+        _ = recordCommand(&board, 1, .{ .id = "exec-1", .command = "gh auth status", .state = .running, .output = &output });
+        const kept = factOf(&board, .command, "exec-1").?.output.text();
+        try testing.expect(std.mem.find(u8, kept, "[redacted]...") != null);
+        for (0.."SplitValue123456".len - 5) |window| {
+            try testing.expect(std.mem.find(u8, kept, "SplitValue123456"[window..][0..6]) == null);
+        }
+    }
 }
 
 test "a model reply and its reasoning never reach the board; only the agent request's tool calls are proposed" {

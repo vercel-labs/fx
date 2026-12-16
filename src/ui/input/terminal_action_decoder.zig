@@ -4,6 +4,7 @@ const input_action = @import("../../core/input/input_action.zig");
 const shortcut_rules = @import("../../core/shortcuts/shortcuts.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
+const paste_framing = @import("../../core/input/paste_framing.zig");
 
 const mouse_report_escape_timeout_ms: i64 = 250;
 
@@ -18,13 +19,53 @@ pub const Decoder = struct {
     param2: u16 = 0,
     started_ms: i64 = 0,
     cancel_pending: bool = false,
+    late_marker: LateMarker = .{},
+    /// A legacy mouse report whose column or row byte was an Esc, which the
+    /// next byte decides (`feedAfterX10Escape`).
+    x10_escape: X10Escape = .none,
+
+    const X10Escape = enum { none, column, row };
+
+    /// The rest of a bracketed paste's start marker that comes after its
+    /// start ended at the escape timeout. A slow link splits the marker at
+    /// any byte, so a lone Esc or `ESC [` that ends at its timeout opens a
+    /// window of a stall's time (`paste_framing.paste_stall_ms`). In it, the
+    /// bytes that match the marker's rest are held, and a whole match starts
+    /// the paste, so its body never arrives as keys. The first byte that does
+    /// not match gives the held bytes back as the keys they were, and so does
+    /// the window's end. The Esc's own action has run by then; it goes in the
+    /// safe direction.
+    const LateMarker = struct {
+        const rest = "[200~";
+        /// Index in `rest` of the next byte the marker needs, while a window
+        /// is open.
+        next: ?u8 = null,
+        /// Index in `rest` of the first byte the window holds: 0 after a lone
+        /// Esc, 1 after `ESC [`.
+        held_from: u8 = 0,
+        until_ms: i64 = 0,
+        /// While held bytes go back as keys: index in `rest` of the next one.
+        give_back: ?u8 = null,
+        give_back_end: u8 = 0,
+        /// The byte that broke the match, decoded after the held bytes.
+        then: ?u8 = null,
+
+        fn open(at: u8, now_ms: i64) LateMarker {
+            return .{ .next = at, .held_from = at, .until_ms = now_ms + paste_framing.paste_stall_ms };
+        }
+
+        fn holds(self: *const LateMarker) bool {
+            const next = self.next orelse return false;
+            return next > self.held_from;
+        }
+    };
 
     pub fn reset(self: *Decoder) void {
         self.* = .{};
     }
 
     pub fn hasPending(self: *const Decoder) bool {
-        return self.stage != 0;
+        return self.stage != 0 or self.late_marker.holds();
     }
 
     /// Whether the unfinished sequence is the start of a bracketed paste's
@@ -68,6 +109,20 @@ pub const Decoder = struct {
             return pasteByteIngress(byte);
         }
 
+        if (self.late_marker.give_back) |at| {
+            if (byte == LateMarker.rest[at]) {
+                self.giveBackHeld(&ingress);
+                return ingress;
+            }
+            self.late_marker = .{};
+        }
+        if (self.stage == 0 and self.late_marker.next != null) {
+            if (self.feedLateMarker(byte, context.now_ms, &ingress)) return ingress;
+        }
+        if (self.x10_escape != .none) {
+            if (self.feedAfterX10Escape(byte, context, &ingress)) return ingress;
+        }
+
         if (byte == 0x1b and self.stage == 0) {
             self.beginEscape(context.now_ms, context.cancel_pending);
             return ingress;
@@ -103,6 +158,28 @@ pub const Decoder = struct {
             return ingress;
         }
 
+        // A legacy mouse report's button byte is 32 or more, so an Esc there
+        // starts a new sequence, such as a paste's start marker. A column or
+        // row of 251 wraps to 27, the Esc byte, so there the next byte
+        // decides (`feedAfterX10Escape`).
+        if (byte == 0x1b and escape_parser.isLegacyX10PayloadStage(self.stage)) {
+            if (escape_parser.isLegacyX10ButtonStage(self.stage)) {
+                debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
+                self.beginEscape(context.now_ms, context.cancel_pending);
+                ingress.discarded = .before_byte;
+                return ingress;
+            }
+            if (escape_parser.isLegacyX10RowStage(self.stage)) {
+                self.x10_escape = .row;
+            } else {
+                var no_chord: ?shortcut_rules.Chord = null;
+                _ = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, byte, &no_chord);
+                self.x10_escape = .column;
+            }
+            self.started_ms = context.now_ms;
+            return ingress;
+        }
+
         if (self.stage != 0) {
             const prior_stage = self.stage;
             var report_chord: ?shortcut_rules.Chord = null;
@@ -116,7 +193,7 @@ pub const Decoder = struct {
             );
             const chord = if (names_chord) report_chord else null;
 
-            if (byte == 0x1b and !escape_parser.isLegacyX10PayloadStage(prior_stage)) {
+            if (byte == 0x1b) {
                 self.started_ms = context.now_ms;
                 self.cancel_pending = context.cancel_pending;
                 ingress.discarded = .before_byte;
@@ -162,9 +239,14 @@ pub const Decoder = struct {
 
     /// Whether a sequence has waited past its timeout, so `flush` would act on it.
     pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
-        if (self.stage == 0) return false;
+        if (self.stage == 0) return self.late_marker.holds() and now_ms >= self.late_marker.until_ms;
+        // Digits of a paste's start marker wait a stall's time, as a paste's
+        // next block does, so a split marker never ends as keys. A lone Esc
+        // or `ESC [` keeps its timeout, and `LateMarker` takes their rest.
         const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
             @max(timeout_ms, mouse_report_escape_timeout_ms)
+        else if (escape_parser.holdsPasteStartMarkerDigits(self.stage, self.param, self.param2))
+            @max(timeout_ms, paste_framing.paste_stall_ms)
         else
             timeout_ms;
         return now_ms - self.started_ms >= effective_timeout_ms;
@@ -184,6 +266,17 @@ pub const Decoder = struct {
             return ingress;
         }
 
+        if (self.stage == 0) {
+            // The window ended with part of the marker's rest held.
+            const lm = &self.late_marker;
+            lm.give_back = lm.held_from;
+            lm.give_back_end = lm.next.?;
+            lm.then = null;
+            lm.next = null;
+            self.giveBackHeld(&ingress);
+            return ingress;
+        }
+
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             self.reset();
@@ -197,6 +290,13 @@ pub const Decoder = struct {
             ingress.discarded = .all;
             return ingress;
         }
+
+        // An Esc as the row byte, with nothing after it: the report is whole.
+        if (self.x10_escape == .row) {
+            self.finishX10ReportWithEscapeRow(&ingress);
+            return ingress;
+        }
+        self.x10_escape = .none;
 
         if (escape_parser.beginMouseReportDiscard(
             &self.stage,
@@ -217,15 +317,99 @@ pub const Decoder = struct {
 
         if (!escape_parser.isBareEscapeStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
+            const introducer = escape_parser.isControlSequenceIntroducerStage(self.stage);
             self.reset();
+            if (introducer) self.late_marker = LateMarker.open(1, now_ms);
             ingress.discarded = .all;
             return ingress;
         }
 
         const was_cancel_pending = self.cancel_pending;
         self.reset();
+        self.late_marker = LateMarker.open(0, now_ms);
         appendAction(&ingress, .escape, was_cancel_pending, null);
         return ingress;
+    }
+
+    /// Decides the Esc a legacy mouse report took as its column or row byte.
+    /// Followed by `[`, it starts a new sequence, such as a paste's start
+    /// marker, and the report ends. Otherwise it was the report's byte, for
+    /// a column or row of 251: an Esc column takes `byte` as the row, and an
+    /// Esc row ends the report and `byte` decodes as the next key. Returns
+    /// whether it decoded `byte`; otherwise `byte` decodes as usual.
+    fn feedAfterX10Escape(self: *Decoder, byte: u8, context: input_action.TerminalDecodeContext, ingress: *input_action.TerminalInputIngress) bool {
+        const which = self.x10_escape;
+        self.x10_escape = .none;
+        if (byte == '[') {
+            debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
+            self.beginEscape(context.now_ms, context.cancel_pending);
+            ingress.discarded = .before_byte;
+            return false;
+        }
+        switch (which) {
+            .none => unreachable,
+            .column => return false,
+            .row => {
+                self.finishX10ReportWithEscapeRow(ingress);
+                ingress.replay_byte_after_routing = byte;
+                return true;
+            },
+        }
+    }
+
+    fn finishX10ReportWithEscapeRow(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        self.x10_escape = .none;
+        var no_chord: ?shortcut_rules.Chord = null;
+        const action = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, 0x1b, &no_chord) orelse .ignore;
+        self.finishEscape();
+        appendAction(ingress, action, false, null);
+    }
+
+    /// Feeds `byte` to an open `LateMarker` window. Returns whether the
+    /// window took it: held, the marker's end, or the first of the held bytes
+    /// going back. Otherwise the window closed and `byte` decodes as usual.
+    fn feedLateMarker(self: *Decoder, byte: u8, now_ms: i64, ingress: *input_action.TerminalInputIngress) bool {
+        const lm = &self.late_marker;
+        const next = lm.next.?;
+        if (!lm.holds() and now_ms >= lm.until_ms) {
+            self.late_marker = .{};
+            return false;
+        }
+        if (byte == LateMarker.rest[next]) {
+            if (next + 1 == LateMarker.rest.len) {
+                debug_trace.logf("input", "paste start marker finished after its start ended", .{});
+                self.late_marker = .{};
+                appendAction(ingress, .paste_start, false, null);
+                return true;
+            }
+            lm.next = next + 1;
+            return true;
+        }
+        if (!lm.holds()) {
+            self.late_marker = .{};
+            return false;
+        }
+        lm.give_back = lm.held_from;
+        lm.give_back_end = next;
+        lm.then = byte;
+        lm.next = null;
+        self.giveBackHeld(ingress);
+        return true;
+    }
+
+    /// Gives back the next held byte as the key it was. The routing replays
+    /// the byte after it, the next held byte or the one that broke the match.
+    fn giveBackHeld(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        const lm = &self.late_marker;
+        const at = lm.give_back.?;
+        appendRaw(ingress, LateMarker.rest[at], null);
+        if (at + 1 < lm.give_back_end) {
+            lm.give_back = at + 1;
+            ingress.replay_byte_after_routing = LateMarker.rest[at + 1];
+        } else {
+            ingress.replay_byte_after_routing = lm.then;
+            self.late_marker = .{};
+        }
     }
 
     fn beginEscape(self: *Decoder, now_ms: i64, cancel_pending: bool) void {

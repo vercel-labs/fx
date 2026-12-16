@@ -600,6 +600,8 @@ pub fn executeToolCallAuthorized(
             .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+            .turn_id = request.trace_turn_id,
+            .step_id = request.trace_step_id,
             .chat = execution_ctx.trace_chat,
             .call_id = request.call.id,
             .dir = call_dir,
@@ -618,6 +620,8 @@ pub fn executeToolCallAuthorized(
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+        .turn_id = request.trace_turn_id,
+        .step_id = request.trace_step_id,
         .chat = execution_ctx.trace_chat,
         .call_id = request.call.id,
         .dir = call_dir,
@@ -1556,9 +1560,10 @@ const BridgeCallRow = struct {
             .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
             .mcp_tool = self.name,
         } });
+        const line = try tool_presentation.mcpCallLine(arena, .active, self.words);
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_using_label, self.words),
+            .text = try tool_presentation.formatToolActionValue(arena, line.label, line.value),
         } });
     }
 
