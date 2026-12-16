@@ -210,6 +210,17 @@ class FirstFrameTests(unittest.TestCase):
                 subprocess.Popen = orig_popen
 
 
+class RunOnceStartFailureTests(unittest.TestCase):
+    def test_a_binary_that_cannot_run_leaves_no_open_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "not-executable"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            before = len(os.listdir("/dev/fd"))
+            with self.assertRaises(PermissionError):
+                first_frame.run_once(str(binary), tmp, os.environ.copy(), window_s=0.05, marker="READY", rows=24, cols=80)
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
+
+
 def exited_unreaped_child() -> subprocess.Popen:
     """A child that has exited and is not reaped yet: a zombie."""
     child = subprocess.Popen(["true"])

@@ -639,7 +639,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     const cs = menu.choices(r, &buf);
     const at = line - l.lead;
     if (at < cs.len) {
-        const selected = p.state.cursor == at;
+        const selected = std.meta.eql(l.selected(p.state.selection), menu.Item{ .choice = at });
         const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
         var row: Row = .empty;
         errdefer row.deinit(alloc);
@@ -724,7 +724,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     };
     const ti = after - 2 - l.waiting;
     const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
-    return toolRow(alloc, tool, p.state.cursor == cs.len + ti, width, s.tool_name_width);
+    return toolRow(alloc, tool, std.meta.eql(l.selected(p.state.selection), menu.Item{ .tool = ti }), width, s.tool_name_width);
 }
 
 /// The question of an in-place confirmation, then its answers, after the
@@ -767,13 +767,12 @@ fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16, name_w
     return row;
 }
 
-fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, s: ServerScreen, index: u16, width: u16, row_count: u16) !Row {
+fn serverRow(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen, index: u16, width: u16, row_count: u16) !Row {
     if (index == 0) return title(alloc, s.row.status.name, width);
     const l = s.layout;
     // A filter typed since the last key can leave fewer items than the
-    // selection's place; draw it on the last one left.
-    var p = shown;
-    p.state.cursor = @min(p.state.cursor, l.selectable() -| 1);
+    // selection's place: the layout reads the selection where the menu's
+    // next key finds it (`Layout.selected`, `Layout.position`).
     const window: usize = row_count - 1;
     if (l.lines() <= window) return serverLine(alloc, arena, p, s, index - 1, width);
     const v = scrolled(p.state, l, window);
@@ -791,10 +790,11 @@ const Scrolled = struct { top: usize, lines: usize, below: usize };
 fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const shown = @max(window -| 1, 1);
     var top = @min(state.top, l.lines() - shown);
-    const at = l.line(state.cursor);
+    const position = l.position(state.selection);
+    const at = l.line(position);
     if (at < top) top = at;
     if (at >= top + shown) top = at + 1 - shown;
-    if (state.cursor == 0) top = 0;
+    if (position == 0) top = 0;
     var lines = window;
     if (top + lines < l.lines()) lines -= 1;
     lines = @min(lines, l.lines() - top);
@@ -1002,8 +1002,8 @@ fn shownServerCount(p: Projection) usize {
 
 fn serverHints(p: Projection) []const []const u8 {
     const r = p.openRow() orelse return &.{"esc back"};
-    var buf: [menu.max_choices]menu.Choice = undefined;
-    if (p.state.cursor >= menu.choices(r, &buf).len) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
+    const on_choice = if (p.layout(r).selected(p.state.selection)) |item| item == .choice else false;
+    if (!on_choice) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
     return &.{ "↑↓ navigate     enter run     esc back", "↑↓ move  enter run  esc", "enter run  esc back", "enter esc" };
 }
 
@@ -1453,7 +1453,7 @@ test "a server's screen: facts, choices with their commands, then tools" {
         \\
     , text);
     // On a tool, Enter does nothing, so the hint doesn't offer it.
-    p.state.cursor = 2;
+    p.state.selection = .{ .region = .tool };
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
 }
 
@@ -1492,6 +1492,32 @@ test "a tool filter on a server's screen keeps the panel's height" {
         const text = try render(p, 88);
         defer testing.allocator.free(text);
         try testing.expect(std.mem.find(u8, text, "create_issue") == null or std.mem.eql(u8, filter, "issue"));
+    }
+}
+
+test "a tool filter that keeps no tool, or waits for the tools, draws nothing selected and offers no Enter" {
+    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
+    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
+        var p: Projection = .{ .rows = &rows, .tools = listed };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        p.filter = if (listed == .ready) "zzz" else "echo";
+        menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) });
+        _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) });
+        const drawn = try composeRows(testing.allocator, p, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
+        defer {
+            for (drawn) |*row| row.deinit(testing.allocator);
+            testing.allocator.free(drawn);
+        }
+        var removes: usize = 0;
+        for (drawn) |row| {
+            if (std.mem.find(u8, row.items, "Remove") == null) continue;
+            removes += 1;
+            try testing.expect(!std.mem.startsWith(u8, row.items, ui_render.selected_completion_style));
+        }
+        try testing.expectEqual(@as(usize, 1), removes);
+        try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
     }
 }
 
@@ -1919,12 +1945,12 @@ test "composeRows draws each row as composeRow does, and prepares a confirmation
     }
 }
 
-/// A server's screen in `rows` with its `cursor`th choice pressed.
-fn testConfirm(rows: *const [1]menu.Row, cursor: usize) Projection {
+/// A server's screen in `rows` with its `choice`th choice pressed.
+fn testConfirm(rows: *const [1]menu.Row, choice: usize) Projection {
     var p: Projection = .{ .rows = rows, .tools = .{ .ready = &.{} } };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = rows }, .enter);
-    p.state.cursor = cursor;
+    p.state.selection = .{ .index = choice };
     _ = menu.press(&p.state, .{ .rows = rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     return p;
 }
@@ -1994,7 +2020,7 @@ test "Remove asks on its own row, at the same size" {
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     // Log out, then Remove.
-    p.state.cursor = 1;
+    p.state.selection = .{ .index = 1 };
     const server_rows = try menuRowCount(testing.allocator, p, 88, 40);
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Screen.confirm, p.state.screen);
@@ -2446,7 +2472,7 @@ test "a frame wraps the waiting address once for all its rows" {
     const waiting = testWaiting(&rows, odd);
     // Remove asks on the server's own screen, which keeps the address.
     var removing = waiting;
-    removing.state.cursor = 2;
+    removing.state.selection = .{ .index = 2 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     var done = waiting;
@@ -2662,7 +2688,7 @@ test "an in-place confirmation cut at the row's edge closes its style" {
     var removing: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
     menu.open(&removing.state);
     _ = menu.press(&removing.state, .{ .rows = &rows }, .enter);
-    removing.state.cursor = 1;
+    removing.state.selection = .{ .index = 1 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     for ([_]bool{ false, true }) |answer_no| {
@@ -2710,7 +2736,7 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     _ = menu.press(&screen.state, .{ .rows = &rows }, .enter);
     // Remove asks on its own row.
     var removing = screen;
-    removing.state.cursor = 1;
+    removing.state.selection = .{ .index = 1 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     var answer_no = removing;

@@ -100,6 +100,7 @@ const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_theme_preview_runtime = @import("core/app/app_theme_preview_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
+const app_intercom_runtime = @import("core/app/app_intercom_runtime.zig");
 const app_control_runtime = @import("core/app/app_control_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
@@ -145,6 +146,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
@@ -490,6 +492,7 @@ const App = struct {
     const AgentsAppRuntime = app_agents_runtime.Runtime(Self);
     const MonitorAppRuntime = app_monitor_runtime.Runtime(Self);
     const InstancesAppRuntime = app_instances_runtime.Runtime(Self);
+    const IntercomAppRuntime = app_intercom_runtime.Runtime(Self);
     const ControlAppRuntime = app_control_runtime.Runtime(Self);
     const WorkspaceAppRuntime = app_workspace_runtime.Runtime(Self);
     const TerminalClipboardAppRuntime = terminal_clipboard_runtime.Runtime(Self);
@@ -871,6 +874,10 @@ const App = struct {
     /// monitor tool is not offered, the loop looks at no monitor, and no
     /// record or file of one is kept.
     monitor_enabled: bool = false,
+    /// Intercom discovery: whether `experimental.intercom` was on at
+    /// startup, and the records of the chats this process offers. Owned by
+    /// `app_intercom_runtime.zig`.
+    intercom: app_intercom_runtime.State = .{},
     /// Inline `/monitor` catalog menu state, owned by `app_monitor_runtime.zig`.
     monitor_menu: monitor_mod.menu.State = .{},
     pacer: assistant_pacer.AssistantPacer = .{},
@@ -886,6 +893,9 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The browser opens and `/copy` that run off the input loop
+    /// (app_host_calls.zig).
+    host_calls: app_host_calls.State = .{},
     /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
     /// input loop (composer_clipboard.zig).
     composer_clipboard: app_composer_clipboard.State = .{},
@@ -1530,6 +1540,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
         self.mcp.cancelReload();
+        // Before any session closes, so no Intercom record outlives its chat's writer lock
+        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
+        if (comptime host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // The exit's last words are a fact of its start, so all they depend
@@ -1666,6 +1679,9 @@ const App = struct {
         // child below, and the close latch holds its write.
         shutdown_trace.begin("trace_job_wait");
         self.trace_job.leaveForExit(handover_ms);
+        // A browser open or a copy that ended is freed; one still running is
+        // left, and its child stops with every other below.
+        self.host_calls.leaveForExit(handover_ms);
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
@@ -1833,6 +1849,11 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        // Only the browser terminal, which has no threads, so each call ran
+        // inside its `begin`, and tests, whose calls start no child, reach
+        // this cancel. A native fx ends through `shutdownForProcessExit`,
+        // which leaves a call still running at the handover.
+        self.host_calls.deinit();
         self.composer_clipboard.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
@@ -2195,6 +2216,10 @@ const App = struct {
             model_loading or
             mcp_loading or
             session_loading or
+            // A browser open, a copy, or a clipboard read shows its result
+            // as soon as it ends.
+            self.host_calls.running() or
+            self.clipboard_read.running() or
             // A copy of the composer's selection lands as soon as it ends.
             self.composer_clipboard.running();
     }
@@ -3677,7 +3702,7 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const catalog_read = launchEffortReadsCatalog(self, agent) and
-            try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+            try self.model_cache.waitForLaunchEffort(model, &agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
@@ -4622,6 +4647,7 @@ const App = struct {
             app_permission_runtime.monotonicMillis(),
         );
         InstancesAppRuntime.syncRecord(self);
+        if (comptime host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.sync(self);
         if (comptime !host_target.is_wasm) {
             ControlAppRuntime.tick(self);
         }
@@ -4653,6 +4679,9 @@ const App = struct {
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
         try app_commands.Handlers(App).collectTraceFacts(self);
+        try app_commands.Handlers(App).collectFeedbackFacts(self);
+        try app_commands.Handlers(App).collectCopyFacts(self);
+        AuthAppRuntime.collectSignInBrowserFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

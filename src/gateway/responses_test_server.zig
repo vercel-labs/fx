@@ -1,21 +1,30 @@
-//! A loopback Responses server for the Fast Talker tests of the Codex and
-//! Grok routes (`openai_codex.zig`, `xai_grok.zig`): it keeps the head and
-//! body of each request it gets, in the order they come, and answers each as
-//! the test set it: at once, once the test releases it, or never. Its tasks
+//! A loopback server for the Fast Talker tests of the Codex, Grok, and
+//! Google routes (`openai_codex.zig`, `xai_grok.zig`, `google_gemini.zig`):
+//! it keeps the head and body of each request it gets, in the order they
+//! come, and answers each as the test set it: an event stream at once or
+//! once the test releases it, an HTTP error, or never. Its tasks
 //! run in one `std.Io.Group` that `stop` cancels, and every wait is on a
 //! signal (RULES.md R3.9, R7.3).
 
 const std = @import("std");
 
-pub const max_requests = 4;
+pub const max_requests = 8;
 
 pub const Reply = union(enum) {
     /// A 200 event stream with this body, sent at once.
     events: []const u8,
     /// The same, sent once the test calls `release` with its index.
     held: []const u8,
+    /// An HTTP error with this status and JSON body, sent at once.
+    refused: Refusal,
     /// No answer: the connection stays open until `stop`.
     silent,
+
+    pub const Refusal = struct {
+        /// The status line's code and reason, such as `503 Service Unavailable`.
+        status: []const u8,
+        body: []const u8,
+    };
 };
 
 /// One request the server read. Owned by the server.
@@ -55,13 +64,13 @@ pub const Server = struct {
         std.debug.assert(replies.len <= max_requests);
         const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
         var listener = try std.Io.net.IpAddress.listen(&address, io, .{ .reuse_address = true });
-        errdefer listener.deinit(io);
-        const self = try alloc.create(Server);
-        self.* = .{ .alloc = alloc, .io = io, .listener = listener, .replies = replies };
-        for (replies) |_| self.group.concurrent(io, serveOne, .{self}) catch |err| {
-            self.stop();
+        const self = alloc.create(Server) catch |err| {
+            listener.deinit(io);
             return err;
         };
+        self.* = .{ .alloc = alloc, .io = io, .listener = listener, .replies = replies };
+        errdefer self.stop();
+        for (replies) |_| try self.group.concurrent(io, serveOne, .{self});
         return self;
     }
 
@@ -122,19 +131,20 @@ pub const Server = struct {
         var read_buffer: [4096]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
         const index = try self.keep(&reader.interface);
-        const events = switch (self.replies[index]) {
-            .events => |events| events,
+        const status: []const u8, const kind: []const u8, const body: []const u8 = switch (self.replies[index]) {
+            .events => |events| .{ "200 OK", "text/event-stream", events },
             .held => |events| held: {
                 try self.waitReleased(index);
-                break :held events;
+                break :held .{ "200 OK", "text/event-stream", events };
             },
+            .refused => |refusal| .{ refusal.status, "application/json", refusal.body },
             .silent => return self.waitReleased(max_requests),
         };
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(io, &write_buffer);
         try writer.interface.print(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-            .{ events.len, events },
+            "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ status, kind, body.len, body },
         );
         try writer.interface.flush();
     }
@@ -179,7 +189,8 @@ pub fn textEvents(comptime text: []const u8) []const u8 {
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":18}}}\n\n";
 }
 
-fn jsonString(comptime text: []const u8) []const u8 {
+/// `text` as a JSON string, quotes included.
+pub fn jsonString(comptime text: []const u8) []const u8 {
     comptime var out: []const u8 = "\"";
     inline for (text) |byte| out = out ++ switch (byte) {
         '"' => "\\\"",
@@ -192,4 +203,33 @@ fn jsonString(comptime text: []const u8) []const u8 {
 test "a server that no request reaches stops at once" {
     const server = try Server.start(std.testing.allocator, std.testing.io, &.{ .silent, .{ .events = "" } });
     server.stop();
+}
+
+/// An `Io` that counts socket closes and passes only the first one on, so a
+/// second close of the same descriptor fails the test instead of the process.
+const CloseCounter = struct {
+    var base: std.Io = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var closes: usize = 0;
+
+    fn io(real: std.Io) std.Io {
+        base = real;
+        closes = 0;
+        vtable = real.vtable.*;
+        vtable.netClose = netClose;
+        return .{ .userdata = real.userdata, .vtable = &vtable };
+    }
+
+    fn netClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
+        closes += 1;
+        if (closes == 1) base.vtable.netClose(userdata, sockets);
+    }
+};
+
+test "a server whose tasks cannot start closes its listener once" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = CloseCounter.io(threaded.io());
+    try std.testing.expectError(error.ConcurrencyUnavailable, Server.start(std.testing.allocator, io, &.{.silent}));
+    try std.testing.expectEqual(1, CloseCounter.closes);
 }
