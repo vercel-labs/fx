@@ -3190,8 +3190,10 @@ pub const Runtime = struct {
     /// How many secret entries have opened, counting on and wrapping: an
     /// API key field, inline or staged, or the sign-in code entry. A
     /// clipboard read compares it to learn that one opened while it ran
-    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
-    secret_entries_opened: u32 = 0,
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`). Only the loop bumps
+    /// it; Ctrl+V's text read loads it in its task right before it reads
+    /// (`clipboard_read.SecretGuard`), so it is atomic.
+    secret_entries_opened: std.atomic.Value(u32) = .init(0),
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3302,7 +3304,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
-        storage.secret_entries_opened = 0;
+        storage.secret_entries_opened = .init(0);
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -4096,7 +4098,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
-        self.secret_entries_opened +%= 1;
+        _ = self.secret_entries_opened.fetchAdd(1, .release);
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4252,7 +4254,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
-        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
+        if (self.sign_in_code_visible) _ = self.secret_entries_opened.fetchAdd(1, .release);
         return true;
     }
 
@@ -4327,7 +4329,14 @@ pub const Runtime = struct {
     }
 
     pub fn secretEntriesOpened(self: *const Self) u32 {
-        return self.secret_entries_opened;
+        return self.secret_entries_opened.load(.monotonic);
+    }
+
+    /// The count of secret entries opened, for a task that must see one open
+    /// the moment it does (`clipboard_read.SecretGuard`). Valid while the
+    /// runtime lives.
+    pub fn secretEntriesCounter(self: *const Self) *const std.atomic.Value(u32) {
+        return &self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {

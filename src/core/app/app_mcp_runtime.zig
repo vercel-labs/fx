@@ -133,6 +133,9 @@ pub const State = struct {
     /// host that a reload changes starts its unlisted servers at once
     /// (`noteFirstUse`).
     used: bool = false,
+    /// The first frame asked for the command check (`checkHostCommands`): from then on a host that a reload builds
+    /// checks its commands too.
+    commands_checked: bool = false,
     /// Once the user sends a prompt, the servers that needed attention then:
     /// the status line stops repeating them and names only new ones.
     /// Null until the first prompt.
@@ -351,6 +354,9 @@ pub const State = struct {
             .loaded => |next| {
                 // At exit a new host is still taken, so the exit stops it with the rest.
                 if (next != current) self.replaceHost(next);
+                // A host reloaded in place checks its new config itself (`Runtime.checkCommands`); a new one starts
+                // unchecked.
+                if (servers == .start_servers and next != current and self.commands_checked) self.checkHostCommands();
                 // Before the first use it starts them (`noteFirstUse`).
                 if (servers == .start_servers and self.used) self.startUnlistedServers();
             },
@@ -507,6 +513,7 @@ pub const State = struct {
     /// system and starts no process, and nothing here waits for it
     /// (`Runtime.checkCommands`).
     pub fn checkHostCommands(self: *State) void {
+        self.commands_checked = true;
         const lease = self.leaseHost() orelse return;
         defer lease.deinit();
         lease.host.runtime.checkCommands() catch |err| {
@@ -2459,6 +2466,37 @@ test "a server that fails once the first prompt started it is named on the statu
     _ = try host.runtime.tools(arena.allocator(), "broken", null);
     _ = state.refreshViews("", io_mod.milliTimestamp() + mcp_menu.startup_quiet_ms);
     try std.testing.expect(std.mem.find(u8, state.hostStatusText(), "broken") != null);
+}
+
+test "a host a reload builds after the first frame checks its commands, as the first host did" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const missing = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "no-such-server" });
+    defer std.testing.allocator.free(missing);
+    var state: State = .{};
+    defer state.deinit();
+    // fx launched with no server, so no host stood when the first frame asked for the check.
+    MadeHostLoader.host = null;
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    try std.testing.expect(state.host == null);
+    state.checkHostCommands();
+
+    // A server added since: the reload builds a new host.
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "broken", .command = missing }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    state.host_reload_requested.store(true, .release);
+    try std.testing.expect(state.refreshHost(std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .requested));
+    try landReload(&state);
+    const host = state.host.?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // The owner publishes before it answers a later request.
+    _ = try host.runtime.knownTools(arena.allocator(), "broken");
+    const statuses = try host.runtime.statusesNow(arena.allocator());
+    try std.testing.expectEqual(HostState.idle, statuses[0].state);
+    try std.testing.expect(statuses[0].command_missing);
 }
 
 /// A reload that waits until the test lets it go or the reload is cancelled, as one does on a mod pin another fx holds.
