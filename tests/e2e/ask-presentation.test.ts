@@ -4913,6 +4913,33 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     expect(scrollback).toContain("Approve? [y/N] y");
     expect(rowsShown(scrollback)).toEqual(Array.from({ length: 600 }, (_, i) => i + 1));
   }, TIMEOUT * 4);
+
+  test("a terminal opened through /dev/tty that hangs up while fx ask waits for room ends fx ask at once", async () => {
+    // stdout opens /dev/tty again, which macOS's poll cannot watch.
+    const ask = await startBusyAsk({ prompt: true, rows: 600, held: true, ownStdout: true });
+    const reply = ask.held!;
+    const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+    writeFileSync(ask.files.go, "");
+    await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
+    await ask.session.sendText("y");
+    expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
+    stoppedServers.push(ask.serverPid);
+    await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+    fillStoppedTerminal(tty);
+    reply.send(rowChunks(1, 600).join(""));
+    reply.end();
+    expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+    const pid = await ask.fxPid();
+    expect(await waitForCondition(() => ask.trace().includes("[ask] room wait started"), TIMEOUT)).toBe(true);
+    // fx ask sleeps in the wait until the terminal takes bytes: a wait that
+    // ended at once traces its end first, and a wait that spins never sleeps.
+    const roomWaitEnded = () => ask.trace().includes("[ask] room wait ended");
+    expect(await waitForCondition(() => processState(pid).startsWith("S") && !roomWaitEnded(), TIMEOUT)).toBe(true);
+    expect(roomWaitEnded()).toBe(false);
+    // The terminal's reader dies: its pty goes away, as a closed window's does.
+    process.kill(ask.serverPid, "SIGKILL");
+    expect(await waitForCondition(() => ended(pid), 5_000)).toBe(true);
+  }, TIMEOUT * 4);
 });
 
 // fx ask on a terminal this test plays (vercel-labs/fx/141). The late probe

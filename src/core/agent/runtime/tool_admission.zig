@@ -1495,9 +1495,10 @@ pub noinline fn recordRejectedToolCall(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    trace: TraceContext,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json, trace);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1510,9 +1511,10 @@ pub noinline fn recordFailedToolCall(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    trace: TraceContext,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json, trace);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
