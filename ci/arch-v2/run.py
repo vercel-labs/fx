@@ -69,6 +69,8 @@ def check_file_report(repo: pathlib.Path, base: str) -> tuple[list[str], list[st
         new = check_files.tree_files(repo)
     except check_files.CheckFileError as error:
         return [], [str(error)]
+    except subprocess.CalledProcessError as error:
+        return [], [f"check files: cannot read the base commit: {display(error.stderr.decode('utf-8', 'surrogateescape').strip())}"]
     for path, base_file in old.items():
         failures.extend(check_files.weaker_than_base(base_file, new.get(path)))
     for file in new.values():

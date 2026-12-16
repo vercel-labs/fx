@@ -549,6 +549,16 @@ class CheckFileTests(RepoTestCase):
         self.repo.write(self.path, text)
         return self.repo.commit()
 
+    def test_planted_base_that_is_no_commit_is_one_escaped_line(self) -> None:
+        self.repo.write(self.path, check_file("enforced", PASSING))
+        self.repo.commit()
+        lines, failures = self.report("dedede\u202e")
+        self.assertEqual([], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("check files: cannot read the base commit: "), failures)
+        self.assertNotIn("\u202e", failures[0])
+        self.assertNotIn("\n", failures[0])
+
     def test_a_base_cannot_become_a_git_option(self) -> None:
         self.base_with(check_file("enforced", PASSING))
         with self.assertRaises(subprocess.CalledProcessError) as raised:
