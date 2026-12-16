@@ -772,37 +772,40 @@ function checkPromptImagesByteLength(byteLength) {
 
 // Pixel inputs carry a private source and byteLength until preparation;
 // reference-only inputs remain public image descriptors without pixel data.
+// Each property of the block is read once, so an accessor can't show the
+// checks one value and the prompt another.
 function normalizePromptImage(block, index) {
-  const sourceRef = normalizeImageSourceRef(block.sourceRef, `image prompt block ${index}`);
+  const { sourceRef: givenSourceRef, data, mimeType } = block;
+  const sourceRef = normalizeImageSourceRef(givenSourceRef, `image prompt block ${index}`);
   const reference = sourceRef === undefined ? {} : { sourceRef };
-  if (block.data === undefined && sourceRef !== undefined) {
-    requireImageMimeType(block.mimeType, index);
-    return { type: "image", mimeType: block.mimeType, ...reference };
+  if (data === undefined && sourceRef !== undefined) {
+    requireImageMimeType(mimeType, index);
+    return { type: "image", mimeType, ...reference };
   }
-  const size = blobByteLength(block.data);
+  const size = blobByteLength(data);
   if (size !== null) {
-    const mimeType = block.data.type;
-    if (block.mimeType !== undefined && block.mimeType !== mimeType) {
+    const blobType = data.type;
+    if (mimeType !== undefined && mimeType !== blobType) {
       throw new TypeError(`image prompt block ${index} mimeType disagrees with Blob.type`);
     }
-    requireImageMimeType(mimeType, index);
+    requireImageMimeType(blobType, index);
     if (!Number.isSafeInteger(size) || size <= 0) {
       throw new TypeError(`image prompt block ${index} requires a non-empty Blob with a valid size`);
     }
-    return { type: "image", source: "blob", data: block.data, mimeType, byteLength: size, ...reference };
+    return { type: "image", source: "blob", data, mimeType: blobType, byteLength: size, ...reference };
   }
-  if (typeof block.data === "string" && block.data.length > 0) {
-    requireImageMimeType(block.mimeType, index);
-    const byteLength = canonicalBase64ByteLength(block.data);
+  if (typeof data === "string" && data.length > 0) {
+    requireImageMimeType(mimeType, index);
+    const byteLength = canonicalBase64ByteLength(data);
     if (byteLength <= 0) throw new TypeError(`image prompt block ${index} requires canonical base64 data`);
-    return { type: "image", source: "base64", data: block.data, mimeType: block.mimeType, byteLength, ...reference };
+    return { type: "image", source: "base64", data, mimeType, byteLength, ...reference };
   }
-  const bytes = typeof block.data === "string" ? null : byteView(block.data);
+  const bytes = typeof data === "string" ? null : byteView(data);
   if (!bytes || bytes.byteLength === 0) {
     throw new TypeError(`image prompt block ${index} requires base64 data, bytes, or a Blob`);
   }
-  requireImageMimeType(block.mimeType, index);
-  return { type: "image", source: "bytes", data: bytes, mimeType: block.mimeType, byteLength: bytes.byteLength, ...reference };
+  requireImageMimeType(mimeType, index);
+  return { type: "image", source: "bytes", data: bytes, mimeType, byteLength: bytes.byteLength, ...reference };
 }
 
 // With deferImageLimits, byte limits apply after resizeImage instead.
@@ -813,7 +816,9 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
   let imageBytes = 0;
   let prompt = input.map((block, index) => {
     if (!block || typeof block !== "object") throw new TypeError(`prompt block ${index} must be an object`);
-    if (block.type === "image") {
+    // Each property is read once, as in normalizePromptImage.
+    const type = block.type;
+    if (type === "image") {
       const image = normalizePromptImage(block, index);
       imageCount += 1;
       if (imageCount > maxPromptImages) {
@@ -828,17 +833,18 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
       }
       return image;
     }
-    if (block.type === "text") {
-      if (typeof block.text !== "string") throw new TypeError(`text prompt block ${index} requires text`);
-      return { type: "text", text: block.text };
+    if (type === "text") {
+      const text = block.text;
+      if (typeof text !== "string") throw new TypeError(`text prompt block ${index} requires text`);
+      return { type: "text", text };
     }
-    if (block.type === "resource") {
-      const resource = block.resource || block;
-      if (typeof resource.uri !== "string") throw new TypeError(`resource prompt block ${index} requires uri`);
-      if (resource.text !== undefined && typeof resource.text !== "string") throw new TypeError(`resource prompt block ${index} text must be a string`);
-      return { type: "resource", resource: { uri: resource.uri, ...(resource.text === undefined ? {} : { text: resource.text }) } };
+    if (type === "resource") {
+      const { uri, text } = block.resource || block;
+      if (typeof uri !== "string") throw new TypeError(`resource prompt block ${index} requires uri`);
+      if (text !== undefined && typeof text !== "string") throw new TypeError(`resource prompt block ${index} text must be a string`);
+      return { type: "resource", resource: { uri, ...(text === undefined ? {} : { text }) } };
     }
-    throw new TypeError(`unsupported prompt block type: ${String(block.type)}`);
+    throw new TypeError(`unsupported prompt block type: ${String(type)}`);
   });
   if (!deferImageLimits) {
     if (imageBytes > maxPromptImagesBytes) {

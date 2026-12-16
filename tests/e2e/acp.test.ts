@@ -2127,11 +2127,17 @@ describe("ACP session pair rule, row by row against fx ask", () => {
           const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
           writeFileSync(join(root.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [identity]: "has_pass" } }));
         }
-        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env };
+        const tracePath = join(root.root, "trace.log");
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env, ...(testCase.saved ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "credits" } : {}) };
         const acp = await AcpClient.create({ cwd: root.workspace, env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
           if (initialized.error) throw new Error(JSON.stringify(initialized));
+          // A saved answer starts a new session at once, without waiting for
+          // the credits check (`requestWaitMs` in token_pass_check.zig). The
+          // session must start after the check replaced the saved answer, so
+          // wait for the check to finish first.
+          if (testCase.saved) await waitForCondition("the credits check to finish", () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("lookup finished"));
           const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
           if (created.error) throw new Error(JSON.stringify(created));
           const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
