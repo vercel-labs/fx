@@ -1228,6 +1228,9 @@ test "the dropped event kinds join in declaration order and leave out a name tha
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        // Browser workspace commands finish in one call. Only native tools
+        // can leave managed shells or monitors behind.
+        const background_tools = runtime_profile.allows(App, .tools);
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         /// Runs `body` in `child`'s context: the loop's agent in context is
         /// `child`, and its transcript and pacer are on the screen. Both are
@@ -2176,6 +2179,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn hasBackgroundActivity(app: *App) bool {
+            if (comptime !background_tools) return false;
             const agent = agents.screenAgentOf(app);
             if (comptime agents.hasAgentField(App, "managed_executions")) {
                 if (agent.managed_executions.runningShellCount() != 0) return true;
@@ -2761,17 +2765,17 @@ pub fn Runtime(comptime App: type) type {
         /// changes Activity even when no worker event redraws the transcript.
         pub fn noteFinishedTurns(app: *App) void {
             const menu = &app.instances.agents_menu;
-            if (app.terminal_client.takeCommandChanges()) |changes| {
+            if (comptime background_tools) if (app.terminal_client.takeCommandChanges()) |changes| {
                 if (firstOpen(app)) app.main_agent.managed_executions.reconcileTtyCommands(changes);
                 for (app.child_agents.items) |child| child.agent.managed_executions.reconcileTtyCommands(changes);
-            }
-            var changed = menu.shellClockDue(io_mod.milliTimestamp());
+            };
+            var changed = background_tools and menu.shellClockDue(io_mod.milliTimestamp());
             if (firstOpen(app)) {
                 changed = noteFinished(&app.main_agent, app.agent_on_screen == null) or changed;
-                if (menu.open or app.agent_on_screen == null) changed = app.main_agent.managed_executions.takeShellListChange() or changed;
+                if (background_tools and (menu.open or app.agent_on_screen == null)) changed = app.main_agent.managed_executions.takeShellListChange() or changed;
             }
             for (app.child_agents.items) |child| {
-                if (menu.open or child == app.agent_on_screen) changed = child.agent.managed_executions.takeShellListChange() or changed;
+                if (background_tools and (menu.open or child == app.agent_on_screen)) changed = child.agent.managed_executions.takeShellListChange() or changed;
                 if (child.agent.role == .instance) changed = noteFinished(&child.agent, child == app.agent_on_screen) or changed;
             }
             if (changed) app.shell.render_requests.request(.footer);
@@ -3411,12 +3415,12 @@ pub fn Runtime(comptime App: type) type {
                         .effort = effortLabel(app, agent, model),
                     });
                 }
-                if (comptime agents.hasAgentField(App, "managed_executions")) {
+                if (comptime background_tools and agents.hasAgentField(App, "managed_executions")) {
                     if (menu.tab == .all or menu.tab == .shells) {
                         try appendShells(app, target, agent, arena, now_ms);
                     }
                 }
-                if (comptime agents.hasAgentField(App, "monitors")) {
+                if (comptime background_tools and agents.hasAgentField(App, "monitors")) {
                     if (monitorsEnabled(app) and (menu.tab == .all or menu.tab == .monitors)) {
                         for (try @import("app_monitor_runtime.zig").Runtime(App).activityRows(agent, arena, app.shell.layout.cols)) |entry| {
                             try appendWork(app, target, entry.row, entry.command, entry.detail, true);
@@ -3448,6 +3452,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn stopActivity(app: *App, key: ActivityKey) !void {
+            if (comptime !background_tools) return;
             const menu = &app.instances.agents_menu;
             if (!menu.items.items[menu.selected].can_stop) return;
             const id = menu.rows.items[menu.selected].name;

@@ -587,6 +587,16 @@ pub const Runtime = struct {
         return false;
     }
 
+    /// Finish every launcher notification before a test drains the change flag.
+    pub fn waitForCommandsForTest(self: *Runtime, timeout_ms: i64) !void {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        const backend = self.backend;
+        self.backend_mutex.unlock(zio);
+        const value = backend orelse return error.TestUnexpectedResult;
+        if (!value.registry.joinDrainingBackendsBefore(io_mod.milliTimestamp() + timeout_ms)) return error.TestCommandTimedOut;
+    }
+
     /// Waits until `timeout_ms` for backend threads that the exit close left
     /// draining, so a test can free the backend. fx's own exit never waits
     /// past its budget, and keeps such a backend allocated instead.

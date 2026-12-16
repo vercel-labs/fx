@@ -1052,6 +1052,10 @@ const Entry = struct {
 };
 
 pub const Runtime = struct {
+    test_before_tty_index: if (builtin.is_test) ?struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque, []const u8) anyerror!void,
+    } else void = if (builtin.is_test) null else {},
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     entries: [max_entries]?*Entry = @splat(null),
@@ -1276,6 +1280,7 @@ pub const Runtime = struct {
         alloc: Allocator,
         input: TtyUpdate,
     ) !PreparedSnapshot {
+        if (builtin.is_test) if (self.test_before_tty_index) |hook| try hook.run(hook.context, input.execution_id);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         if (self.shutting_down) {
@@ -4862,6 +4867,15 @@ test "running shell snapshots drop ended tty commands without consuming final ou
     runtime.reconcileTtyCommands(&changes);
     runtime.mutex.unlock(std.testing.io);
     try std.testing.expect(changes.busy);
+    changes.busy = false;
+    const entry = runtime.acquireEntry(input.execution_id) orelse return error.TestUnexpectedResult;
+    {
+        defer runtime.releaseEntry(entry);
+        entry.mutex.lockUncancelable(std.testing.io);
+        defer entry.mutex.unlock(std.testing.io);
+        runtime.reconcileTtyCommands(&changes);
+    }
+    try std.testing.expectEqual(true, changes.busy);
     try std.testing.expectEqual(1, runtime.runningShellCount());
     runtime.reconcileTtyCommands(&changes);
     try std.testing.expect(runtime.takeShellListChange());

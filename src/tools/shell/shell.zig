@@ -6476,6 +6476,64 @@ fn forgetIndex(t: *TtySteeringCancelTest) void {
     t.runtime = managed_execution.Runtime.init(t.alloc);
 }
 
+const ExitBeforeIndex = struct {
+    fixture: *TtySteeringCancelTest,
+    signal: *GoSignal,
+    consumed: bool = false,
+
+    fn releaseCommand(raw: *anyopaque, id: []const u8) !void {
+        const self: *ExitBeforeIndex = @ptrCast(@alignCast(raw));
+        const t = self.fixture;
+        try std.testing.expect(t.runtime.stateFor(id) == null);
+        try self.signal.send();
+        try t.client.waitForCommandsForTest(StartGate.max_wait_ms);
+        const changes = t.client.takeCommandChanges() orelse return error.TestMissingExit;
+        try std.testing.expect(changes.ended(id));
+        t.runtime.reconcileTtyCommands(changes);
+        try std.testing.expect(t.client.takeCommandChanges() == null);
+        self.consumed = true;
+    }
+};
+
+fn expectExitBeforeIndex(path: enum { run, sync }) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var signal: GoSignal = undefined;
+    try signal.init(t.home);
+    defer signal.deinit();
+    const command = "read -r _ < ./" ++ GoSignal.name;
+    if (path == .sync) {
+        const result = try t.dispatchRun(command, 5, 0, false);
+        defer t.alloc.free(result);
+        try std.testing.expectEqual(1, t.runtime.runningShellCount());
+        forgetIndex(&t);
+        _ = t.client.takeCommandChanges();
+    }
+    var gate = ExitBeforeIndex{ .fixture = &t, .signal = &signal };
+    t.runtime.test_before_tty_index = .{ .context = &gate, .run = ExitBeforeIndex.releaseCommand };
+    switch (path) {
+        .run => {
+            const result = try t.dispatchRun(command, 5, 0, false);
+            defer t.alloc.free(result);
+        },
+        .sync => _ = try ensureOwnedTtyIndexed(t.context(), &t.runtime, unknown_terminal_id),
+    }
+    try std.testing.expect(gate.consumed);
+    try std.testing.expectEqual(1, t.runtime.runningShellCount());
+    if (t.client.takeCommandChanges()) |changes| t.runtime.reconcileTtyCommands(changes);
+    try std.testing.expectEqual(0, t.runtime.runningShellCount());
+}
+
+test "Activity catches tty exit before shell run indexes its entry" {
+    try expectExitBeforeIndex(.run);
+}
+
+test "Activity catches tty exit before observer sync indexes its entry" {
+    try expectExitBeforeIndex(.sync);
+}
+
 /// Once the call has returned, the terminal is listed like any other: a
 /// runtime that forgot it indexes it again.
 fn expectVisibleAgain(t: *TtySteeringCancelTest, session_id: []const u8) !void {
