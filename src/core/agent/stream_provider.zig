@@ -779,6 +779,59 @@ pub fn isContextOverflow(failure: Failure) bool {
     return false;
 }
 
+/// What tells whether a refusal that names no cause refused the request's length.
+pub const LengthEvidence = struct {
+    /// The catalog gives the model no context window.
+    window_unknown: bool,
+    request_bytes: usize,
+    /// The size of the last request this provider and model took, if known.
+    last_taken_bytes: ?usize,
+    /// Images the model has not taken before, a likelier cause.
+    untried_images: usize = 0,
+    out_of_credits: bool = false,
+};
+
+/// Whether a 400 that names no cause most likely refused the request's
+/// length: fx does not know the model's context window, and the request is
+/// larger than the last one the model took. Some providers refuse an
+/// overlong request with a bare "Bad Request", which `isContextOverflow`
+/// cannot tell.
+pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
+    if (failure.kind != .invalid_request or failure.daily_limit or failure.needs_account_change) return false;
+    if (!evidence.window_unknown or evidence.untried_images > 0 or evidence.out_of_credits) return false;
+    const taken = evidence.last_taken_bytes orelse return false;
+    return evidence.request_bytes > taken;
+}
+
+test "a bare refusal counts as too long only when it outgrew what the model took and its window is unknown" {
+    const bare: Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    const grown: LengthEvidence = .{ .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
+    try std.testing.expect(refusedForLength(bare, grown));
+
+    var not_grown = grown;
+    not_grown.request_bytes = 450_000;
+    try std.testing.expect(!refusedForLength(bare, not_grown));
+    var nothing_taken = grown;
+    nothing_taken.last_taken_bytes = null;
+    try std.testing.expect(!refusedForLength(bare, nothing_taken));
+    var window_known = grown;
+    window_known.window_unknown = false;
+    try std.testing.expect(!refusedForLength(bare, window_known));
+    var new_images = grown;
+    new_images.untried_images = 1;
+    try std.testing.expect(!refusedForLength(bare, new_images));
+    var no_credits = grown;
+    no_credits.out_of_credits = true;
+    try std.testing.expect(!refusedForLength(bare, no_credits));
+
+    // Refusals with a cause of their own.
+    for ([_]FailureKind{ .unauthorized, .forbidden, .rate_limited, .quota_exhausted, .server_error, .provider_error }) |kind| {
+        try std.testing.expect(!refusedForLength(.{ .kind = kind }, grown));
+    }
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .daily_limit = true }, grown));
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .needs_account_change = true }, grown));
+}
+
 test "a context overflow is recognized in each family's words, and nothing else is" {
     const overflows = [_][]const u8{
         "{\"error\":{\"code\":\"context_length_exceeded\"}}",
