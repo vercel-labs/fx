@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { collectFiles, ipv6LoopbackAvailable, waitForPath } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -19820,7 +19820,7 @@ describe("confirmed Gateway charges", () => {
   type SavedPrice = Record<string, { unit: string; value: string } | Record<string, never>>;
   type SavedRecord = {
     input_tokens: number | null;
-    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string } }> };
+    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string | null; unavailable?: number } }> };
   };
   function savedRecord(home: string, id: string): SavedRecord | undefined {
     return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedRecord }>)
@@ -19931,6 +19931,74 @@ describe("confirmed Gateway charges", () => {
       expect(prices(savedRecord(root.home, id))).toEqual({ [generation(7)]: "reported 0.012" });
     } finally {
       releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+    const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
+    const tracePath = join(root.root, "trace.log");
+    // The finish arrives and the body stays open, so fx is still draining it
+    // for the connection pool when the stop comes.
+    let closeBody = () => {};
+    const frames = [{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(11), receipt)];
+    setReplies([new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+        closeBody = () => { try { controller.close(); } catch { /* already closed */ } };
+      },
+    }), { headers: { "content-type": "text/event-stream" } })]);
+    const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--", "Check README.md."], {
+      cwd: root.workspace,
+      env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    try {
+      // The main request's finish, not an earlier side request's.
+      await waitForFileState(tracePath, (trace) => {
+        const step = trace?.indexOf("event=step_begin") ?? -1;
+        return step >= 0 && trace!.indexOf("termination cause=valid_finish", step) >= 0;
+      }, { timeoutMs: 15_000, describe: "the main request's finish" });
+      stopped.kill("SIGINT");
+      await stopped.exited;
+      const id = onlySessionId(root.home);
+      expect(prices(savedRecord(root.home, id))).toEqual({ [generation(11)]: "reported 0.012" });
+    } finally {
+      if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      await stopped.exited;
+      closeBody();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+    const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
+    try {
+      setReplies([
+        fakeGatewaySse([shellCall("charge_conflict"), finish("tool-calls", generation(21), receipt)]),
+        // Its first frame names the earlier request's generation and its
+        // finish another one, so neither id is its own for certain.
+        fakeGatewaySse([
+          { type: "text-start", id: "a", providerMetadata: { gateway: { generationId: generation(21) } } },
+          { type: "text-delta", id: "a", delta: "The project needs pnpm 10." },
+          finish("stop", generation(22), { ...receipt, gatewayCost: "0.099" }),
+        ]),
+      ]);
+      const run = await runFx(["ask", "--yolo", "--json", "--", "Why did the install fail?"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(run.code).toBe(0);
+      expect(left()).toBe(0);
+      const result = parseAskJson(run.stdout);
+      expect(result.final_output).toBe("The project needs pnpm 10.");
+      const saved = savedRecord(root.home, result.session_id);
+      expect(prices(saved)).toEqual({ [generation(21)]: "reported 0.012" });
+      // The conflicting request counts once, with no price and no id.
+      expect(saved?.providers?.rows.map((row) => row.settled)).toMatchObject([{ requests: 1, unavailable: 1, usd: null }]);
+      expect(saved?.input_tokens).toBe(200);
+    } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
