@@ -203,7 +203,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   await shell.session.sendText("Watch the poller.");
   await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
   const started = await shell.session.waitForPane((pane) =>
-    /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane) && footerRow(pane) === "full access · gpt-5", 10_000);
+    /waiting on 1 monitor \([^)]+\) · ↓ to view/.test(pane) && /^full access · gpt-5 {2,}main ↓$/.test(footerRow(pane)), 10_000);
   expect(started.match(/\b1 monitor\b/g)).toHaveLength(1);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
@@ -2453,6 +2453,30 @@ scenario("a full session restores all 16 long reminders twice and rejects the 17
   }
 });
 
+scenario("monitor controls: pausing an in-flight scheduled check selects Resume in place", async (profile) => {
+  profile.script("Start a slow check.", [
+    () => fakeGatewayToolCall("slow", "monitor", { action: "start", every: "5m", command: "echo $$ > slow.pid; sleep 300", label: "slow check" }),
+    () => fakeGatewayFinalText("SLOW_CHECK_STARTED"),
+  ]);
+  const { session } = await profile.launch({ env: TRACED });
+  await session.resizeWindow(120, 48, 150);
+  await session.sendText("Start a slow check.");
+  await session.waitForReplyAndTurnEnd("SLOW_CHECK_STARTED", 30_000);
+  const pid = await pidWrittenTo(join(profile.workspace, "slow.pid"));
+  await session.sendText("/monitor");
+  await session.waitForText("Monitors 1", 10_000);
+  await session.sendKeys("Enter");
+  await session.waitForText("Pause monitor", 10_000);
+  await session.sendKeys("Down");
+  await session.sendKeys("Enter");
+  const paused = await session.waitForPane(pane => pane.includes("Resume monitor") && pane.includes("Monitor mon-1 paused."), 30_000);
+  expect(processAlive(pid)).toBe(false);
+  expect(paused).toContain("enter run");
+  await session.sendKeys("Enter");
+  await session.waitForText("Monitor mon-1 resumed.", 10_000);
+  await session.waitForText("schedule · running", 10_000);
+});
+
 scenario("monitor controls: pause/resume, check now without overlap, change interval, and restart ended watch execute via permission gate", async (profile) => {
   const runsFile = join(profile.workspace, "runs.log");
   const checkStarted = join(profile.workspace, "check-started");
@@ -2544,7 +2568,7 @@ scenario("monitor controls: pause/resume, check now without overlap, change inte
   await shell.session.waitForText("Monitor mon-2 paused.", 30_000);
   await waitFor(() => !processAlive(watchPid1), "paused stream process to exit", 30_000);
   await shell.session.waitForText("Resume monitor", 15_000);
-  await shell.session.sendKeys("Down");
+  expect(await shell.session.capturePane()).toContain("enter run");
   await shell.session.sendKeys("Enter");
   await shell.session.waitForText("Monitor mon-2 resumed.", 15_000);
   const watchPid2 = await pidWrittenTo(watchPidFile, { stale: watchPid1 });
@@ -2697,7 +2721,7 @@ scenario("monitor controls: denied or missing permission preserves prior state a
   await waitFor(() => !processAlive(watchPid), "paused gated watch process to exit", 30_000);
   rmSync(watchPidFile, { force: true });
 
-  await shell.session.sendKeys("Down");
+  await shell.session.waitForText("Resume monitor", 15_000);
   await shell.session.sendKeys("Enter");
   await shell.session.waitForText("Permission required.", 15_000);
   expect(existsSync(watchPidFile)).toBe(false);
@@ -3096,8 +3120,7 @@ scenario("monitor log: View log shows retained .log.1 and .log across live/pause
   );
   const pausedDetail = monitorMenuSection(pausedDetailPane, "mon-1 · log-watch");
   expect(pausedDetail.indexOf("Stop monitor")).toBeLessThan(pausedDetail.indexOf("View log"));
-  // After stopping -> paused, Down selects Resume (0), Down -> Stop (1), Down -> View log (2).
-  await shell.session.sendKeys("Down");
+  // Resume is selected after the pause completes. Move past Stop to View log.
   await shell.session.sendKeys("Down");
   await shell.session.sendKeys("Down");
   await shell.session.sendKeys("Enter");

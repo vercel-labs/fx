@@ -1270,7 +1270,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const enabled = if (comptime monitor.supported and @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
             if (!enabled) {
                 try app.writeDomainNotice(.{
                     .topic = "monitor",

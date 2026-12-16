@@ -59,6 +59,7 @@ pub fn menuTimeRefreshDue(active: bool, row_count: usize, now_ms: i64, last_refr
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = @FieldType(App, "main_agent");
+        const has_menu = monitor.supported and @hasField(App, "monitor_menu");
         const Agents = app_agents_runtime.Runtime(App);
         const Session = app_session_runtime.Runtime(App);
 
@@ -665,6 +666,7 @@ pub fn Runtime(comptime App: type) type {
         /// stop for safe restart) and interrupts active scheduled runs while
         /// keeping `in_flight = true` (result unknown).
         pub fn flushForClose(app: *App, agent: *AppAgent, session_id: []const u8) void {
+            if (comptime !monitor.supported) return;
             const home = io_mod.homeDir() orelse return;
             const registry = &agent.monitors;
             defer registry.releaseSession(session_id);
@@ -764,6 +766,7 @@ pub fn Runtime(comptime App: type) type {
         /// due events for every open top-level TUI instance. Runs on the main
         /// loop each pass, only after the first frame has painted (R2.2).
         pub fn tick(app: *App) void {
+            if (comptime !monitor.supported) return;
             if (firstFramePending(app)) return;
             const now_ms = io_mod.milliTimestamp();
             if (Agents.firstOpen(app)) tickInstance(app, &app.main_agent, now_ms);
@@ -811,7 +814,7 @@ pub fn Runtime(comptime App: type) type {
             is_error: bool,
             sync_action: ?monitor.menu.Action,
         ) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !has_menu) return;
             if (agent != agents.screenAgentOf(app) or !menuActive(app)) return;
             refreshMenuRows(app, agent) catch |err|
                 debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
@@ -828,7 +831,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn drainCompletedLogLoad(app: *App, agent: *AppAgent) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             var changed = false;
             if (app.monitor_menu.active and app.monitor_menu.screen == .log_view) {
                 const cur_sid = logSessionId(app, agent);
@@ -884,7 +887,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn tickMenuLiveTime(app: *App, now_ms: i64) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!menuTimeRefreshDue(app.monitor_menu.active, app.monitor_menu.rows.len, now_ms, app.monitor_menu.last_time_refresh_ms)) {
                 return false;
             }
@@ -914,13 +917,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn menuActive(app: *App) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             return app.monitor_menu.active;
         }
 
         /// Opens the inline `/monitor` menu for the currently visible instance.
         pub fn openMenu(app: *App) !void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !has_menu) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             Agents.clearMonitorDetailReturn(app);
@@ -936,7 +939,7 @@ pub fn Runtime(comptime App: type) type {
         /// the currently visible instance. Returns false when `id` is no longer
         /// running, leaving `monitor_menu` closed.
         pub fn openDetail(app: *App, id: []const u8) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
             const home = io_mod.homeDir();
@@ -965,7 +968,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn closeMenu(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !has_menu) return;
             const shown = agents.screenAgentOf(app);
             if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
                 shown.monitors.cancelLogRequest();
@@ -988,7 +991,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn refreshMenuIfOpen(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !has_menu) return;
             if (!app.monitor_menu.active) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
@@ -1016,7 +1019,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncDetailActionVisibility(app: *App) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .detail) return false;
             const size = detailViewportSize(app);
             const visible = size.cols > 0 and monitor_menu_presentation.detailActionsFit(size.budget);
@@ -1088,7 +1091,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn cycleMenuTab(app: *App, delta: i32) bool {
             _ = delta;
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
             if (app.monitor_menu.tab == .active and !app.monitor_menu.hasRecentRows()) return false;
             app.monitor_menu.tab = if (app.monitor_menu.tab == .active) .recent else .active;
@@ -1099,7 +1102,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn syncMenuFilter(app: *App) void {
-            if (comptime !@hasField(App, "monitor_menu")) return;
+            if (comptime !has_menu) return;
             if (!app.monitor_menu.active) return;
             switch (app.monitor_menu.screen) {
                 .list => {
@@ -1128,7 +1131,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn moveMenu(app: *App, delta: i32) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active) return false;
             switch (app.monitor_menu.screen) {
                 .list => {
@@ -1207,7 +1210,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn enterMenuItem(app: *App) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
             var buf: [monitor.max_menu_rows]monitor.menu.Row = undefined;
             const filtered = monitor.menu.filterTabRows(
@@ -1225,7 +1228,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn sidewaysMenu(app: *App, delta: i32) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active) return false;
             return switch (app.monitor_menu.screen) {
                 .edit_interval => false,
@@ -1239,7 +1242,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn backMenu(app: *App) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active) return false;
             switch (app.monitor_menu.screen) {
                 .list => return false,
@@ -1275,7 +1278,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn submitMenu(app: *App) !bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !has_menu) return false;
             if (!app.monitor_menu.active) return false;
             switch (app.monitor_menu.screen) {
                 .list => return enterMenuItem(app),
@@ -1456,7 +1459,6 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("monitor", "event=pause id={f}", .{monitor.traceId(id)});
                     _ = registry.takeCountChange();
                     try refreshMenuRows(app, agent);
-                    if (app.monitor_menu.openRow()) |row| app.monitor_menu.syncOpenSelection(row, .@"resume");
                     const msg = try fmt_rt.allocPrint(app.alloc, "Monitor {s} paused.", .{id});
                     defer app.alloc.free(msg);
                     try setDetailFeedback(app, msg, false);
@@ -2472,11 +2474,14 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expect(Rt.moveMenu(&app, 1));
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expectEqual(monitor.Status.stopping, app.monitor_menu.openRow().?.status);
+    try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
+    try std.testing.expect(try Rt.submitMenu(&app));
+    try std.testing.expectEqual(0, app.main_agent.monitors.pending_actions.items.len);
 
     app.main_agent.monitors.finishPauseStop(stream_id, "shell-2", null);
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expectEqual(monitor.Status.paused, app.monitor_menu.openRow().?.status);
-    try std.testing.expect(Rt.moveMenu(&app, 1));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .@"resume"), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
 
     // A session switch must drop the pending resume, even if a new monitor reuses the ID.

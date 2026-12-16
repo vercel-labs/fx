@@ -28,7 +28,7 @@ pub const Projection = struct {
     filter: []const u8 = "",
 
     pub fn active(self: Projection) bool {
-        return self.state.active;
+        return monitor.supported and self.state.active;
     }
 
     fn filtered(self: Projection, buf: *[monitor.max_menu_rows]menu.Row) []const menu.Row {
@@ -1000,6 +1000,7 @@ fn composeDetailLine(alloc: Allocator, arena: Allocator, line: DetailLine, width
 }
 
 pub fn hintVariants(p: Projection) []const []const u8 {
+    if (comptime !monitor.supported) return &.{};
     return switch (p.state.screen) {
         .list => blk: {
             var buf: [monitor.max_menu_rows]menu.Row = undefined;

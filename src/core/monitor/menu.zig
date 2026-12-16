@@ -250,10 +250,9 @@ pub const State = struct {
     }
 
     /// Replaces cached rows while keeping selection pinned to the same monitor
-    /// ID within the active filtered list. On detail screens, preserves the
-    /// selected action by value and clears it if a status change removes that
-    /// action so stale Enter never runs a different control (for example Stop
-    /// turning into Restart when a monitor ends).
+    /// ID within the active filtered list. Keep the selected action by value.
+    /// Only a completed pause selects its inverse. In particular, Stop must
+    /// never become Restart when a monitor ends.
     pub fn replaceRows(self: *State, alloc: Allocator, next: []Row, filter: []const u8) void {
         var prev_id_buf: [64]u8 = undefined;
         var tab_buf: [monitor.max_menu_rows]Row = undefined;
@@ -271,10 +270,15 @@ pub const State = struct {
         }
         if (self.screen != .list) {
             if (self.openRow()) |row| {
-                self.open_status = row.status;
-                if (actionIndex(row, self.selected_action) == null) {
+                // A running process can pass through stopping before the next refresh.
+                const waiting_for_pause = self.selected_action == .pause or
+                    (self.open_status == .stopping and self.selected_action == null);
+                if (row.status == .paused and waiting_for_pause) {
+                    self.selected_action = .@"resume";
+                } else if (actionIndex(row, self.selected_action) == null) {
                     self.selected_action = null;
                 }
+                self.open_status = row.status;
                 if (self.screen == .edit_interval and (row.status == .ended or row.status == .stopping or row.kind == .stream)) {
                     self.screen = .detail;
                 }
@@ -972,6 +976,31 @@ test "monitor controls: menu actions, stopping state, filtered selection preserv
     const paused_update = try alloc.alloc(Row, 1);
     paused_update[0] = try testRow(alloc, "mon-1", "alpha", .stream, .paused);
     state.replaceRows(alloc, paused_update, "");
+    try std.testing.expectEqual(@as(?Action, .stop), state.selected_action);
+}
+
+test "monitor pause selects Resume on completion unless the user moved to another control" {
+    const alloc = std.testing.allocator;
+    var state: State = .{ .active = true };
+    defer state.deinit(alloc);
+    state.rows = try alloc.alloc(Row, 1);
+    state.rows[0] = try testRow(alloc, "mon-1", "logs", .stream, .running);
+    try state.openDetail(alloc, state.rows[0]);
+    state.selected_action = .pause;
+
+    // A fast stop can finish before the first refresh.
+    const paused = try alloc.alloc(Row, 1);
+    paused[0] = try testRow(alloc, "mon-1", "logs", .stream, .paused);
+    state.replaceRows(alloc, paused, "");
+    try std.testing.expectEqual(@as(?Action, .@"resume"), state.selected_action);
+
+    const stopping = try alloc.alloc(Row, 1);
+    stopping[0] = try testRow(alloc, "mon-1", "logs", .stream, .stopping);
+    state.replaceRows(alloc, stopping, "");
+    state.selected_action = .stop;
+    const completed = try alloc.alloc(Row, 1);
+    completed[0] = try testRow(alloc, "mon-1", "logs", .stream, .paused);
+    state.replaceRows(alloc, completed, "");
     try std.testing.expectEqual(@as(?Action, .stop), state.selected_action);
 }
 

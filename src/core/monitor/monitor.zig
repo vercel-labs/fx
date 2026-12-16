@@ -31,6 +31,9 @@ pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
 pub const menu = @import("menu.zig");
 
+/// The browser shell can return a result but cannot keep a process running.
+pub const supported = !@import("../hosts/target.zig").is_wasm;
+
 /// The most monitors one agent runs at once.
 pub const max_monitors = saved.max_entries;
 

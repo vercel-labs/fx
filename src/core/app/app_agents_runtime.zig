@@ -2410,7 +2410,7 @@ pub fn Runtime(comptime App: type) type {
         /// hitting disk for log paths (R2.1). Caller owns the slice and frees
         /// it with `freeMonitorRows`.
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
-            if (comptime !@hasField(AppAgent, "monitors")) return &.{};
+            if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
             if (agent.monitors.totalCount() == 0) return &.{};
             return agent.monitors.snapshotMenuRows(app.alloc, null, null);
