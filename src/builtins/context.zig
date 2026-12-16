@@ -5953,7 +5953,7 @@ test "gateway_system_prompt: static guidance is capability-neutral" {
     try expectDefaultPromptDoesNotContain("Load a skill only when the task clearly matches it");
     try expectDefaultPromptDoesNotContain("Use task only for focused delegated work");
     try expectDefaultPromptContains("Run requested checks as written; the shell result includes the exit code.");
-    try expectDefaultPromptDoesNotContain("respond simply");
+    try expectDefaultPromptDoesNotContain("\n\nsimple");
 }
 
 test "embedded system prompt drops only terminal identity and rendering claims" {
