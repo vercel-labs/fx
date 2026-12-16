@@ -163,6 +163,7 @@ pub const State = struct {
         var next = self;
         next.follow_tail = false;
         next.bookmark_pending = false;
+        next.bookmark_at_end = false;
         switch (direction) {
             .up => next.scroll_rows -|= rows,
             .down => next.scroll_rows +|= rows,
@@ -201,8 +202,15 @@ pub const State = struct {
         const offset = if (next.bookmark_pending) blk: {
             next.bookmark_pending = false;
             next.follow_tail = false;
-            const at_end = next.bookmark_at_end;
-            next.bookmark_at_end = false;
+            if (next.bookmark_at_end) {
+                next.bookmark_at_end = false;
+                const item_index = resolve_bookmark_index(
+                    item_rows,
+                    next.bookmark_entry_id,
+                ) orelse break :blk @min(next.scroll_rows, max_offset);
+                const entry_end = entry_end_row(item_rows, item_index) orelse total_rows;
+                break :blk @min(entry_end -| visible_rows, max_offset);
+            }
             const item_row = resolve_command_line_row(
                 item_rows,
                 next.bookmark_command_line,
@@ -210,10 +218,6 @@ pub const State = struct {
                 item_rows,
                 next.bookmark_entry_id,
             ) orelse break :blk @min(next.scroll_rows, max_offset);
-            if (at_end) {
-                const entry_end = entry_end_row(item_rows, item_row) orelse total_rows;
-                break :blk @min(entry_end -| visible_rows, max_offset);
-            }
             const item_end = next_bookmark_item_row(item_rows, item_row) orelse
                 total_rows;
             const max_intra_row = item_end -| item_row -| 1;
@@ -319,13 +323,13 @@ pub const State = struct {
     }
 };
 
-/// Where the entry whose rows start at `row` ends: the row of the next item
-/// of another entry, or null when no entry follows it on the page.
-fn entry_end_row(item_rows: []const ItemRow, row: u32) ?u32 {
-    const start = last_item_index_at_or_before(item_rows, row) orelse return null;
-    const entry_id = item_rows[start].entry_id;
-    for (item_rows[start + 1 ..]) |item| {
-        if (item.entry_id != entry_id and item.row > row) return item.row;
+/// Where the entry of `item_rows[index]` ends: the row of the next item of
+/// another entry, which is the entry's own row when it draws no rows, or
+/// null when no entry follows it on the page.
+fn entry_end_row(item_rows: []const ItemRow, index: usize) ?u32 {
+    const entry_id = item_rows[index].entry_id;
+    for (item_rows[index + 1 ..]) |item| {
+        if (item.entry_id != entry_id) return item.row;
     }
     return null;
 }
@@ -378,26 +382,28 @@ var resolve_bookmark_row_calls_in_test: if (builtin.is_test) std.atomic.Value(us
     if (builtin.is_test) .init(0) else {};
 
 fn resolve_bookmark_row(item_rows: []const ItemRow, entry_id: ?u32) ?u32 {
+    const index = resolve_bookmark_index(item_rows, entry_id) orelse return null;
+    return item_rows[index].row;
+}
+
+/// The index of the first item of the entry `entry_id`, else of the nearest
+/// entry before it on the page, else after it.
+fn resolve_bookmark_index(item_rows: []const ItemRow, entry_id: ?u32) ?usize {
     if (builtin.is_test) _ = resolve_bookmark_row_calls_in_test.fetchAdd(1, .monotonic);
     const target = entry_id orelse return null;
-    var preceding: ?ItemRow = null;
-    var following: ?ItemRow = null;
-    for (item_rows) |item| {
-        if (item.entry_id == target) return item.row;
+    var preceding: ?usize = null;
+    var following: ?usize = null;
+    for (item_rows, 0..) |item, index| {
+        if (item.entry_id == target) return index;
         if (item.entry_id < target) {
-            if (preceding == null or item.entry_id > preceding.?.entry_id) {
-                preceding = item;
+            if (preceding == null or item.entry_id > item_rows[preceding.?].entry_id) {
+                preceding = index;
             }
-        } else if (following == null or item.entry_id < following.?.entry_id) {
-            following = item;
+        } else if (following == null or item.entry_id < item_rows[following.?].entry_id) {
+            following = index;
         }
     }
-    return if (preceding) |item|
-        item.row
-    else if (following) |item|
-        item.row
-    else
-        null;
+    return preceding orelse following;
 }
 
 fn next_bookmark_item_row(item_rows: []const ItemRow, current_row: u32) ?u32 {
@@ -747,6 +753,35 @@ test "transcript presentation page end lands an entry's end at the bottom of the
     try std.testing.expectEqual(@as(u32, 0), full.select_page_end(40).select_visual_offset(405, 30, &item_rows).offset);
     // A page boundary lands an entry's start at the top instead.
     try std.testing.expectEqual(@as(u32, 2), full.select_page_boundary(50).select_visual_offset(405, 30, &item_rows).offset);
+}
+
+test "transcript presentation page end ends at an entry that draws no rows" {
+    // Entry 41 draws nothing, so the command after it starts on its row.
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 40 },
+        .{ .entry_id = 42, .row = 40 },
+        .{ .entry_id = 42, .row = 41, .command_line = .{ .owner_entry_id = 42, .record_ordinal = 1 } },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const full = State{ .depth = .full };
+    try std.testing.expectEqual(@as(u32, 40 - 30), full.select_page_end(41).select_visual_offset(405, 30, &item_rows).offset);
+    try std.testing.expectEqual(@as(u32, 402 - 30), full.select_page_end(42).select_visual_offset(405, 30, &item_rows).offset);
+}
+
+test "transcript presentation scroll drops a page end that a resize would land on later" {
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 40, .row = 0 },
+        .{ .entry_id = 41, .row = 2 },
+        .{ .entry_id = 60, .row = 402 },
+    };
+    const opened = (State{ .depth = .full }).prepare_projection(80);
+    // The person scrolls before the page lands, then the terminal resizes.
+    const scrolled = opened.select_page_end(41).scroll(.down, 3);
+    try std.testing.expect(!scrolled.bookmark_at_end);
+    const resized = scrolled.prepare_projection(100);
+    try std.testing.expect(resized.bookmark_pending);
+    try std.testing.expectEqual(@as(u32, 2), resized.select_visual_offset(405, 30, &item_rows).offset);
 }
 
 test "transcript presentation resolve_command_line_row falls back to preceding ordinal or entry bookmark" {
