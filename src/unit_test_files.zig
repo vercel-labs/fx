@@ -228,6 +228,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
+    _ = @import("core/config/env_connection.zig");
     _ = @import("core/config/env_secrets.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");

@@ -39,7 +39,7 @@ pub const Refusal = error{
     EnvConnectionProtocol,
     /// The URL's path names no protocol and `FX_PROTOCOL` does not say.
     EnvConnectionEndpoint,
-    /// `FX_PROTOCOL` or `FX_API_KEY` is set with no `FX_BASE_URL`.
+    /// `FX_PROTOCOL` is set with no `FX_BASE_URL`.
     EnvConnectionWithoutBaseUrl,
     /// Every connection fx supports already exists, so the env one has no slot.
     EnvConnectionLimit,
@@ -73,9 +73,11 @@ pub fn read() Refusal!?Spec {
     const protocol_text = io_mod.envOverrideText(protocol_env);
     const key = io_mod.envOverrideText(api_key_env) != null;
     if (base == null) {
-        // A protocol or a key with no endpoint names no connection, so fx
-        // refuses them rather than ignoring the variables.
-        if (protocol_text != null or key) return error.EnvConnectionWithoutBaseUrl;
+        // FX_PROTOCOL alone names no endpoint, so fx refuses it rather than
+        // ignore a variable that says what the person meant to do. FX_API_KEY
+        // alone says nothing about fx: other tools read that name for their
+        // own keys, so it stays theirs until an endpoint asks for it.
+        if (protocol_text != null) return error.EnvConnectionWithoutBaseUrl;
         return null;
     }
     return try spec(base.?, protocol_text, key);
@@ -192,7 +194,7 @@ pub fn failureText(err: anyerror) ?[]const u8 {
         error.EnvConnectionLength => base_url_env ++ " is longer than fx accepts; give the server's API URL",
         error.EnvConnectionProtocol => protocol_env ++ " is not openai-chat-completions, openai-responses, or anthropic-messages",
         error.EnvConnectionEndpoint => "the path in " ++ base_url_env ++ " names no protocol; set " ++ protocol_env ++ " to openai-chat-completions, openai-responses, or anthropic-messages",
-        error.EnvConnectionWithoutBaseUrl => protocol_env ++ " and " ++ api_key_env ++ " are read only with " ++ base_url_env ++ "; set it to the server's API URL, or unset them",
+        error.EnvConnectionWithoutBaseUrl => protocol_env ++ " is read only with " ++ base_url_env ++ "; set it to the server's API URL, or unset " ++ protocol_env,
         error.EnvConnectionLimit => "fx already holds every connection it supports, so " ++ base_url_env ++ " has no slot",
         else => null,
     };
@@ -245,12 +247,20 @@ test "a refused URL keeps the rules a connection's base_url has" {
     try std.testing.expectEqualStrings("http://localhost:11434/v1", loopback.base_url);
 }
 
-test "a protocol or key with no base URL is refused, and a set key means a bearer token" {
+test "a protocol with no base URL is refused, a key alone is ignored, and a set key means a bearer token" {
     var env = try @import("../../gateway/raw_answer_testing.zig").Env.install(std.testing.allocator, &.{
         .{ protocol_env, "openai-responses" },
     });
     defer env.deinit();
     try std.testing.expectError(error.EnvConnectionWithoutBaseUrl, read());
+
+    // Other tools keep their own key under this name, so a key with no
+    // endpoint names no connection and is left alone.
+    var key_only = try @import("../../gateway/raw_answer_testing.zig").Env.install(std.testing.allocator, &.{
+        .{ api_key_env, "sk-other-tool" },
+    });
+    defer key_only.deinit();
+    if (try read()) |_| return error.TestUnexpectedResult;
 
     var keyed = try @import("../../gateway/raw_answer_testing.zig").Env.install(std.testing.allocator, &.{
         .{ base_url_env, "http://127.0.0.1:4010/v1" },
