@@ -554,6 +554,9 @@ pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) 
         stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = "\n" }) catch {};
         stream_ctx.recordTextOutput("\n");
     }
+    // Flushing text that arrived before the step's first tool is pre-tool text,
+    // not text written after a tool started.
+    if (first_tool_in_step) stream_ctx.saw_visible_text_after_tool_start = false;
     startAnswerAfterTool(stream_ctx);
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
@@ -2152,6 +2155,7 @@ test "assistant prose before the first tool starts a new presentation group" {
         types.ToolPresentationGroupId{ .turn_id = 7, .anchor_step_id = 12 },
         capture.lifecycle_events.items[0].provisional.presentation_group_id.?,
     );
+    try std.testing.expect(!stream_ctx.saw_visible_text_after_tool_start);
 }
 
 test "assistant prose between streamed sibling tools keeps their presentation group" {
