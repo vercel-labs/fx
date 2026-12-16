@@ -368,15 +368,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         /// What a capture does to the terminal's own input as it opens.
-        /// Text the terminal sent, a paste's start marker or a paste event,
-        /// was decoded just before, so the capture starts the terminal's
-        /// input afresh. Ctrl+V's clipboard text lands in the tick, after
-        /// the terminal may have sent more: the start of a paste's marker,
-        /// or a character half typed, can wait in the input then, and must
-        /// stay whole. Reset, the rest of the paste would arrive as keys and
-        /// could answer a prompt ("a Ctrl+V text read that lands while a
-        /// paste's start marker is half read leaves the marker whole, so the
-        /// paste never answers an approval" in `app_input_runtime.zig`).
+        /// A paste's start marker was decoded just before, so its capture
+        /// starts the terminal's input afresh. Decoded text, a paste event's
+        /// or Ctrl+V's clipboard text, lands in the tick, after the terminal
+        /// may have sent more: the start of a paste's marker, a lone Esc, or
+        /// a character half typed can wait in the input then, and must stay
+        /// whole. Reset, the rest of the paste would arrive as keys and could
+        /// answer a prompt ("a paste event's text that lands while a
+        /// bracketed paste's start marker is half read keeps the marker, so
+        /// the paste answers no approval" in `app_input_runtime.zig`).
         const TerminalInput = enum { restart, keep };
 
         fn openPasteCapture(app: *App, capture: PasteCaptureTarget, terminal_input: TerminalInput) void {
@@ -429,23 +429,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             openPasteCapture(app, pasteCaptureTarget(app, agent, max_input_len), .restart);
         }
 
+        /// Pastes text that never passed through the terminal's input as
+        /// keys, so what waits there stays (`TerminalInput.keep`).
         pub fn pasteDecodedText(
             app: *App,
             agent: *AppAgent,
             capture: PasteCaptureTarget,
             text: []const u8,
             max_input_len: usize,
-        ) !void {
-            return pasteText(app, agent, capture, text, max_input_len, .restart);
-        }
-
-        fn pasteText(
-            app: *App,
-            agent: *AppAgent,
-            capture: PasteCaptureTarget,
-            text: []const u8,
-            max_input_len: usize,
-            terminal_input: TerminalInput,
         ) !void {
             if (text.len == 0) {
                 debug_trace.logf("input", "decoded paste empty", .{});
@@ -458,7 +449,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
             if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
-            openPasteCapture(app, capture, terminal_input);
+            openPasteCapture(app, capture, .keep);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {
@@ -1034,10 +1025,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
-        /// clipboard image. The text never passed through the terminal's
-        /// input, so what waits there stays (`TerminalInput.keep`).
+        /// clipboard image.
         pub fn insertClipboardText(app: *App, agent: *AppAgent, text: []const u8, max_input_len: usize) !void {
-            try pasteText(app, agent, composerTarget(app, agent, max_input_len), text, max_input_len, .keep);
+            try pasteDecodedText(app, agent, composerTarget(app, agent, max_input_len), text, max_input_len);
         }
 
         pub fn handlePastedBytes(app: *App, agent: *AppAgent, bytes: []const u8, max_input_len: usize) !void {

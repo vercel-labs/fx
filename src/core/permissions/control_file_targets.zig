@@ -165,24 +165,47 @@ fn resolveUnder(arena: std.mem.Allocator, base: []const u8, parts: []const []con
 /// `path` resolved as the file tools resolve a target. Out of memory is returned: an unresolved path would not name
 /// a target that resolves through a symlink, so the change would pass.
 fn resolve(arena: std.mem.Allocator, path: []const u8) !Resolution {
-    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => return .nothing,
-        else => return .{ .unchecked = try blockedFolder(arena, path) },
+    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (pathing.nothingCanBeThere(err)) return .nothing;
+        return .{ .unchecked = try blockedFolder(arena, path) };
     };
     return .{ .resolved = std.mem.trimEnd(u8, value, "/") };
 }
 
-/// The folder on `path` fx could not look into, for the refusal's words: its deepest folder that still resolves.
+/// The most symlinks `blockedFolder` follows; past them it names the folder it reached.
+const blocked_folder_max_links = 16;
+
+/// The folder on `path` fx could not look into, for the refusal's words: its deepest folder that still resolves, with
+/// its symlinks resolved. When the entry below that folder is a symlink, the folder fx could not look into lies on the
+/// way to the place the link names, so the search goes on there: making the folder with the link readable again would
+/// not help.
 fn blockedFolder(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    var folder = std.Io.Dir.path.dirname(path) orelse return path;
+    var unresolved = path;
+    var links_followed: usize = 0;
     while (true) {
-        if (io_mod.realpathAlloc(arena, folder)) |_| {
-            return folder;
-        } else |err| switch (err) {
+        var entry = unresolved;
+        var folder = std.Io.Dir.path.dirname(unresolved) orelse return unresolved;
+        const real_folder = while (true) {
+            if (io_mod.realpathAlloc(arena, folder)) |real| {
+                break real;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    entry = folder;
+                    folder = std.Io.Dir.path.dirname(folder) orelse return folder;
+                },
+            }
+        };
+        if (links_followed == blocked_folder_max_links) return real_folder;
+        // An entry fx cannot read is no link it can follow: the folder above it is the one to name.
+        const link_target = pathing.symlinkTargetAbsolute(arena, entry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => folder = std.Io.Dir.path.dirname(folder) orelse return folder,
-        }
+            else => null,
+        };
+        const target = link_target orelse return real_folder;
+        links_followed += 1;
+        unresolved = try std.mem.concat(arena, u8, &.{ target, unresolved[entry.len..] });
     }
 }
 
@@ -1020,6 +1043,60 @@ test "the refusal for a control file names it, also while an agent folder cannot
     const refusal = try noPersonRefusal(alloc, "", .person_only, target);
     defer alloc.free(refusal);
     std.testing.expect(std.mem.find(u8, refusal, "~/.fx/mcp.json is one of fx's control files") != null) catch |err| {
+        std.debug.print("refusal {s}\n", .{refusal});
+        return err;
+    };
+}
+
+test "a dangling control link whose target passes a symlinked folder before .. is the file the system would make" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    // `~/.fx/sub` links into the workspace, so the system reads `sub/..` as the workspace, not as `~/.fx`.
+    try fx.tmp.dir.createDirPath(io, "workspace/deep");
+    try fx.link(alloc, "workspace/deep", "home/.fx/sub", true);
+    try fx.tmp.dir.symLink(io, "sub/../planted-mcp.json", "home/.fx/mcp.json", .{});
+    const absolute = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/.fx/sub/../planted-hooks.json" });
+    defer alloc.free(absolute);
+    try fx.tmp.dir.symLink(io, absolute, "home/.fx/hooks.json", .{});
+
+    const Case = struct { path: []const u8, control: Control };
+    const cases = [_]Case{
+        .{ .path = "workspace/planted-mcp.json", .control = .person_only },
+        .{ .path = "workspace/planted-hooks.json", .control = .person_only },
+        // The places the links read as, with `sub/..` folded away, are plain files.
+        .{ .path = "home/.fx/planted-mcp.json", .control = .none },
+        .{ .path = "home/.fx/planted-hooks.json", .control = .none },
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
+}
+
+test "a symlinked control folder that leads into a folder fx may not search: the refusal names that folder" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    // `~/.fx` stays readable; the link leads into `~/dotfiles/locked`, which is not.
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/locked/sandbox");
+    try fx.link(alloc, "home/dotfiles/locked/sandbox", "home/.fx/sandbox", true);
+    const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
+    // A folder left locked fails only the temporary folder's cleanup, which reports it.
+    defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+    if (!locked) return error.SkipZigTest;
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
+    const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
+    defer alloc.free(target);
+    const refusal = try noPersonRefusal(alloc, "", .unchecked, target);
+    defer alloc.free(refusal);
+    std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/dotfiles/locked,") != null) catch |err| {
         std.debug.print("refusal {s}\n", .{refusal});
         return err;
     };
