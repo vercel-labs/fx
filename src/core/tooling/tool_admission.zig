@@ -2802,6 +2802,8 @@ fn fileMutationStillNoop(
     call: ToolCall,
     outcome: *command_admission.PermissionOutcome,
 ) !bool {
+    // Host tools never prepare a built-in edit, even when they use its name.
+    if (!builtin_tools_built) return false;
     const exec_auth = if (outcome.execution_authority) |*value| value else return false;
     switch (exec_auth.*) {
         .file_mutation => |*new_auth| {
