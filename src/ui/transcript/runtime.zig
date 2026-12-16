@@ -6226,7 +6226,9 @@ const transcript_slot_fields = [_][:0]const u8{
     "staged_assistant_tails",
     "staged_assistant_tails_alloc",
     "staged_assistant_tail_id",
+    "staged_tail_prefix",
     "assistant_tail",
+    "tail_block_previews",
     "notebook",
     "cursor_row",
     "cursor_col",
@@ -6333,6 +6335,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "tail_viewport_request",
     "tail_viewport_resolution",
     "last_paint_bottom_reserved_rows",
+    "tail_preview_max_rows",
     "shadow_vt",
     "shadow_vt_alloc",
     "terminal_owed",
@@ -6381,19 +6384,34 @@ pub const TranscriptSlot = blk: {
 
 pub const max_staged_assistant_tails: usize = 4096;
 
-/// The assistant tail the pacer has not reached yet. The runtime owns `events`.
+const StagedTailPrefixState = struct {
+    active: bool = false,
+    capped_traced: bool = false,
+};
+
+/// The assistant tail the pacer has not reached yet. The runtime owns `prefix_delta` and `events`.
 pub const StagedAssistantTail = struct {
     id: u64,
+    mode: assistant_presentation.AssistantTailMode = .replace,
+    prefix_delta: []u8 = &.{},
     events: []assistant_presentation.Event,
     alloc: Allocator,
+
+    fn deinit(self: StagedAssistantTail) void {
+        if (self.prefix_delta.len > 0) self.alloc.free(self.prefix_delta);
+        assistant_presentation.freeEventSlice(self.alloc, self.events);
+    }
 };
 
 pub const TranscriptRuntime = struct {
     staged_assistant_tails: std.ArrayList(StagedAssistantTail) = .empty,
     staged_assistant_tails_alloc: ?Allocator = null,
     staged_assistant_tail_id: u64 = 0,
+    staged_tail_prefix: StagedTailPrefixState = .{},
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    /// Per-block paused previews for oversized provisional tail tables and code blocks.
+    tail_block_previews: render_engine.transcript_blocks.TailBlockPreviewState = .{},
     /// How the unfinished last line of `assistant_tail` wraps. The interactive
     /// TUI uses `.closed` so partial words and live rewrapping show immediately;
     /// `fx ask` uses `.open` to preserve its decided wrap hold.
@@ -6650,6 +6668,9 @@ pub const TranscriptRuntime = struct {
     tail_viewport_request: ?viewport_selection.TailViewportPolicy = null,
     tail_viewport_resolution: ?viewport_selection.TailOffsetResolution = null,
     last_paint_bottom_reserved_rows: u16 = 0,
+    /// Frame-scoped reply area height above the footer and active status rows,
+    /// used to freeze oversized table/code previews (`tests/tla/assistant_stream/BlockHandoff.tla`).
+    tail_preview_max_rows: ?u16 = null,
     replaceable_row: u16 = 1,
     /// In-process terminal shadow used as the previous state for cell diffs.
     /// Bootstrap enables it unconditionally; FX_TRACE dumps it at synchronized
@@ -6791,25 +6812,34 @@ pub const TranscriptRuntime = struct {
     /// Holds the assistant tail until the pacer reaches it, and returns its id.
     /// Takes ownership of `events`. Appends to a bounded FIFO, dropping the oldest on overflow.
     pub fn stageAssistantTail(self: *TranscriptRuntime, alloc: Allocator, events: []assistant_presentation.Event) u64 {
+        return self.stageAssistantTailUpdate(alloc, .replace, &.{}, events);
+    }
+
+    /// Holds an assistant tail update (`.replace`, `.staged_start`, or
+    /// `.staged_extend`) until the next frame applies it, returning its id.
+    /// Takes ownership of `prefix_delta` and `events`.
+    pub fn stageAssistantTailUpdate(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        mode: assistant_presentation.AssistantTailMode,
+        prefix_delta: []u8,
+        events: []assistant_presentation.Event,
+    ) u64 {
         self.staged_assistant_tail_id += 1;
         const id = self.staged_assistant_tail_id;
         if (self.staged_assistant_tails.items.len >= max_staged_assistant_tails) {
-            const oldest = self.staged_assistant_tails.orderedRemove(0);
-            const oldest_len = oldest.events.len;
-            assistant_presentation.freeEventSlice(oldest.alloc, oldest.events);
-            debug_trace.logf(
-                "transcript",
-                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=queue_full tail_id={d} cap={d}",
-                .{ oldest_len, oldest.id, max_staged_assistant_tails },
-            );
+            self.evictOldestStagedAssistantTail();
         }
         const list_alloc = self.staged_assistant_tails_alloc orelse alloc;
         self.staged_assistant_tails.append(list_alloc, .{
             .id = id,
+            .mode = mode,
+            .prefix_delta = prefix_delta,
             .events = events,
             .alloc = alloc,
         }) catch |err| {
             const events_len = events.len;
+            if (prefix_delta.len > 0) alloc.free(prefix_delta);
             assistant_presentation.freeEventSlice(alloc, events);
             debug_trace.logf(
                 "transcript",
@@ -6822,8 +6852,105 @@ pub const TranscriptRuntime = struct {
         return id;
     }
 
+    fn evictOldestStagedAssistantTail(self: *TranscriptRuntime) void {
+        const oldest = self.staged_assistant_tails.orderedRemove(0);
+        defer oldest.deinit();
+        const oldest_len = oldest.events.len;
+        if (self.staged_assistant_tails.items.len > 0 and
+            self.staged_assistant_tails.items[0].mode == .staged_extend)
+        {
+            const next = &self.staged_assistant_tails.items[0];
+            // Preserve a reset boundary even when the evicted `.staged_start`
+            // (or `.replace`) carried no completed prefix bytes yet.
+            if (oldest.mode == .staged_start or oldest.mode == .replace) {
+                next.mode = .staged_start;
+            }
+            if (oldest.mode != .replace and oldest.prefix_delta.len > 0) {
+                self.mergeEvictedStagedPrefix(oldest, next);
+            }
+        }
+        debug_trace.logf(
+            "transcript",
+            "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=queue_full tail_id={d} cap={d}",
+            .{ oldest_len, oldest.id, max_staged_assistant_tails },
+        );
+    }
+
+    /// Merges `oldest.prefix_delta` ahead of `next.prefix_delta` while bounding
+    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` R3.7).
+    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` R3.1, R3.8).
+    fn mergeEvictedStagedPrefix(
+        self: *TranscriptRuntime,
+        oldest: StagedAssistantTail,
+        next: *StagedAssistantTail,
+    ) void {
+        const cap = self.notebook.max_transcript_bytes;
+        const older = oldest.prefix_delta;
+        const newer = next.prefix_delta;
+        if (cap > 0 and newer.len >= cap) {
+            const cut = transcript_store.safePrefixTrimStart(newer, cap);
+            if (cut > 0) {
+                const kept = next.alloc.dupe(u8, newer[cut..]) catch |err| {
+                    debug_trace.logf(
+                        "transcript",
+                        "staged assistant tail prefix dropped kind=staged_assistant_tail size={d} reason=overflow_merge_failed err={s} tail_id={d}",
+                        .{ older.len, @errorName(err), oldest.id },
+                    );
+                    return;
+                };
+                next.alloc.free(newer);
+                next.prefix_delta = kept;
+            }
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail prefix trimmed kind=staged_assistant_tail size={d} cap_bytes={d} reason=max_transcript_bytes tail_id={d}",
+                .{ older.len +| cut, cap, oldest.id },
+            );
+            return;
+        }
+
+        const older_cut = if (cap > 0 and older.len +| newer.len > cap)
+            transcript_store.safePrefixTrimStart(older, cap - newer.len)
+        else
+            0;
+        const kept_older = older[older_cut..];
+        const merged = next.alloc.alloc(u8, kept_older.len + newer.len) catch |err| {
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail prefix dropped kind=staged_assistant_tail size={d} reason=overflow_merge_failed err={s} tail_id={d}",
+                .{ older.len, @errorName(err), oldest.id },
+            );
+            return;
+        };
+        @memcpy(merged[0..kept_older.len], kept_older);
+        @memcpy(merged[kept_older.len..], newer);
+        if (newer.len > 0) next.alloc.free(newer);
+        next.prefix_delta = merged;
+        if (older_cut > 0) {
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail prefix trimmed kind=staged_assistant_tail size={d} cap_bytes={d} reason=max_transcript_bytes tail_id={d}",
+                .{ older_cut, cap, oldest.id },
+            );
+        }
+    }
+
+    fn foldSkippedStagedTails(self: *TranscriptRuntime, alloc: Allocator, count: usize) void {
+        for (self.staged_assistant_tails.items[0..count]) |older| {
+            defer older.deinit();
+            transcript_store.applyStagedTailPrefixOnly(self, alloc, older.mode, older.prefix_delta) catch |err| {
+                debug_trace.logf(
+                    "transcript",
+                    "staged assistant tail prefix dropped kind=staged_assistant_tail size={d} reason=fold_failed err={s} tail_id={d}",
+                    .{ older.prefix_delta.len, @errorName(err), older.id },
+                );
+            };
+        }
+    }
+
     /// The pacer reports a due tail: its events become the transcript's tail,
-    /// and any staged entries with a smaller id are freed.
+    /// and any staged entries with a smaller id have their staged prefix deltas
+    /// folded in order and are freed.
     pub fn applyStagedAssistantTail(self: *TranscriptRuntime, alloc: Allocator, id: u64) void {
         var match_idx: ?usize = null;
         var drop_count: usize = 0;
@@ -6840,8 +6967,10 @@ pub const TranscriptRuntime = struct {
 
         if (match_idx) |idx| {
             const matched = self.staged_assistant_tails.items[idx];
-            for (self.staged_assistant_tails.items[0..idx]) |older| {
-                assistant_presentation.freeEventSlice(older.alloc, older.events);
+            if (matched.mode == .staged_extend) {
+                self.foldSkippedStagedTails(alloc, idx);
+            } else {
+                for (self.staged_assistant_tails.items[0..idx]) |older| older.deinit();
             }
             const remaining = self.staged_assistant_tails.items.len - (idx + 1);
             if (remaining > 0) {
@@ -6851,15 +6980,13 @@ pub const TranscriptRuntime = struct {
                 );
             }
             self.staged_assistant_tails.items.len = remaining;
-            defer assistant_presentation.freeEventSlice(matched.alloc, matched.events);
-            self.applyStagedEvents(alloc, matched.events);
+            defer matched.deinit();
+            self.applyStagedEntry(alloc, matched);
             return;
         }
 
         if (drop_count > 0) {
-            for (self.staged_assistant_tails.items[0..drop_count]) |older| {
-                assistant_presentation.freeEventSlice(older.alloc, older.events);
-            }
+            for (self.staged_assistant_tails.items[0..drop_count]) |older| older.deinit();
             const remaining = self.staged_assistant_tails.items.len - drop_count;
             if (remaining > 0) {
                 @memmove(
@@ -6876,32 +7003,30 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    /// The pacer shows the first `words` word pieces of a staged tail while it
-    /// reveals; the staged tail stays until it is due. Staged tails before it
-    /// are freed, as `applyStagedAssistantTail` frees them.
-    pub fn applyStagedAssistantTailCut(self: *TranscriptRuntime, alloc: Allocator, id: u64, words: usize) void {
-        var older: usize = 0;
-        while (older < self.staged_assistant_tails.items.len and self.staged_assistant_tails.items[older].id < id) : (older += 1) {
-            const stale = self.staged_assistant_tails.items[older];
-            assistant_presentation.freeEventSlice(stale.alloc, stale.events);
+    fn applyStagedEntry(self: *TranscriptRuntime, alloc: Allocator, staged: StagedAssistantTail) void {
+        if (staged.mode == .replace) {
+            self.applyStagedEvents(alloc, staged.events);
+            return;
         }
-        if (older > 0) {
-            const remaining = self.staged_assistant_tails.items.len - older;
-            @memmove(self.staged_assistant_tails.items[0..remaining], self.staged_assistant_tails.items[older..]);
-            self.staged_assistant_tails.items.len = remaining;
-        }
-        if (self.staged_assistant_tails.items.len == 0 or self.staged_assistant_tails.items[0].id != id) return;
-        const staged = self.staged_assistant_tails.items[0];
-        const cut = assistant_presentation.cutToWords(alloc, staged.events, words) catch |err| {
+        const entries = transcript_store.tailEntriesFromEvents(alloc, staged.events) catch |err| {
             debug_trace.logf(
                 "transcript",
-                "staged assistant tail cut dropped kind=staged_assistant_tail size={d} reason=cut_failed err={s} tail_id={d}",
-                .{ staged.events.len, @errorName(err), id },
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=apply_failed err={s}",
+                .{ staged.events.len, @errorName(err) },
             );
+            transcript_store.clearAssistantTail(self, alloc);
             return;
         };
-        defer assistant_presentation.freeEventSlice(alloc, cut);
-        self.applyStagedEvents(alloc, cut);
+        transcript_store.applyStagedTailUpdate(self, alloc, staged.mode, staged.prefix_delta, entries) catch |err| {
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail dropped kind=staged_assistant_tail size={d} reason=prefix_apply_failed err={s}",
+                .{ staged.prefix_delta.len, @errorName(err) },
+            );
+            transcript_store.clearAssistantTail(self, alloc);
+            return;
+        };
+        debug_trace.logf("transcript", "assistant tail applied entries={d}", .{self.assistant_tail.items.len});
     }
 
     fn applyStagedEvents(self: *TranscriptRuntime, alloc: Allocator, events: []const assistant_presentation.Event) void {
@@ -6923,15 +7048,80 @@ pub const TranscriptRuntime = struct {
         transcript_store.clearAssistantTail(self, alloc);
     }
 
-    /// A cancelled turn keeps the text it showed, as committed entries.
+    /// A cancelled turn keeps the text and received block rows, as committed entries.
     pub fn freezeAssistantTail(self: *TranscriptRuntime, alloc: Allocator, reason: []const u8) !void {
+        if (self.tail_block_previews.pausedBlock()) |paused| {
+            if (self.staged_assistant_tails.items.len > 0) {
+                const latest = self.staged_assistant_tails.items[self.staged_assistant_tails.items.len - 1];
+                const prefix: usize = @intFromBool(self.staged_tail_prefix.active);
+                if (latest.mode != .staged_start and latest.prefix_delta.len == 0 and paused.index >= prefix and
+                    stagedMatchesPausedTail(self.assistant_tail.items[prefix..], latest.events, paused.index - prefix, paused.kind))
+                {
+                    self.applyStagedAssistantTail(alloc, latest.id);
+                }
+            }
+        }
         try transcript_store.freezeAssistantTail(self, alloc, reason);
+        self.discardStagedAssistantTail();
     }
 
-    fn discardStagedAssistantTail(self: *TranscriptRuntime) void {
-        for (self.staged_assistant_tails.items) |staged| {
-            assistant_presentation.freeEventSlice(staged.alloc, staged.events);
+    fn stagedMatchesPausedTail(
+        current: []const render_engine.transcript_blocks.TranscriptEntry,
+        candidate: []const assistant_presentation.Event,
+        paused_index: usize,
+        paused_kind: render_engine.transcript_blocks.TailBlockPreviewState.PreviewKind,
+    ) bool {
+        if (current.len != candidate.len or paused_index >= current.len) return false;
+        for (current[0..paused_index], candidate[0..paused_index]) |lhs, rhs| {
+            switch (lhs) {
+                .assistant_turn => |turn| switch (rhs) {
+                    .text => |text| if (!std.mem.eql(u8, turn.segments.text.items, text)) return false,
+                    else => return false,
+                },
+                .assistant_thematic_rule => if (rhs != .thematic_rule) return false,
+                .assistant_table => |tbl| switch (rhs) {
+                    .table => |cand_tbl| if (tbl.table.column_count != cand_tbl.column_count or tbl.table.rows.len != cand_tbl.rows.len) return false,
+                    else => return false,
+                },
+                .assistant_code_block => |cb| switch (rhs) {
+                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or !std.mem.eql(u8, cb.block.code, cand_cb.code)) return false,
+                    else => return false,
+                },
+                else => return false,
+            }
         }
+        return switch (paused_kind) {
+            .assistant_table => switch (current[paused_index]) {
+                .assistant_table => |cur| switch (candidate[paused_index]) {
+                    .table => |cand| blk: {
+                        if (cur.table.column_count != cand.column_count) break :blk false;
+                        if (cur.table.rows.len == 0 or cand.rows.len < cur.table.rows.len) break :blk false;
+                        const cur_hdr = cur.table.rows[0].cells;
+                        const cand_hdr = cand.rows[0].cells;
+                        if (cur_hdr.len != cand_hdr.len) break :blk false;
+                        for (cur_hdr, cand_hdr) |a, b| {
+                            if (!std.mem.eql(u8, a, b)) break :blk false;
+                        }
+                        break :blk true;
+                    },
+                    else => false,
+                },
+                else => false,
+            },
+            .assistant_code_block => switch (current[paused_index]) {
+                .assistant_code_block => |cur| switch (candidate[paused_index]) {
+                    .code_block => |cand| std.mem.eql(u8, cur.block.language, cand.language) and
+                        cand.code.len >= cur.block.code.len and
+                        std.mem.startsWith(u8, cand.code, cur.block.code),
+                    else => false,
+                },
+                else => false,
+            },
+        };
+    }
+
+    pub fn discardStagedAssistantTail(self: *TranscriptRuntime) void {
+        for (self.staged_assistant_tails.items) |staged| staged.deinit();
         self.staged_assistant_tails.clearRetainingCapacity();
     }
 
@@ -11969,9 +12159,10 @@ pub const TranscriptRuntime = struct {
         const fill_yields_to_input = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
+        const tail_commit_replay = anchorHasProvisionalBlockTail(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
-        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -12006,10 +12197,21 @@ pub const TranscriptRuntime = struct {
         const replay_end = @min(releasable_offset, owed_slice_end);
         const replay_advance = replay_end -| anchor.history_visual_offset;
         const history_beyond_screen = releasable_offset > anchor.total_visual_rows;
+        const geometry_catchup_replay = geometry_rebase and
+            history_behind_viewport and
+            anchor.history_catchup_pending and
+            self.compatibleCommittedHistoryReplayRange(
+                prepared,
+                anchor,
+                prepared.bytes,
+                replay_end,
+            ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
             ((source_compatible and source_visual_growth) or
                 displaced_history_replay != null))
             geometry_history_end -| anchor.history_visual_offset
+        else if (geometry_catchup_replay)
+            replay_advance
         else
             0;
         // Geometry displacement (footer growth over transcript rows) keeps
@@ -12093,7 +12295,12 @@ pub const TranscriptRuntime = struct {
             anchor.history_catchup_pending and
             geometry_rebase and
             semantic_rows > 0;
-        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view;
+        const tail_replay_behind_live_view = tail_commit_replay and
+            recovery_rebase and
+            !geometry_rebase and
+            resize_reflow_rows == 0 and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view or tail_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
@@ -12104,7 +12311,7 @@ pub const TranscriptRuntime = struct {
             semantic_rows
         else
             0;
-        const planned = if (replay_behind_live_view)
+        const planned = if (writes_behind_live_view)
             frameInlineScrollBudget(resize_reflow_rows, semantic_rows)
         else
             self.plannedTranscriptRows(
@@ -12926,7 +13133,11 @@ pub const TranscriptRuntime = struct {
             cols,
             target_history_visual_offset,
         ) orelse return null;
-        if (flow_end <= flow_start or flow_start > committed_flow.len) return null;
+        const committed_end_matches = flow_start <= committed_flow.len or
+            (flow_start == committed_flow.len + 1 and
+                committed_flow.len < target_flow.len and
+                target_flow[committed_flow.len] == '\n');
+        if (flow_end <= flow_start or !committed_end_matches) return null;
         const overlap_end = @min(flow_end, committed_flow.len);
         if (overlap_end > target_flow.len or
             !std.mem.eql(
@@ -13081,6 +13292,27 @@ pub const TranscriptRuntime = struct {
         return kept;
     }
 
+    /// Inspects only the contiguous trailing provisional tail lines so
+    /// frames never scan committed history.
+    fn anchorHasProvisionalBlockTail(anchor: CommittedTranscriptAnchor) bool {
+        const lines = anchor.retention_identity.lines;
+        var i = lines.len;
+        while (i > 0) {
+            i -= 1;
+            switch (lines[i]) {
+                .block_separator, .boundary_blank => continue,
+                .entry => |entry| {
+                    if (entry.entry_id != transcript_store.tail_entry_id) return false;
+                    if (entry.entry_class == .assistant_table or entry.entry_class == .assistant_code_block) {
+                        return true;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
     /// Whether a stable frame replays history to reach `target_history_visual_offset`.
     /// The plan grants rows past the viewport only when this holds, and the
     /// append base replays them under the same rule, so no frame scrolls rows
@@ -13093,7 +13325,8 @@ pub const TranscriptRuntime = struct {
         return target_history_visual_offset > anchor.history_visual_offset and
             (geometry_rebase or
                 anchor.normal_buffer_recovery_pending or
-                anchor.history_catchup_pending);
+                anchor.history_catchup_pending or
+                anchorHasProvisionalBlockTail(anchor));
     }
 
     /// Whether the shadow shows no character from row `top` to `bottom`.
@@ -13678,7 +13911,19 @@ pub const TranscriptRuntime = struct {
                 // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
                 // pending invalidation decides it a second time: the plan
                 // has granted the rows this append writes (FXC-4207).
-                if (proof.view_shown and self.committedLayoutMatches(anchor) and
+                // Never append at `anchor.cursor_row, anchor.cursor_col` while
+                // normal-buffer recovery is pending or when the anchor has zero
+                // visible rows on screen: after a tail rewrite or shrink, the
+                // stored cursor can point into removed rows and cause an invalid
+                // scroll plan (`InvalidFrameScrollPlan`).
+                const anchor_view_rows = projectionVisualRowsInArea(
+                    anchor.total_visual_rows,
+                    committedProjectionVisualOffset(anchor),
+                    self.committed_frame_layout.transcript_area,
+                );
+                if (!anchor.normal_buffer_recovery_pending and
+                    (anchor_view_rows > 0 or anchor.flow.len == 0) and
+                    proof.view_shown and self.committedLayoutMatches(anchor) and
                     target_flow.len >= anchor.flow.len and
                     std.mem.startsWith(u8, target_flow, anchor.flow))
                 {
@@ -20610,6 +20855,174 @@ test "staged assistant tail FIFO applies matching id and frees older staged entr
 
     runtime.discardStagedAssistantTail();
     try std.testing.expectEqual(@as(usize, 0), runtime.staged_assistant_tails.items.len);
+}
+
+test "incremental staged assistant tail folds skipped deltas, keeps prefix in place on open updates, and freezes cleanly on cancel" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const s1 = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "line1\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    const s2 = runtime.stageAssistantTailUpdate(alloc, .staged_extend, try alloc.dupe(u8, "line2\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    const s3 = runtime.stageAssistantTailUpdate(alloc, .staged_extend, try alloc.dupe(u8, "line3\n"), try tailEventsWithText(alloc, "open1 open2"));
+    try std.testing.expect(s1 < s2 and s2 < s3);
+
+    runtime.applyStagedAssistantTail(alloc, s3);
+    try std.testing.expectEqual(@as(usize, 2), runtime.assistant_tail.items.len);
+    try std.testing.expectEqualStrings("line1\nline2\nline3\n", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+    try std.testing.expectEqualStrings("open1 open2", runtime.assistant_tail.items[1].assistant_turn.segments.text.items);
+
+    const prefix_ptr = runtime.assistant_tail.items[0].assistant_turn.segments.text.items.ptr;
+    const s4 = runtime.stageAssistantTailUpdate(alloc, .staged_extend, &.{}, try tailEventsWithText(alloc, "open1 open2 open3"));
+    runtime.applyStagedAssistantTail(alloc, s4);
+    try std.testing.expectEqual(prefix_ptr, runtime.assistant_tail.items[0].assistant_turn.segments.text.items.ptr);
+    try std.testing.expectEqualStrings("open1 open2 open3", runtime.assistant_tail.items[1].assistant_turn.segments.text.items);
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
+
+    _ = runtime.stageAssistantTailUpdate(alloc, .staged_extend, try alloc.dupe(u8, "unrevealed\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    try runtime.freezeAssistantTail(alloc, "cancel");
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.staged_assistant_tails.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
+    try std.testing.expectEqualStrings(
+        "line1\nline2\nline3\nopen1 open2 open3",
+        runtime.notebook.entries.items[0].assistant_turn.segments.text.items,
+    );
+
+    const next = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "fresh\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    runtime.applyStagedAssistantTail(alloc, next);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try std.testing.expectEqualStrings("fresh\n", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+}
+
+test "applyStagedAssistantTail with an unmatched stale id drops older entries without modifying the shown tail" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    const shown = runtime.stageAssistantTail(alloc, try tailEventsWithText(alloc, "currently-shown"));
+    runtime.applyStagedAssistantTail(alloc, shown);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try std.testing.expectEqualStrings("currently-shown", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+
+    const first = runtime.stageAssistantTail(alloc, try tailEventsWithText(alloc, "skipped-replace"));
+    const second = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "skipped-prefix\n"), try tailEventsWithText(alloc, "skipped-open"));
+    try std.testing.expect(first < second);
+
+    runtime.applyStagedAssistantTail(alloc, second + 10);
+    try std.testing.expectEqual(@as(usize, 0), runtime.staged_assistant_tails.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try std.testing.expectEqualStrings("currently-shown", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+    try std.testing.expect(!runtime.staged_tail_prefix.active);
+}
+
+test "incremental staged prefix respects notebook.max_transcript_bytes on safe boundaries" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .notebook = .{ .max_transcript_bytes = 24 } };
+    defer runtime.deinit(alloc);
+
+    const a = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "aaaa\nbbbb\ncccc\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    runtime.applyStagedAssistantTail(alloc, a);
+    const b = runtime.stageAssistantTailUpdate(alloc, .staged_extend, try alloc.dupe(u8, "dddd\neeee\nffff\n"), try alloc.alloc(assistant_presentation.Event, 0));
+    runtime.applyStagedAssistantTail(alloc, b);
+    const kept = runtime.assistant_tail.items[0].assistant_turn.segments.text.items;
+    try std.testing.expect(kept.len <= 24);
+    try std.testing.expectEqualStrings("cccc\ndddd\neeee\nffff\n", kept);
+}
+
+test "staged assistant tail FIFO overflow preserves empty staged_start, bounds repeated merges, and traces merge OOM" {
+    const alloc = std.testing.allocator;
+
+    {
+        var runtime: TranscriptRuntime = .{};
+        defer runtime.deinit(alloc);
+
+        const prior = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "stale-attempt\n"), try alloc.alloc(assistant_presentation.Event, 0));
+        runtime.applyStagedAssistantTail(alloc, prior);
+        try std.testing.expectEqualStrings("stale-attempt\n", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+
+        _ = runtime.stageAssistantTailUpdate(alloc, .staged_start, &.{}, try tailEventsWithText(alloc, "open-first"));
+        var last_id: u64 = 0;
+        for (0..max_staged_assistant_tails) |i| {
+            const delta: []u8 = if (i == 0) try alloc.dupe(u8, "fresh-line\n") else &.{};
+            last_id = runtime.stageAssistantTailUpdate(alloc, .staged_extend, delta, try alloc.alloc(assistant_presentation.Event, 0));
+        }
+        try std.testing.expectEqual(max_staged_assistant_tails, runtime.staged_assistant_tails.items.len);
+        try std.testing.expectEqual(assistant_presentation.AssistantTailMode.staged_start, runtime.staged_assistant_tails.items[0].mode);
+
+        runtime.applyStagedAssistantTail(alloc, last_id);
+        try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+        try std.testing.expectEqualStrings("fresh-line\n", runtime.assistant_tail.items[0].assistant_turn.segments.text.items);
+    }
+
+    {
+        var runtime: TranscriptRuntime = .{ .notebook = .{ .max_transcript_bytes = 32 } };
+        defer runtime.deinit(alloc);
+
+        _ = runtime.stageAssistantTailUpdate(alloc, .staged_start, try alloc.dupe(u8, "m0000\n"), try alloc.alloc(assistant_presentation.Event, 0));
+        var last_id: u64 = 0;
+        var line_buf: [6]u8 = undefined;
+        for (1..max_staged_assistant_tails + 128) |i| {
+            const line = std.mem.print(&line_buf, "m{d:0>4}\n", .{i}) catch unreachable;
+            last_id = runtime.stageAssistantTailUpdate(alloc, .staged_extend, try alloc.dupe(u8, line), try alloc.alloc(assistant_presentation.Event, 0));
+            try std.testing.expect(runtime.staged_assistant_tails.items[0].prefix_delta.len <= 32);
+        }
+        try std.testing.expectEqual(max_staged_assistant_tails, runtime.staged_assistant_tails.items.len);
+        try std.testing.expectEqual(assistant_presentation.AssistantTailMode.staged_start, runtime.staged_assistant_tails.items[0].mode);
+
+        runtime.applyStagedAssistantTail(alloc, last_id);
+        const kept = runtime.assistant_tail.items[0].assistant_turn.segments.text.items;
+        try std.testing.expect(kept.len <= 32);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+        try std.testing.expect(std.mem.find(u8, kept, "m4223\n") != null);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "staged-overflow-oom.log" });
+        defer alloc.free(trace_path);
+
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "transcript");
+
+        var runtime: TranscriptRuntime = .{};
+        defer runtime.deinit(alloc);
+
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 2 });
+        const fail_alloc = failing.allocator();
+        const older_delta = try fail_alloc.dupe(u8, "evicted\n");
+        const next_delta = try fail_alloc.dupe(u8, "kept\n");
+        try runtime.staged_assistant_tails.append(alloc, .{
+            .id = 1,
+            .mode = .staged_start,
+            .prefix_delta = older_delta,
+            .events = &.{},
+            .alloc = fail_alloc,
+        });
+        try runtime.staged_assistant_tails.append(alloc, .{
+            .id = 2,
+            .mode = .staged_extend,
+            .prefix_delta = next_delta,
+            .events = &.{},
+            .alloc = fail_alloc,
+        });
+        runtime.staged_assistant_tails_alloc = alloc;
+
+        runtime.evictOldestStagedAssistantTail();
+        try std.testing.expectEqual(@as(usize, 1), runtime.staged_assistant_tails.items.len);
+        try std.testing.expectEqual(assistant_presentation.AssistantTailMode.staged_start, runtime.staged_assistant_tails.items[0].mode);
+        try std.testing.expectEqualStrings("kept\n", runtime.staged_assistant_tails.items[0].prefix_delta);
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+        defer trace_file.close(std.testing.io);
+        const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+        defer alloc.free(trace_bytes);
+        try std.testing.expect(std.mem.find(u8, trace_bytes, "reason=overflow_merge_failed") != null);
+    }
 }
 
 test "historySliceBytesFromValue parses and clamps FX_TEST_HISTORY_SLICE_BYTES" {

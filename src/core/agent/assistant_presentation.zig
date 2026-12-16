@@ -52,6 +52,9 @@ pub const Event = union(enum) {
     /// The unfinished tail of the answer, shown until the text it follows is
     /// committed. It replaces the tail sent before it.
     assistant_tail: AssistantTail,
+    /// Boxed incremental staged language-check tail, keeping `WorkerEvent` within
+    /// its 64-byte budget (`worker_runtime.zig`).
+    staged_assistant_tail: *StagedAssistantTail,
 
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
         return switch (self) {
@@ -66,12 +69,29 @@ pub const Event = union(enum) {
                 .events = try cloneEventSlice(alloc, tail.events),
                 .queued_ns = tail.queued_ns,
             } },
+            .staged_assistant_tail => |staged| blk: {
+                const boxed = try alloc.create(StagedAssistantTail);
+                errdefer alloc.destroy(boxed);
+                const events = try cloneEventSlice(alloc, staged.events);
+                errdefer freeEventSlice(alloc, events);
+                const delta: []u8 = if (staged.prefix_delta.len > 0)
+                    try alloc.dupe(u8, staged.prefix_delta)
+                else
+                    &.{};
+                boxed.* = .{
+                    .mode = staged.mode,
+                    .queued_ns = staged.queued_ns,
+                    .prefix_delta = delta,
+                    .events = events,
+                };
+                break :blk .{ .staged_assistant_tail = boxed };
+            },
         };
     }
 
     pub fn requiresTextDrain(self: Event) bool {
         return switch (self) {
-            .text, .attempt_restart, .assistant_tail => false,
+            .text, .attempt_restart, .assistant_tail, .staged_assistant_tail => false,
             .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
         };
     }
@@ -95,6 +115,11 @@ pub const Event = union(enum) {
                 for (tail.events) |event| total +|= event.retainedByteCount();
                 break :blk total;
             },
+            .staged_assistant_tail => |staged| blk: {
+                var total: usize = @sizeOf(StagedAssistantTail) + staged.prefix_delta.len;
+                for (staged.events) |event| total +|= event.retainedByteCount();
+                break :blk total;
+            },
         };
     }
 
@@ -106,9 +131,43 @@ pub const Event = union(enum) {
             .thematic_rule, .attempt_start, .operational_text_shown => {},
             .attempt_restart => |text| alloc.free(text),
             .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
+            .staged_assistant_tail => |staged| {
+                if (staged.prefix_delta.len > 0) alloc.free(staged.prefix_delta);
+                freeEventSlice(alloc, staged.events);
+                alloc.destroy(staged);
+            },
         }
         self.* = undefined;
     }
+};
+
+pub const AssistantTailMode = enum {
+    /// Replaces the entire assistant tail and clears any staged prefix.
+    replace,
+    /// Starts a fresh staged prefix with `prefix_delta` and sets `events` as the open tail.
+    staged_start,
+    /// Appends `prefix_delta` to the active staged prefix and replaces only the open tail.
+    staged_extend,
+};
+
+pub const AssistantTailUpdate = struct {
+    mode: AssistantTailMode = .replace,
+    /// Owned by the caller on error and by the sink on success.
+    prefix_delta: []u8 = &.{},
+    /// Owned by the caller on error and by the sink on success.
+    events: []Event,
+
+    pub fn deinit(self: AssistantTailUpdate, alloc: Allocator) void {
+        if (self.prefix_delta.len > 0) alloc.free(self.prefix_delta);
+        freeEventSlice(alloc, self.events);
+    }
+};
+
+pub const StagedAssistantTail = struct {
+    mode: AssistantTailMode,
+    queued_ns: i128,
+    prefix_delta: []u8 = &.{},
+    events: []Event,
 };
 
 pub const AssistantTail = struct {
@@ -154,7 +213,7 @@ fn eventWordCount(event: Event) usize {
     return switch (event) {
         .text, .attempt_restart => |text| textWordCount(text),
         .table, .code_block, .thematic_rule => 1,
-        .attempt_start, .operational_text_shown, .assistant_tail => 0,
+        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => 0,
     };
 }
 
@@ -5230,7 +5289,7 @@ fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !
         .table => |table| try renderTablePayload(alloc, table, out),
         .code_block => |block| try renderCodeBlockPayload(alloc, block, out),
         .thematic_rule => try writeHorizontalRule(alloc, out),
-        .attempt_start, .operational_text_shown, .assistant_tail => {},
+        .attempt_start, .operational_text_shown, .assistant_tail, .staged_assistant_tail => {},
     }
 }
 

@@ -37,8 +37,7 @@ const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationRe
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
-const staged_tail_preview_cap_bytes: usize = 4096;
-const staged_tail_preview_stride_chunks: usize = 16;
+const AssistantTailUpdate = assistant_presentation.AssistantTailUpdate;
 
 const test_tools = [_]tool_dispatch.Tool{
     test_builtin_tools.read_file,
@@ -56,10 +55,10 @@ pub const SemanticPresentationSink = struct {
     /// Takes ownership of `block` only when it returns successfully.
     code_block: *const fn (ctx: *anyopaque, block: CodeBlockPayload) anyerror!void,
     thematic_rule: *const fn (ctx: *anyopaque) anyerror!void,
-    /// Takes ownership of `events` only when it returns successfully. `alloc`
-    /// is the allocator that made them. Null when the sink shows no tail, so
-    /// the stream builds no preview for it.
-    assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
+    /// Takes ownership of `update` only when it returns successfully. `alloc`
+    /// is the allocator that made its buffers. Null when the sink shows no tail,
+    /// so the stream builds no preview for it.
+    assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, update: AssistantTailUpdate) anyerror!void,
     /// How provisional previews render the unfinished last line.
     open_line_preview: assistant_presentation.OpenLinePreview = .decided,
 };
@@ -206,12 +205,11 @@ pub const StreamChunkContext = struct {
     response_language_next_probe_bytes: usize = 5,
     staged_markdown: assistant_presentation.MarkdownProcessor = .{},
     staged_link_id: u32 = 1,
-    staged_out: std.ArrayList(u8) = .empty,
     staged_saw_visible_text: bool = false,
     staged_initial_line_prefix: std.ArrayList(u8) = .empty,
-    staged_shown_bytes: usize = 0,
-    staged_chunks_since_preview: usize = 0,
-    staged_preview_cap_traced: bool = false,
+    /// True once at least one staged preview update went out for this attempt
+    /// (`tests/tla/assistant_stream/StagedPreview.tla` `NoStalePrefixAcrossRetry`).
+    staged_tail_started: bool = false,
     /// The tail last sent to the sink, to skip a send when nothing changed.
     sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
     /// Set when committed text or a block went out after the last tail. The
@@ -272,14 +270,10 @@ pub const StreamChunkContext = struct {
         self.staged_markdown.deinit(self.alloc);
         self.staged_markdown = .{};
         self.staged_link_id = self.markdown.link_ids.*;
-        self.staged_out.deinit(self.alloc);
-        self.staged_out = .empty;
         self.staged_initial_line_prefix.deinit(self.alloc);
         self.staged_initial_line_prefix = .empty;
         self.staged_saw_visible_text = false;
-        self.staged_shown_bytes = 0;
-        self.staged_chunks_since_preview = 0;
-        self.staged_preview_cap_traced = false;
+        self.staged_tail_started = false;
     }
 
     pub fn start_response(self: *StreamChunkContext) !void {
@@ -367,6 +361,7 @@ pub const StreamChunkContext = struct {
     pub fn accept_staged_response_language(self: *StreamChunkContext) !void {
         if (!self.response_language_staging()) return;
         self.response_language_accepted = true;
+        if (self.staged_tail_started) self.committed_since_tail = true;
         defer self.resetStagedPresentation();
         try publishAssistantChunkResolved(self, self.raw_text.items);
     }
@@ -788,6 +783,9 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
         stream_ctx.staged_link_id = stream_ctx.markdown.link_ids.*;
     }
     stream_ctx.staged_markdown.link_ids = &stream_ctx.staged_link_id;
+    var delta_out: std.ArrayList(u8) = .empty;
+    defer delta_out.deinit(alloc);
+
     var start: usize = 0;
     var clear_staged_initial_prefix = false;
     defer if (clear_staged_initial_prefix) stream_ctx.staged_initial_line_prefix.clearRetainingCapacity();
@@ -804,7 +802,7 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
             try stream_ctx.staged_markdown.pushWithCompletions(
                 alloc,
                 stream_ctx.staged_initial_line_prefix.items,
-                &stream_ctx.staged_out,
+                &delta_out,
                 .{},
             );
         }
@@ -812,43 +810,49 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
         clear_staged_initial_prefix = true;
     }
 
-    try stream_ctx.staged_markdown.pushWithCompletions(alloc, chunk[start..], &stream_ctx.staged_out, .{});
-    // Past the cap, a preview goes out only every few chunks, so a long held
-    // reply does not copy its whole text for each chunk.
-    if (stream_ctx.staged_out.items.len >= staged_tail_preview_cap_bytes) {
-        if (!stream_ctx.staged_preview_cap_traced) {
-            stream_ctx.staged_preview_cap_traced = true;
-            debug_trace.logf(
-                "agent",
-                "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_chunks={d}",
-                .{ stream_ctx.staged_out.items.len, staged_tail_preview_cap_bytes, staged_tail_preview_stride_chunks },
-            );
-        }
-        stream_ctx.staged_chunks_since_preview += 1;
-        if (stream_ctx.staged_chunks_since_preview < staged_tail_preview_stride_chunks) return;
-    }
-    stream_ctx.staged_chunks_since_preview = 0;
-    try deliverStagedTailSnapshot(sink, stream_ctx);
-    stream_ctx.staged_shown_bytes = stream_ctx.raw_text.items.len;
+    try stream_ctx.staged_markdown.pushWithCompletions(alloc, chunk[start..], &delta_out, .{});
+    try deliverStagedTailUpdate(sink, stream_ctx, &delta_out);
 }
 
-fn deliverStagedTailSnapshot(
+/// Emits only the newly completed staged lines (`delta_out`) once and the
+/// current replaceable open tail, so earlier lines are never recopied per word
+/// (`tests/tla/assistant_stream/StagedPreview.tla` `NoPrefixRecopyOnOpenWord`).
+fn deliverStagedTailUpdate(
     sink: SemanticPresentationSink,
     stream_ctx: *StreamChunkContext,
+    delta_out: *std.ArrayList(u8),
 ) !void {
     const alloc = stream_ctx.alloc;
     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
     defer deinitEventList(alloc, &tail);
 
-    if (stream_ctx.staged_out.items.len > 0) {
-        const text = try alloc.dupe(u8, stream_ctx.staged_out.items);
-        errdefer alloc.free(text);
-        try tail.append(alloc, .{ .text = text });
-    }
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.staged_markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
-    if (tailAlreadyShown(stream_ctx, tail.items)) return;
-    try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
+    if (stream_ctx.staged_tail_started and
+        delta_out.items.len == 0 and
+        tailAlreadyShown(stream_ctx, tail.items))
+    {
+        return;
+    }
+    if (!stream_ctx.staged_tail_started and delta_out.items.len == 0 and tail.items.len == 0) {
+        return;
+    }
+
+    const mode: assistant_presentation.AssistantTailMode = if (stream_ctx.staged_tail_started)
+        .staged_extend
+    else
+        .staged_start;
+    const prefix_delta: []u8 = if (delta_out.items.len > 0) try delta_out.toOwnedSlice(alloc) else &.{};
+    const events = tail.toOwnedSlice(alloc) catch |err| {
+        if (prefix_delta.len > 0) alloc.free(prefix_delta);
+        return err;
+    };
+    try deliverAssistantTail(sink, stream_ctx, .{
+        .mode = mode,
+        .prefix_delta = prefix_delta,
+        .events = events,
+    });
+    stream_ctx.staged_tail_started = true;
 }
 
 /// Whether the consumer already shows `tail`. A commit since the last send
@@ -888,6 +892,9 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
             break :blk true;
         },
         .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
+        .staged_assistant_tail => |staged| staged.mode == b.staged_assistant_tail.mode and
+            std.mem.eql(u8, staged.prefix_delta, b.staged_assistant_tail.prefix_delta) and
+            eventSlicesEqual(staged.events, b.staged_assistant_tail.events),
     };
 }
 
@@ -945,7 +952,7 @@ pub fn finishAssistantTail(stream_ctx: *StreamChunkContext) !void {
     const sink = stream_ctx.semantic_presentation orelse return;
     if (sink.assistant_tail == null) return;
     const empty = try stream_ctx.alloc.alloc(assistant_presentation.Event, 0);
-    try deliverAssistantTail(sink, stream_ctx, empty);
+    try deliverAssistantTail(sink, stream_ctx, .{ .events = empty });
 }
 
 /// Sends the rendered tail when it differs from the one sent last. A sink
@@ -960,22 +967,23 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
-    try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
+    try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
 }
 
-/// Hands `events` to the sink and keeps a copy to compare the next tail with.
-/// A failed send keeps the last tail sent, and the sink never gets the events.
+/// Hands `update` to the sink and keeps a copy of its open tail events to
+/// compare the next tail with. A failed send keeps the last tail sent, and
+/// frees `update` so the sink never retains it.
 fn deliverAssistantTail(
     sink: SemanticPresentationSink,
     stream_ctx: *StreamChunkContext,
-    events: []assistant_presentation.Event,
+    update: AssistantTailUpdate,
 ) !void {
     const alloc = stream_ctx.alloc;
-    errdefer assistant_presentation.freeEventSlice(alloc, events);
+    errdefer update.deinit(alloc);
     var sent: std.ArrayList(assistant_presentation.Event) = .empty;
     errdefer deinitEventList(alloc, &sent);
-    try appendClonedEvents(alloc, &sent, events);
-    try sink.assistant_tail.?(sink.ctx, alloc, events);
+    try appendClonedEvents(alloc, &sent, update.events);
+    try sink.assistant_tail.?(sink.ctx, alloc, update);
     deinitEventList(alloc, &stream_ctx.sent_tail);
     stream_ctx.sent_tail = sent;
     stream_ctx.committed_since_tail = false;
@@ -1346,8 +1354,8 @@ const StreamCapture = struct {
         };
     }
 
-    fn captureAssistantTail(_: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) !void {
-        assistant_presentation.freeEventSlice(alloc, events);
+    fn captureAssistantTail(_: *anyopaque, alloc: Allocator, update: AssistantTailUpdate) !void {
+        update.deinit(alloc);
     }
 
     fn semanticPresentationSink(self: *@This()) SemanticPresentationSink {
@@ -2913,9 +2921,9 @@ test "a chunk sends one tail to a sink that shows tails, not one per word" {
     defer capture.deinit(alloc);
     var tail_calls: usize = 0;
     const TailSink = struct {
-        fn push(raw: *anyopaque, a: Allocator, events: []assistant_presentation.Event) anyerror!void {
+        fn push(raw: *anyopaque, a: Allocator, update: AssistantTailUpdate) anyerror!void {
             const count: *usize = @ptrCast(@alignCast(raw));
-            defer assistant_presentation.freeEventSlice(a, events);
+            defer update.deinit(a);
             count.* += 1;
         }
     };
@@ -2941,23 +2949,42 @@ const StagedTailCapture = struct {
     alloc: Allocator,
     calls: usize = 0,
     last_events: usize = 0,
+    last_delta_bytes: usize = 0,
+    max_call_bytes: usize = 0,
+    staged_prefix: std.ArrayList(u8) = .empty,
     last_text: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *StagedTailCapture) void {
+        self.staged_prefix.deinit(self.alloc);
         self.last_text.deinit(self.alloc);
     }
 
-    fn push(raw: *anyopaque, a: Allocator, events: []assistant_presentation.Event) anyerror!void {
+    fn push(raw: *anyopaque, a: Allocator, update: AssistantTailUpdate) anyerror!void {
         const self: *StagedTailCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
-        self.last_events = events.len;
+        self.last_delta_bytes = update.prefix_delta.len;
+        var call_bytes: usize = update.prefix_delta.len;
+        switch (update.mode) {
+            .replace => self.staged_prefix.clearRetainingCapacity(),
+            .staged_start => {
+                self.staged_prefix.clearRetainingCapacity();
+                try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta);
+            },
+            .staged_extend => try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta),
+        }
+        self.last_events = update.events.len + @intFromBool(self.staged_prefix.items.len > 0);
         self.last_text.clearRetainingCapacity();
-        for (events) |event| switch (event) {
-            .text => |text| try self.last_text.appendSlice(self.alloc, text),
+        try self.last_text.appendSlice(self.alloc, self.staged_prefix.items);
+        for (update.events) |event| switch (event) {
+            .text => |text| {
+                call_bytes += text.len;
+                try self.last_text.appendSlice(self.alloc, text);
+            },
             else => {},
         };
-        // Freed only on success: on an error the events stay the stream's.
-        assistant_presentation.freeEventSlice(a, events);
+        if (call_bytes > self.max_call_bytes) self.max_call_bytes = call_bytes;
+        // Freed only on success: on an error the update stays the stream's.
+        update.deinit(a);
     }
 
     fn nopTable(_: *anyopaque, table: TablePayload) anyerror!void {
@@ -3202,19 +3229,8 @@ test "English-gated first chunk accepted immediately emits one tail for the whol
     );
 }
 
-test "staged language gate throttles previews past byte cap by chunks, traces once, and accept publishes the held text" {
+test "staged language gate streams incremental prefix deltas past 4 KiB without recopying earlier lines, and accept publishes the full reply" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "staged-throttle-trace.log" });
-    defer alloc.free(trace_path);
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
-
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
     var tail_cap = StagedTailCapture{ .alloc = alloc };
@@ -3237,46 +3253,33 @@ test "staged language gate throttles previews past byte cap by chunks, traces on
     };
     defer stream_ctx.deinit();
 
-    // 50-byte line; 81 lines = 4050 bytes (< staged_tail_preview_cap_bytes).
-    const line = "word word word word word word word word word word\n";
     var all_input: std.ArrayList(u8) = .empty;
     defer all_input.deinit(alloc);
+    var line_buf: [50]u8 = undefined;
 
-    for (0..81) |_| {
+    for (1..86) |number| {
+        const line = std.mem.print(&line_buf, "l{d:0>3} word word word word word word word word end!\n", .{number}) catch unreachable;
+        try std.testing.expectEqual(@as(usize, 50), line.len);
         try streamAssistantChunk(&stream_ctx, line);
         try all_input.appendSlice(alloc, line);
+        try std.testing.expectEqual(number, tail_cap.calls);
+        try std.testing.expectEqual(@as(usize, 50), tail_cap.last_delta_bytes);
     }
-    try std.testing.expectEqual(@as(usize, 81), tail_cap.calls);
-    try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
+    try std.testing.expect(all_input.items.len > 4096);
+    try std.testing.expect(tail_cap.last_text.items.len > 4096);
+    try std.testing.expect(std.mem.find(u8, tail_cap.last_text.items, "l001 ") != null);
+    try std.testing.expect(std.mem.find(u8, tail_cap.last_text.items, "l085 ") != null);
 
-    // Line 82 pushes staged_out to 4100 >= 4096 and starts throttling.
-    try streamAssistantChunk(&stream_ctx, line);
-    try all_input.appendSlice(alloc, line);
-    try std.testing.expect(stream_ctx.staged_preview_cap_traced);
-    try std.testing.expectEqual(@as(usize, 81), tail_cap.calls);
-
-    // The 16th chunk past the cap sends the next preview.
-    for (0..staged_tail_preview_stride_chunks - 1) |_| {
-        try streamAssistantChunk(&stream_ctx, line);
-        try all_input.appendSlice(alloc, line);
-    }
-    try std.testing.expectEqual(@as(usize, 82), tail_cap.calls);
-
-    // A chunk after that waits for the stride, and stays unshown until accept.
-    const unshown_tail = "tail1 tail2 tail3 tail4 tail5 ";
-    try streamAssistantChunk(&stream_ctx, unshown_tail);
-    try all_input.appendSlice(alloc, unshown_tail);
-    try std.testing.expectEqual(@as(usize, 82), tail_cap.calls);
+    const extra_tail = "tail1 tail2 tail3 tail4 tail5 ";
+    try streamAssistantChunk(&stream_ctx, extra_tail);
+    try all_input.appendSlice(alloc, extra_tail);
+    try std.testing.expectEqual(@as(usize, 86), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 0), tail_cap.last_delta_bytes);
+    try std.testing.expect(tail_cap.max_call_bytes <= 64);
+    try std.testing.expect(std.mem.find(u8, tail_cap.last_text.items, "l001 ") != null);
+    try std.testing.expect(std.mem.find(u8, tail_cap.last_text.items, "tail1 tail2 tail3 tail4 tail5") != null);
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
 
-    // Trace fired exactly once across all throttled chunks.
-    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer trace_file.close(std.testing.io);
-    const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
-    defer alloc.free(trace_bytes);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace_bytes, "staged tail preview throttled"));
-
-    // Accept publishes the held text as one chunk, with one tail.
     const calls_before_accept = tail_cap.calls;
     try stream_ctx.accept_staged_response_language();
     try std.testing.expectEqual(calls_before_accept + 1, tail_cap.calls);
@@ -3312,6 +3315,7 @@ test "staged language gate throttles previews past byte cap by chunks, traces on
     for (baseline_cap.text_spans.items) |span| try baseline_joined.appendSlice(alloc, span);
 
     try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
+    try std.testing.expect(std.mem.find(u8, staged_joined.items, "l001 ") != null);
 }
 
 test "a sink that shows tails gets one tail per chunk, however many words it holds" {

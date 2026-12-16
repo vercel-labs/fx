@@ -1850,6 +1850,15 @@ pub fn Runtime(comptime App: type) type {
                 if (!presentation_shell.fullTranscriptActive()) {
                     const prepare = loop_trace.span(.prepare);
                     defer prepare.end();
+                    const prev_tail_max = presentation_shell.tail_preview_max_rows;
+                    defer presentation_shell.tail_preview_max_rows = prev_tail_max;
+                    if (footer_measurement) |*measurement| {
+                        presentation_shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
+                            presentation_shell.layout,
+                            measurement.frameLayoutMeasurement(),
+                            frameActivityStateFromMeasurement(presentation_shell, measurement),
+                        );
+                    }
                     if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
