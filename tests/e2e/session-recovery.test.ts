@@ -641,6 +641,40 @@ test.skipIf(!tmuxAvailable())("a resumed screen shows a linked session's message
   }
 }, TIMEOUT * 6);
 
+test.skipIf(!tmuxAvailable())("a resumed screen shows a peer's turn whose frame names no peer as a linked session's row, never as the person's card", async () => {
+  const fixture = createFixture("fx-saved-peer-unreadable-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("SECOND_ANSWER"), fakeGatewayFinalText("THIRD_ANSWER")]);
+  const env = gatewayEnv(fixture, gateway);
+  let tui: TmuxSession | null = null;
+  try {
+    const seeded = await runFx(["ask", "--json", "USER-PROMPT-1"], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    for (const prompt of ["PLACEHOLDER-2", "PLACEHOLDER-3"]) {
+      expect((await runFx(["ask", "--json", "--resume", id, prompt], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+    }
+    // A subagent's frame, and a peer frame with no message id, in turns the
+    // author item names as a peer's.
+    makePeerTurn(fixture.home, id, 2, { opening: PEER_HEADER + JSON.stringify({ agent: "reviewer", child_id: "c1", message: "SUBAGENT-IN-PEER-TURN" }) + "\n" });
+    makePeerTurn(fixture.home, id, 3, { opening: PEER_HEADER + JSON.stringify({ agent: "@frontend", source: "intercom", peer_id: "peer_1", message: "INCOMPLETE-PEER-FRAME" }) + "\n" });
+
+    const stderrPath = join(fixture.root, "tui.stderr");
+    tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume ${id}`, cwd: fixture.workspace, env, stderrPath });
+    await tui.waitForComposer(TIMEOUT);
+    const pane = await tui.waitForPane((text) => text.includes("THIRD_ANSWER") && text.split("Message from a linked session").length === 3, TIMEOUT);
+    expect(pane).toContain("USER-PROMPT-1");
+    expect(pane).not.toContain("SUBAGENT-IN-PEER-TURN");
+    expect(pane).not.toContain("INCOMPLETE-PEER-FRAME");
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("a v1 event whose text is a list of bytes damages the session, which stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its message as bytes: "ok" and a
   // terminal's escape sequence. Then its answer as "ANS": an answer has no

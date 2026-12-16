@@ -436,14 +436,16 @@ pub const Row = struct {
 };
 
 /// The row for a turn whose prompt is `user`, or null when the user wrote it
-/// or it is not a report or message. A linked session's message draws as a
-/// message from its sender, `@` and its name; any other frame in a peer's
-/// turn draws as none. `user.text` is borrowed.
+/// or it is not a report or message. A turn a linked session's message
+/// opened always draws as that session's row, never as the user's card
+/// (D125): from its sender, `@` and its name, when the frame names one, and
+/// from "a linked session" with the whole text when it does not.
+/// `user.text` is borrowed.
 pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     switch (user.author) {
         .user, .parent => return null,
         .child => {},
-        .peer => if (!try agent_frame.isPeerFrame(alloc, user.text)) return null,
+        .peer => return try peerRow(alloc, user.text),
     }
     const is_report = std.mem.startsWith(u8, user.text, header);
     // A monitor's event draws as a message from the monitor.
@@ -484,6 +486,23 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
 }
 
+/// The row of a turn a linked session's message opened. Owned.
+fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const sender = try agent_frame.peerSender(scratch, text);
+    const name = if (sender) |parsed| parsed.value.agent else "a linked session";
+    const body = if (sender) |parsed| parsed.value.message else text;
+    const shown_name = (try text_utils.encodeTerminalSafe(scratch, name, 64)).bytes;
+    // The raw text of a frame fx cannot read may hold any bytes.
+    const shown_body = (try text_utils.encodeTerminalSafe(scratch, body[0..@min(body.len, 16 * 1024)], 16 * 1024)).bytes;
+    const preview = try tool_presentation.subagentPreview(scratch, shown_body);
+    const status = if (preview.len == 0) try alloc.print("from {s}", .{shown_name}) else try alloc.print("from {s} · {s}", .{ shown_name, preview });
+    errdefer alloc.free(status);
+    return .{ .outcome = .completed, .status = status, .text = try alloc.dupe(u8, body) };
+}
+
 test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
     const alloc = std.testing.allocator;
     const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
@@ -519,8 +538,23 @@ test "a linked session's message draws as its sender's, with no control characte
     try std.testing.expect(shown.outcome == .completed);
     // Typed by the user, the same words are no frame.
     try expectNoRow(alloc, .{ .text = text, .author = .user });
-    // A subagent's message in a turn the log names as a peer's is not the peer's.
-    try expectNoRow(alloc, .{ .text = @constCast(message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"hi\"}\n"), .author = .peer });
+    // Any other text in a turn the log names as a peer's still draws as a
+    // linked session's row, never as the user's card: a subagent's frame, a
+    // peer frame with no message id, plain words, and bytes that are not
+    // UTF-8.
+    const others = [_][]const u8{
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"hi\"}\n",
+        message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message\":\"no id\"}\n",
+        "plain words",
+        "\xff\x1b[2J",
+    };
+    for (others) |other| {
+        var fallback = (try row(alloc, .{ .text = @constCast(other), .author = .peer })).?;
+        defer fallback.deinit(alloc);
+        try expectShowable(fallback.status);
+        try std.testing.expect(std.mem.startsWith(u8, fallback.status, "from a linked session"));
+        try std.testing.expectEqualStrings(other, fallback.text);
+    }
 }
 
 test "a monitor's event draws as a message from the monitor" {
@@ -663,10 +697,11 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
         defer shown.deinit(alloc);
         try expectShowable(shown.status);
     }
-    if (try row(alloc, .{ .text = text, .author = .peer })) |shown| {
-        defer shown.deinit(alloc);
-        try expectShowable(shown.status);
-    }
+    // A peer's turn always draws as its row, whatever its text.
+    const peer_shown = (try row(alloc, .{ .text = text, .author = .peer })).?;
+    defer peer_shown.deinit(alloc);
+    try expectShowable(peer_shown.status);
+    try std.testing.expect(std.mem.startsWith(u8, peer_shown.status, "from "));
     try expectNoRow(alloc, .{ .text = text, .author = .user });
 
     // fx frames a report or message only from a child with an agent name,

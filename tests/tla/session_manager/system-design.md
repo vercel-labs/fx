@@ -3400,7 +3400,9 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
     safety review's trusted requests, not the composer's recall, not
     `/fork`'s menu, and not an ACP client's replay. The screen shows each
     as a message from `@<name>`, live and resumed, with no control
-    character. A compaction keeps steering after its cut as saved.
+    character. A turn the author item names as a peer's whose text is not
+    a frame fx can name a peer from shows as a message from "a linked
+    session", never as the user's card. A compaction keeps steering after its cut as saved.
   - **Replay starts no work:** a launch never goes on by itself with a
     stopped turn a peer's message opened (`interruptedRequest` returns
     none). The turn stays in the history, and the person goes on from it
