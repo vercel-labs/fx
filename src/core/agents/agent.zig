@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const io_mod = @import("../shared/io.zig");
+const login_store = @import("../auth/login_store.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
@@ -221,6 +223,11 @@ pub const Agent = struct {
     /// falls back to the first instance. Borrowed: an instance outlives
     /// every subagent in its tree.
     root_instance: ?*Agent = null,
+    /// The fx login key this chat's turns send with and renew; it names none
+    /// until the chat first uses an fx login. Each chat has its own, and only
+    /// a choice made in this chat changes it (`LoginPerTeam.tla`
+    /// `NoSilentMove`). A subagent uses its root instance's.
+    login_key: ChatLoginKey = .{},
     /// A subagent's current run, which sets its turns' model, effort, and
     /// authority. Null for an instance. Owned.
     child_run: ?child_run_mod.ChildRun = null,
@@ -268,3 +275,29 @@ test "an agent's worker that ended is joined at once, and one that runs past the
     try std.testing.expect(agent.waitWorkerEnded(io, now + 60_000));
     try std.testing.expectEqual(@as(?std.Thread, null), agent.worker_thread);
 }
+
+/// A chat's fx login key. Its worker reads it while a renewal runs, so every
+/// read and write holds its lock.
+pub const ChatLoginKey = struct {
+    mutex: std.Io.Mutex = .init,
+    key: login_store.KeyBuffer = .{},
+    named: bool = false,
+
+    /// The key, or null while the chat names none.
+    pub fn get(self: *ChatLoginKey) ?login_store.KeyBuffer {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return if (self.named) self.key else null;
+    }
+
+    pub fn set(self: *ChatLoginKey, key: []const u8) error{InvalidLoginKey}!void {
+        var buffer: login_store.KeyBuffer = .{};
+        try buffer.set(key);
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.key = buffer;
+        self.named = true;
+    }
+};

@@ -11,6 +11,7 @@ const io_mod = @import("../shared/io.zig");
 const secret = @import("../auth/secret.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const gateway_provider = @import("gateway_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -26,6 +27,9 @@ pub const Renewal = struct {
     transport: oauth_transport.Provider,
     source: credentials.Source,
     account_id: ?[]const u8,
+    /// The chat whose fx login the lookup renews, named on its thread
+    /// (`oauth_session.useChatKey`).
+    chat_key: oauth_session.ChatKey = .{},
 };
 
 pub const Result = struct {
@@ -223,6 +227,8 @@ const Task = struct {
         var credential: ?[]const u8 = self.credential;
         var tenant: ?[]const u8 = self.tenant;
         if (self.renewal) |renewal| {
+            const outer_key = oauth_session.useChatKey(renewal.chat_key);
+            defer _ = oauth_session.useChatKey(outer_key);
             var transport: oauth_transport.Cancellable = .{ .inner = renewal.transport, .cancel_flag = &self.cancel, .cancel_until_sent = true };
             const renewed = auth_runtime.refreshCredentialForAccount(
                 transport.provider(),

@@ -3,6 +3,7 @@ const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const composer_menu = @import("composer_menu.zig");
 const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
@@ -2007,6 +2008,9 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowCredits(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
+            // Credits are the on-screen chat's team's.
+            const login_focus = if (comptime @hasDecl(App, "enterChatLogin")) app.enterChatLogin(agents.onScreenAgentOf(app)) else null;
+            defer if (comptime @hasDecl(App, "leaveChatLogin")) app.leaveChatLogin(login_focus);
             // The lookup runs in a `std.Io` task so a slow Gateway or issuer
             // never holds the input loop; `collectCreditsFacts` writes its result.
             if (comptime @hasField(App, "credits_lookup") and !@import("builtin").single_threaded) {
@@ -2037,7 +2041,7 @@ pub fn Handlers(comptime App: type) type {
             const source = app.auth.credentialSource();
             const renewal: ?credits_lookup.Renewal = if (source) |active|
                 if (credentials.sourceRefreshable(active) and app.auth.credentialNeedsRefresh())
-                    .{ .transport = app.auth.oauthTransport(), .source = active, .account_id = app.auth.accountId() }
+                    .{ .transport = app.auth.oauthTransport(), .source = active, .account_id = app.auth.accountId(), .chat_key = oauth_session.currentChatKey() }
                 else
                     null
             else

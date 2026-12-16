@@ -1399,6 +1399,9 @@ pub fn Runtime(comptime App: type) type {
         /// turn's cancel, observer, or prompter applies, since the turn can
         /// end while the request runs.
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
+            // The call sends with its own chat's fx login (`App.loginChatOf`).
+            const login_focus = if (comptime @hasDecl(App, "enterChatLogin")) app.enterChatLogin(agent) else null;
+            defer if (comptime @hasDecl(App, "leaveChatLogin")) app.leaveChatLogin(login_focus);
             var ctx = base;
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);

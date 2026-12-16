@@ -98,6 +98,15 @@ pub fn assertLoopThread(caller: usize) void {
     std.debug.panic("screen read off the loop thread: anchor=0x{x} ret=0x{x}", .{ @intFromPtr(&markLoopThread), caller });
 }
 
+/// The agent the person sees on the screen, even while the loop works in a
+/// hidden agent's context, which `screenAgentOf` names then. Main-loop code
+/// only.
+pub fn onScreenAgentOf(app: anytype) @TypeOf(&app.main_agent) {
+    if (comptime !@hasField(@TypeOf(app.*), "agent_on_screen")) return screenAgentOf(app);
+    assertLoopThread(@returnAddress());
+    return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+}
+
 /// The agent whose transcript `app`'s screen holds, for main-loop screen
 /// code only. A test app that has no screen answers with its own agent.
 pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {

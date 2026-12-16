@@ -103,10 +103,14 @@ pub const Team = struct {
 pub const SelectedTeam = struct {
     id: []u8,
     slug: []u8,
+    /// The login key the pick saved, the chosen team's, also when the saved
+    /// login already had that team; null on a host with no login store.
+    login_key: ?[]u8 = null,
 
     pub fn deinit(self: *SelectedTeam, alloc: Allocator) void {
         alloc.free(self.id);
         alloc.free(self.slug);
+        if (self.login_key) |key| alloc.free(key);
         self.* = undefined;
     }
 };
@@ -179,12 +183,16 @@ pub const TeamSelection = struct {
         current.team_id = selected_team_id;
         current.team_slug = selected_team_slug;
 
+        // Until the pick returns, `current` owns the team's strings.
+        const login_key = try oauth_session.loginKeyAlloc(alloc, current);
+        errdefer if (login_key) |key| alloc.free(key);
         try mutation.save(alloc, current);
         current.team_id = null;
         current.team_slug = null;
         return .{
             .id = selected_team_id,
             .slug = selected_team_slug,
+            .login_key = login_key,
         };
     }
 };

@@ -1215,7 +1215,11 @@ pub fn Runtime(comptime App: type) type {
             app.shell.swapSlot(&screen.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
             std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
+            // The agent's own chat's fx login key, for its prompts, renewals,
+            // and repairs (`App.loginChatOf`).
+            const login_focus = if (comptime @hasDecl(App, "enterChatLogin")) app.enterChatLogin(agent) else null;
             defer {
+                if (comptime @hasDecl(App, "leaveChatLogin")) app.leaveChatLogin(login_focus);
                 std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
                 std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
                 app.shell.swapSlot(&screen.transcript);
@@ -3776,6 +3780,7 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            const left_agent = agents.screenAgentOf(app);
             forgetShownApproval(app);
             // A choice started on the agent that leaves, such as a key save that
             // would switch its provider, must not act on the one that comes.
@@ -3805,9 +3810,27 @@ pub fn Runtime(comptime App: type) type {
             }
             app.agent_on_screen = target;
             app.screen_owner = if (target) |child| &child.agent else null;
+            if (comptime @hasDecl(App, "enterChatLogin")) {
+                // The arriving chat's own fx login key comes into focus, and
+                // the model catalog is the on-screen chat's team's.
+                const arrived_agent = agents.screenAgentOf(app);
+                _ = app.enterChatLogin(arrived_agent);
+                if (comptime @hasDecl(App, "startModelCacheWarmup")) if (!sameChatLogin(app, left_agent, arrived_agent)) {
+                    app.model_cache.reset();
+                    app.startModelCacheWarmup();
+                };
+            }
             // A `$` list is open for the draft that left, so it follows the
             // one that came (`tui-host-switch.test.ts` S1c).
             if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
+        }
+
+        /// Whether the chats of agents `left` and `arrived` use one fx login key.
+        fn sameChatLogin(app: *App, left: *AppAgent, arrived: *AppAgent) bool {
+            const left_key = app.loginChatOf(left).login_key.get();
+            const arrived_key = app.loginChatOf(arrived).login_key.get();
+            if (left_key == null or arrived_key == null) return left_key == null and arrived_key == null;
+            return std.mem.eql(u8, left_key.?.slice(), arrived_key.?.slice());
         }
 
         /// Whether a turn of `child`'s is going, its paced output included. A
