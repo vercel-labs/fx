@@ -742,6 +742,7 @@ test {
     _ = @import("core/workspace/change_tracker.zig");
     _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/current_branch.zig");
+    _ = @import("core/workspace/diagnostics.zig");
     _ = @import("core/workspace/directory_completion_job.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");

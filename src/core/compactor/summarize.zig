@@ -31,6 +31,7 @@ const progress = @import("progress.zig");
 const lint = @import("lint.zig");
 const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -121,6 +122,8 @@ pub const Request = struct {
     /// The name of a call to fx's toolbox tool, or null where there is none
     /// (`compactor.Request.toolbox_name`).
     toolbox_name: ?[]const u8 = null,
+    /// The compaction this is, so its notes are in that chat's trace.
+    trace_ctx: debug_trace.TraceContext = .{},
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -248,7 +251,7 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         const part_lists = &lists[index % 2];
         _ = part_lists.reset(.retain_capacity);
         const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold);
-        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens);
+        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens, request.trace_ctx);
         earlier = compacted;
         start = end;
     }
@@ -256,10 +259,10 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
 
 /// The result of a compaction: `compacted` fitted within `limit` tokens,
 /// copied into an arena of its own with the text the model reads.
-fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Result {
+fn finish(alloc: Allocator, compacted: Compacted, limit: usize, trace_ctx: debug_trace.TraceContext) Allocator.Error!Result {
     var clipped_state: std.heap.ArenaAllocator = .init(alloc);
     defer clipped_state.deinit();
-    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit);
+    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit, trace_ctx);
     const arena = try alloc.create(std.heap.ArenaAllocator);
     errdefer alloc.destroy(arena);
     arena.* = .init(alloc);
@@ -356,8 +359,8 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         } else false;
         if (!is_replaced) try kept.append(arena, entry);
     }
-    if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} of {d} turns={d}", .{ number, kept.items.len, previous.entries.len, previous.turns.len });
+    if (unreadable > 0) trace.log(store.trace_ctx, true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
+    trace.log(store.trace_ctx, false, "earlier compaction saved whole as L{d}; entries kept={d} of {d} turns={d}", .{ number, kept.items.len, previous.entries.len, previous.turns.len });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -554,7 +557,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .turns = turns,
         .complete_end = complete_end,
         .saved = store != null and earlier.saved,
-        .candidates = try ledger.candidates(scratch, try userMessagesByTurn(scratch, turns), earlier.entries),
+        .candidates = try ledger.candidates(scratch, try userMessagesByTurn(scratch, turns), earlier.entries, request.trace_ctx),
         .fold = fold,
     };
     const highest = checkpoint.highestIds(earlier);
@@ -586,7 +589,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
                 if (plan.needsNotes()) return err;
                 // Only the summary of the folded compaction was asked for;
                 // the summary before it stands in, and it stays saved whole.
-                trace.log(true, "compaction summary of L{d} failed err={s}; keeping the summary before it", .{ plan.fold.?.ledger, @errorName(err) });
+                trace.log(request.trace_ctx, true, "compaction summary of L{d} failed err={s}; keeping the summary before it", .{ plan.fold.?.ledger, @errorName(err) });
                 break :notes;
             },
         };
@@ -608,19 +611,19 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
                 .shown = try followUpTurns(scratch, plan, asked_turns),
                 .added = read.entries,
                 .follow_up = .{ .missing = asked_turns, .highest = highest_so_far, .fold = if (summary_missing) plan.fold.?.ledger else 0 },
-            }, system_text, request.max_prompt_tokens);
+            }, system_text, request.max_prompt_tokens, request.trace_ctx);
             const missing_turns = try scratch.alloc(usize, asked_turns.len);
             for (missing_turns, asked_turns) |*number, turn| number.* = turn.number;
             const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = follow_up };
-            if (askNotes(scratch, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far)) |more| {
-                trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
+            if (askNotes(scratch, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far, request.trace_ctx)) |more| {
+                trace.log(request.trace_ctx, false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
                 read = try merged(scratch, read, more.written);
             } else |err| switch (err) {
                 error.OutOfMemory => |fatal| return fatal,
                 // The first notes stand on their own, so a cancel ends only
                 // the follow-up, as any other failure of it does.
-                error.Cancelled => trace.log(false, "compaction notes follow-up cancelled; keeping the first notes", .{}),
-                else => trace.log(true, "compaction notes follow-up failed err={s}; keeping the first notes", .{@errorName(err)}),
+                error.Cancelled => trace.log(request.trace_ctx, false, "compaction notes follow-up cancelled; keeping the first notes", .{}),
+                else => trace.log(request.trace_ctx, true, "compaction notes follow-up failed err={s}; keeping the first notes", .{@errorName(err)}),
             }
         }
         var counts: lint.Counts = .{};
@@ -633,9 +636,9 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             .kept = try keptTexts(scratch, request.kept),
             .highest = highest,
         }, &counts);
-        trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, first.after_conversation });
+        trace.log(request.trace_ctx, false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, first.after_conversation });
         if (read.unknown > 0 or read.repeated > 0 or counts.marked > 0) {
-            trace.log(false, "compaction notes checked: unknown_notes={d} repeated_entries={d} marked={d} no_source={d} missing_ids={d} unfound_values={d} bad_replaces={d} unquoted_rules={d} failed_as_success={d}", .{
+            trace.log(request.trace_ctx, false, "compaction notes checked: unknown_notes={d} repeated_entries={d} marked={d} no_source={d} missing_ids={d} unfound_values={d} bad_replaces={d} unquoted_rules={d} failed_as_success={d}", .{
                 read.unknown,          read.repeated,       counts.marked,   counts.no_source,         counts.missing_ids,
                 counts.unfound_values, counts.bad_replaces, counts.unquoted, counts.failed_as_success,
             });
@@ -664,7 +667,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     const compacted: Compacted = .{
         .entries = entries,
         .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
-        .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
+        .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written, request.trace_ctx)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
         .turns = shown,
@@ -683,7 +686,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .saved = plan.saved,
     };
     if (checkpoint.shapeProblem(earlier, compacted)) |problem| {
-        trace.log(true, "compaction output has the wrong shape and is not saved: {s}", .{problem});
+        trace.log(request.trace_ctx, true, "compaction output has the wrong shape and is not saved: {s}", .{problem});
         return error.InvalidCheckpoint;
     }
     return compacted;
@@ -711,14 +714,14 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
         try writeRequest(scratch, &text, plan, true);
         const needed = tokens(&.{text.items});
         if (needed > room) {
-            trace.log(false, "compaction notes after the conversation do not fit tokens={d} room={d}; writing the turns out", .{ needed, room });
+            trace.log(request.trace_ctx, false, "compaction notes after the conversation do not fit tokens={d} room={d}; writing the turns out", .{ needed, room });
             break :conversation;
         }
         const prompt: Prompt = .{ .model = request.model, .system = "", .user = text.items, .after_conversation = true };
-        const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
+        const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier), request.trace_ctx) catch |err| switch (err) {
             error.Cancelled, error.OutOfMemory => |fatal| return fatal,
             else => {
-                trace.log(true, "compaction notes after the conversation failed err={s}; writing the turns out", .{@errorName(err)});
+                trace.log(request.trace_ctx, true, "compaction notes after the conversation failed err={s}; writing the turns out", .{@errorName(err)});
                 break :conversation;
             },
         };
@@ -730,18 +733,18 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
     var max_tokens = request.max_prompt_tokens;
     var smaller_requests: usize = 0;
     while (true) {
-        const transcript = try fittingTranscript(alloc, scratch, plan, .{}, system_text, max_tokens);
+        const transcript = try fittingTranscript(alloc, scratch, plan, .{}, system_text, max_tokens, request.trace_ctx);
         const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = transcript };
-        const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
+        const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier), request.trace_ctx) catch |err| switch (err) {
             error.SummaryTooLong => {
                 const refused = tokens(&.{ system_text, transcript });
                 if (smaller_requests == max_smaller_requests) {
-                    trace.log(true, "compaction request refused as too long tokens={d} after {d} smaller requests", .{ refused, smaller_requests });
+                    trace.log(request.trace_ctx, true, "compaction request refused as too long tokens={d} after {d} smaller requests", .{ refused, smaller_requests });
                     return error.ModelFailed;
                 }
                 smaller_requests += 1;
                 max_tokens = refused / 4 * 3;
-                trace.log(true, "compaction request refused as too long tokens={d}; writing the turns out within tokens={d}", .{ refused, max_tokens });
+                trace.log(request.trace_ctx, true, "compaction request refused as too long tokens={d}; writing the turns out within tokens={d}", .{ refused, max_tokens });
                 continue;
             },
             else => |other| return other,
@@ -756,19 +759,19 @@ const max_smaller_requests = 3;
 /// Sends `prompt` to the model and reads its notes. `earlier` are the
 /// entries so far and `highest` counts those a saved ledger holds too. `out`
 /// owns the notes.
-fn askNotes(out: Allocator, model: Model, prompt: Prompt, known: ledger.Known, earlier: []const checkpoint.Entry, highest: [checkpoint.entry_kinds.len]usize) Error!Asked {
+fn askNotes(out: Allocator, model: Model, prompt: Prompt, known: ledger.Known, earlier: []const checkpoint.Entry, highest: [checkpoint.entry_kinds.len]usize, trace_ctx: debug_trace.TraceContext) Error!Asked {
     const reply = try model.summarize_fn(model.context, out, prompt);
     const text = std.mem.trim(u8, reply, " \t\r\n");
     if (text.len == 0) return error.EmptySummary;
-    return .{ .written = try ledger.read(out, text, known, earlier, highest), .bytes = text.len };
+    return .{ .written = try ledger.read(out, text, known, earlier, highest, trace_ctx), .bytes = text.len };
 }
 
 /// The summary that stands in for the folded compaction: the model's, or
 /// when it wrote none, the one the folded compaction showed of those before
 /// it. Either way every one of them stays saved whole.
-fn foldSummary(fold: Fold, written: ledger.Written) []const u8 {
+fn foldSummary(fold: Fold, written: ledger.Written, trace_ctx: debug_trace.TraceContext) []const u8 {
     if (written.earlier.len > 0) return written.earlier;
-    trace.log(true, "no summary of the earlier compaction was written; keeping the summary before it ledger=L{d} kept_bytes={d}", .{ fold.ledger, fold.summary.len });
+    trace.log(trace_ctx, true, "no summary of the earlier compaction was written; keeping the summary before it ledger=L{d} kept_bytes={d}", .{ fold.ledger, fold.summary.len });
     return fold.summary;
 }
 
@@ -1015,17 +1018,17 @@ fn readParts(arena: Allocator, store: compacted_records.Store, last: usize) Allo
         const content = store.read(arena, name, max_part_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                trace.log(true, "the part P{d} of the turn could not be read err={s}; its saved turn says it is partial", .{ number, @errorName(err) });
+                trace.log(store.trace_ctx, true, "the part P{d} of the turn could not be read err={s}; its saved turn says it is partial", .{ number, @errorName(err) });
                 return checkpoint.open_turn_marker;
             },
         };
         const before = partBefore(content) orelse {
-            trace.log(true, "the part P{d} of the turn is damaged; its saved turn says it is partial", .{number});
+            trace.log(store.trace_ctx, true, "the part P{d} of the turn is damaged; its saved turn says it is partial", .{number});
             return checkpoint.open_turn_marker;
         };
         // Parts are numbered past every part saved, so each names a lower one.
         if (before.number >= number) {
-            trace.log(true, "the part P{d} of the turn names P{d}; its saved turn says it is partial", .{ number, before.number });
+            trace.log(store.trace_ctx, true, "the part P{d} of the turn names P{d}; its saved turn says it is partial", .{ number, before.number });
             return checkpoint.open_turn_marker;
         }
         try bodies.append(arena, before.body);
@@ -1082,7 +1085,7 @@ fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_re
         error.OutOfMemory => return error.OutOfMemory,
         error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
         else => {
-            trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
+            trace.log(store.trace_ctx, true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
             return error.StoreFailed;
         },
     };
@@ -1430,7 +1433,7 @@ fn followUpTurns(alloc: Allocator, plan: Plan, missing: []const ledger.Heading) 
 /// clipped shorter, down to only their notes; the saved turns and tool calls
 /// keep them whole. Only then are the texts of the previous compaction
 /// clipped too. Each attempt is freed with `alloc`.
-fn fittingTranscript(alloc: Allocator, out: Allocator, plan: Plan, view: View, system_text: []const u8, max_tokens: usize) Allocator.Error![]const u8 {
+fn fittingTranscript(alloc: Allocator, out: Allocator, plan: Plan, view: View, system_text: []const u8, max_tokens: usize, trace_ctx: debug_trace.TraceContext) Allocator.Error![]const u8 {
     var clip: usize = std.math.maxInt(usize);
     var earlier_clip: usize = std.math.maxInt(usize);
     while (true) {
@@ -1439,7 +1442,7 @@ fn fittingTranscript(alloc: Allocator, out: Allocator, plan: Plan, view: View, s
         const text = try renderTranscript(attempt.allocator(), plan, view, clip, earlier_clip);
         const used = tokens(&.{ system_text, text });
         if (used <= max_tokens or earlier_clip == 0) {
-            if (used > max_tokens) trace.log(true, "ledger request over its limit after clipping tokens={d} limit={d}", .{ used, max_tokens });
+            if (used > max_tokens) trace.log(trace_ctx, true, "ledger request over its limit after clipping tokens={d} limit={d}", .{ used, max_tokens });
             return out.dupe(u8, text);
         }
         if (clip > 0) {
@@ -1513,7 +1516,7 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
 /// names its turn. Returns `compacted` with its turns clipped, allocated
 /// with `clipped_out`; it counts each attempt one turn at a time
 /// (`renderedTokens`), so it never writes the whole text.
-fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Compacted {
+fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize, trace_ctx: debug_trace.TraceContext) Allocator.Error!Compacted {
     const before = try renderedTokens(alloc, compacted, null);
     if (before <= limit) return compacted;
     var clip: usize = std.math.maxInt(usize);
@@ -1524,13 +1527,13 @@ fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, lim
         if (try renderedTokens(alloc, compacted, clip) <= limit) break;
     }
     if (clip == std.math.maxInt(usize)) {
-        trace.log(true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
+        trace.log(trace_ctx, true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
         return compacted;
     }
     var fitted = compacted;
     fitted.turns = try clippedTurns(clipped_out, compacted, clip);
     const after = try renderedTokens(alloc, fitted, null);
-    trace.log(after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
+    trace.log(trace_ctx, after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
     return fitted;
 }
 
@@ -3103,18 +3106,18 @@ const PartlessStore = struct {
         return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
     }
 
-    fn write(context: *anyopaque, arena: Allocator, name: []const u8, content: []const u8) compacted_records.Store.Error!void {
+    fn write(context: *anyopaque, _: debug_trace.TraceContext, arena: Allocator, name: []const u8, content: []const u8) compacted_records.Store.Error!void {
         const self: *PartlessStore = @ptrCast(@alignCast(context));
         if (std.mem.startsWith(u8, name, "compacted-P")) return error.StoreFailed;
         return self.memory.store().write(arena, name, content);
     }
 
-    fn list(context: *anyopaque, arena: Allocator) compacted_records.Store.Error![]const []const u8 {
+    fn list(context: *anyopaque, _: debug_trace.TraceContext, arena: Allocator) compacted_records.Store.Error![]const []const u8 {
         const self: *PartlessStore = @ptrCast(@alignCast(context));
         return self.memory.store().list(arena);
     }
 
-    fn read(context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) compacted_records.Store.Error![]const u8 {
+    fn read(context: *anyopaque, _: debug_trace.TraceContext, arena: Allocator, name: []const u8, max_bytes: usize) compacted_records.Store.Error![]const u8 {
         const self: *PartlessStore = @ptrCast(@alignCast(context));
         return self.memory.store().read(arena, name, max_bytes);
     }

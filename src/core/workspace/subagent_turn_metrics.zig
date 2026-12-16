@@ -26,6 +26,10 @@ pub const Turn = struct {
     subagent_id: u64 = 0,
     /// The chat at the top of the subagent's tree (`diagnostics.openChat`).
     chat: u64 = 0,
+    /// The newest open chat when it started, set by the recorder: a turn
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     started_at_ms: i64 = 0,
     /// Zero while the turn runs.
     ended_at_ms: i64 = 0,
@@ -118,9 +122,10 @@ pub fn recordStart(start: Start) void {
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
     total += 1;
-    chat_turns.add(start.chat, addTurn, {});
+    chat_turns.add(start.chat, chat_turns.newest, addTurn, {});
     slot.subagent_id = start.subagent_id;
     slot.chat = start.chat;
+    slot.newest_chat = chat_turns.newest;
     slot.started_at_ms = start.started_at_ms;
     slot.ended_at_ms = 0;
     slot.outcome_len = 0;

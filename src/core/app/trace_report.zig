@@ -28,10 +28,13 @@
 //!   (`current_state.instances`), the records of model calls, tool calls,
 //!   subagent turns, compaction events, output limit stops, and auto reviews,
 //!   and their totals, are only that chat's. A record that names no chat,
-//!   such as the safety reviewer's own model call, is in every chat's trace
-//!   and totals. When fx keeps totals for more than 32 chats, a chat without
-//!   its own totals writes its `session` object as {`status`: `unavailable`,
-//!   `reason`: `too_many_chats`}.
+//!   such as the safety reviewer's own model call, is in the trace and totals
+//!   of every chat open when it was recorded, and in no chat that opened
+//!   later, such as the next session after `/new`. When fx keeps totals for
+//!   more than 32 chats, a chat without its own totals writes its `session`
+//!   object as {`status`: `unavailable`, `reason`: `too_many_chats`}, and its
+//!   `auto_reviews` record has the same two fields in place of `reviews`,
+//!   `reused`, and `outcomes`.
 //!
 //! A reader skips record types and fields it does not know. Adding a type or a
 //! field keeps `format_version`; removing or renaming one, or changing what a
@@ -454,6 +457,7 @@ const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 const mcp_tool_result = @import("../mcp/tool_result.zig");
 const permissions = @import("../permissions/permissions.zig");
 const cli_config = @import("../cli/cli_config.zig");
@@ -1104,7 +1108,8 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
-    const chat = screenChat(app, agent);
+    // The chat of `agent`, the agent on screen; 0 covers the whole process.
+    const chat = agents.traceChatIn(app, agent);
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
@@ -1172,19 +1177,15 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     return taken;
 }
 
-/// The chat a trace of `agent`, the agent on screen, covers: its instance's
-/// (`agents.traceChatOf`), or 0 for an app whose agents keep no chat.
-fn screenChat(app: anytype, agent: anytype) u64 {
-    if (comptime !agents.hasAgentField(@TypeOf(app.*), "trace_chat")) return 0;
-    return agents.traceChatOf(agent, &app.main_agent);
-}
-
-/// Whether a record of `record_chat` belongs in a trace of `chat`. A trace of
-/// chat 0 covers the whole process. A record that names no chat is in every
-/// trace, and counts in every chat's totals, since fx cannot say whose work
-/// it was (`chat_totals.ChatTotals.add`).
-fn inChat(record_chat: u64, chat: u64) bool {
-    return chat == 0 or record_chat == 0 or record_chat == chat;
+/// Whether `item` belongs in a trace of `chat`. A trace of chat 0 covers the
+/// whole process. A record that names no chat is in the trace of each chat
+/// that was open when it was kept, the totals it counted in, since fx cannot
+/// say whose work it was (`chat_totals.belongsTo`). A live subagent row always
+/// names its chat.
+fn inChat(item: anytype, chat: u64) bool {
+    if (chat == 0) return true;
+    const newest = if (@hasField(@TypeOf(item.*), "newest_chat")) item.newest_chat else 0;
+    return chat_totals.belongsTo(item.chat, newest, chat);
 }
 
 /// The records of `items` that belong in a trace of `chat` (`inChat`), moved
@@ -1192,7 +1193,7 @@ fn inChat(record_chat: u64, chat: u64) bool {
 fn ofChat(comptime T: type, items: []T, chat: u64) []T {
     var kept: usize = 0;
     for (items, 0..) |*item, index| {
-        if (!inChat(item.chat, chat)) continue;
+        if (!inChat(item, chat)) continue;
         if (kept != index) items[kept] = item.*;
         kept += 1;
     }
@@ -2521,13 +2522,16 @@ noinline fn writeNetwork(r: *Records, chat: u64) !void {
     }
 }
 
-/// The object `name` of a chat that keeps no totals, because more chats
-/// were open than fx counts at once (`chat_totals.capacity`).
+/// What a trace writes for the totals of a chat that keeps none, because
+/// more chats were open than fx counts at once (`chat_totals.capacity`).
+const chat_totals_unavailable: struct { status: []const u8, reason: []const u8 } = .{
+    .status = "unavailable",
+    .reason = "too_many_chats",
+};
+
+/// The object `name` of a chat that keeps no totals (`chat_totals_unavailable`).
 fn writeChatTotalsUnavailable(r: *Records, name: []const u8) !void {
-    try r.writeObject(name, .{
-        .status = textVal("unavailable"),
-        .reason = textVal("too_many_chats"),
-    });
+    try r.writeObject(name, chat_totals_unavailable);
 }
 
 /// Catalog cache state, the selected model's resolved capabilities, and the
@@ -3094,49 +3098,55 @@ fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
 }
 
 fn writeAutoReviews(r: *Records, chat: u64) !void {
-    const recent = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_recent_capacity);
-    const held = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_held_capacity);
-    const counts = if (chat == 0) diagnostics.autoReviewCounts() else diagnostics.chatAutoReviewCounts(chat) orelse {
-        try r.writeRecord("auto_reviews", .{
-            .status = textVal("unavailable"),
-            .reason = textVal("too_many_chats"),
-        });
-        return;
-    };
-    try writeAutoReviewRecords(
-        r,
-        counts,
-        ofChat(diagnostics.AutoReview, recent[0..diagnostics.snapshotAutoReviews(recent)], chat),
-        ofChat(diagnostics.AutoReview, held[0..diagnostics.snapshotHeldAutoReviews(held)], chat),
-    );
+    const recent_buf = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_recent_capacity);
+    const held_buf = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_held_capacity);
+    const recent = ofChat(diagnostics.AutoReview, recent_buf[0..diagnostics.snapshotAutoReviews(recent_buf)], chat);
+    const held = ofChat(diagnostics.AutoReview, held_buf[0..diagnostics.snapshotHeldAutoReviews(held_buf)], chat);
+    // Read after the snapshots, so the counts never fall short of the
+    // retained reviews. Null when the chat keeps no counts.
+    const counts = if (chat == 0) diagnostics.autoReviewCounts() else diagnostics.chatAutoReviewCounts(chat);
+    try writeAutoReviewRecords(r, counts, recent, held);
 }
 
+/// Writes the `auto_reviews` record and the retained reviews. Null `counts`,
+/// from a chat that keeps none, are written as unavailable, and then neither
+/// list is known to be complete.
 fn writeAutoReviewRecords(
     r: *Records,
-    counts: diagnostics.AutoReviewCounts,
+    counts: ?diagnostics.AutoReviewCounts,
     recent: []const diagnostics.AutoReview,
     held: []const diagnostics.AutoReview,
 ) !void {
-    const total = counts.reviews + counts.reused;
     try r.begin("auto_reviews");
-    try r.writeFields(.{
-        .reviews = counts.reviews,
-        .reused = counts.reused,
-    });
-    try r.writeObject("outcomes", .{
-        .clear = counts.clear,
-        .caution = counts.caution,
-        .unavailable = counts.unavailable,
-        .held = counts.held,
-        .@"error" = counts.@"error",
-    });
-    // Every review that did not clear, reused holds included, reaches the
-    // held ring.
+    if (counts) |known| {
+        try r.writeFields(.{
+            .reviews = known.reviews,
+            .reused = known.reused,
+        });
+        try r.writeObject("outcomes", .{
+            .clear = known.clear,
+            .caution = known.caution,
+            .unavailable = known.unavailable,
+            .held = known.held,
+            .@"error" = known.@"error",
+        });
+    } else {
+        try r.writeFields(chat_totals_unavailable);
+    }
+    var held_complete = false;
+    var recent_complete = false;
+    if (counts) |known| {
+        const total = known.reviews + known.reused;
+        // Every review that did not clear, reused holds included, reaches
+        // the held ring.
+        held_complete = total - known.clear <= held.len;
+        recent_complete = total <= recent.len;
+    }
     try r.writeFields(.{
         .held_retained = held.len,
-        .held_complete = total - counts.clear <= held.len,
+        .held_complete = held_complete,
         .recent_retained = recent.len,
-        .recent_complete = total <= recent.len,
+        .recent_complete = recent_complete,
     });
     try r.end();
     for (held) |*review| {
@@ -8112,6 +8122,65 @@ test "a trace of one chat lists and counts only that chat's records and those th
     try std.testing.expectEqualStrings("other_read", try testString(try testObject(try their_trace.one("problem"), "call"), "call_id"));
 }
 
+test "a record that names no chat is only in the traces of chats open when it was kept" {
+    const compactor = @import("../compactor/compactor.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // The first session's work names no chat, then `/new` closes its chat and
+    // the next session opens another.
+    const first = diagnostics.openChat();
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 503, .turn_id = 1 });
+    diagnostics.recordToolCallResult(.{ .name = "read_file", .arguments_json = "{}", .model_output = "missing", .outcome = .tool_failed, .started_at_ms = 1_000, .call_id = "before_read" });
+    compactor.traceFailure(.{ .turn_id = 1 }, .summary_incomplete, "attempt={d}", .{1});
+    diagnostics.recordAutoReview(.{ .outcome = .caution, .call_id = "before_read", .tool_name = "read_file", .at_ms = 1_000 });
+    diagnostics.recordSubagentTurnStart(.{ .subagent_id = 3, .session_id = "child", .model = "m", .effort = "auto", .prompt = "p", .started_at_ms = 1_000 });
+    diagnostics.recordOutputLimitStop(.{ .model = "m", .turn_id = 1, .step_id = 1, .output_limit = 8, .raised_to = null, .output_tokens = 8, .complete_calls = 0, .cut_calls = 1, .in_a_row = 1, .cut_tool = "edit_file", .action = .ran_complete_calls });
+    diagnostics.closeChat(first);
+    const next = diagnostics.openChat();
+    defer diagnostics.closeChat(next);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, next);
+    try writeToolCalls(&w.records, &.{}, null, next);
+    try writeCompaction(&w.records, next);
+    try writeAutoReviews(&w.records, next);
+    try writeSubagents(&w.records, &struct {}{}, .read_when_free, next);
+    try writeNetworkProblems(&w.records, next);
+    try writeToolProblems(&w.records, next);
+    try writeCompactionProblems(&w.records, next);
+    try writeOutputLimitProblems(&w.records, next);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const network = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 0), try testInt(network, "retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(network, "kept_failures"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try testObject(network, "session"), "errors"));
+    try std.testing.expect(try testBool(network, "complete"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("tool_calls"), "retained"));
+    const compaction = try trace.one("compaction");
+    try std.testing.expectEqual(@as(i64, 0), try testInt(compaction, "retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(compaction, "kept_failures"));
+    const reviews = try trace.one("auto_reviews");
+    try std.testing.expectEqual(@as(i64, 0), try testInt(reviews, "held_retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(reviews, "recent_retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("subagents"), "turns_retained"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+
+    // Work that names no chat after the next session opened is in its trace
+    // and totals.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 503, .turn_id = 2 });
+    const after = try TestWriter.create();
+    defer after.destroy();
+    try writeNetwork(&after.records, next);
+    var after_trace = try after.trace();
+    defer after_trace.deinit();
+    const later = try after_trace.one("network");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(later, "retained"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(later, "kept_failures"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try testObject(later, "session"), "errors"));
+}
+
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8178,6 +8247,43 @@ test "a chat that keeps no totals says so and never claims complete coverage" {
         try std.testing.expectEqualStrings("unavailable", try testString(session, "status"));
         try std.testing.expectEqualStrings("too_many_chats", try testString(session, "reason"));
     }
+}
+
+test "a chat that keeps no totals still lists its reviews, compaction events, and subagent turns" {
+    const compactor = @import("../compactor/compactor.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const unopened: u64 = std.math.maxInt(u64);
+    diagnostics.recordAutoReview(.{ .outcome = .caution, .call_id = "read", .tool_name = "read_file", .at_ms = 1_000, .chat = unopened });
+    compactor.traceFailure(.{ .turn_id = 1, .chat = unopened }, .summary_incomplete, "attempt={d}", .{1});
+    diagnostics.recordSubagentTurnStart(.{ .subagent_id = 3, .chat = unopened, .session_id = "child", .model = "m", .effort = "auto", .prompt = "p", .started_at_ms = 1_000 });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeAutoReviews(&w.records, unopened);
+    try writeCompaction(&w.records, unopened);
+    try writeSubagents(&w.records, &struct {}{}, .read_when_free, unopened);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const reviews = try trace.one("auto_reviews");
+    try std.testing.expectEqualStrings("unavailable", try testString(reviews, "status"));
+    try std.testing.expectEqualStrings("too_many_chats", try testString(reviews, "reason"));
+    try std.testing.expect(reviews.get("reviews") == null);
+    try std.testing.expectEqual(@as(i64, 1), try testInt(reviews, "held_retained"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(reviews, "recent_retained"));
+    try std.testing.expect(!try testBool(reviews, "held_complete"));
+    try std.testing.expect(!try testBool(reviews, "recent_complete"));
+    try std.testing.expectEqual(@as(usize, 1), trace.count("held_auto_review"));
+    try std.testing.expectEqual(@as(usize, 1), trace.count("auto_review"));
+
+    const compaction = try trace.one("compaction");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(compaction, "retained"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(compaction, "kept_failures"));
+    try std.testing.expect(compaction.get("session_failures") == null);
+
+    const subagents = try trace.one("subagents");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(subagents, "turns_retained"));
+    try std.testing.expect(subagents.get("turns_total") == null);
 }
 
 test "trace network section reports session totals and window coverage" {
@@ -9109,8 +9215,8 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
 }
 
 test "a review record masks a secret in AI Gateway's reason" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const sends = [_]diagnostics.AutoReviewAttempt{
         .init(.permanent_failure, 5, "", 401, "Key sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 refused (HTTP 401)"),
     };
@@ -9135,8 +9241,8 @@ test "a review record masks a secret in AI Gateway's reason" {
 }
 
 test "a review record lists each send to the reviewer" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const sends = [_]diagnostics.AutoReviewAttempt{
         .init(.timed_out, 30_001, "Timeout", 0, ""),
         .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0, ""),
@@ -9449,8 +9555,8 @@ test "trace skills records cap the list of skills" {
 /// setting, and skill records that hold `input`, and checks each record is
 /// one valid JSON line with its text bounded.
 fn checkReviewAndSetupRecords(input: []const u8) !void {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const outcomes = std.enums.values(diagnostics.AutoReviewOutcome);
     const outcome = outcomes[input.len % outcomes.len];
     diagnostics.recordAutoReview(.{

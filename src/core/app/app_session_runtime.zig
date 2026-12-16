@@ -5604,7 +5604,7 @@ pub fn Runtime(comptime App: type) type {
                 .reads_shared_sign_in = true,
                 .stream_provider = app.agentStreamProvider(agent),
                 .gateway_routing = routing,
-                .trace_chat = traceChatOf(app, agent),
+                .trace_chat = agents.traceChatIn(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
                 debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -5992,12 +5992,6 @@ pub fn Runtime(comptime App: type) type {
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
             closeTraceChat(agent);
-        }
-
-        /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
-        fn traceChatOf(app: *App, agent: *AppAgent) u64 {
-            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
-            return agents.traceChatOf(agent, &app.main_agent);
         }
 
         fn closeTraceChat(agent: *AppAgent) void {

@@ -2744,7 +2744,7 @@ fn executeVisionRequest(
         .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
-        .trace_ctx = .{},
+        .trace_ctx = .{ .chat = state.runtime.trace_chat },
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
         .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a
@@ -4079,6 +4079,7 @@ const TestRuntime = struct {
     web_fetch_progress: ?tool_dispatch.WebFetchProgressSink = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
+    trace_chat: u64 = 0,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -4114,6 +4115,7 @@ const TestRuntime = struct {
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.subagent_caller_id,
             .lifecycle_scope = .{ .kind = .interactive, .workspace_root = "", .session_id = self.session_id },
+            .trace_chat = self.trace_chat,
             .user_turn_id = self.user_turn_id,
             .worker = &self.worker,
             .permission_prompter = if (self.interactive)
@@ -9869,6 +9871,43 @@ test "vision runtime resolves historical authorized images and batches twenty as
     }
     try std.testing.expectEqual(@as(u64, 18), result.inner_usage.?.input_tokens);
     try std.testing.expectEqual(@as(u64, 23), result.inner_usage.?.output_tokens);
+}
+
+test "a vision model call counts in the trace of the chat whose tool sent it" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const catalog = try makeVisionCatalog(alloc, tmp.dir, 1);
+    defer types.freeImageAttachmentSlice(alloc, catalog);
+    const requested = [_]usize{1};
+    const reply = try visionProviderSuccessReversed(alloc, &requested);
+    defer alloc.free(reply);
+    const responses = [_]VisionGatewayResponse{.{ .content = reply }};
+    var fixture = VisionGatewayFixture{ .alloc = alloc, .responses = &responses };
+    defer fixture.deinit();
+    const chat = diagnostics.openChat();
+    var rt = TestRuntime{
+        .agent_stream_provider = fixture.provider(),
+        .tool_registry = .{ .tools = vision_test_registry_tools[0..] },
+        .api_key = "gateway-key",
+        .gateway_chat_url = "https://gateway.invalid/chat",
+        .session_allocator = alloc,
+        .trace_chat = chat,
+    };
+    defer rt.deinit(alloc);
+    const args = try visionArgs(alloc, &requested, "Read the build state");
+    defer alloc.free(args);
+
+    const result = try executeVisionForTest(&rt, alloc, args, catalog);
+    defer alloc.free(@constCast(result.model_output));
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    var calls: [4]diagnostics.NetworkCall = undefined;
+    const recorded = calls[0..diagnostics.snapshotNetworkCalls(&calls)];
+    try std.testing.expectEqual(@as(usize, 1), recorded.len);
+    try std.testing.expectEqual(chat, recorded[0].chat);
 }
 
 test "vision runtime rejects unauthorized ids before filesystem or provider access" {

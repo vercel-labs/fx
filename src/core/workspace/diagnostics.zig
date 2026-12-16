@@ -4,6 +4,7 @@
 //! low-level event log, while diagnostics are small in-memory summaries that
 //! make the user-initiated trace report useful without requiring tracing.
 
+const std = @import("std");
 const builtin = @import("builtin");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
@@ -79,7 +80,7 @@ pub fn snapshotCompactionEvents(out: []CompactionEvent) usize {
 pub const failed_compaction_event_capacity = compactor.trace_failure_capacity;
 
 /// Copies the kept failed compaction events, oldest first. Later events never
-/// remove them; only newer failures and a session reset do.
+/// remove them; only newer failures do.
 pub fn snapshotFailedCompactionEvents(out: []CompactionEvent) usize {
     return compactor.snapshotTraceFailures(out);
 }
@@ -108,7 +109,7 @@ pub fn snapshotNetworkCalls(out: []NetworkCall) usize {
 pub const failed_network_call_capacity = network_metrics.failure_ring_capacity;
 
 /// Copies the kept failed network calls, oldest first. Later successful calls
-/// never remove them; only newer failures and a session reset do.
+/// never remove them; only newer failures do.
 pub fn snapshotFailedNetworkCalls(out: []NetworkCall) usize {
     return network_metrics.snapshotFailures(out);
 }
@@ -175,7 +176,7 @@ pub fn snapshotModelCatalogEvents(out: []ModelCatalogEvent) usize {
 pub const failed_model_catalog_event_capacity = model_catalog_metrics.failure_ring_capacity;
 
 /// Copies the kept failed model catalog events, oldest first. Later events
-/// never remove them; only newer failures and a session reset do.
+/// never remove them; only newer failures do.
 pub fn snapshotFailedModelCatalogEvents(out: []ModelCatalogEvent) usize {
     return model_catalog_metrics.snapshotFailures(out);
 }
@@ -192,7 +193,7 @@ pub fn snapshotSignInEvents(out: []SignInEvent) usize {
 }
 
 /// Copies the kept failed sign-in events, oldest first. Later events never
-/// remove them; only newer failures and a session reset do.
+/// remove them; only newer failures do.
 pub fn snapshotFailedSignInEvents(out: []SignInEvent) usize {
     return sign_in_trace.snapshotFailures(out);
 }
@@ -216,7 +217,7 @@ pub fn snapshotToolCalls(out: []ToolCallMetric) usize {
 }
 
 /// Copies the kept failed tool calls, oldest first. Later successful calls
-/// never remove them; only newer failures and a session reset do.
+/// never remove them; only newer failures do.
 pub fn snapshotFailedToolCalls(out: []FailedToolCall) usize {
     return tool_call_metrics.snapshotFailures(out);
 }
@@ -246,18 +247,13 @@ pub fn subagentTurnTotal() u64 {
     return subagent_turn_metrics.totalTurns();
 }
 
-/// The next chat number; numbers are never reused, so a record of a closed
-/// chat never counts as a later chat's. Threaded builds reach it only
-/// atomically; a single-threaded build may lack 64-bit atomics.
+/// Opening and closing chats take this lock, so every recorder opens them
+/// in the same order: a chat keeps totals in all of them or in none, and a
+/// record's newest chat (`chat_totals.belongsTo`) means the same in each.
+var chats_mutex: std.Io.Mutex = .init;
+/// The next chat number, under `chats_mutex`; numbers are never reused, so a
+/// record of a closed chat never counts as a later chat's.
 var next_chat: u64 = 1;
-
-fn takeChatNumber() u64 {
-    if (comptime builtin.single_threaded) {
-        defer next_chat += 1;
-        return next_chat;
-    }
-    return @atomicRmw(u64, &next_chat, .Add, 1, .monotonic);
-}
 
 /// Opens a chat: one instance's conversation, with its subagents, until it
 /// switches to another session or closes. Returns the chat's number, which
@@ -265,18 +261,52 @@ fn takeChatNumber() u64 {
 /// own work. Process-wide records, such as sign-ins and the model catalog,
 /// belong to no chat.
 pub fn openChat() u64 {
-    const chat = takeChatNumber();
+    const io = io_mod.getIo();
+    chats_mutex.lockUncancelable(io);
+    defer chats_mutex.unlock(io);
+    return openChatLocked();
+}
+
+/// The chat in `slot`, opening one into it when it holds none (0). Racing
+/// first uses open one chat between them, so none can take the last free
+/// totals and give them back after another use stored a chat without them.
+/// Threaded builds reach `slot` only atomically; a single-threaded build may
+/// lack 64-bit atomics.
+pub fn chatIn(slot: *u64) u64 {
+    if (comptime builtin.single_threaded) {
+        if (slot.* == 0) slot.* = openChat();
+        return slot.*;
+    }
+    const held = @atomicLoad(u64, slot, .acquire);
+    if (held != 0) return held;
+    const io = io_mod.getIo();
+    chats_mutex.lockUncancelable(io);
+    defer chats_mutex.unlock(io);
+    const stored = @atomicLoad(u64, slot, .acquire);
+    if (stored != 0) return stored;
+    const opened = openChatLocked();
+    @atomicStore(u64, slot, opened, .release);
+    return opened;
+}
+
+fn openChatLocked() u64 {
+    const chat = next_chat;
+    next_chat += 1;
     network_metrics.openChat(chat);
     tool_call_metrics.openChat(chat);
     subagent_turn_metrics.openChat(chat);
     auto_review_metrics.openChat(chat);
     compactor.openTraceChat(chat);
+    output_limit_metrics.openChat(chat);
     return chat;
 }
 
 /// Closes `chat`: its totals go, and its records stay until newer ones
 /// replace them. Another chat's records and totals are left as they are.
 pub fn closeChat(chat: u64) void {
+    const io = io_mod.getIo();
+    chats_mutex.lockUncancelable(io);
+    defer chats_mutex.unlock(io);
     network_metrics.closeChat(chat);
     tool_call_metrics.closeChat(chat);
     subagent_turn_metrics.closeChat(chat);
@@ -309,7 +339,7 @@ pub fn chatCompactionFailureCount(chat: u64) ?u64 {
     return compactor.traceChatFailureCount(chat);
 }
 
-pub fn resetSession() void {
+pub fn resetForTest() void {
     network_metrics.reset();
     tool_call_metrics.reset();
     subagent_turn_metrics.reset();
@@ -322,6 +352,52 @@ pub fn resetSession() void {
     output_limit_metrics.reset();
 }
 
-pub fn resetForTest() void {
-    resetSession();
+/// How many of the five recorders with totals keep `chat`'s.
+fn recordersKeepingTotals(chat: u64) usize {
+    var keeping: usize = 0;
+    if (chatNetworkLifetimeStats(chat) != null) keeping += 1;
+    if (chatToolCallLifetimeStats(chat) != null) keeping += 1;
+    if (chatSubagentTurnTotal(chat) != null) keeping += 1;
+    if (chatAutoReviewCounts(chat) != null) keeping += 1;
+    if (chatCompactionFailureCount(chat) != null) keeping += 1;
+    return keeping;
+}
+
+test "chats that open together at the last free totals keep them in every recorder or in none" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    const chat_totals = @import("../shared/chat_totals.zig");
+    const Opener = struct {
+        fn run(chat: *u64, go: *std.Io.Event) void {
+            go.waitUncancelable(std.testing.io);
+            chat.* = openChat();
+        }
+    };
+    const free = 2;
+    resetForTest();
+    defer resetForTest();
+    for (0..chat_totals.capacity - free) |_| _ = openChat();
+    for (0..1000) |_| {
+        var chats: [2 * free]u64 = @splat(0);
+        var go: std.Io.Event = .unset;
+        var openers: [chats.len]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (openers[0..started]) |opener| opener.join();
+        errdefer go.set(io);
+        for (&openers, &chats) |*opener, *chat| {
+            opener.* = try std.Thread.spawn(.{}, Opener.run, .{ chat, &go });
+            started += 1;
+        }
+        go.set(io);
+        for (openers) |opener| opener.join();
+        started = 0;
+        var keeping: usize = 0;
+        for (chats) |chat| {
+            const recorders = recordersKeepingTotals(chat);
+            try std.testing.expect(recorders == 0 or recorders == 5);
+            if (recorders == 5) keeping += 1;
+        }
+        try std.testing.expectEqual(@as(usize, free), keeping);
+        for (chats) |chat| closeChat(chat);
+    }
 }

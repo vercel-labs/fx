@@ -2429,7 +2429,7 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
+    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model, .{ .turn_id = ctx.user_turn_id });
     // The summary request takes the session's turn settings, as its prompts
     // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
@@ -2503,7 +2503,7 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history, .{ .turn_id = ctx.user_turn_id });
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).

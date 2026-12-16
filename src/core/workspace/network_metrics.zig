@@ -64,6 +64,10 @@ pub const NetworkCall = struct {
     /// The chat whose work sent the call (`diagnostics.openChat`); 0 when
     /// the sender named none.
     chat: u64 = 0,
+    /// The newest open chat when it was kept, set by the recorder: a record
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     /// Which send of a turn's request the call was (`TraceContext.try_number`),
     /// or 0 for any other call.
     try_number: u16 = 0,
@@ -277,6 +281,8 @@ pub const TurnRollup = struct {
     turn_id: u64 = 0,
     /// The chat of the turn's first call.
     chat: u64 = 0,
+    /// The newest open chat when its first call was kept (`NetworkCall.newest_chat`).
+    newest_chat: u64 = 0,
     calls: u32 = 0,
     error_calls: u32 = 0,
     subagent_calls: u32 = 0,
@@ -290,10 +296,12 @@ var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 var turn_rollups: [turn_rollup_capacity]TurnRollup = @splat(.{});
 var turn_rollup_count: usize = 0;
 
-pub fn record(call: NetworkCall) void {
+pub fn record(sent: NetworkCall) void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
+    var call = sent;
+    call.newest_chat = chat_lifetimes.newest;
     ring[head] = call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
@@ -309,9 +317,9 @@ pub fn record(call: NetworkCall) void {
 
 fn recordLifetime(call: NetworkCall) void {
     addCall(&lifetime, call);
-    chat_lifetimes.add(call.chat, addCall, call);
+    chat_lifetimes.add(call.chat, call.newest_chat, addCall, call);
     if (call.turn_id == 0) return;
-    const rollup = turnRollupFor(call.turn_id, call.chat);
+    const rollup = turnRollupFor(call);
     rollup.calls += 1;
     if (call.isError()) rollup.error_calls += 1;
     if (call.subagent_id != 0) rollup.subagent_calls += 1;
@@ -333,7 +341,9 @@ fn addEvictedTurn(stats: *LifetimeStats, _: void) void {
     stats.evicted_turns += 1;
 }
 
-fn turnRollupFor(turn_id: u64, chat: u64) *TurnRollup {
+fn turnRollupFor(call: NetworkCall) *TurnRollup {
+    const turn_id = call.turn_id;
+    const started: TurnRollup = .{ .turn_id = turn_id, .chat = call.chat, .newest_chat = call.newest_chat };
     var oldest: usize = 0;
     var i: usize = 0;
     while (i < turn_rollup_count) : (i += 1) {
@@ -342,12 +352,12 @@ fn turnRollupFor(turn_id: u64, chat: u64) *TurnRollup {
     }
     if (turn_rollup_count < turn_rollup_capacity) {
         defer turn_rollup_count += 1;
-        turn_rollups[turn_rollup_count] = .{ .turn_id = turn_id, .chat = chat };
+        turn_rollups[turn_rollup_count] = started;
         return &turn_rollups[turn_rollup_count];
     }
     lifetime.evicted_turns += 1;
-    chat_lifetimes.add(turn_rollups[oldest].chat, addEvictedTurn, {});
-    turn_rollups[oldest] = .{ .turn_id = turn_id, .chat = chat };
+    chat_lifetimes.add(turn_rollups[oldest].chat, turn_rollups[oldest].newest_chat, addEvictedTurn, {});
+    turn_rollups[oldest] = started;
     return &turn_rollups[oldest];
 }
 

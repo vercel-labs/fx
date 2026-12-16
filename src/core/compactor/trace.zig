@@ -37,10 +37,10 @@ pub fn infoIf(recorded: bool, ctx: debug_trace.TraceContext, comptime kind: Kind
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
-/// Records a free-form compaction note (no turn context available at the
-/// call site) and forwards it to the debug-trace log unchanged.
-pub fn log(failed: bool, comptime fmt: []const u8, args: anytype) void {
-    record(.log, .{}, failed, fmt, args);
+/// Records a free-form compaction note of the work `ctx` names, so it is in
+/// that chat's trace, and forwards it to the debug-trace log unchanged.
+pub fn log(ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    record(.log, ctx, failed, fmt, args);
     debug_trace.logf(trace_scope, fmt, args);
 }
 
@@ -82,6 +82,10 @@ pub const Event = struct {
     subagent_id: u64 = 0,
     /// The chat whose compaction it was (`debug_trace.TraceContext.chat`).
     chat: u64 = 0,
+    /// The newest open chat when it was kept, set by the recorder: an event
+    /// that names no chat belongs only to the chats open then
+    /// (`chat_totals.belongsTo`).
+    newest_chat: u64 = 0,
     failed: bool = false,
     kind: Kind = .log,
     detail_len: u16 = 0,
@@ -183,12 +187,13 @@ noinline fn append_recorded_event(event: *Event) void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    const newest = ring.append(event);
+    event.newest_chat = chat_failures.newest;
+    const stored = ring.append(event);
     // Under the same lock, and with the window's sequence number, so a kept
     // failure and its line in the window carry the same number.
     if (!event.failed) return;
-    _ = failures.keep(newest);
-    chat_failures.add(event.chat, addFailure, {});
+    _ = failures.keep(stored);
+    chat_failures.add(event.chat, event.newest_chat, addFailure, {});
 }
 
 pub fn snapshot(out: []Event) usize {
@@ -328,8 +333,8 @@ test "an event recorded as information is not kept as a failure" {
     defer reset();
     // A cancelled compaction records transaction_failed through `info`.
     info(.{ .turn_id = 2 }, .transaction_failed, "stage={s} err={s}", .{ "preparation", "Cancelled" });
-    log(false, "room after compaction after_tokens={d}", .{10});
-    log(true, "unsettled operation at worker finish turn_id={d}", .{2});
+    log(.{}, false, "room after compaction after_tokens={d}", .{10});
+    log(.{}, true, "unsettled operation at worker finish turn_id={d}", .{2});
     var kept: [failure_ring_capacity]Event = undefined;
     try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
     try std.testing.expectEqualStrings("log", kept[0].name());

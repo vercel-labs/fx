@@ -6941,8 +6941,8 @@ test "exact caution is reused while the agent continues to a normal completion" 
 }
 
 test "a caution reused in the same turn is recorded for the trace each time" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const alloc = std.testing.allocator;
     const first = [_]ToolCall{toolCall("blocked-1", "run_command", "{\"command\":\"touch blocked\"}")};
     const second = [_]ToolCall{toolCall("blocked-2", "run_command", "{\"command\":\"touch blocked\"}")};
@@ -7209,8 +7209,8 @@ test "parallel automatic review reuses exact cautions" {
 }
 
 test "parallel cautions reused in the same turn are recorded for the trace" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const alloc = std.testing.allocator;
     const first_calls = [_]ToolCall{
         toolCall("parallel_first_1", "web_fetch", "{\"url\":\"https://one.example\"}"),

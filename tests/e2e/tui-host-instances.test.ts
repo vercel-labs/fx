@@ -1436,6 +1436,46 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  test(
+    "a compaction's events are only in its own chat's trace, and the next session after /new starts without them",
+    async () => {
+      const traces = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-traces-")));
+      try {
+        await withHost(answerByLetter, { instances: 2, env: { TMPDIR: traces } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.sendText("HOST_A first question");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+          await session.sendText("HOST_A second question");
+          await session.waitForComposer(30_000);
+          await session.sendText("/compact");
+          await session.waitForPane((pane) => !/Compacting|Stopping compaction/.test(pane) && /Context compacted/.test(pane), 30_000);
+          const traceA = await runTrace(session, traces);
+          expect(traceA.one("compaction").retained).toBeGreaterThan(0);
+
+          // B compacted nothing, so its trace holds none of A's events.
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          const traceB = await runTrace(session, traces);
+          expect(traceB.one("compaction")).toMatchObject({ retained: 0, kept_failures: 0, session_failures: 0 });
+          expect(traceB.all("compaction_event")).toEqual([]);
+
+          // A's next session starts without the compaction of the one before.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.sendText("/new");
+          await session.waitForPane((pane) => !pane.includes("HOST_ANSWER_A"), 15_000);
+          const traceNew = await runTrace(session, traces);
+          expect(traceNew.one("compaction")).toMatchObject({ retained: 0, kept_failures: 0, session_failures: 0 });
+          expect(traceNew.all("compaction_event")).toEqual([]);
+        });
+      } finally {
+        rmSync(traces, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // A prompt that holds INST_TOUCH asks to run `touch`; the rest answer by letter.
   function touchOrLetter(body: string): Response {
     if (body.includes("inst_touch_1")) return text("touch_done", "INST_TOUCH_DONE");

@@ -5,6 +5,7 @@ const image_data = @import("../images/image_data.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
@@ -846,55 +847,57 @@ pub fn compactorStore(capability: *session_child_store.SessionChildCapability) c
     } };
 }
 
-fn writeCompactorFile(context: *anyopaque, alloc: Allocator, name: []const u8, content: []const u8) compactor.Store.Error!void {
+fn writeCompactorFile(context: *anyopaque, trace_ctx: debug_trace.TraceContext, alloc: Allocator, name: []const u8, content: []const u8) compactor.Store.Error!void {
     const capability: *session_child_store.SessionChildCapability = @ptrCast(@alignCast(context));
     if (capability.holdsBlobs()) {
-        session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError("write", name, err);
-        return capability.putRecord(name, content) catch |err| compactorStoreError("write", name, err);
+        session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError(trace_ctx, "write", name, err);
+        return capability.putRecord(name, content) catch |err| compactorStoreError(trace_ctx, "write", name, err);
     }
-    var entry = capability.atomicReplace(alloc, .tool_results, name, content) catch |err| return compactorStoreError("write", name, err);
+    var entry = capability.atomicReplace(alloc, .tool_results, name, content) catch |err| return compactorStoreError(trace_ctx, "write", name, err);
     entry.deinit(alloc);
 }
 
-fn listCompactorFiles(context: *anyopaque, arena: Allocator) compactor.Store.Error![]const []const u8 {
+fn listCompactorFiles(context: *anyopaque, trace_ctx: debug_trace.TraceContext, arena: Allocator) compactor.Store.Error![]const []const u8 {
     const capability: *session_child_store.SessionChildCapability = @ptrCast(@alignCast(context));
-    if (capability.holdsBlobs()) return capability.recordNames(arena) catch |err| compactorStoreError("list", "", err);
-    const entries = capability.iterate(arena, .tool_results) catch |err| return compactorStoreError("list", "", err);
+    if (capability.holdsBlobs()) return capability.recordNames(arena) catch |err| compactorStoreError(trace_ctx, "list", "", err);
+    const entries = capability.iterate(arena, .tool_results) catch |err| return compactorStoreError(trace_ctx, "list", "", err);
     return entries.names;
 }
 
-fn readCompactorFile(context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) compactor.Store.Error![]const u8 {
+fn readCompactorFile(context: *anyopaque, trace_ctx: debug_trace.TraceContext, arena: Allocator, name: []const u8, max_bytes: usize) compactor.Store.Error![]const u8 {
     const capability: *session_child_store.SessionChildCapability = @ptrCast(@alignCast(context));
-    if (capability.holdsBlobs()) return readRecordBlob(capability, arena, name, max_bytes);
-    var file = capability.openFileReadOnly(arena, .tool_results, name) catch |err| return compactorStoreError("open", name, err);
+    if (capability.holdsBlobs()) return readRecordBlob(capability, trace_ctx, arena, name, max_bytes);
+    var file = capability.openFileReadOnly(arena, .tool_results, name) catch |err| return compactorStoreError(trace_ctx, "open", name, err);
     defer file.deinit();
-    const size = (file.stat() catch |err| return compactorStoreError("stat", name, err)).size;
-    return file.readRange(arena, 0, @intCast(@min(size, max_bytes))) catch |err| compactorStoreError("read", name, err);
+    const size = (file.stat() catch |err| return compactorStoreError(trace_ctx, "stat", name, err)).size;
+    return file.readRange(arena, 0, @intCast(@min(size, max_bytes))) catch |err| compactorStoreError(trace_ctx, "read", name, err);
 }
 
 /// Up to `max_bytes` from the start of a v2 record's read-only blob file,
 /// which may be far larger than what the compactor searches (D50).
-fn readRecordBlob(capability: *session_child_store.SessionChildCapability, arena: Allocator, name: []const u8, max_bytes: usize) compactor.Store.Error![]const u8 {
-    session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError("read", name, err);
+fn readRecordBlob(capability: *session_child_store.SessionChildCapability, trace_ctx: debug_trace.TraceContext, arena: Allocator, name: []const u8, max_bytes: usize) compactor.Store.Error![]const u8 {
+    session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError(trace_ctx, "read", name, err);
     const io = io_mod.getIo();
-    var file = capability.openBlobFile(arena, .tool_results, name) catch |err| return compactorStoreError("open", name, switch (err) {
+    var file = capability.openBlobFile(arena, .tool_results, name) catch |err| return compactorStoreError(trace_ctx, "open", name, switch (err) {
         error.BlobNotFound => error.FileNotFound,
         else => err,
     });
     defer file.close(io);
-    const size = (file.stat(io) catch |err| return compactorStoreError("stat", name, err)).size;
+    const size = (file.stat(io) catch |err| return compactorStoreError(trace_ctx, "stat", name, err)).size;
     const bytes = try arena.alloc(u8, std.math.cast(usize, @min(size, max_bytes)) orelse return error.OutOfMemory);
-    const got = file.readPositionalAll(io, bytes, 0) catch |err| return compactorStoreError("read", name, err);
+    const got = file.readPositionalAll(io, bytes, 0) catch |err| return compactorStoreError(trace_ctx, "read", name, err);
     return bytes[0..got];
 }
 
-fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) compactor.Store.Error {
+/// `err` as a store error; any other failure leaves a note in the trace of
+/// the compaction `trace_ctx` names.
+fn compactorStoreError(trace_ctx: debug_trace.TraceContext, operation: []const u8, name: []const u8, err: anyerror) compactor.Store.Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FileNotFound => error.FileNotFound,
         error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
-            compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
+            compactor.traceLog(trace_ctx, true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
             return error.StoreFailed;
         },
     };

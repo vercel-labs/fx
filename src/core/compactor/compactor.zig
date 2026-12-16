@@ -272,10 +272,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     }
     try Progress.report(request.progress, .summarizing);
     const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
+    trace.log(trace_ctx, false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
 
     var chosen_window = chosen;
-    var earlier = try earlierFrom(out, request.records, chosen.earlier);
+    var earlier = try earlierFrom(out, recordsOf(request), chosen.earlier);
     var turns = try turnsFrom(out, chosen.older, request.append_messages);
     if (turns.len == 0) return error.NothingToCompact;
     if (caller.bindsReasoning() and !request.fold_every_turn) {
@@ -293,7 +293,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     }
     // A fold already chose every turn, so it keeps none to check.
     const bound_kept = if (caller.bindsReasoning() or request.fold_every_turn) null else boundReasoningModel(caller, chosen.kept);
-    if (bound_kept) |bound_model| trace.log(false, "kept turns hold reasoning that model={f} binds; fx's summary keeps no turns", .{text_utils.terminalSafe(bound_model)});
+    if (bound_kept) |bound_model| trace.log(trace_ctx, false, "kept turns hold reasoning that model={f} binds; fx's summary keeps no turns", .{text_utils.terminalSafe(bound_model)});
     if (!request.fold_every_turn and (caller.bindsReasoning() or bound_kept != null)) {
         // fx's own summary keeps no turn whose reasoning a provider binds: it
         // would follow a summary the provider never read before it
@@ -301,7 +301,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         // conversation's own model may bind, or a kept turn may hold another
         // model's reasoning, which that model reads again after a switch back.
         chosen_window = try window.chooseEverything(out, request.history, request.active, request.size, .{ .provider = caller.provider, .model = caller.model }) orelse return error.NothingToCompact;
-        earlier = try earlierFrom(out, request.records, chosen_window.earlier);
+        earlier = try earlierFrom(out, recordsOf(request), chosen_window.earlier);
         turns = try turnsFrom(out, chosen_window.older, request.append_messages);
         if (turns.len == 0) return error.NothingToCompact;
     }
@@ -332,8 +332,9 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
         .instructions = request.instructions,
-    }, summarizer.model(), request.records) catch |err| {
-        if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
+        .trace_ctx = trace_ctx,
+    }, summarizer.model(), recordsOf(request)) catch |err| {
+        if (err == error.Cancelled) trace.log(trace_ctx, false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
         return err;
     };
     defer summary.deinit();
@@ -460,7 +461,8 @@ fn compactWithProvider(
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
         .toolbox_name = request.toolbox_name,
-    }, summarizer.model(), request.records);
+        .trace_ctx = trace_ctx,
+    }, summarizer.model(), recordsOf(request));
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
         // What the agent's request sends before the kept turns: the summary
@@ -514,14 +516,23 @@ fn latestCompactionCount(history: []const types.HistoryTurn) usize {
 /// The previous compaction. A checkpoint from before this format becomes an
 /// earlier summary, with its exact user messages when its state file is
 /// readable.
+/// `request`'s record store, whose failure notes are in the trace of
+/// `request`'s chat.
+fn recordsOf(request: Request) ?Store {
+    var store = request.records orelse return null;
+    store.trace_ctx = request.trace_ctx;
+    return store;
+}
+
 fn earlierFrom(arena: Allocator, store: ?Store, earlier: ?[]const u8) !?summarize.Compacted {
     const saved = earlier orelse return null;
     if (try checkpoint.parse(arena, saved)) |payload| return payload;
     if (try legacyEarlier(arena, store, saved)) |legacy| return legacy;
     // An unreadable checkpoint may have saved turns, tool calls and ledgers
     // already; numbering after them keeps the new ones from replacing them.
-    const highest: records.Highest = if (store) |kept| try records.highestSaved(arena, kept) else .{};
-    if (highest.turns > 0 or highest.tools > 0 or highest.ledgers > 0) trace.log(false, "earlier checkpoint unreadable; new records are numbered after the saved ones turns={d} tools={d} ledgers={d}", .{ highest.turns, highest.tools, highest.ledgers });
+    const kept = store orelse return .{ .earlier = saved };
+    const highest = try records.highestSaved(arena, kept);
+    if (highest.turns > 0 or highest.tools > 0 or highest.ledgers > 0) trace.log(kept.trace_ctx, false, "earlier checkpoint unreadable; new records are numbered after the saved ones turns={d} tools={d} ledgers={d}", .{ highest.turns, highest.tools, highest.ledgers });
     return .{ .earlier = saved, .turn_count = highest.turns, .tool_count = highest.tools, .ledger_count = highest.ledgers };
 }
 
@@ -553,8 +564,9 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
 /// summarized again. Null when the state file is missing or does not match.
 fn legacyEarlier(arena: Allocator, store: ?Store, summary: []const u8) !?summarize.Compacted {
     const ref = checkpoint.legacyStateRef(summary) orelse return null;
-    const bytes = try records.readExact(arena, store orelse return null, ref.handle, ref.bytes) orelse return null;
-    return checkpoint.parseLegacyState(arena, ref, bytes);
+    const kept = store orelse return null;
+    const bytes = try records.readExact(arena, kept, ref.handle, ref.bytes) orelse return null;
+    return checkpoint.parseLegacyState(arena, ref, bytes, kept.trace_ctx);
 }
 
 fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message: types.ChatMessage) !void {
@@ -865,6 +877,62 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     defer everything.deinit();
     try std.testing.expectEqual(@as(usize, 0), everything.retained_history.len);
     try std.testing.expectEqual(@as(usize, 0), everything.checkpoint.kept_turns);
+}
+
+test "compaction notes are in the trace of the chat whose compaction it was" {
+    const Refusing = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    trace.reset();
+    defer trace.reset();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    // A store that takes no writes, so saving a compacted turn fails.
+    var memory: records.MemoryStore = .{ .alloc = std.testing.allocator, .fail = true };
+    defer memory.deinit();
+    for ([_]?Store{ null, memory.store() }) |store| {
+        const compacted = compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = Refusing.appendNothing,
+            .toolbox_name = null,
+            .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+            .caller = .{
+                .context = &unused,
+                .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
+                .model = "google/gemini-3-flash",
+                .provider = .gateway,
+                .credential_source = .ai_gateway_api_key,
+            },
+            .records = store,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{ .turn_id = 4, .chat = 41 },
+        }) catch null;
+        if (compacted) |result| {
+            var kept = result;
+            kept.deinit();
+        }
+    }
+    var events: [trace.ring_capacity]trace.Event = undefined;
+    var notes: usize = 0;
+    var failed_notes: usize = 0;
+    for (events[0..trace.snapshot(&events)]) |event| {
+        try std.testing.expectEqual(@as(u64, 41), event.chat);
+        if (event.kind != .log) continue;
+        notes += 1;
+        if (event.failed) failed_notes += 1;
+    }
+    try std.testing.expect(notes > failed_notes);
+    try std.testing.expect(failed_notes > 0);
 }
 
 test "a provider's block counts the raw turns it keeps, as fx's own summary does" {

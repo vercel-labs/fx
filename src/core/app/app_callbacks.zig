@@ -1352,9 +1352,8 @@ pub fn Bindings(comptime App: type) type {
 
         /// The chat of the agent behind `ctx`, for a tool call's trace record.
         fn traceChatOfContext(ctx: *anyopaque) u64 {
-            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            return agents.traceChatOf(agent, &appOf(agent).main_agent);
+            return agents.traceChatIn(appOf(agent), agent);
         }
 
         fn agentPublishCommittedFileHandoff(

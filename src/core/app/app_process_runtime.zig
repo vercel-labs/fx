@@ -9,6 +9,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
+const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 /// Errors whose notice the turn already showed, so the worker adds no error
@@ -176,7 +177,7 @@ pub fn Runtime(comptime App: type) type {
             app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 if (compactionErrorHandled(work, failure_provenance, err)) {
-                    compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
+                    compactor.traceLog(.{ .chat = agents.traceChatIn(app, agent) }, true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                 } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
@@ -295,7 +296,7 @@ pub fn Runtime(comptime App: type) type {
                 app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                     settleCompactionWorkFailure(&agent.worker, work, err);
                     if (compactionErrorHandled(work, failure_provenance, err)) {
-                        compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
+                        compactor.traceLog(.{ .chat = agents.traceChatIn(app, agent) }, true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                     } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {

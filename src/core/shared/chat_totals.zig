@@ -10,6 +10,15 @@ const std = @import("std");
 /// full keeps none, and its trace says that its totals are unknown.
 pub const capacity: usize = 32;
 
+/// Whether a record of `record_chat`, kept while `newest` was the newest
+/// open chat (`ChatTotals.newest`), belongs to `chat`: a record of `chat`
+/// does, and so does one that names no chat if `chat` was open when it was
+/// kept. These are the totals `ChatTotals.add` counted it in, so a chat that
+/// opens later never lists an earlier record that names no chat.
+pub fn belongsTo(record_chat: u64, newest: u64, chat: u64) bool {
+    return record_chat == chat or (record_chat == 0 and chat <= newest);
+}
+
 pub fn ChatTotals(comptime Totals: type) type {
     return struct {
         const Self = @This();
@@ -17,11 +26,17 @@ pub fn ChatTotals(comptime Totals: type) type {
         /// The chat of each entry; 0 marks a free entry.
         chats: [capacity]u64 = @splat(0),
         totals: [capacity]Totals = @splat(.{}),
+        /// The newest chat opened, with totals or without. Chat numbers only
+        /// grow and chats open in order, so every chat open now is this one
+        /// or an older one. A record keeps it (`belongsTo`).
+        newest: u64 = 0,
 
         /// Starts empty totals for `chat`. Does nothing for 0, for a chat
         /// that has them already, or when the table is full.
         pub fn open(self: *Self, chat: u64) void {
-            if (chat == 0 or self.indexOf(chat) != null) return;
+            if (chat == 0) return;
+            self.newest = @max(self.newest, chat);
+            if (self.indexOf(chat) != null) return;
             const free = self.indexOf(0) orelse return;
             self.chats[free] = chat;
             self.totals[free] = .{};
@@ -34,14 +49,15 @@ pub fn ChatTotals(comptime Totals: type) type {
             self.chats[index] = 0;
         }
 
-        /// Adds a record of `chat` with `addTo` to the totals it counts in:
-        /// its chat's, or every open chat's when it names none, since every
-        /// chat's trace lists such a record. A chat that keeps no totals
+        /// Adds a record of `chat`, kept while `newest` was the newest open
+        /// chat, with `addTo` to the totals of each chat it belongs to
+        /// (`belongsTo`): its own chat's, or, when it names none, those of
+        /// every chat open when it was kept. A chat that keeps no totals
         /// counts nothing.
-        pub fn add(self: *Self, chat: u64, comptime addTo: anytype, record: anytype) void {
+        pub fn add(self: *Self, chat: u64, newest: u64, comptime addTo: anytype, record: anytype) void {
             for (self.chats, &self.totals) |entry, *totals| {
                 if (entry == 0) continue;
-                if (chat == 0 or entry == chat) addTo(totals, record);
+                if (belongsTo(chat, newest, entry)) addTo(totals, record);
             }
         }
 
@@ -56,6 +72,7 @@ pub fn ChatTotals(comptime Totals: type) type {
 
         pub fn clear(self: *Self) void {
             self.chats = @splat(0);
+            self.newest = 0;
         }
 
         fn indexOf(self: *const Self, chat: u64) ?usize {
@@ -78,7 +95,7 @@ test "a chat's totals start empty when it opens and go when it closes" {
     var table: ChatTotals(TestCounts) = .{};
     try testing.expectEqual(@as(?TestCounts, null), table.get(7));
     table.open(7);
-    table.add(7, TestCounts.addCalls, @as(u64, 2));
+    table.add(7, table.newest, TestCounts.addCalls, @as(u64, 2));
     try testing.expectEqual(@as(u64, 2), table.get(7).?.calls);
     // Opening it again keeps what it counted.
     table.open(7);
@@ -94,12 +111,33 @@ test "a record that names no chat counts in every open chat, and another chat's 
     var table: ChatTotals(TestCounts) = .{};
     table.open(1);
     table.open(2);
-    table.add(0, TestCounts.addCalls, @as(u64, 1));
-    table.add(2, TestCounts.addCalls, @as(u64, 5));
-    table.add(3, TestCounts.addCalls, @as(u64, 7));
+    table.add(0, table.newest, TestCounts.addCalls, @as(u64, 1));
+    table.add(2, table.newest, TestCounts.addCalls, @as(u64, 5));
+    table.add(3, table.newest, TestCounts.addCalls, @as(u64, 7));
     try testing.expectEqual(@as(u64, 1), table.get(1).?.calls);
     try testing.expectEqual(@as(u64, 6), table.get(2).?.calls);
     try testing.expectEqual(@as(?TestCounts, null), table.get(3));
+}
+
+test "a record that names no chat belongs only to the chats open when it was kept" {
+    var table: ChatTotals(TestCounts) = .{};
+    table.open(1);
+    const kept_before_2 = table.newest;
+    table.add(0, kept_before_2, TestCounts.addCalls, @as(u64, 1));
+    table.open(2);
+    // An evicted record counted later still counts only where it belongs.
+    table.add(0, kept_before_2, TestCounts.addCalls, @as(u64, 1));
+    try testing.expectEqual(@as(u64, 2), table.get(1).?.calls);
+    try testing.expect(belongsTo(0, kept_before_2, 1));
+    try testing.expect(!belongsTo(0, kept_before_2, 2));
+    try testing.expectEqual(@as(u64, 0), table.get(2).?.calls);
+    // A record that names its chat belongs to that chat alone.
+    try testing.expect(belongsTo(2, kept_before_2, 2));
+    try testing.expect(!belongsTo(2, table.newest, 1));
+    // A chat opened while the table is full still moves the newest chat on.
+    for (3..capacity + 3) |chat| table.open(chat);
+    try testing.expectEqual(@as(?TestCounts, null), table.get(capacity + 2));
+    try testing.expectEqual(@as(u64, capacity + 2), table.newest);
 }
 
 test "chat 0 and a chat opened while the table is full keep no totals" {

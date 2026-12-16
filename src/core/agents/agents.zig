@@ -98,8 +98,6 @@ pub fn assertLoopThread(caller: usize) void {
     std.debug.panic("screen read off the loop thread: anchor=0x{x} ret=0x{x}", .{ @intFromPtr(&markLoopThread), caller });
 }
 
-/// The agent whose transcript `app`'s screen holds, for main-loop screen
-/// code only. A test app that has no screen answers with its own agent.
 /// The chat `agent`'s work belongs to for `/trace`: an instance's own, a
 /// subagent's instance's, or `unbound`'s for a subagent not yet bound to one,
 /// which runs for the first instance.
@@ -111,6 +109,15 @@ pub fn traceChatOf(agent: *Agent, unbound: *Agent) u64 {
     return instance.traceChat();
 }
 
+/// `traceChatOf` for `agent` in `app`, or 0 for an app whose agents keep no
+/// chat, such as a test app.
+pub fn traceChatIn(app: anytype, agent: anytype) u64 {
+    if (comptime !hasAgentField(@TypeOf(app.*), "trace_chat")) return 0;
+    return traceChatOf(agent, &app.main_agent);
+}
+
+/// The agent whose transcript `app`'s screen holds, for main-loop screen
+/// code only. A test app that has no screen answers with its own agent.
 pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {
     if (comptime !@hasField(@TypeOf(app.*), "screen_owner")) return app.agent();
     assertLoopThread(@returnAddress());

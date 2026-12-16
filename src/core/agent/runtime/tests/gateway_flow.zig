@@ -8262,8 +8262,8 @@ fn runFakeSubagentPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fi
 }
 
 test "a subagent turn is recorded for the trace with its session, model, prompt, and outcome" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{ .{ .content = "done" }, .{ .content = "main done" } };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -8291,8 +8291,8 @@ test "a subagent turn is recorded for the trace with its session, model, prompt,
 }
 
 test "a subagent turn whose request is rejected is recorded with how it ended" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"rejected\"}}" }};
     var gateway = FakeGateway.init(alloc, &completions);
