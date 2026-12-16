@@ -937,12 +937,11 @@ fn prepareStartupViewport(
     launch_start_row: *u16,
     startup_min_body_rows: u16,
 ) !u16 {
-    if (shell.layout.content_bottom > 0) {
-        const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
-        const max_start_row = if (reserve_rows > 0)
-            shell.layout.content_bottom - reserve_rows + 1
-        else
-            shell.layout.content_bottom;
+    // A resume has no welcome to reserve. The first frame scrolls the shell
+    // and draws the transcript together, after the session has loaded.
+    const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
+    if (reserve_rows > 0) {
+        const max_start_row = shell.layout.content_bottom - reserve_rows + 1;
         if (launch_start_row.* > max_start_row) {
             try pushLaunchRowsIntoScrollback(shell, metrics, launch_start_row.* - max_start_row);
             launch_start_row.* = max_start_row;
@@ -1835,7 +1834,10 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
-    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
+    const cleanup = "\x1b[J\x1b[?25h";
+    const bytes = if (shell.footer_viewport.has_frame) cleanup else cleanup ++ "\n";
+    // Best effort: the terminal can close while fx returns it to the shell.
+    _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never

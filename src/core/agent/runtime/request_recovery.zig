@@ -130,6 +130,9 @@ pub const RequestRecovery = struct {
     /// Set once fx exits (`Config.exit_flag`): a cancel then leaves a waiting
     /// request for the next launch (`cancel`).
     exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set while `waitForSend` waits for a request to be sent again
+    /// (`Config.resend_wait_flag`).
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -184,6 +187,10 @@ pub const RequestRecovery = struct {
     own_resend: ?types.OwnResend = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
+    /// The module took a model the person picked, so the request's next send
+    /// goes out on it (`takePickedModel`). A pick the module has no use for
+    /// sets nothing (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+    pick_taken: bool = false,
     /// The kind and attempt of the last status saved in the session log.
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
     ticker: ?std.Io.Future(void) = null,
@@ -539,14 +546,15 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction, a sign-in failure the user already answered, a
-    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
-    /// then calls `waitForSend`.
+    /// which only compaction, a failure the user already answered while a
+    /// sign-in resend was on the wire, a blocked reply, and a refusal of the
+    /// send's effort updates do. Any other kind makes the module wait or ask
+    /// the user; the caller then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
         // sign-in that finished, or a model the person picked, while a resend
-        // for a sign-in was on the wire: the module keeps that one and
-        // resends at once. It ignores the answer in every other phase.
+        // for a sign-in was on the wire: the module keeps that one for the
+        // resend's failure. It ignores the answer in every other phase.
         if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
             _ = try self.deliverAnswer(.user_continue, "failed_send");
         };
@@ -645,6 +653,8 @@ pub const RequestRecovery = struct {
     /// provider while it waited for them; the caller checks
     /// `budgetExhausted` and `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
+        if (self.resend_wait_flag) |flag| flag.store(self.waitsToResend(), .seq_cst);
+        defer if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
@@ -729,9 +739,13 @@ pub const RequestRecovery = struct {
     /// Closes a request that waits when fx exits (`cancel`). False for a
     /// request with a send on the wire or no saved record, or whose clean
     /// record does not land: such a request ends as cancelled, as before.
+    /// False too when the person cancelled the turn before the exit: their
+    /// cancel decides the next launch, as for a close (`close`, D108).
     fn leavesForExit(self: *RequestRecovery) bool {
         const exiting = self.exit_flag orelse return false;
-        if (!exiting.load(.seq_cst) or !self.waitsToResend() or !self.recordSaved()) return false;
+        if (!exiting.load(.seq_cst)) return false;
+        if (self.deps.turn_cancel) |turn| if (turn.kept()) return false;
+        if (!self.waitsToResend() or !self.recordSaved()) return false;
         // The turn's start capture is saved first (D98), as for a yield.
         if (self.deps.start_workspace_capture) |capture| capture(self.deps.ctx, false, .settle);
         if (!self.closeForYield()) return false;
@@ -973,8 +987,22 @@ pub const RequestRecovery = struct {
         defer self.mutex.unlock(io);
         if (!recovery.usesAnswer(&self.state, value)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event={s} origin={s} reason=nothing_waits_for_it", .{ @tagName(value), origin });
+        } else if (value == .model_picked) {
+            self.pick_taken = true;
         }
         return self.stepLocked(value);
+    }
+
+    /// Whether the send about to go out takes the model the person picked:
+    /// true once for each pick the module took, whether it sent at once or
+    /// after the failure of a resend that was on the wire.
+    pub fn takePickedModel(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const taken = self.pick_taken;
+        self.pick_taken = false;
+        return taken;
     }
 
     /// Steps the module and carries out its plan in field order. Returns
@@ -2244,6 +2272,37 @@ test "closing a request of a turn the person cancelled saves no clean record, an
         _ = try request.failed(.{ .kind = .dropped });
         try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
         try std.testing.expect(request.sendRecord() == .keep);
+    }
+}
+
+test "an exit leaves a waiting request for the next launch, but not one whose turn the person cancelled (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    for ([_]bool{ false, true }) |person_cancelled| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var marks: @import("../../session/turn_marks.zig").TurnMarks = .{};
+        deps.turn_cancel = .{ .marks = &marks, .turn = 7 };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var exit_flag = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.exit_flag = &exit_flag;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .not_sent }));
+        try std.testing.expect(request.waitsToResend() and request.recordSaved());
+        // Esc, then /quit before the wait saw the cancel.
+        if (person_cancelled) marks.request(7);
+        cancel_flag.store(true, .seq_cst);
+        exit_flag.store(true, .seq_cst);
+        if (person_cancelled) {
+            try request.cancel();
+            try std.testing.expect(!request.isClosed());
+        } else {
+            try std.testing.expectError(error.TurnYielded, request.cancel());
+            try std.testing.expect(request.isClosed());
+        }
     }
 }
 

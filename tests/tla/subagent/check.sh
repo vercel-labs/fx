@@ -52,7 +52,10 @@
 #
 # The SteerQueue configs:
 #
-# steer-queue.cfg and steer-queue-deep.cfg are the design and must pass.
+# steer-queue.cfg, steer-queue-deep.cfg and steer-queue-rules.cfg are the
+# design and must pass. The deep one asks nothing of the report rule, so it
+# checks the queue with three subagents; steer-queue-rules.cfg checks every
+# report rule.
 # steer-queue-today.cfg is fx before it: one list for every subagent, with
 # settled entries counted and kept until the same subagent starts again, and
 # steer-queue-today-close.cfg its second defect, a closed subagent's entries
@@ -66,6 +69,15 @@
 #   no-limit         no limit at all                                WaitingBounded
 #   no-start-prune   a new work keeps the last work's entries      EntriesFromThisWork
 #   no-close-forget  a closed subagent keeps its entries            ClosedHoldsNothing
+#   accept-keeps-rule  an accepted message leaves the report rule as it was
+#                                                                   AcceptedSetsRule
+#   restart-default  a restart gives every subagent the default report rule
+#                                                                   IdleRuleLogged
+#
+# steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
+# the report rule fixes: a refused message set the rule (FXC-4561), and only
+# a spawn line wrote it, so a restart lost a rule a message changed while the
+# subagent worked (FXC-4564).
 #
 # SteerQueueTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/subagent/driver.ts runs it.
@@ -278,6 +290,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 tlc_verdicts "$@" <<'VERDICTS'
 SteerQueue steer-queue -
 SteerQueue steer-queue-deep -
+SteerQueue steer-queue-rules -
 SteerQueue steer-queue-today RefusedOnlyWhenFull
 SteerQueue steer-queue-today-close ClosedHoldsNothing
 SteerQueue steer-queue-mutation-global-waiting RefusedOnlyWhenFull
@@ -286,6 +299,10 @@ SteerQueue steer-queue-mutation-off-by-one RefusedOnlyWhenFull
 SteerQueue steer-queue-mutation-no-limit WaitingBounded
 SteerQueue steer-queue-mutation-no-start-prune EntriesFromThisWork
 SteerQueue steer-queue-mutation-no-close-forget ClosedHoldsNothing
+SteerQueue steer-queue-today-rule-refusal RefusalChangesNothing
+SteerQueue steer-queue-today-rule-restart IdleRuleLogged
+SteerQueue steer-queue-mutation-accept-keeps-rule AcceptedSetsRule
+SteerQueue steer-queue-mutation-restart-default IdleRuleLogged
 StopMessage stop-message -
 StopMessage stop-message-deep -
 StopMessage stop-message-today RefusedOnlyWhenClosing

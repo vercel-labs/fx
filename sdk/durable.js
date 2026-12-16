@@ -171,24 +171,32 @@ const byteView = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value
 // The input is read once, by this call, and only the copy it returns is read
 // after: an accessor can return something else the next time it is read, and
 // a caller can change its blocks once the call returns, but the log must hold
-// what was checked and what the caller sent. Each image block is copied
-// before its data is checked, and the blocks are walked by index for the same
-// reason: an Array subclass can make map() return anything. Pure.
+// what was checked and what the caller sent. Each block is read once, as
+// JSON.stringify reads it: its toJSON() result when it has one, copied. The
+// blocks are walked by index for the same reason: an Array subclass can make
+// map() return anything. Image data is checked on the copy, since JSON would
+// drop a function and turn bytes into an object, and again on the JSON the
+// log holds, since a value inside the copy can have a toJSON() too. Pure.
 function inputForLog(input, { named = false, kind = "prompt" } = {}) {
-  let images = false;
-  const blocks = [];
-  for (let index = 0; index < input.length; index += 1) {
-    const block = input[index];
-    if (block?.type !== "image") {
-      blocks.push(block);
-      continue;
+  const refuseImageData = (block) => {
+    if (block?.type === "image" && block.data !== undefined && typeof block.data !== "string") {
+      throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
     }
-    const image = { ...block };
-    if (image.data !== undefined && typeof image.data !== "string") throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
-    if (typeof image.data === "string") images = named;
-    blocks.push(image);
+  };
+  const copies = [];
+  const length = input.length;
+  for (let index = 0; index < length; index += 1) {
+    const block = input[index];
+    const toJSON = block !== null && typeof block === "object" ? block.toJSON : undefined;
+    const value = typeof toJSON === "function" ? toJSON.call(block, String(index)) : block;
+    const copy = value !== null && typeof value === "object" && !Array.isArray(value) ? { ...value } : value;
+    refuseImageData(copy);
+    copies.push(copy);
   }
-  return { input: jsonSnapshot(blocks), images };
+  const blocks = jsonSnapshot(copies);
+  blocks.forEach(refuseImageData);
+  const images = named && blocks.some((block) => block?.type === "image" && typeof block.data === "string");
+  return { input: blocks, images };
 }
 
 // Stores each image a prompt's input holds in the session's image store,
@@ -276,25 +284,97 @@ async function createBackend(durability) {
 // so a lease this process took is judged by whether its worker still runs.
 const liveHolders = (globalThis[Symbol.for("libfx.liveHolders")] ??= new Set());
 
+// What this process keeps by store, in a registry every copy of libfx in the
+// process shares. A World's store is its name, which every agent on that
+// store shares; a store with no name, such as a memory(), is its backend
+// itself, so two of them never meet.
+const storeRegistry = (name) => (globalThis[Symbol.for(name)] ??= { named: new Map(), unnamed: new WeakMap() });
+const storeSlot = (registry, backend) => (typeof backend.store === "string" ? [registry.named, backend.store] : [registry.unnamed, backend]);
+
+// `backend`'s entries in `registry`, a Map; null when it has none and
+// `create` is false.
+function storeEntries(registry, backend, create) {
+  const [stores, id] = storeSlot(registry, backend);
+  let entries = stores.get(id);
+  if (!entries && create) {
+    entries = new Map();
+    stores.set(id, entries);
+  }
+  return entries ?? null;
+}
+
+// Deletes `key` from `backend`'s `entries`, and the store from `registry`
+// once it keeps nothing.
+function deleteStoreEntry(registry, backend, entries, key) {
+  entries.delete(key);
+  const [stores, id] = storeSlot(registry, backend);
+  if (entries.size === 0 && stores.get(id) === entries) stores.delete(id);
+}
+
 // The steer readers of the turns running in this process, by store and
 // session. A steer stored here waits for each to read the log, so a tool that
 // returns at once still sends its request with the steer in it.
-const runningSteerReaders = (globalThis[Symbol.for("libfx.runningSteerReaders")] ??= new Map());
+const steerReaders = storeRegistry("libfx.steerReaders");
 
-function registerSteerReader(store, sessionId, read) {
-  const key = JSON.stringify([store, sessionId]);
-  const readers = runningSteerReaders.get(key) ?? new Set();
+function registerSteerReader(backend, sessionId, read) {
+  const sessions = storeEntries(steerReaders, backend, true);
+  const readers = sessions.get(sessionId) ?? new Set();
   readers.add(read);
-  runningSteerReaders.set(key, readers);
+  sessions.set(sessionId, readers);
   return () => {
     readers.delete(read);
-    if (readers.size === 0 && runningSteerReaders.get(key) === readers) runningSteerReaders.delete(key);
+    if (readers.size === 0 && sessions.get(sessionId) === readers) deleteStoreEntry(steerReaders, backend, sessions, sessionId);
   };
 }
 
-async function readRunningSteers(store, sessionId) {
-  const readers = runningSteerReaders.get(JSON.stringify([store, sessionId]));
+async function readRunningSteers(backend, sessionId) {
+  const readers = storeEntries(steerReaders, backend, false)?.get(sessionId);
   if (readers) await Promise.all([...readers].map((read) => read()));
+}
+
+// The prompts in this process that wait to hear their turn ended, by store,
+// session and turn: a worker here calls each once it ended the turn while it
+// held the session, so a prompt nobody reads lets its signal go. It holds the
+// prompts weakly, so each lives only while its signal does.
+const turnEndWatchers = storeRegistry("libfx.turnEndWatchers");
+const collectedWatchers = new FinalizationRegistry(({ backend, watchers, key, ref }) => dropTurnEndWatcher(backend, watchers, key, ref));
+
+function dropTurnEndWatcher(backend, watchers, key, ref) {
+  const refs = watchers.get(key);
+  if (!refs) return;
+  refs.delete(ref);
+  if (refs.size === 0) deleteStoreEntry(turnEndWatchers, backend, watchers, key);
+}
+
+function watchTurnEnd(backend, sessionId, messageId, ended) {
+  const watchers = storeEntries(turnEndWatchers, backend, true);
+  const key = JSON.stringify([sessionId, messageId]);
+  const ref = new WeakRef(ended);
+  const refs = watchers.get(key) ?? new Set();
+  refs.add(ref);
+  watchers.set(key, refs);
+  collectedWatchers.register(ended, { backend, watchers, key, ref }, ref);
+  return () => {
+    collectedWatchers.unregister(ref);
+    dropTurnEndWatcher(backend, watchers, key, ref);
+  };
+}
+
+function turnEnded(backend, sessionId, messageId) {
+  const watchers = storeEntries(turnEndWatchers, backend, false);
+  const key = JSON.stringify([sessionId, messageId]);
+  const refs = watchers?.get(key);
+  if (!refs) return;
+  deleteStoreEntry(turnEndWatchers, backend, watchers, key);
+  for (const ref of refs) {
+    collectedWatchers.unregister(ref);
+    try {
+      ref.deref()?.();
+    } catch {
+      // The prompt's own signal threw as its listener was removed. The
+      // worker that calls this goes on, and so do the turn's other prompts.
+    }
+  }
 }
 
 // Times a turn's engine may stop under it before the turn is cancelled, or
@@ -1670,6 +1750,7 @@ function createWorldBackend(world, durability) {
 // can tell a replaced worker's late lines from its successor's.
 function uiWriter(log, onError, epoch) {
   let queued = [];
+  let ends = [];
   let writing = null;
   const send = () => {
     const lines = queued;
@@ -1682,11 +1763,16 @@ function uiWriter(log, onError, epoch) {
   return {
     push(event) {
       queued.push(JSON.stringify(epoch === undefined ? event : { ...event, epoch }));
+      if (event.type === "turn_end") ends.push(event.messageId);
       if (!writing) send();
     },
     // Waits until every line pushed so far is written.
     async settle() {
       while (writing) await writing;
+    },
+    // The turns whose end lines were pushed since the last call.
+    takeEnds() {
+      return ends.splice(0);
     },
   };
 }
@@ -2211,6 +2297,15 @@ class SessionWorker {
       cut = state.cut;
     }
     const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch);
+    // Tells this process's prompts that the turns this worker ended are over,
+    // once `read`, a log read after their ends landed, shows the worker still
+    // held the session: then no other worker runs them, whether or not their
+    // end lines reached the stream. A replaced worker's end, which readers
+    // never see, lets no prompt's signal go.
+    const tellEnded = (read, ended = ui.takeEnds()) => {
+      if (failed || read.lastLease?.holder !== this.holder) return;
+      for (const messageId of ended) turnEnded(this.backend, this.sessionId, messageId);
+    };
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
     // An image read that threw while the engine opened.
@@ -2420,6 +2515,7 @@ class SessionWorker {
             ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } });
             await ui.settle();
             state = this.fold(await log.read());
+            tellEnded(state);
             continue;
           }
           if (next.cancelled) {
@@ -2428,6 +2524,7 @@ class SessionWorker {
             ui.push({ type: "turn_end", messageId, stopReason: "cancelled", usage: {} });
             await ui.settle();
             state = this.fold(await log.read());
+            tellEnded(state);
             continue;
           }
           // Each prompt runs with the context its caller gave and its session
@@ -2450,6 +2547,7 @@ class SessionWorker {
             ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } });
             await ui.settle();
             state = this.fold(await log.read());
+            tellEnded(state);
             continue;
           }
           try {
@@ -2512,6 +2610,7 @@ class SessionWorker {
         ui.push({ type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) });
         await ui.settle();
         state = this.fold(await log.read());
+        tellEnded(state);
         if (!fresh && !failed && harness.openTurn?.id === messageId) {
           // A harness that leaves a turn open after it ended would run it
           // again forever; the worker stops instead.
@@ -2543,6 +2642,11 @@ class SessionWorker {
       if (renew) clearInterval(renew);
       if (harness) await harness.close().catch(() => {});
       await ui.settle().catch(() => {});
+      // A turn it ended on its way out, with no log read since. A log that
+      // cannot be read leaves its prompts' signals held, as a turn that ran
+      // elsewhere does.
+      const ended = ui.takeEnds();
+      if (ended.length > 0) await log.read().then((read) => tellEnded(this.fold(read), ended), () => {});
       // A worker that stops on an error still lets the next one in. One
       // whose write failed before its release releases outside its broken
       // chain, so the retry need not wait out the lease; a fenced one holds
@@ -2629,7 +2733,7 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
-    const unregisterReader = registerSteerReader(this.backend.store, this.sessionId, apply);
+    const unregisterReader = registerSteerReader(this.backend, this.sessionId, apply);
     const unwatch = log.watch?.(() => { void apply(); });
     const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
     void apply();
@@ -2770,6 +2874,11 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
+// `turnEnds` says, without reading the stream, when a view's turn is over: it
+// settles once the start found the turn already ended, or failed, or a
+// reader of the view saw the turn end, and never while the turn may still
+// run and nobody reads.
+const turnEnds = new WeakMap();
 function turnView({ messageId, resumeRequest = null, start }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
@@ -2782,13 +2891,15 @@ function turnView({ messageId, resumeRequest = null, start }) {
   const result = new Promise((resolve, reject) => { settle = { resolve, reject }; });
   void result.catch(() => {});
   const wake = () => { for (const waiter of waiters.splice(0)) waiter(); };
+  // `result` and the `turn_end` line of `readable` report a repeat alike.
+  const marked = (end) => (repeated ? { ...end, repeated: true } : end);
   const finish = (value, error) => {
     if (done) return;
     done = true;
     if (error) {
       failure = error;
       settle.reject(error);
-    } else settle.resolve(repeated ? { ...value, repeated: true } : value);
+    } else settle.resolve(marked(value));
     wake();
   };
   const started = start();
@@ -2810,7 +2921,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
         // A turn that already ended still tells a viewer how, so a route
         // returning `readable` sends its outcome.
         const { messageId: _id, ...rest } = settled;
-        events.push({ type: "turn_end", messageId, ...rest });
+        events.push(marked({ type: "turn_end", messageId, ...rest }));
         return finish(settled);
       }
       // A view of a turn already running ranks from what came before it;
@@ -2849,7 +2960,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
             id = event.messageId;
           }
           if (event.messageId !== id) continue;
-          events.push({ ...event, cursor });
+          events.push({ ...(event.type === "turn_end" ? marked(event) : event), cursor });
           wake();
           if (event.type === "turn_end") {
             if (gaveUp) clearTimeout(gaveUp);
@@ -2882,7 +2993,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
       }
     }
   }
-  return {
+  const view = {
     get messageId() { return id; },
     get result() {
       follow();
@@ -2911,6 +3022,12 @@ function turnView({ messageId, resumeRequest = null, start }) {
       });
     },
   };
+  // A start that found its turn's end in the log, shown or not, needs no
+  // read to know the turn is over.
+  const over = started.then((start) => (start.settled || start.endWithinMs !== undefined ? null : result));
+  void over.catch(() => {});
+  turnEnds.set(view, over);
+  return view;
 }
 
 /**
@@ -3226,7 +3343,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             }
           }
           await created.queue.send(queued, { idempotencyKey });
-          if (message.type === "steer") await readRunningSteers(created.store, sessionId);
+          if (message.type === "steer") await readRunningSteers(created, sessionId);
           seeded = true;
           return { started };
         } finally {
@@ -3262,7 +3379,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               // the write would have returned it.
               const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
-                if (progress) progress.sent = true;
+                if (progress) {
+                  progress.watch?.(created, sessionId);
+                  progress.sent = true;
+                }
                 return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
               };
               let attaching = type === "resume";
@@ -3353,7 +3473,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           if (typeof input !== "string" && !Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of content blocks");
           const signal = promptOptions.signal;
-          if (signal !== undefined && typeof signal?.addEventListener !== "function") throw new TypeError("prompt signal must be an AbortSignal");
+          if (signal !== undefined && (typeof signal?.addEventListener !== "function" || typeof signal?.removeEventListener !== "function")) throw new TypeError("prompt signal must be an AbortSignal");
           const aborted = signal?.aborted === true;
           const retried = promptOptions.messageId !== undefined;
           // The input travels through the queue and the log as JSON. Its
@@ -3414,12 +3534,30 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (signal !== undefined && !signal.aborted) {
             // The prompt's own cancel: it stops this turn whether it runs or
             // still waits, and never a later one. A prompt whose send had not
-            // begun is never stored, so it needs none.
+            // begun is never stored, so it needs none. Listening reads
+            // nothing: the listener goes once a worker in this process ended
+            // the turn while it held the session, the prompt's start found
+            // the turn over or failed, or a reader of the view saw it end. A
+            // turn that runs elsewhere and that nobody reads keeps it until
+            // the signal aborts, and a cancel of a turn that ended is spent at
+            // once.
+            let forgotten = false;
+            let unwatch = null;
+            const forget = () => {
+              forgotten = true;
+              signal.removeEventListener("abort", stop);
+              unwatch?.();
+            };
             const stop = () => {
+              forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
+            // Set before the send begins, so a turn that ends at once is heard.
+            progress.watch = (backend, sessionId) => {
+              if (!forgotten) unwatch = watchTurnEnd(backend, sessionId, messageId, forget);
+            };
             signal.addEventListener("abort", stop, { once: true });
-            void turn.result.finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
+            void turnEnds.get(turn).finally(forget).catch(() => {});
           }
           return turn;
         },

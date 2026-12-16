@@ -660,7 +660,7 @@ describe("web_search Gateway fixture", () => {
         for (const request of [initial, continuing]) {
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
           expect(customProviderGuidanceState(request)).toEqual({
-            providerToolIndices: [9],
+            providerToolIndices: [8],
             guidanceMessageIndices: [1],
           });
           expect(
@@ -902,7 +902,7 @@ describe("web_search Gateway fixture", () => {
         );
         expect(findUnavailableCapabilityReferences(request)).toEqual([]);
         expect(customProviderGuidanceState(request)).toEqual({
-          providerToolIndices: [9],
+          providerToolIndices: [8],
           guidanceMessageIndices: [1],
         });
       } finally {

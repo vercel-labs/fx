@@ -73,6 +73,7 @@ def trigger_blocks(workflow: str) -> dict[str, str]:
         raise AssertionError("on: must be a block mapping")
     found: dict[str, str] = {}
     current: str | None = None
+    holds_none = False
     for line in top_level_block(workflow, "on").splitlines(keepends=True):
         text = line.rstrip("\n")
         if text.strip() and not text.lstrip().startswith("#") and len(text) - len(text.lstrip(" ")) < 4:
@@ -80,8 +81,12 @@ def trigger_blocks(workflow: str) -> dict[str, str]:
             if header is None or header.group(1) in found:
                 raise AssertionError(f"on: has a line that is no trigger header: {text!r}")
             current = header.group(1)
+            holds_none = header.group(2) is not None
             found[current] = ""
         elif current is not None:
+            if holds_none and text.strip() and not text.lstrip().startswith("#"):
+                # YAML refuses a block under a one-line value.
+                raise AssertionError(f"on: has a line under '{current}: {{}}': {text!r}")
             found[current] += line
         elif text.strip() and not text.lstrip().startswith("#"):
             raise AssertionError(f"on: has a setting before any trigger: {text!r}")
@@ -134,7 +139,9 @@ def run_script(step: str, key_indent: str) -> str:
     deeper copy of the line, such as one in another key's block scalar, and a
     commented-out one do not count, so a step that lost its `run:` raises
     ValueError instead of reading another block. A line left of the block's
-    own indent but right of `key_indent`, which YAML refuses, raises too."""
+    own indent but right of `key_indent`, which YAML refuses, raises too, and
+    so does a tab in the indent at or left of `key_indent`. A tab past the
+    block's indent is part of the script."""
     header = re.search(rf"(?m)^{re.escape(key_indent)}run: \|(?:[ \t]+(?:#.*)?)?\n", step)
     if header is None:
         raise ValueError(f"no step line {key_indent + 'run: |'!r}")
@@ -142,6 +149,7 @@ def run_script(step: str, key_indent: str) -> str:
     block_indent: int | None = None
     for line in step[header.end() :].splitlines():
         if line.strip() and not line.startswith(f"{key_indent} "):
+            space_indent(line)
             break
         if line.strip():
             indent = len(line) - len(line.lstrip(" "))
@@ -177,9 +185,11 @@ def first_code_line(text: str, needle: str, start: int = 0, end: int | None = No
 
 
 def header_line(indent: str, key: str) -> re.Pattern[str]:
-    """Match the line `key:` at `indent`, with an optional space and text after
-    the colon, and its newline if it has one."""
-    return re.compile(rf"^{indent}{re.escape(key)}:(?: .*)?$\n?", re.MULTILINE)
+    """Match the line `key:` at `indent` that opens a block, maybe with a
+    comment after whitespace, and its newline if it has one. A one-line value,
+    such as `concurrency: my-group`, opens no block, since YAML refuses a
+    block under it, and a `#` glued to the colon is part of the key."""
+    return re.compile(rf"^{indent}{re.escape(key)}:(?:[ \t]+(?:#.*)?)?$\n?", re.MULTILINE)
 
 
 def top_level_span(workflow: str, key: str) -> tuple[int, int]:
@@ -227,6 +237,47 @@ def has_line(text: str, line: str, indent: str | None = None) -> bool:
     return re.search(rf"(?m)^{start}{re.escape(line)}(?:[ \t]+(?:#.*)?)?$", text) is not None
 
 
+def space_indent(line: str) -> int:
+    """The number of spaces that indent `line`. YAML refuses a tab in an
+    indent, as read_workflow does, so a tab there raises instead of ending a
+    block early and dropping its later lines out of a check."""
+    lead = line[: len(line) - len(line.lstrip(" \t"))]
+    if "\t" in lead:
+        raise AssertionError(f"a tab in the indent: {line!r}")
+    return len(lead)
+
+
+def _key_line_value(line: str, indent: str, key: str, what: str) -> str:
+    """The value of `line`, a whole `key:` line at `indent`, with a comment
+    after whitespace left out, so `key: # note` and `key: ` are empty. A `#`
+    glued to a word stays in the value, as YAML reads it. A line with more
+    after the colon, such as `key:#note`, which YAML does not read as the
+    key, raises, naming the line as a `what`."""
+    whole = re.fullmatch(rf"{re.escape(indent)}{re.escape(key)}:(?:[ \t]+(.*?))?[ \t]*", line)
+    if whole is None:
+        raise AssertionError(f"not a whole {key}: {what}: {line!r}")
+    value = whole.group(1) or ""
+    return "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
+
+
+def key_value(text: str, indent: str, key: str) -> str | None:
+    """The one-line value of the `key:` line at exactly `indent` in `text`,
+    or None when there is none. It is empty when YAML reads no value there,
+    as after `name: # shown`; it never reads the next line. A deeper copy of
+    the key is not it. A line that starts with the key but is no whole key
+    line, such as `name:#note`, and a second `key:` line, both of which YAML
+    reads otherwise or refuses, raise."""
+    found: str | None = None
+    for line in text.splitlines():
+        if not line.startswith(f"{indent}{key}:"):
+            continue
+        value = _key_line_value(line, indent, key, "line")
+        if found is not None:
+            raise AssertionError(f"a second {key}: key: {line!r}")
+        found = value
+    return found
+
+
 def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     """The `permissions:` key at exactly `indent` in `text`, or None when there
     is none: its one-line value under `""`, or each `key: value` line of its
@@ -234,27 +285,26 @@ def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
     not a comment. A comment after whitespace is not part of a value. A line
     that starts with the key but is no whole header, such as
     `permissions:#note`, which YAML does not read as the key, a second
-    `permissions:` key, a block line that is not one `key: value`, such as
-    `contents: #note`, whose value YAML reads as empty, and a key that appears
-    twice in the block, which YAML refuses, raise."""
+    `permissions:` key, a block line under a one-line value, a block line that
+    is not one `key: value`, such as `contents: #note`, whose value YAML reads
+    as empty, a tab in a block line's indent, and a key that appears twice in
+    the block, all of which YAML refuses, raise."""
     found: dict[str, str] | None = None
     lines = text.splitlines()
     for index, line in enumerate(lines):
         if not line.startswith(f"{indent}permissions:"):
             continue
-        header = re.fullmatch(rf"{indent}permissions:(?:[ \t]+(.*?))?[ \t]*", line)
-        if header is None:
-            raise AssertionError(f"not a whole permissions: header: {line!r}")
+        value = _key_line_value(line, indent, "permissions", "header")
         if found is not None:
             raise AssertionError(f"a second permissions: key: {line!r}")
-        value = header.group(1) or ""
-        value = "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
         found = {"": value} if value else {}
         for entry in lines[index + 1 :]:
             if not entry.strip() or entry.lstrip().startswith("#"):
                 continue
-            if len(entry) - len(entry.lstrip(" ")) <= len(indent):
+            if space_indent(entry) <= len(indent):
                 break
+            if value:
+                raise AssertionError(f"a permissions: line under a one-line value: {entry!r}")
             pair = re.fullmatch(rf"{indent}  ([A-Za-z_-]+):[ \t]+([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", entry)
             if pair is None:
                 raise AssertionError(f"a permissions: line that is not one key: value: {entry!r}")

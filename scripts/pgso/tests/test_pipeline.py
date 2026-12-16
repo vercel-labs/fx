@@ -402,9 +402,13 @@ class PgsoPipelineTests(unittest.TestCase):
         ):
             self.assertIn(flag, command)
         self.assertNotIn("-no_deduplicate", command)
-        original = candidate_link_argv(self.toolchain, self.paths)
+        probe_paths = dataclasses.replace(
+            self.paths, profile_use_object=self.paths.candidate / "runtime-probe.o"
+        )
+        expected_probe_base = candidate_link_argv(self.toolchain, probe_paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
-        self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))
+        self.assertEqual(expected_probe_base, tuple(arg for arg in probe if arg != "-###"))
+        self.assertNotIn(str(self.paths.profile_use_object), probe)
         self.assertEqual(1, probe.count("-###"))
         self.assertIn("-O2", probe)
         self.assertIn("-s", probe)
@@ -1561,10 +1565,13 @@ with pathlib.Path({str(actions)!r}).open('a') as stream:
         zig = self.write_executable(
             "zig-probe",
             f"""import pathlib,sys
-assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
 with pathlib.Path({str(actions)!r}).open('a') as stream:
-    stream.write('probe ' + ' '.join(sys.argv[1:]) + '\\n')
-print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
+    stream.write(('probe-stub ' if '-c' in sys.argv else 'probe ') + ' '.join(sys.argv[1:]) + '\\n')
+if '-c' in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'stub-obj')
+else:
+    assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
+    print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
         )
         otool = self.write_executable("otool", f"print({self.good_candidate_metadata().load_commands!r})")
         ar = self.write_executable(
@@ -1629,8 +1636,11 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
+                "probe-stub cc -c -target aarch64-macos -O2 "
+                f"{self.paths.candidate / 'runtime-probe.c'} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
-                f"{self.paths.profile_use_object} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
                 f"ar x {runtime}",
@@ -1664,13 +1674,14 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             (self.paths.logs / "candidate-layout.json").read_text(),
         )
 
-    def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail=""):
+    def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail="", timeouts=None):
         from scripts.pgso import pipeline
 
         original = b"BC\xc0\xdeoriginal"
         changed = b"BC\xc0\xdechanged"
         paths.profile_use_bitcode.write_bytes(original)
         calls = []
+        timeouts = [] if timeouts is None else timeouts
         platform = types.SimpleNamespace(
             prepare_candidate_bitcode=lambda *_: calls.append("prepare"),
             candidate_object_flags=lambda _: (),
@@ -1681,6 +1692,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
         def run(argv, **kwargs):
             if "zeroext-i16" in argv:
                 calls.append("zeroext")
+                timeouts.append(("zeroext", kwargs["timeout_s"]))
                 self.assertEqual(original, pathlib.Path(argv[-2]).read_bytes())
                 pathlib.Path(argv[-1]).write_bytes(changed)
                 if fail == "transform":
@@ -1690,6 +1702,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 return types.SimpleNamespace(stdout=json.dumps({"pass": "zeroext-i16", "functions": 1, "calls": 2}))
             if "-passes=verify" in argv:
                 calls.append("verify")
+                timeouts.append(("verify", kwargs["timeout_s"]))
                 if fail == "verify":
                     raise PgsoError("verify failed")
                 return
@@ -1719,6 +1732,14 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 expected_calls = ["zeroext", "verify", b"BC\xc0\xdechanged"] if expected else [b"BC\xc0\xdeoriginal"]
                 self.assertEqual(["prepare", *expected_calls, "link"], calls)
                 self.assertEqual(expected, (paths.logs / "zeroext-i16.json").is_file())
+
+    def test_zeroext_pass_and_verify_share_the_named_time_limit(self) -> None:
+        from scripts.pgso import pipeline
+
+        timeouts = []
+        with mock.patch.object(pipeline, "ZEROEXT_I16_TIMEOUT_S", 7):
+            self.zeroext_link(self.paths, timeouts=timeouts)
+        self.assertEqual([("zeroext", 7), ("verify", 7)], timeouts)
 
     def test_zeroext_failure_preserves_the_input_and_records_the_reason(self) -> None:
         from scripts.pgso import pipeline

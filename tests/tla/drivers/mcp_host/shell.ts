@@ -32,8 +32,10 @@ export class Shell {
 
   /** `width` wide enough keeps a printed sign-in address on one line. */
   async start(extra: Record<string, string> = {}, width = 160) {
-    const { TmuxSession, startFakeGateway } = await targetHelpers();
-    this.gateway = startFakeGateway(this.script as never, { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    const { TmuxSession, startFakeGateway, fakeGatewayFinalText } = await targetHelpers();
+    // With no script of its own, the gateway answers the first prompt (`prompt`).
+    const script = this.script.length ? this.script : [fakeGatewayFinalText("First prompt answered.")];
+    this.gateway = startFakeGateway(script as never, { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     this.tui = await TmuxSession.create({
       cmd: shellQuote(binary), cwd: this.f.workspace, isolated: true, width, height: 40, remainOnExit: true,
       stderrPath: join(this.f.base, "stderr.txt"),
@@ -65,6 +67,12 @@ export class Shell {
     if (line && line.k !== "signing") this.records.push({ event: "status", data: line, at: Date.now() });
     if (line && line.k === "signing") this.records.push({ event: "status", data: { signing: true }, at: Date.now(), note: line.who });
     return line;
+  }
+
+  /** Sends the session's first prompt, which starts every server whose tool names fx kept none of. */
+  async prompt(text = "Say hello.") {
+    this.records.push({ event: "prompt", at: Date.now() });
+    await this.tui.sendText(text);
   }
 
   async type(text: string, record?: TraceRecord) {
