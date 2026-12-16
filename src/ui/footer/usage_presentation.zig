@@ -640,6 +640,7 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         .unsupported_provider => "this provider's usage isn't shown yet",
         .refresh_needed, .google_refresh_needed => "the sign-in needs a refresh",
         .google_api_key => "Gemini API key has no plan allowance",
+        .google_api_key_free_tier => "Gemini API key on Google's free tier",
     };
     if (p.detail) {
         const models = rawModels(p);
@@ -706,7 +707,7 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .no_team => "(use /login to pick a team)",
                 .unsupported_provider => "(use /provider and pick AI Gateway to see AI Gateway usage)",
                 .refresh_needed, .google_refresh_needed => "(send a message to renew it, then reopen /usage)",
-                .google_api_key => "(use /provider google plan to see plan usage)",
+                .google_api_key, .google_api_key_free_tier => "(use /provider google plan to see plan usage)",
             },
             .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
             .failed => "(press ctrl+r to retry)",
@@ -2270,6 +2271,13 @@ test "states without numbers say so in one line" {
     defer google_key_screen.deinit();
     try testing.expectEqualStrings("Usage: Gemini API key has no plan allowance", google_key_screen.row(0));
     try testing.expectEqualStrings("  (use /provider google plan to see plan usage)", google_key_screen.row(2));
+
+    var free_key = try testSnapshot(.{ .unavailable = .google_api_key_free_tier }, false, &.{});
+    defer free_key.deinit();
+    var free_key_screen = try draw(.{ .active = true, .snapshot = &free_key }, 80, 40);
+    defer free_key_screen.deinit();
+    try testing.expectEqualStrings("Usage: Gemini API key on Google's free tier", free_key_screen.row(0));
+    try testing.expectEqualStrings("  (use /provider google plan to see plan usage)", free_key_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
     defer fetching.deinit();

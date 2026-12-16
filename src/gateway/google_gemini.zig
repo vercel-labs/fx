@@ -13,6 +13,8 @@ const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const google_oauth = @import("../core/auth/google_oauth.zig");
 const google_plan_pause = @import("../core/auth/google_plan_pause.zig");
+const gemini_key_tier = @import("../core/auth/gemini_key_tier.zig");
+const experiments = @import("../core/config/experiments.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -325,6 +327,8 @@ pub const HttpFailurePlan = struct {
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
     resend_waits_ms: ?[]const u32 = null,
+    /// What an API key's 429 said about the key's tier; null on the plan.
+    key_tier: ?gemini_errors.TierEvidence = null,
 };
 
 /// The plan's own resend waits for a 503 or 504, or null to keep fx's backoff.
@@ -363,7 +367,7 @@ pub fn classifyHttpFailure(
     defer secret.zeroAndFree(alloc, masked_body);
     const body: []const u8 = masked_body;
     const classification = gemini_errors.classify(status_code, body, retry_after_header);
-    return switch (classification) {
+    var plan: HttpFailurePlan = switch (classification) {
         .rate_limited => |limited| .{
             .kind = .rate_limited,
             .message = try alloc.print("Rate limited by Gemini; retry in {d} s.", .{limited.retry_after_s}),
@@ -446,6 +450,19 @@ pub fn classifyHttpFailure(
             credential_secret,
         ),
     };
+    if (route == .api_key) plan.key_tier = gemini_errors.tierEvidence(status_code, body);
+    return plan;
+}
+
+/// Keeps what a key's 429 said about its tier, for `/usage`, while
+/// `experimental.provider_usage` is on (`gemini_key_tier.zig`). A plan's
+/// failure carries no tier, so only a key is ever marked.
+pub fn recordKeyTier(plan: HttpFailurePlan, credential_secret: ?[]const u8) void {
+    const evidence = plan.key_tier orelse return;
+    const key = credential_secret orelse return;
+    if (!experiments.on(.provider_usage)) return;
+    gemini_key_tier.note(key, evidence == .free_tier);
+    debug_trace.logf("gateway", "gemini_key_tier evidence={t}", .{evidence});
 }
 
 fn simpleFailurePlan(
@@ -785,6 +802,7 @@ pub fn streamPrepared(
             retry_after_str,
             request.credential.secret(),
         );
+        recordKeyTier(plan, request.credential.secret());
         if (route == .plan and plan.daily_limit) {
             google_plan_pause.pause(io_mod.milliTimestamp(), plan.retry_after_seconds);
             debug_trace.logf("gateway", "google_plan_paused reason=monthly_allowance reset_after_s={?d}", .{plan.retry_after_seconds});
@@ -1411,6 +1429,44 @@ test "Google Gemini API key request goes to /v1beta/interactions with x-goog-api
     try std.testing.expect(run.fixture.captured.headerValue("x-goog-user-project") == null);
     try std.testing.expect(std.mem.find(u8, run.fixture.captured.body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, run.fixture.captured.body, "\"stream\":true") != null);
+}
+
+test "an API key's 429 that names a free-tier quota marks the key for /usage, only with experimental.provider_usage on" {
+    const alloc = std.testing.allocator;
+    defer gemini_key_tier.clear();
+    defer experiments.forceForTest(.provider_usage, true);
+    const free_tier_body = "[{\"error\":{\"code\":429,\"message\":\"Quota exceeded.\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaMetric\":\"generativelanguage.googleapis.com/generate_content_free_tier_requests\",\"quotaId\":\"GenerateRequestsPerDayPerProjectPerModel-FreeTier\",\"quotaValue\":\"20\"}]}]}}]";
+    const paid_body = "{\"error\":{\"code\":429,\"message\":\"Quota exceeded.\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaId\":\"GenerateRequestsPerMinutePerProjectPerModel\",\"quotaValue\":\"2000\"}]}]}}";
+    const key = "AIza-free-tier-test-key";
+
+    var on_plan = try classifyHttpFailure(alloc, .plan, .too_many_requests, free_tier_body, null, "ya29.plan-token");
+    defer freePlan(alloc, &on_plan);
+    try std.testing.expectEqual(@as(?gemini_errors.TierEvidence, null), on_plan.key_tier);
+    recordKeyTier(on_plan, "ya29.plan-token");
+    try std.testing.expect(!gemini_key_tier.freeTier("ya29.plan-token"));
+
+    var free = try classifyHttpFailure(alloc, .api_key, .too_many_requests, free_tier_body, null, key);
+    defer freePlan(alloc, &free);
+    try std.testing.expectEqual(@as(?gemini_errors.TierEvidence, .free_tier), free.key_tier);
+
+    experiments.forceForTest(.provider_usage, false);
+    recordKeyTier(free, key);
+    try std.testing.expect(!gemini_key_tier.freeTier(key));
+
+    experiments.forceForTest(.provider_usage, true);
+    recordKeyTier(free, key);
+    try std.testing.expect(gemini_key_tier.freeTier(key));
+
+    var paid = try classifyHttpFailure(alloc, .api_key, .too_many_requests, paid_body, null, key);
+    defer freePlan(alloc, &paid);
+    try std.testing.expectEqual(@as(?gemini_errors.TierEvidence, .not_free_tier), paid.key_tier);
+    recordKeyTier(paid, key);
+    try std.testing.expect(!gemini_key_tier.freeTier(key));
+}
+
+fn freePlan(alloc: Allocator, plan: *HttpFailurePlan) void {
+    secret.zeroAndFree(alloc, plan.message);
+    if (plan.interactive_message) |message| secret.zeroAndFree(alloc, message);
 }
 
 test "Google Gemini 429 daily-limit and 403 plan errors map to quota_exhausted and forbidden" {

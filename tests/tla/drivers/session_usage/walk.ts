@@ -57,7 +57,7 @@ const Mutations: Array<{ name: string; from: string; to: string }> = [
   { name: "count-replaced", from: "totals.move(recorded.before, recorded.after);", to: "totals.add(reply.usage);" },
   { name: "totals-keep-first", from: "totals.move(recorded.before, recorded.after);", to: "if (recorded.outcome != .replaced) totals.add(reply.usage);" },
   { name: "forget-count", from: "open.usage = before.updatedBy(usage);", to: "open.usage = usage;" },
-  { name: "keep-first", from: "            open.price = source.price;\n", to: "" },
+  { name: "keep-first", from: "            open.price = priceUnder(self.row_buffer[open.row].billing, source.price);\n", to: "" },
   { name: "evict-drops", from: "        self.row_buffer[oldest.row].settled.add(.ofRequest(oldest.usage, oldest.price));\n", to: "        _ = oldest;\n" },
   { name: "resume-drops-open", from: "    for (wire.open) |open| {", to: "    for (wire.open[0..0]) |open| {" },
 ];

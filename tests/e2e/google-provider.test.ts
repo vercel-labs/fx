@@ -937,6 +937,62 @@ describe("Google provider (Gemini API key)", () => {
     }
   }, TIMEOUT);
 
+  // Google names a key's tier only in a 429's quota ids, and sends the error
+  // as a list that holds it (tests/tla/gemini_usage/GeminiUsage.tla).
+  for (const experiment of [true, false]) {
+    test.skipIf(!tmuxAvailable())(`TUI /usage ${experiment ? "says" : "does not say"} a Gemini API key is on the free tier after a FreeTier 429 with experimental.provider_usage ${experiment ? "on" : "off"}`, async () => {
+      const freeTierLimit = () => Response.json(
+        [{
+          error: {
+            code: 429,
+            message: "You exceeded your current quota, please check your plan and billing details.",
+            status: "RESOURCE_EXHAUSTED",
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                violations: [{
+                  quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                  quotaId: "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                  quotaDimensions: { location: "global", model: MODEL },
+                  quotaValue: "5",
+                }],
+              },
+              { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "1s" },
+            ],
+          },
+        }],
+        { status: 429 },
+      );
+      const f = createGeminiFixture((_req, index) => (index === 0 ? freeTierLimit() : textTurnResponse("FREE_TIER_REPLY")));
+      writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ experimental: { provider_usage: experiment } }));
+      const stderrPath = join(f.root, "free-tier-stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: f.workspace,
+        env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL },
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Say hi.");
+        await session.waitForText("FREE_TIER_REPLY", TIMEOUT);
+        expect(f.requests).toHaveLength(2);
+        await session.sendText("/usage");
+        await session.waitForText(experiment ? "Usage: Gemini API key on Google's free tier" : "Usage: Gemini API key has no plan allowance", TIMEOUT);
+        expect(await session.capturePane()).not.toContain(experiment ? "no plan allowance" : "free tier");
+      } catch (err) {
+        console.error(await session.captureFullScrollback());
+        throw err;
+      } finally {
+        await session.kill();
+      }
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    }, TIMEOUT * 2);
+  }
+
   test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit goes on at once on the model the person picks", async () => {
     // The limit resets in a day, so only the pick can send the request again
     // before the test ends.

@@ -13,6 +13,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gemini_key_tier = @import("../auth/gemini_key_tier.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_api = @import("../hosts/host.zig");
@@ -113,8 +114,9 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
 /// Why `credential` found nothing: a provider token that needs renewing,
 /// another provider, or no sign-in at all.
 pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
-    const source = auth.credentialSource() orelse return .no_gateway_sign_in;
-    return unavailableFor(source);
+    if (auth.auth_mode == .host_managed) return unavailableFor(.host_managed);
+    const selected = auth.selected_credential orelse return .no_gateway_sign_in;
+    return unavailableWith(selected);
 }
 
 /// Why a sign-in with this source has no usage to show.
@@ -127,6 +129,13 @@ pub fn unavailableFor(source: credentials.Source) usage.Unavailable {
         .gemini_api_key => .google_api_key,
         else => .unsupported_provider,
     };
+}
+
+/// Why this sign-in has no usage to show, with what Google last said about a
+/// Gemini key's tier (`tests/tla/gemini_usage/GeminiUsage.tla` LabelFromGoogle).
+pub fn unavailableWith(c: credentials.Credential) usage.Unavailable {
+    if (c.source == .gemini_api_key and gemini_key_tier.freeTier(c.token)) return .google_api_key_free_tier;
+    return unavailableFor(c.source);
 }
 
 /// The same mapping for a credential loaded without the auth runtime, as
@@ -221,7 +230,7 @@ pub const SignIns = struct {
                 .credential => |c| if (fromCredential(c, self.labels.getPtr(provider))) |mapped|
                     .{ .credential = mapped }
                 else
-                    .{ .unavailable = unavailableFor(c.source) },
+                    .{ .unavailable = unavailableWith(c) },
             };
             result.built_in.set(provider, sign_in);
         }
@@ -525,6 +534,26 @@ test "Google subscription maps to scope .google and Gemini API key maps to unava
     try std.testing.expect(fromParts(.gemini_api_key, "AIza-test", null, null, null, &buf) == null);
     try std.testing.expectEqual(usage.Unavailable.google_api_key, unavailableFor(.gemini_api_key));
     try std.testing.expectEqual(usage.Unavailable.google_refresh_needed, unavailableFor(.google_subscription));
+}
+
+test "/usage says a Gemini API key is on the free tier only after Google said so about that key" {
+    defer gemini_key_tier.clear();
+    var key = "AIza-free-tier-key".*;
+    var sign_ins: SignIns = .{};
+    sign_ins.found.set(.google, .{ .credential = .{ .token = &key, .source = .gemini_api_key } });
+    const google = struct {
+        fn unavailable(found: *SignIns) ?usage.Unavailable {
+            return switch (found.connections(&.{}).built_in.get(.google)) {
+                .unavailable => |reason| reason,
+                else => null,
+            };
+        }
+    };
+    try std.testing.expectEqual(@as(?usage.Unavailable, .google_api_key), google.unavailable(&sign_ins));
+    gemini_key_tier.note("AIza-free-tier-key", true);
+    try std.testing.expectEqual(@as(?usage.Unavailable, .google_api_key_free_tier), google.unavailable(&sign_ins));
+    gemini_key_tier.note("AIza-other-key", true);
+    try std.testing.expectEqual(@as(?usage.Unavailable, .google_api_key), google.unavailable(&sign_ins));
 }
 
 test "a refused Google /usage sign-in renews only to a newer stored token for the same account" {
