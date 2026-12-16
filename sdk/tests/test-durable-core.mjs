@@ -823,6 +823,92 @@ test("a retry while its turn runs reports it repeated, as a retry after it ended
   }
 });
 
+// The turn's end in `readable` until it is read, or for at most 10 s.
+const readableEnd = async (turn) => {
+  const lines = await readLines(turn.readable, Infinity, 10_000, (read) => read.some((line) => line.type === "turn_end"));
+  return lines.find((line) => line.type === "turn_end");
+};
+
+// A route that returns a retry's `readable` sends the outcome its `result`
+// has, also while the turn runs.
+test("a retry while its turn runs sends repeated on its readable's turn_end, as on its result", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("liveread-1");
+    const first = session.prompt("liveread", { messageId: "turn-liveread" });
+    await holding;
+    const live = session.prompt("liveread", { messageId: "turn-liveread" });
+    await live.accepted;
+    const liveEnd = readableEnd(live);
+    const firstEnd = readableEnd(first);
+    release();
+    const [ended, original] = await Promise.all([liveEnd, firstEnd]);
+    assert.equal(ended?.stopReason, "end_turn");
+    assert.equal(ended.repeated, true, "the retry's readable reports a repeat");
+    assert.equal((await live.result).repeated, true, "the retry's result reports a repeat");
+    assert.equal(original?.repeated, undefined, "the first send's readable is not a repeat");
+    assert.deepEqual(prompted.slice(before), ["turn-liveread"], "the turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Until a turn takes its id, the log cannot tell an earlier send that queued
+// the prompt from one that failed after storing it, so a retry then follows
+// the turn without `repeated`, as `FxTurnResult.repeated` says.
+test("a retry while its turn waits behind another follows it once, without repeated", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("blocking-1");
+    const blocking = session.prompt("blocking", { messageId: "turn-blocking" });
+    await holding;
+    const waiting = session.prompt("waiting", { messageId: "turn-waiting" });
+    await waiting.accepted;
+    const retry = session.prompt("waiting", { messageId: "turn-waiting" });
+    await retry.accepted;
+    const retryEnd = readableEnd(retry);
+    release();
+    const [ended, first, result] = await Promise.all([retryEnd, waiting.result, retry.result, blocking.result]);
+    assert.equal(first.stopReason, "end_turn");
+    assert.equal(result.stopReason, "end_turn", "the retry reports the waiting turn's outcome");
+    assert.equal(result.repeated, undefined, "the turn had not started when the retry came");
+    assert.equal(ended?.repeated, undefined, "the retry's readable says the same");
+    assert.deepEqual(prompted.slice(before), ["turn-blocking", "turn-waiting"], "the waiting turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A retry whose signal had already aborted stores nothing and cancels
+// nothing, so it follows the turn an earlier send started as a repeat.
+test("a retry with an aborted signal while its turn runs follows it as a repeat, and cancels nothing", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("liveabort-1");
+    const first = session.prompt("liveabort", { messageId: "turn-liveabort" });
+    await holding;
+    const retry = session.prompt("liveabort", { messageId: "turn-liveabort", signal: AbortSignal.abort() });
+    await retry.accepted;
+    const retryEnd = readableEnd(retry);
+    release();
+    const [ended, original, result] = await Promise.all([retryEnd, first.result, retry.result]);
+    assert.equal(original.stopReason, "end_turn", "the turn the retry followed was not cancelled");
+    assert.equal(original.repeated, undefined, "the first send is not a repeat");
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.repeated, true, "the retry's result reports a repeat");
+    assert.equal(ended?.repeated, true, "the retry's readable reports a repeat");
+    assert.deepEqual(prompted.slice(before), ["turn-liveabort"], "the turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
 // A harness whose turns are one record each, with a checkpoint saved after
 // every turn, as fx's engine saves one once its records pass a size: the
 // session's checkpoints then go past every message id a checkpoint lists in
@@ -1014,9 +1100,15 @@ test("a prompt's signal cancels its own turn, whether it runs or waits, and neve
   await sleep(landMs);
   later.release();
   assert.equal((await mu.result).stopReason, "end_turn");
-  // A signal that had already aborted runs nothing.
-  assert.equal((await session.prompt("nu", { messageId: "turn-nu", signal: AbortSignal.abort() }).result).stopReason, "cancelled");
+  // A signal that had already aborted runs nothing and stores nothing, yet its `accepted` resolves with its ids.
+  const nu = session.prompt("nu", { messageId: "turn-nu", signal: AbortSignal.abort() });
+  assert.deepEqual(await nu.accepted, { messageId: "turn-nu", sessionId: session.id });
+  assert.equal((await nu.result).stopReason, "cancelled");
   assert.deepEqual(ran.slice(before).filter((step) => /iota|nu/.test(step)), [], "the cancelled prompts ran no step");
+  // Nothing named the id, so a prompt with it runs as a new turn.
+  const nuAgain = session.prompt("nu again", { messageId: "turn-nu" });
+  assert.equal((await nuAgain.result).stopReason, "end_turn");
+  assert.notEqual((await nuAgain.result).repeated, true, "the aborted prompt left no turn to repeat");
   await agent.close();
 });
 
@@ -1939,6 +2031,74 @@ const pngName = Buffer.from(await crypto.subtle.digest("SHA-256", pngBytes)).toS
 // namespace "libfx-image-".
 const imageStreamTag = `_user_${Buffer.from("libfx-image-").toString("base64url")}`;
 
+test("a prompt and a steer read each block once, toJSON included, so the log holds the image check's copy", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const entries = async () => (await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read()).map(({ entry }) => entry);
+    const inputOf = async (id) => (await entries()).find((entry) => entry.k === "input" && entry.messageId === id)?.input;
+    const named = { type: "image", mimeType: "image/png", data: { sha256: pngName } };
+    // A block whose type reads `first`, then `later` on every read after.
+    const shiftingType = (first, later, rest) => {
+      const reads = { count: 0 };
+      return { reads, block: { get type() { reads.count += 1; return reads.count === 1 ? first : later; }, ...rest } };
+    };
+    const promptRefusal = (error) => error instanceof TypeError && error.message === "a durable prompt carries image data as a base64 string";
+    const steerRefusal = (error) => error instanceof TypeError && error.message === "a durable steer carries image data as a base64 string";
+
+    const textFirst = shiftingType("text", "image", { text: "t", mimeType: "image/png", data: png });
+    await session.prompt([textFirst.block], { messageId: "p-text-first" }).result;
+    assert.equal(textFirst.reads.count, 1, "a prompt block's type is read once");
+    assert.deepEqual(await inputOf("p-text-first"), [{ type: "text", text: "t", mimeType: "image/png", data: png }], "the log holds the text block that was checked");
+    const imageFirst = shiftingType("image", "text", { mimeType: "image/png", data: png });
+    await session.prompt([imageFirst.block], { messageId: "p-image-first" }).result;
+    assert.equal(imageFirst.reads.count, 1);
+    assert.deepEqual(await inputOf("p-image-first"), [named], "the image went to the image store");
+    await session.prompt([{ type: "text", text: "t", toJSON: () => image }], { messageId: "p-to-json" }).result;
+    assert.deepEqual(await inputOf("p-to-json"), [named], "an image a toJSON() returns goes to the image store");
+    assert.deepEqual(seen.slice(-2), [[image], [image]]);
+    // A toJSON() on a block's class is read as JSON reads it.
+    class Note { constructor(words) { this.words = words; } toJSON() { return { type: "text", text: this.words }; } }
+    await session.prompt([new Note("from a class")], { messageId: "p-class" }).result;
+    assert.deepEqual(await inputOf("p-class"), [{ type: "text", text: "from a class" }]);
+    assert.throws(() => session.prompt([{ ...image, toJSON: () => ({ ...image, data: 123 }) }]), promptRefusal);
+    assert.throws(() => session.prompt([{ type: "text", text: "t", toJSON: () => ({ type: "image", mimeType: "image/png", data: 123 }) }]), promptRefusal);
+
+    const steerImageFirst = shiftingType("image", "text", { mimeType: "image/png", data: 123 });
+    await assert.rejects(session.steer([steerImageFirst.block]), steerRefusal);
+    assert.equal(steerImageFirst.reads.count, 1, "a steer block's type is read once");
+    const steerTextFirst = shiftingType("text", "image", { text: "s", mimeType: "image/png", data: 123 });
+    await session.steer([steerTextFirst.block], { messageId: "s-text-first" });
+    assert.equal(steerTextFirst.reads.count, 1);
+    assert.deepEqual(await inputOf("s-text-first"), [{ type: "text", text: "s", mimeType: "image/png", data: 123 }]);
+    await assert.rejects(session.steer([{ type: "text", text: "s", toJSON: () => ({ type: "image", mimeType: "image/png", data: 123 }) }]), steerRefusal);
+    await assert.rejects(session.steer([{ type: "image", mimeType: "image/png", data: 123 }]), steerRefusal);
+    await assert.rejects(session.steer([{ type: "image", mimeType: "image/png", data: new Uint8Array(pngBytes) }]), steerRefusal);
+    await session.steer([{ type: "text", text: "s", toJSON: () => image }], { messageId: "s-to-json" });
+    assert.deepEqual(await inputOf("s-to-json"), [named]);
+    let textReads = 0;
+    await session.steer([{ type: "text", get text() { textReads += 1; return textReads === 1 ? "first read" : "later read"; } }], { messageId: "s-getter" });
+    assert.deepEqual(await inputOf("s-getter"), [{ type: "text", text: "first read" }]);
+
+    // A resource block's own object is copied too.
+    const resource = { type: "resource", resource: { uri: "file:///notes.md", text: "as sent" } };
+    const turn = session.prompt([resource], { messageId: "p-resource" });
+    resource.resource.text = "changed";
+    await turn.result;
+    const steerResource = { type: "resource", resource: { uri: "file:///notes.md", text: "steer as sent" } };
+    const steering = session.steer([steerResource], { messageId: "s-resource" });
+    steerResource.resource.text = "changed";
+    await steering;
+    assert.deepEqual(await inputOf("p-resource"), [{ type: "resource", resource: { uri: "file:///notes.md", text: "as sent" } }]);
+    assert.deepEqual(await inputOf("s-resource"), [{ type: "resource", resource: { uri: "file:///notes.md", text: "steer as sent" } }]);
+
+    const images = (await entries()).filter((entry) => entry.k === "input" && Array.isArray(entry.input)).flatMap((entry) => entry.input).filter((block) => block?.type === "image");
+    assert.ok(images.every((block) => typeof block.data?.sha256 === "string"), "every image in the log is named, never base64 or other data");
+  } finally {
+    await agent.close();
+  }
+});
+
 // The durability with a faulty image store: with `fault.lose`, every image
 // reads back as missing; with `fault.corrupt`, every image reads back with
 // its last byte changed; `fault.failWrites` fails that many image writes;
@@ -2158,11 +2318,13 @@ if (durabilityKind === "memory") {
     const faults = { holdNext: false, failAll: false };
     const failing = new Promise((resolve) => { faults.failHeld = resolve; });
     const base = memory();
+    // One backend for every agent on it, as memory() has.
+    let wrapped = null;
     const durability = {
       ...base,
       create() {
         const backend = base.create();
-        return {
+        return wrapped ??= {
           ...backend,
           async session(id) {
             const log = await backend.session(id);
@@ -2214,15 +2376,15 @@ if (durabilityKind === "memory") {
       }),
       defaultDurability: async () => memory(),
     });
-    return { agent: create({ durability }), store: base.create().store, reads, steers, faults };
+    return { agent: create({ durability }), backend: durability.create(), reads, steers, faults };
   };
 
   // The steer readers of the turns running for `session` in this process.
-  const runningSteerReaders = (store, session) => globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([store, session.id]));
+  const runningSteerReaders = (backend, session) => globalThis[Symbol.for("libfx.steerReaders")].unnamed.get(backend)?.get(session.id);
 
   test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
     const steerId = "steer-during-failed-read";
-    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const { agent, backend, reads, steers, faults } = agentWithFailingReads(steerId);
     const session = agent.session();
     const mark = prompted.length;
     const held = holdStep("steady-0");
@@ -2231,7 +2393,7 @@ if (durabilityKind === "memory") {
     let readers;
     try {
       await held.holding;
-      readers = runningSteerReaders(store, session);
+      readers = runningSteerReaders(backend, session);
       assert.equal(readers?.size, 1, "the running turn has one steer reader");
       // A read through the turn's own reader ends every read in flight, so
       // the next read is the one the steer starts.
@@ -2260,14 +2422,14 @@ if (durabilityKind === "memory") {
 
   test("a steer whose log reads all fail still resolves, and the next read that works gives it to the turn", async () => {
     const steerId = "steer-while-reads-fail";
-    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const { agent, backend, reads, steers, faults } = agentWithFailingReads(steerId);
     const session = agent.session();
     const mark = prompted.length;
     const held = holdStep("stalled-0");
     const turn = session.prompt("stalled", { messageId: "stalled" });
     try {
       await held.holding;
-      const [turnReader] = runningSteerReaders(store, session);
+      const [turnReader] = runningSteerReaders(backend, session);
       await turnReader();
       faults.failAll = true;
       const readsBefore = reads.length;
@@ -2427,6 +2589,7 @@ if (durabilityKind === "memory") {
     ]).finally(() => clearTimeout(timer));
     assert.equal(result.stopReason, "error");
     assert.equal(result.error.message, "no engine");
+    assert.equal(result.repeated, true, "the failure is the earlier send's turn, so the retry reports a repeat");
     await agent.close();
   });
 }
@@ -2587,6 +2750,204 @@ test("a turn's end in one store never lets go of a prompt's signal in another st
     await ours.close();
   }
 });
+
+// An AbortSignal whose `letGo` resolves once nothing listens for its abort.
+function watchedSignal() {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let letGoNow;
+  const letGo = new Promise((resolve) => { letGoNow = resolve; });
+  const remove = signal.removeEventListener.bind(signal);
+  signal.removeEventListener = (...args) => {
+    remove(...args);
+    if (getEventListeners(signal, "abort").length === 0) letGoNow();
+  };
+  return { controller, signal, letGo };
+}
+
+// A memory() durability whose backend a test can change, with each session
+// log it opens passed through `wrap`.
+function changedMemory(wrap = (log) => log) {
+  const durability = memory();
+  const backend = durability.create();
+  const sessionOf = backend.session.bind(backend);
+  backend.session = async (id) => wrap(await sessionOf(id));
+  return { durability, backend };
+}
+
+test("a prompt's signal must remove listeners too, as an AbortSignal does", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  assert.throws(() => agent.session().prompt("alpha", { signal: { aborted: false, addEventListener() {} } }), { name: "TypeError", message: "prompt signal must be an AbortSignal" });
+  await agent.close();
+});
+
+test("a signal whose removeEventListener throws stops no worker, and the other prompts of its turn still let theirs go", async () => {
+  const errors = [];
+  const agent = createAgent({ durability: await durabilityFor(), onEvent: (event) => { if (event.type === "session.error" || event.type === "ui.error") errors.push(event); } });
+  const session = agent.session();
+  const held = holdStep("kappa-1");
+  try {
+    const broken = Object.assign(new EventTarget(), { aborted: false });
+    broken.removeEventListener = () => { throw new Error("the signal broke"); };
+    await session.prompt("kappa", { messageId: "turn-k", signal: broken }).accepted;
+    await held.holding;
+    // The same turn, retried with a signal that works.
+    const controller = new AbortController();
+    await session.prompt("kappa", { messageId: "turn-k", signal: controller.signal }).accepted;
+    held.release();
+    assert.equal((await session.prompt("lambda").result).stopReason, "end_turn", "the session goes on");
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0, "the working signal was let go");
+    assert.deepEqual(errors, []);
+  } finally {
+    held.release();
+    await agent.close();
+  }
+});
+
+test("a retried prompt whose turn already ended lets its signal go, though nobody reads it", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  assert.equal((await session.prompt("mu", { messageId: "turn-m" }).result).stopReason, "end_turn");
+  const { signal, letGo } = watchedSignal();
+  await session.prompt("mu", { messageId: "turn-m", signal }).accepted;
+  // The ended turn lets the signal go without anyone reading it.
+  await letGo;
+  await agent.close();
+});
+
+if (durabilityKind === "memory") {
+  test("a prompt whose send fails lets its signal go, and its abort sends no cancel", async () => {
+    const { durability, backend } = changedMemory();
+    const agent = createAgent({ durability });
+    const sent = [];
+    backend.queue.send = async (message) => {
+      sent.push(message);
+      throw new Error("the queue is down");
+    };
+    const { controller, signal, letGo } = watchedSignal();
+    const turn = agent.session().prompt("nu", { signal });
+    await assert.rejects(turn.accepted, /the queue is down/);
+    await letGo;
+    controller.abort();
+    assert.equal(sent.length, 1, "the abort sent nothing");
+    await agent.close();
+  });
+
+  test("a turn whose end line fails to reach the stream still lets its prompt's signal go", async () => {
+    const { durability } = changedMemory((log) => ({
+      ...log,
+      ui: {
+        ...log.ui,
+        async write(lines) {
+          if (lines.some((line) => line.includes('"type":"turn_end"') && line.includes('"messageId":"turn-x"'))) throw new Error("the stream is down");
+          return log.ui.write(lines);
+        },
+      },
+    }));
+    const uiErrors = [];
+    const agent = createAgent({ durability, onEvent: (event) => { if (event.type === "ui.error") uiErrors.push(event); } });
+    const session = agent.session();
+    const controller = new AbortController();
+    await session.prompt("xi", { messageId: "turn-x", signal: controller.signal }).accepted;
+    // The session runs its turns in order, so the unread one ended first.
+    assert.equal((await session.prompt("pi").result).stopReason, "end_turn");
+    assert.equal(uiErrors.length, 1, "the end line's write failed");
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0, "the ended turn holds no signal");
+    await agent.close();
+  });
+
+  test("a steer on one memory() never waits for a turn running on another memory() with the same session id", async () => {
+    const reads = { count: 0 };
+    const ours = createAgent({ durability: changedMemory((log) => ({ ...log, readSince: (cursor) => { reads.count += 1; return log.readSince(cursor); } })).durability });
+    const theirs = createAgent({ durability: memory() });
+    const held = holdStep("rho-1");
+    try {
+      const id = await ours.newSessionId();
+      const turn = ours.session(id).prompt("rho");
+      await held.holding;
+      const before = reads.count;
+      await theirs.session(id).steer("sigma");
+      assert.equal(reads.count, before, "the other store's steer read nothing of ours");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+    } finally {
+      held.release();
+      await theirs.close();
+      await ours.close();
+    }
+  });
+}
+
+if (durabilityKind !== "memory") {
+  test("a store whose prompt signals were all let go keeps no entry for them", async () => {
+    const stores = () => new Set(globalThis[Symbol.for("libfx.turnEndWatchers")]?.named.keys() ?? []);
+    const before = stores();
+    const added = () => [...stores()].filter((store) => !before.has(store));
+    const agent = createAgent({ durability: await durabilityFor() });
+    const session = agent.session();
+    const held = holdStep("tau-1");
+    try {
+      // A turn its worker here ended, which nobody read.
+      await session.prompt("upsilon", { signal: new AbortController().signal }).accepted;
+      assert.equal((await session.prompt("phi").result).stopReason, "end_turn");
+      assert.deepEqual(added(), [], "a turn's end left no entry");
+      // A turn its prompt's signal cancelled.
+      const controller = new AbortController();
+      const turn = session.prompt("tau", { signal: controller.signal });
+      await held.holding;
+      controller.abort();
+      assert.equal((await turn.result).stopReason, "cancelled");
+      assert.deepEqual(added(), [], "an abort left no entry");
+    } finally {
+      held.release();
+      await agent.close();
+    }
+  });
+}
+
+if (durabilityKind === "world" || durabilityKind === "queue") {
+  test("a replaced worker that ends a turn its successor still runs leaves the prompt's signal able to cancel it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-replaced-end-"));
+    dirs.push(dir);
+    const { durability, broker } = await queueWorldAt(dir, durabilityKind === "queue" ? { queueLeases: true, maxDurationMs: 600_000 } : { leaseMs: 60_000, maxDurationMs: 600_000 });
+    let fencedNow;
+    const fenced = new Promise((resolve) => { fencedNow = resolve; });
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+    const second = createAgent({ durability });
+    // Both take deliveries from the World, the first one first.
+    await first.newSessionId();
+    await second.newSessionId();
+    const replaced = holdStep("chi-1");
+    const successor = holdStep("chi-2");
+    try {
+      const controller = new AbortController();
+      const turn = first.session().prompt("chi", { messageId: "turn-chi", signal: controller.signal });
+      await replaced.holding;
+      // The queue gives up on the first worker's process and delivers the
+      // prompt's message again; the second worker continues the turn and
+      // holds its last step.
+      const holders = globalThis[Symbol.for("libfx.liveHolders")];
+      for (const holder of [...holders]) holders.delete(holder);
+      holds.delete("chi-1");
+      const [message] = broker.held((input) => input.messageId === "turn-chi");
+      assert.ok(message, "the prompt's message is still held");
+      broker.lapse(message);
+      await successor.holding;
+      // The first worker's step goes on: its write is refused, and it ends
+      // the turn under its older lease.
+      replaced.release();
+      await fenced;
+      assert.equal(getEventListeners(controller.signal, "abort").length, 1, "the turn still running holds its signal");
+      controller.abort();
+      assert.equal((await turn.result).stopReason, "cancelled");
+    } finally {
+      replaced.release();
+      successor.release();
+      await first.close();
+      await second.close();
+    }
+  });
+}
 
 // A World durability whose session stream reads are counted.
 function countingStreamReads(durability) {

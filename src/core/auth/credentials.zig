@@ -21,6 +21,8 @@ const oauth_transport = @import("oauth_transport.zig");
 const login_plan = @import("plan.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
+const store_file = @import("store.zig");
+const host_target = @import("../hosts/target.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
@@ -295,6 +297,17 @@ pub fn unreadableStoreMessage() []const u8 {
         "fx could not read the stored API key from " ++ keychain_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY."
     else
         "fx could not read the stored API key from " ++ profile_file_backend_label ++ ". A key may be saved but unreadable. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.";
+}
+
+/// Why fx does not read the stored API key's profile file, with the file's
+/// place and the fix for its cause, held in `buffer`, at least
+/// `store_file.fix_text_bytes`. Null when fx reads it, there is none, or the
+/// key is kept in the Keychain.
+pub fn storedKeyRefusalText(buffer: []u8) ?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (native_keychain.mayUseKeychain()) return null;
+    const home = io_mod.homeDir() orelse return null;
+    return store_file.refusalTextIn(buffer, home, profile_paths.api_key_file_name, .secret);
 }
 
 const keychain_prompt_limit_text = std.fmt.comptimePrint("{d}", .{native_keychain.max_prompt_value_bytes});
@@ -670,7 +683,7 @@ fn loadPreferredSource(
         },
         .google_subscription => switch (mode) {
             .stored => loadStoredGoogleCredential(alloc),
-            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed),
+            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed, null),
         },
         .vercel_oidc_token,
         .ai_gateway_api_key,
@@ -697,7 +710,7 @@ pub fn loadSource(
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
         .gemini_api_key => loadGeminiApiKeyCredential(alloc),
-        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
+        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed, null),
         .host_managed, .configured => null,
     };
 }
@@ -997,9 +1010,10 @@ fn loadGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     mode: google_oauth.RefreshMode,
+    expected_account: ?[]const u8,
 ) !?Credential {
     try requireSourceStorage(.google_subscription);
-    var access = (try google_oauth.loadAccess(alloc, transport, mode)) orelse return null;
+    var access = (try google_oauth.loadAccess(alloc, transport, mode, expected_account)) orelse return null;
     defer access.deinit(alloc);
     const token = access.access_token;
     access.access_token = &.{};
@@ -1014,7 +1028,7 @@ fn loadGoogleCredential(
 }
 
 fn loadStoredGoogleCredential(alloc: std.mem.Allocator) !?Credential {
-    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored);
+    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored, null);
 }
 
 fn nonEmptyEnvValue(name: []const u8) ?[]const u8 {
@@ -1102,13 +1116,26 @@ pub fn refreshGrokCredential(
 
 /// Refreshes the saved Google plan login after Gemini rejected `rejected_token`.
 /// Null forces a refresh of the active account regardless of its current token.
+/// With `expected_account`, the active account read inside `google-auth.lock`
+/// must be that one, or it fails with `error.GoogleAccountChanged`.
 pub fn refreshGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     rejected_token: ?[]const u8,
+    expected_account: ?[]const u8,
 ) !?Credential {
     const mode: google_oauth.RefreshMode = if (rejected_token) |token| .{ .replace_rejected = token } else .force;
-    return loadGoogleCredential(alloc, transport, mode);
+    return loadGoogleCredential(alloc, transport, mode, expected_account);
+}
+
+/// Loads the saved Google plan login, refreshing it when due, for a caller
+/// that holds `expected_account`'s login (`refreshGoogleCredential`).
+pub fn loadGoogleCredentialForAccount(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    expected_account: ?[]const u8,
+) !?Credential {
+    return loadGoogleCredential(alloc, transport, .if_needed, expected_account);
 }
 
 fn refreshFxLoginCredentialLocked(
@@ -3060,7 +3087,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     };
     var probe = RefreshProbe{};
     {
-        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token")).?;
+        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token", null)).?;
         defer refreshed.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), probe.calls);
         try std.testing.expectEqual(Source.google_subscription, refreshed.source);

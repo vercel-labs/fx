@@ -22,6 +22,7 @@ from scripts.pgso.model import (
     path_error,
     read_sha256,
     read_text,
+    remove_file,
     resolved,
     text_lines,
     write_text,
@@ -268,7 +269,8 @@ def candidate_runtime_probe_argv(
     toolchain: Toolchain,
     paths: PipelinePaths,
 ) -> tuple[str, ...]:
-    command = candidate_link_argv(toolchain, paths)
+    probe_paths = dataclasses.replace(paths, profile_use_object=paths.candidate / "runtime-probe.o")
+    command = candidate_link_argv(toolchain, probe_paths)
     return (*command[:2], "-###", *command[2:])
 
 
@@ -615,13 +617,37 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     if _version_tuple(toolchain.tools.zig_sdk_version) != _version_tuple(contract.sdk_version):
         raise PgsoError("control SDK does not match the pinned Zig SDK")
-    probe = run_checked(
-        candidate_runtime_probe_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=120,
-        log_path=paths.logs / "candidate-runtime-probe.json",
-    )
+    probe_source = paths.candidate / "runtime-probe.c"
+    probe_object = paths.candidate / "runtime-probe.o"
+    try:
+        write_text(probe_source, "int main(void) { return 0; }\n", "runtime probe stub source")
+        run_checked(
+            (
+                str(toolchain.zig),
+                "cc",
+                "-c",
+                "-target",
+                toolchain.target,
+                "-O2",
+                str(probe_source),
+                "-o",
+                str(probe_object),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=paths.logs / "candidate-runtime-probe-stub.json",
+        )
+        probe = run_checked(
+            candidate_runtime_probe_argv(toolchain, paths),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=120,
+            log_path=paths.logs / "candidate-runtime-probe.json",
+        )
+    finally:
+        remove_file(probe_source, "runtime probe stub source", missing_ok=True)
+        remove_file(probe_object, "runtime probe object", missing_ok=True)
     runtime = parse_compiler_runtime(probe.stdout + "\n" + probe.stderr)
     platform = re.findall(
         r"-platform_version macos (\d+(?:\.\d+)+) (\d+(?:\.\d+)+)",

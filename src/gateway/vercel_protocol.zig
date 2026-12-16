@@ -1030,10 +1030,11 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     try text_utils.writeJsonCompact(value, writer);
 }
 
-/// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
-/// metadata for the assistant unit after core splits a provider-executed reply.
+/// Borrows unchanged replay; otherwise the caller owns the returned
+/// `parts_json`, allocated with `alloc`. Selects metadata for the assistant
+/// unit after core splits a provider-executed reply.
 pub fn selectReplayParts(
-    arena: std.mem.Allocator,
+    alloc: std.mem.Allocator,
     replay: ?types.ProviderReplay,
     calls: []const ToolCall,
     include_text: bool,
@@ -1042,14 +1043,17 @@ pub fn selectReplayParts(
     const source = replay orelse return null;
     if (source.source.provider != .gateway) return error.InvalidProviderState;
     if (source.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, source.parts_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, source.parts_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProviderState,
     };
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidProviderState;
     var selected: std.ArrayList(std.json.Value) = .empty;
-    defer selected.deinit(arena);
+    defer selected.deinit(alloc);
+    // A rewritten part lives as long as the parts it came from, which
+    // `parsed.deinit` frees even when `alloc` is not an arena.
+    const rewrite_arena = parsed.arena.allocator();
     // A part rewritten below makes the selection differ even at the same count.
     var changed = false;
     for (parsed.value.array.items) |part| {
@@ -1065,19 +1069,19 @@ pub fn selectReplayParts(
         } else return error.InvalidProviderState;
         const shows_text = std.mem.eql(u8, kind.string, "reasoning") and (try replayTextSpan(part)) != null;
         if (keep and shows_text and !include_text) {
-            try selected.append(arena, try withoutTextSpan(arena, part));
+            try selected.append(alloc, try withoutTextSpan(rewrite_arena, part));
             changed = true;
         } else if (keep) {
-            try selected.append(arena, part);
+            try selected.append(alloc, part);
         } else if (shows_text and include_text) {
             // A progress update without its signed block is the reply's own words.
-            try selected.append(arena, try textPartFor(arena, (try replayTextSpan(part)).?));
+            try selected.append(alloc, try textPartFor(rewrite_arena, (try replayTextSpan(part)).?));
             changed = true;
         }
     }
     if (selected.items.len == 0) return null;
     if (!changed and selected.items.len == parsed.value.array.items.len) return source;
-    var out: std.Io.Writer.Allocating = .init(arena);
+    var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
@@ -1121,11 +1125,14 @@ test "split provider completion retains metadata with each canonical assistant u
     try std.testing.expectEqualStrings("text", prompt[2].object.get("content").?.array.items[0].object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?.string);
 }
 
-/// The parts hold one provider compaction block and nothing else: an
-/// Anthropic text part marked `compaction` with its signature, or an OpenAI
-/// `openai.compaction` item with its ID. Anything else, such as a reply that
-/// answered instead of compacting, is not a block.
-pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bool {
+/// The parts hold one compaction block of the `expected` provider, whole, and
+/// nothing else, so it goes back to that provider as it came: an Anthropic
+/// text part marked `compaction` with its signature over all of `text`,
+/// which holds more than blanks, or an OpenAI `openai.compaction` item with
+/// its ID and its sealed content. Anything else, such as the other
+/// provider's block or a reply that answered instead of compacting, is not
+/// a block (FXC-4524).
+pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1136,38 +1143,85 @@ pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bo
     const kind = part.object.get("type") orelse return false;
     const options = part.object.get("providerOptions") orelse return false;
     if (kind != .string or options != .object) return false;
-    if (std.mem.eql(u8, kind.string, "text")) {
-        const anthropic = options.object.get("anthropic") orelse return false;
-        if (anthropic != .object) return false;
-        const block_type = anthropic.object.get("type") orelse return false;
-        const signature = anthropic.object.get("signature") orelse return false;
-        return block_type == .string and std.mem.eql(u8, block_type.string, "compaction") and signature == .string and signature.string.len > 0;
+    // A replay refuses any provider's options that are not an object
+    // (`writeReplayMetadata`).
+    for (options.object.values()) |provider_options| if (provider_options != .object) return false;
+    switch (expected) {
+        .anthropic => {
+            if (!std.mem.eql(u8, kind.string, "text")) return false;
+            const span = (replayTextSpan(part) catch return false) orelse return false;
+            if (span.offset != 0 or span.length != text.len) return false;
+            if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return false;
+            const anthropic = options.object.get("anthropic") orelse return false;
+            return isString(anthropic.object.get("type"), "compaction") and nonEmptyString(anthropic.object.get("signature"));
+        },
+        .openai => {
+            if (!std.mem.eql(u8, kind.string, "custom")) return false;
+            if (!isString(part.object.get("kind"), types.ProviderReplay.openai_compaction_kind)) return false;
+            const openai = options.object.get("openai") orelse return false;
+            return nonEmptyString(openai.object.get("itemId")) and nonEmptyString(openai.object.get("encryptedContent"));
+        },
     }
-    if (std.mem.eql(u8, kind.string, "custom")) {
-        const custom_kind = part.object.get("kind") orelse return false;
-        const openai = options.object.get("openai") orelse return false;
-        if (custom_kind != .string or !std.mem.eql(u8, custom_kind.string, types.ProviderReplay.openai_compaction_kind) or openai != .object) return false;
-        const item = openai.object.get("itemId") orelse return false;
-        return item == .string and item.string.len > 0;
-    }
-    return false;
 }
 
+fn isString(value: ?std.json.Value, expected: []const u8) bool {
+    const present = value orelse return false;
+    return present == .string and std.mem.eql(u8, present.string, expected);
+}
+
+fn nonEmptyString(value: ?std.json.Value) bool {
+    const present = value orelse return false;
+    return present == .string and present.string.len > 0;
+}
+
+const anthropic_block_for_test = "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]";
+const openai_block_for_test = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]";
+
 test "only one provider compaction block counts as a block" {
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]"));
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .anthropic, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .openai, openai_block_for_test, ""));
     for ([_][]const u8{
         "[]",
         "not json",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4}]",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"\"}}}]",
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\",\"encryptedContent\":\"x\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\",\"encryptedContent\":\"x\"}}}]",
     }) |parts| {
         errdefer std.debug.print("failed case: {s}\n", .{parts});
-        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .anthropic, parts, "PLUM"));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .openai, parts, "PLUM"));
     }
+}
+
+test "a compaction block that its own model cannot read back whole is not a block" {
+    const alloc = std.testing.allocator;
+    // The other provider's block.
+    try std.testing.expect(!holdsCompactionBlock(alloc, .openai, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, openai_block_for_test, ""));
+    // An OpenAI block whose sealed content is missing, empty, or not text.
+    for ([_][]const u8{
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":null}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"},\"gateway\":\"x\"}}]",
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(alloc, .openai, parts, ""));
+    }
+    // An Anthropic block whose signed text is blank, or that signs only part
+    // of the text, or more than it.
+    for ([_][]const u8{ "", "   ", "\n\t " }) |blank| {
+        const parts = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{blank.len});
+        defer alloc.free(parts);
+        try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, parts, blank));
+    }
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLUMS"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLU"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"offset\":1,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
@@ -1192,35 +1246,32 @@ test "every saved input of the provider_compaction_block fuzz target starts with
 const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
-/// with the identity the provider gave it, or fx refuses the parts as it
-/// refuses any bad replay: never a request without the block.
+/// with the identity the provider gave it: never a request without the
+/// block, and never a replay that fx refuses, which would fail every later
+/// request of the session (FXC-4524).
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
-    if (!holdsCompactionBlock(arena, parts)) return;
+    const text = "summary text";
+    const expected: model_capabilities.ProviderCompaction = for ([_]model_capabilities.ProviderCompaction{ .anthropic, .openai }) |kind| {
+        if (holdsCompactionBlock(arena, kind, parts, if (kind == .anthropic) text else "")) break kind;
+    } else return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = parts };
-    const selected = selectReplayParts(arena, replay, &.{}, true, false) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const selected = try selectReplayParts(arena, replay, &.{}, true, false);
     const messages = [_]ChatMessage{
-        .{ .role = .assistant, .content = "summary text", .provider_replay = selected },
+        .{ .role = .assistant, .content = if (expected == .anthropic) text else "", .provider_replay = selected },
         .{ .role = .user, .content = "next" },
     };
-    const body = buildGatewayRequestBody(arena, "[]", &messages) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const body = try buildGatewayRequestBody(arena, "[]", &messages);
     const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     const content = sent.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
     const kind = block.get("type").?.string;
-    const custom = std.mem.eql(u8, kind, "custom");
-    const provider_key = if (custom) "openai" else "anthropic";
-    const id_key = if (custom) "itemId" else "signature";
+    const provider_key = @tagName(expected);
+    const id_key = if (expected == .openai) "itemId" else "signature";
     const id = block.get("providerOptions").?.object.get(provider_key).?.object.get(id_key).?.string;
     for (content) |part| {
         if (part != .object) continue;
@@ -1293,6 +1344,63 @@ test "a progress update replays as its signed block once, and as plain text when
     const blocks = try Sent.parts(alloc, .{ .role = .assistant, .tool_calls = &calls, .provider_replay = without_text });
     try std.testing.expectEqual(@as(usize, 3), blocks.len);
     try std.testing.expectEqualStrings("sig-note", blocks[1].object.get("providerOptions").?.object.get("anthropic").?.object.get("signature").?.string);
+}
+
+test "selecting a progress update's replay parts frees each part it rewrote, also when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, selectProgressUpdatePartsEachWay, .{});
+}
+
+fn selectProgressUpdatePartsEachWay(alloc: std.mem.Allocator) !void {
+    const replay = types.ProviderReplay{
+        .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" },
+        .parts_json = "[{\"type\":\"reasoning\",\"text\":\"Note.\",\"offset\":0,\"length\":5,\"providerOptions\":{\"anthropic\":{\"signature\":\"sig\"}}},{\"type\":\"text\",\"offset\":5,\"length\":4}]",
+    };
+    for ([_]struct { text: bool, reasoning: bool }{ .{ .text = false, .reasoning = true }, .{ .text = true, .reasoning = false } }) |include| {
+        const maybe_selected = selectReplayParts(alloc, replay, &.{}, include.text, include.reasoning) catch |err| switch (err) {
+            // The allocating writer reports a refused allocation as a failed write.
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        const selected = maybe_selected orelse return error.TestExpectedReplay;
+        alloc.free(selected.parts_json);
+    }
+}
+
+test "a progress update whose saved span is malformed, out of bounds, or out of order is refused, never sent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const content = "Note.Done";
+    const note = "{\"type\":\"reasoning\",\"text\":\"Note.\",\"providerOptions\":{\"anthropic\":{\"signature\":\"sig\"}}";
+    for ([_]struct { parts: []const u8, bad_shape: bool }{
+        .{ .parts = "[" ++ note ++ ",\"offset\":0}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":-1,\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":-5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0.5,\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":\"0\",\"length\":5}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":100000000000000000000}]", .bad_shape = true },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":10}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":10,\"length\":0}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":9223372036854775807,\"length\":9223372036854775807}]", .bad_shape = false },
+        // A gap before the note, and a note over text already sent.
+        .{ .parts = "[" ++ note ++ ",\"offset\":2,\"length\":3}]", .bad_shape = false },
+        .{ .parts = "[{\"type\":\"text\",\"offset\":0,\"length\":5}," ++ note ++ ",\"offset\":3,\"length\":6}]", .bad_shape = false },
+        .{ .parts = "[" ++ note ++ ",\"offset\":0,\"length\":5}," ++ note ++ ",\"offset\":0,\"length\":5}]", .bad_shape = false },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.parts});
+        const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" }, .parts_json = case.parts };
+        const whole = [_]ChatMessage{.{ .role = .assistant, .content = content, .provider_replay = replay }};
+        try std.testing.expectError(error.InvalidProviderState, buildGatewayRequestBody(arena, "[]", &whole));
+        if (case.bad_shape) {
+            try std.testing.expectError(error.InvalidProviderState, selectReplayParts(arena, replay, &.{}, true, false));
+            try std.testing.expectError(error.InvalidProviderState, selectReplayParts(arena, replay, &.{}, false, true));
+            continue;
+        }
+        // Without its signed block, the note's span still has to fit the text.
+        const as_text = [_]ChatMessage{.{ .role = .assistant, .content = content, .provider_replay = try selectReplayParts(arena, replay, &.{}, true, false) }};
+        try std.testing.expectError(error.InvalidProviderState, buildGatewayRequestBody(arena, "[]", &as_text));
+    }
 }
 
 test "an OpenAI compaction block replays as the custom part it came as" {

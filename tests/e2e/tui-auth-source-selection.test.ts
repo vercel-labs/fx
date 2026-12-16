@@ -5168,7 +5168,7 @@ for (const [provider, previousProvider] of [
             await session.sendText("/resume");
             await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
             await session.sendKeys("Enter");
-            await session.waitForText("* session resumed:", TIMEOUT);
+            await session.waitForText("» session resumed:", TIMEOUT);
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
@@ -14454,7 +14454,7 @@ tmuxTest(
     expect(creditsGateway.requests).toEqual([]);
 
     await session.sendText("/credits");
-    await session.waitForText("* credits: balance=42", TIMEOUT);
+    await session.waitForText("» credits: balance=42", TIMEOUT);
 
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       "GET /.well-known/openid-configuration",
@@ -14506,7 +14506,7 @@ tmuxTest(
     await session.sendKeys("C-u");
     await session.sendKeys("C-k");
 
-    await session.waitForText("* credits: balance=42", TIMEOUT);
+    await session.waitForText("» credits: balance=42", TIMEOUT);
     expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(1);
     // The Token Pass check at launch, with the login that was current
     // then, and /credits with the renewed one.
@@ -16277,7 +16277,7 @@ async function showGatewayInstanceBesideCodexFirst() {
   await session.sendText("/resume");
   await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
-  await session.waitForText("* session resumed:", TIMEOUT);
+  await session.waitForText("» session resumed:", TIMEOUT);
   await waitForTrace(tracePath, "check answered");
   return { fx: session, tracePath, creditsBeforeShow, credits: () => credits };
 }
@@ -16313,7 +16313,7 @@ tmuxTest(
     );
     const scrollback = await shown.fx.captureFullScrollback();
     expect(scrollback).not.toContain("Credits are unavailable for the selected provider");
-    expect(scrollback).toContain("* credits: balance=12.50");
+    expect(scrollback).toContain("» credits: balance=12.50");
     expect(shown.credits()).toBe(before + 1);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
@@ -17512,7 +17512,7 @@ async function showInstanceBesideFirst(
   await session.sendText("/resume");
   await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
   await session.sendKeys("Enter");
-  await session.waitForText("* session resumed:", TIMEOUT);
+  await session.waitForText("» session resumed:", TIMEOUT);
   await session.waitForComposer(TIMEOUT);
   await session.sendText("/new");
   await readStatusPanel(session, TIMEOUT, (panel) =>

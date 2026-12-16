@@ -336,7 +336,7 @@ pub const Dashboard = struct {
 
     /// Cancels the fetch in flight and frees everything. Safe to call twice.
     pub fn deinit(self: *Dashboard) void {
-        self.cancel.store(true, .release);
+        self.cancelFetch();
         self.joinWorker();
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -384,13 +384,8 @@ pub const Dashboard = struct {
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         self.is_open = false;
-        if (self.queued_job) |*job| {
-            job.deinit(self.gpa);
-            self.queued_job = null;
-            self.fetch_state.in_flight = false;
-        }
-        if (self.fetch_state.in_flight) self.cancel.store(true, .release);
         self.dropSessionLocked(.no_gateway_sign_in);
+        if (self.fetch_state.in_flight) self.cancel.store(true, .release);
         self.failure = null;
         self.fetch_owed = false;
         self.bump();
@@ -545,25 +540,34 @@ pub const Dashboard = struct {
     /// joins it. For `fx usage`, which stops when its terminal hangs up. A
     /// fetch that runs inline, with no worker, runs to its end.
     pub fn waitForFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) void {
+        if (!self.awaitFetchUnless(stop)) self.cancelFetch();
+        self.joinWorker();
+    }
+
+    /// Waits for the fetch in flight, if any, until `stop` is set or the
+    /// wait is cancelled. Returns whether the fetch ended. Neither cancels
+    /// the fetch nor joins its worker, so an owner of several dashboards can
+    /// cancel every fetch before it joins any (RULES.md R2.4).
+    pub fn awaitFetchUnless(self: *Dashboard, stop: *const std.atomic.Value(bool)) bool {
         self.runQueuedFetch();
         while (self.fetchInFlight()) {
-            if (stop.load(.seq_cst)) {
-                self.cancel.store(true, .release);
-                break;
-            }
+            if (stop.load(.seq_cst)) return false;
             // Completion wakes the caller. Only the external stop flag needs polling.
             self.fetch_done.waitTimeout(self.io(), .{ .duration = .{
                 .raw = .fromMilliseconds(stop_poll_ms),
                 .clock = .awake,
             } }) catch |err| switch (err) {
                 error.Timeout => continue,
-                error.Canceled => {
-                    self.cancel.store(true, .release);
-                    break;
-                },
+                error.Canceled => return false,
             };
         }
-        self.joinWorker();
+        return true;
+    }
+
+    /// Asks the fetch in flight to end at its next look at the cancel.
+    /// Never waits.
+    pub fn cancelFetch(self: *Dashboard) void {
+        self.cancel.store(true, .release);
     }
 
     /// How often `waitForFetchUnless` looks at its stop flag.
@@ -665,7 +669,14 @@ pub const Dashboard = struct {
         self.reloadEntryLocked();
     }
 
+    /// A fetch `inline_fetches` queued has sent nothing yet, so it leaves
+    /// with its sign-in and never sends the token that sign-in dropped.
     fn dropSessionLocked(self: *Dashboard, reason: Unavailable) void {
+        if (self.queued_job) |*job| {
+            job.deinit(self.gpa);
+            self.queued_job = null;
+            self.fetch_state.in_flight = false;
+        }
         if (self.session) |*s| s.deinit(self.gpa);
         self.session = null;
         if (self.partial) |*p| p.owned.deinit();
