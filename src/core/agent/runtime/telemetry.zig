@@ -71,9 +71,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     response_bytes: u32,
     input_tokens: ?u32,
     output_tokens: ?u32,
-    turn_id: u64,
-    step_id: u64,
-    subagent_id: u64,
+    ctx: TraceContext,
     error_name: []const u8,
     terminal_stop_reason: []const u8,
     failure_diagnostics: GatewayFailureDiagnostics,
@@ -88,9 +86,10 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .response_bytes = response_bytes,
         .input_tokens = input_tokens,
         .output_tokens = output_tokens,
-        .turn_id = turn_id,
-        .step_id = step_id,
-        .subagent_id = subagent_id,
+        .turn_id = ctx.turn_id,
+        .step_id = ctx.step_id,
+        .subagent_id = ctx.subagent_id,
+        .chat = ctx.chat,
     };
     call.setModel(model);
     if (provider.len > 0) call.setProvider(provider);
@@ -389,9 +388,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
-    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 1 }, "", "stop", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 2 }, "", "length", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 3 }, "", "missing_provider_finish", .{}, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);

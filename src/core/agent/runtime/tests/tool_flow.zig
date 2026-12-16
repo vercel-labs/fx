@@ -944,6 +944,70 @@ test "a failed sync before a send is traced with its error, and the request neve
     try std.testing.expect(std.mem.find(u8, trace, "synced_before_send") == null);
 }
 
+test "the write that saves a step's calls as running is synced before any of them runs (D124)" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"notes.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "notes" } }};
+    gateway.send_order_to = &hooks;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const order = hooks.sendOrder();
+    const ran = std.mem.findScalar(u8, order, 'X') orelse return error.TestUnexpectedResult;
+    const saved_running = std.mem.findScalarLast(u8, order[0..ran], 'T') orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.findScalar(u8, order[saved_running..ran], 'Y') != null);
+    try expectEachSendSynced(order);
+}
+
+test "a step whose running calls the disk does not sync runs none of them and fails the turn (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"notes.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    // The sync before the first request lands; the next one does not.
+    hooks.session_sync_error = error.ReadOnlyFileSystem;
+    hooks.session_syncs_before_error = 1;
+
+    try std.testing.expectError(error.ReadOnlyFileSystem, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.exec_index);
+    debug_trace.resetForTest();
+    const trace = try readTraceFile(alloc, trace_path, 1 << 20);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "sync_before_tools_failed") != null);
+}
+
 test "a held turn whose restart goes ahead returns TurnYielded" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
@@ -3600,7 +3664,7 @@ fn expectSameInstructions(alloc: std.mem.Allocator, a: []const u8, b: []const u8
 }
 
 /// The request ends with a tool result whose text ends with a rules block
-/// holding `rule`, and no system message follows the instructions (D93).
+/// holding `rule` and fx's repository note after it, and no system message follows the instructions (D93).
 fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -3617,7 +3681,7 @@ fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule:
     const parts = last.get("content").?.array.items;
     const output = parts[parts.len - 1].object.get("output").?.object.get("value").?.string;
     try std.testing.expect(std.mem.find(u8, output, rule) != null);
-    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>\n" ++ builtin_context.repository_rules_note));
 }
 
 /// The request ends with a tool result whose text ends with the reminder

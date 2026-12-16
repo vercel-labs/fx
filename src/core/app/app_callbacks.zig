@@ -1315,7 +1315,6 @@ pub fn Bindings(comptime App: type) type {
             _: ?[]const u8,
             trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
@@ -1324,6 +1323,7 @@ pub fn Bindings(comptime App: type) type {
                 .started_at_ms = io_mod.milliTimestamp(),
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
         }
@@ -1337,7 +1337,6 @@ pub fn Bindings(comptime App: type) type {
             _: ?[]const u8,
             trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
@@ -1346,8 +1345,16 @@ pub fn Bindings(comptime App: type) type {
                 .started_at_ms = io_mod.milliTimestamp(),
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        /// The chat of the agent behind `ctx`, for a tool call's trace record.
+        fn traceChatOfContext(ctx: *anyopaque) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agents.traceChatOf(agent, &appOf(agent).main_agent);
         }
 
         fn agentPublishCommittedFileHandoff(

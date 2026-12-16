@@ -4286,6 +4286,11 @@ fn takeSteeringBoundary(
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (kind == .release) {
+        // As on native: the turn takes nothing here, and a user cancel stays.
+        server.releaseSteeringInterrupt(ctx.state);
+        return .none;
+    }
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4295,7 +4300,11 @@ fn takeSteeringBoundary(
         if (host_steering == .open and host_steering.open.handoff) {
             // As on native: a handoff's interrupt is spent and the turn ends.
             server.noteHostSteeringHandoff(ctx.state);
-            if (kind != .cancelled) return .handoff;
+            if (kind != .cancelled) {
+                // The turn ends with its reply, so the interrupt stops none of its Stop hooks.
+                server.releaseSteeringInterrupt(ctx.state);
+                return .handoff;
+            }
             _ = server.takeSteeringInterrupt(ctx.state);
             return .interrupt;
         }
@@ -4334,7 +4343,9 @@ fn takeSteeringBoundary(
         if (interrupt == .handoff) return .interrupt;
     } else if (kernel and server.steeringHandoffPending(ctx.state)) {
         // A steer that cannot join the turn runs next: the turn ends here, and
-        // its end hands back the steering it did not take.
+        // its end hands back the steering it did not take. The turn ends with
+        // its reply, so a steer's interrupt stops none of its Stop hooks.
+        server.releaseSteeringInterrupt(ctx.state);
         return .handoff;
     }
     // ACP keeps accepting steering until the turn has fully returned: a
@@ -7101,6 +7112,53 @@ test "a libfx steer waits for a step's tool call and cuts the step short once Wo
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
     }
+}
+
+// From #6580's deep review (FXC-4793): the end of a step's tools phase asked a libfx turn to stop for the handoff
+// that waited, and the boundary that handed the turn off kept that cancel, so it stopped the Stop hooks after it.
+test "a libfx boundary that hands the turn off spends the cancel the tools phase's end asked for" {
+    for ([_]worker_runtime.SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try std.testing.expect(!session.steering.requestHandoff(&session.cancel_flag));
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+        try std.testing.expect(session.cancel_flag.load(.seq_cst));
+
+        try std.testing.expectEqual(worker_runtime.SteeringBoundaryResult.handoff, try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, kind));
+        try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+        try std.testing.expect(session.steering.handoffPending());
+    }
+}
+
+// The person's cancel still ends the turn: a handoff boundary leaves it.
+test "a libfx boundary that hands the turn off keeps the person's cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+    _ = session.steering.requestHandoff(&session.cancel_flag);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+    session.steering.cancelForUser(&session.cancel_flag);
+
+    _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
 }
 
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {

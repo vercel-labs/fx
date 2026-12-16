@@ -2,6 +2,7 @@
 //! the terminal, and every shared service; an agent holds none of them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
@@ -21,6 +22,7 @@ const mcp_call_agent = @import("mcp_call_agent.zig");
 const routed_model_mod = @import("routed_model.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
+const diagnostics = @import("../workspace/diagnostics.zig");
 
 /// How many history turns an agent's session keeps in memory.
 pub const max_history_turns: usize = 8;
@@ -228,6 +230,35 @@ pub const Agent = struct {
     profile: profiles.Held = .{},
     /// fx's tools narrowed to `profile`, in its arena, or null for all of them.
     profile_tools: ?tool_set.ToolSet = null,
+    /// An instance's chat number for `/trace` (`diagnostics.openChat`), or 0
+    /// before its first use. Any thread reads it, so a threaded build reaches
+    /// it only atomically; a single-threaded build may lack 64-bit atomics. A
+    /// subagent's work belongs to its instance's chat.
+    trace_chat: u64 = 0,
+
+    /// This instance's chat number, opened on its first use.
+    pub fn traceChat(self: *Agent) u64 {
+        if (comptime builtin.single_threaded) {
+            if (self.trace_chat == 0) self.trace_chat = diagnostics.openChat();
+            return self.trace_chat;
+        }
+        const chat = @atomicLoad(u64, &self.trace_chat, .acquire);
+        if (chat != 0) return chat;
+        const opened = diagnostics.openChat();
+        const raced = @cmpxchgStrong(u64, &self.trace_chat, 0, opened, .acq_rel, .acquire) orelse return opened;
+        diagnostics.closeChat(opened);
+        return raced;
+    }
+
+    /// Closes this instance's chat, as its session ends; its next use opens
+    /// a new one, so the next session's trace never counts this one's work.
+    pub fn closeTraceChat(self: *Agent) void {
+        const chat = if (comptime builtin.single_threaded) taken: {
+            defer self.trace_chat = 0;
+            break :taken self.trace_chat;
+        } else @atomicRmw(u64, &self.trace_chat, .Xchg, 0, .acq_rel);
+        if (chat != 0) diagnostics.closeChat(chat);
+    }
 
     /// Waits until this agent's worker thread ended, or until the awake-clock
     /// time `deadline_ms` passed. Returns whether it ended, and then joins it,

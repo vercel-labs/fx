@@ -10,6 +10,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_model_len: usize = 64;
 pub const max_error_len: usize = 48;
@@ -60,6 +61,9 @@ pub const NetworkCall = struct {
     turn_id: u64 = 0,
     step_id: u64 = 0,
     subagent_id: u64 = 0,
+    /// The chat whose work sent the call (`diagnostics.openChat`); 0 when
+    /// the sender named none.
+    chat: u64 = 0,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     error_buf: [max_error_len]u8 = @splat(0),
@@ -232,10 +236,9 @@ var failures: [failure_ring_capacity]NetworkCall = std.mem.zeroes([failure_ring_
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
+/// Totals since fx started, and since each chat opened. Unlike the ring,
+/// these never evict: the /trace report must answer "did anything fail all
+/// session" even after the window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     ok_calls: u64 = 0,
@@ -252,6 +255,8 @@ pub const turn_rollup_capacity: usize = 16;
 
 pub const TurnRollup = struct {
     turn_id: u64 = 0,
+    /// The chat of the turn's first call.
+    chat: u64 = 0,
     calls: u32 = 0,
     error_calls: u32 = 0,
     subagent_calls: u32 = 0,
@@ -260,6 +265,8 @@ pub const TurnRollup = struct {
 };
 
 var lifetime: LifetimeStats = .{};
+/// The same totals for each open chat, so a chat's trace counts only its own calls.
+var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 var turn_rollups: [turn_rollup_capacity]TurnRollup = @splat(.{});
 var turn_rollup_count: usize = 0;
 
@@ -281,11 +288,10 @@ pub fn record(call: NetworkCall) void {
 }
 
 fn recordLifetime(call: NetworkCall) void {
-    lifetime.total_calls += 1;
-    if (call.isError()) lifetime.error_calls += 1 else lifetime.ok_calls += 1;
-    lifetime.total_duration_ms += call.duration_ms;
+    addCall(&lifetime, call);
+    chat_lifetimes.add(call.chat, addCall, call);
     if (call.turn_id == 0) return;
-    const rollup = turnRollupFor(call.turn_id);
+    const rollup = turnRollupFor(call.turn_id, call.chat);
     rollup.calls += 1;
     if (call.isError()) rollup.error_calls += 1;
     if (call.subagent_id != 0) rollup.subagent_calls += 1;
@@ -297,7 +303,17 @@ fn recordLifetime(call: NetworkCall) void {
     }
 }
 
-fn turnRollupFor(turn_id: u64) *TurnRollup {
+fn addCall(stats: *LifetimeStats, call: NetworkCall) void {
+    stats.total_calls += 1;
+    if (call.isError()) stats.error_calls += 1 else stats.ok_calls += 1;
+    stats.total_duration_ms += call.duration_ms;
+}
+
+fn addEvictedTurn(stats: *LifetimeStats, _: void) void {
+    stats.evicted_turns += 1;
+}
+
+fn turnRollupFor(turn_id: u64, chat: u64) *TurnRollup {
     var oldest: usize = 0;
     var i: usize = 0;
     while (i < turn_rollup_count) : (i += 1) {
@@ -306,11 +322,12 @@ fn turnRollupFor(turn_id: u64) *TurnRollup {
     }
     if (turn_rollup_count < turn_rollup_capacity) {
         defer turn_rollup_count += 1;
-        turn_rollups[turn_rollup_count] = .{ .turn_id = turn_id };
+        turn_rollups[turn_rollup_count] = .{ .turn_id = turn_id, .chat = chat };
         return &turn_rollups[turn_rollup_count];
     }
     lifetime.evicted_turns += 1;
-    turn_rollups[oldest] = .{ .turn_id = turn_id };
+    chat_lifetimes.add(turn_rollups[oldest].chat, addEvictedTurn, {});
+    turn_rollups[oldest] = .{ .turn_id = turn_id, .chat = chat };
     return &turn_rollups[oldest];
 }
 
@@ -319,6 +336,31 @@ pub fn lifetimeStats() LifetimeStats {
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
     return lifetime;
+}
+
+/// Starts counting the calls of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.open(chat);
+}
+
+/// Stops counting the calls of `chat`; its records stay until newer ones replace them.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.close(chat);
+}
+
+/// `chat`'s totals since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatLifetimeStats(chat: u64) ?LifetimeStats {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_lifetimes.get(chat);
 }
 
 /// Copies up to `out.len` most recent turn rollups, ascending by turn id.
@@ -379,6 +421,7 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
+    chat_lifetimes.clear();
     turn_rollups = @as([turn_rollup_capacity]TurnRollup, @splat(.{}));
     turn_rollup_count = 0;
 }

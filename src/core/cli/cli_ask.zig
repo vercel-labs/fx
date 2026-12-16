@@ -1304,9 +1304,15 @@ const AskContext = struct {
         self.v2_store = session_adapter.Store.openFromEnv(self.alloc) catch |err| {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
             debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
-            try self.writeStderr("fx ask: warning: session persistence unavailable; error=");
-            try self.writeStderr(@errorName(err));
-            try self.writeStderr("; continuing without saving\n");
+            var warning_buf: [160]u8 = undefined;
+            const warning = std.mem.print(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
+                "session persistence unavailable; continuing without saving";
+            try self.writeStderr("fx ask: warning: ");
+            try self.writeStderr(warning);
+            try self.writeStderr("\n");
+            // A script reads in `notices` that this run keeps no session to
+            // resume, as a person reads it on stderr.
+            recordNotice(self, "session", "warning", warning);
             return;
         };
         errdefer {
@@ -10871,6 +10877,52 @@ test "saved ask allocation failures keep managed borrows owned" {
             failing.freed_bytes,
         );
     }
+}
+
+test "an ask whose session store is unavailable keeps its warning in the --json notices" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    var blocker = try tmp.dir.createFile(io_mod.getIo(), "home/.fx", .{});
+    blocker.close(io_mod.getIo());
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const test_home = try TestAskHome.install(alloc, home);
+    defer test_home.deinit();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(
+            &stdout_capture,
+            &stderr_capture,
+            testPresentKeyStartup,
+        ),
+        workspace,
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    try ctx.initializeSessionStores();
+
+    try std.testing.expectEqualStrings(
+        "fx ask: warning: session persistence unavailable; error=SessionPathUnsafe; continuing without saving\n",
+        stderr_capture.bytes.items,
+    );
+    try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+    const notice = ctx.notice_log.items.items[0];
+    try std.testing.expectEqualStrings("session", notice.topic);
+    try std.testing.expectEqualStrings("warning", notice.tone);
+    try std.testing.expectEqualStrings("session persistence unavailable; error=SessionPathUnsafe; continuing without saving", notice.text);
 }
 
 test "saved ask classifies unsafe store failure by request mode" {

@@ -147,6 +147,41 @@ function fileParts(body) {
   await agent.close();
 }
 
+// Each prompt block is read once, so what is checked is what is sent: an
+// accessor can answer one way when checked and another way after.
+{
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model" });
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const result = await runPrompt(agent, [
+    Object.defineProperties({}, { type: once("text.type", "text", "image"), text: once("text", "first text", "later text") }),
+    Object.defineProperties({}, {
+      type: once("resource.type", "resource", "text"),
+      resource: once("resource", Object.defineProperties({}, {
+        uri: once("uri", "file:///first.md", "file:///later.md"),
+        text: once("resource.text", "first resource", "later resource"),
+      }), undefined),
+    }),
+    Object.defineProperties({}, {
+      type: once("image.type", "image", "text"),
+      data: once("data", pngData, resizedPng),
+      mimeType: once("mimeType", "image/png", "image/webp"),
+      sourceRef: once("sourceRef", undefined, "uploads:later"),
+    }),
+  ]);
+  assert.equal(result.stopReason, "end_turn");
+  const sent = JSON.stringify(gateway.state.chatBodies[0].prompt);
+  for (const word of ["first text", "file:///first.md", "first resource"]) assert.ok(sent.includes(word), `the request holds ${word}`);
+  assert.ok(!sent.includes("later"), "nothing read after the check was sent");
+  assert.deepEqual(fileParts(gateway.state.chatBodies[0]), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.ok(Object.values(reads).every((count) => count === 1), `each property was read once: ${JSON.stringify(reads)}`);
+  await agent.close();
+}
+
 // Blob and File use their own media types and share the base64 wire format
 // and the kernel's byte-sniffing path on both backends.
 {

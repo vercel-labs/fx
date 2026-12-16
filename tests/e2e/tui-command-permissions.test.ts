@@ -2251,6 +2251,68 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI Cmd+X pressed while a Cmd+C copy runs cuts once that copy lands, and a press past it is refused with a note",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // Each copy notes its start, waits while the test holds it (well under
+      // fx's 2 second limit), then appends what it read and a line break.
+      const started = join(root.root, "started.txt");
+      const hold = join(root.root, "hold");
+      const copied = join(root.root, "copied.txt");
+      writeFileSync(hold, "");
+      installClipboardFixture(root, [
+        "#!/bin/sh",
+        `echo started >> '${started}'`,
+        `i=0; while [ -f '${hold}' ] && [ $i -lt 150 ]; do sleep 0.01; i=$((i+1)); done`,
+        `cat >> '${copied}'; printf '\\n' >> '${copied}'`,
+      ].join("\n") + "\n");
+      const gateway = startDynamicFakeGateway(async () => finalText("unused"));
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      const starts = () => (existsSync(started) ? readFileSync(started, "utf8").split("\n").filter(Boolean).length : 0);
+      const copies = () => (existsSync(copied) ? readFileSync(copied, "utf8") : "");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("composer selection text");
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+C, whose copy the test holds.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      expect(await waitForCondition(() => starts() === 1, TIMEOUT)).toBe(true);
+
+      // Cmd+A and Cmd+X while that copy runs: the cut waits for it. A third
+      // press, Cmd+C, finds one press waiting and is refused, and its note
+      // shows that fx read the keys before it while the copy still ran.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      await activeSession.waitForText("already copying to clipboard", TIMEOUT);
+      expect(starts()).toBe(1);
+
+      // Once the copy lands, the cut copies the same text and leaves the composer empty.
+      rmSync(hold);
+      expect(await waitForCondition(() => copies() === "composer selection text\ncomposer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForPane((pane) => !pane.includes("composer selection text"), TIMEOUT);
+      expect(starts()).toBe(2);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps a failed call whole after later calls fill the window",
     async () => {
       const configuredShell = userInfo().shell ?? "";
@@ -3601,7 +3663,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI trace reports a temp folder it cannot write and a last-shutdown report it cannot read",
+    "TUI trace goes to fx's traces folder when the temp folder fails, names the temp folder when both fail, and reads a damaged last-shutdown report",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([finalText("TRACE_FAULT_READY")]);
@@ -3628,9 +3690,36 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      await runFailingTrace(activeSession, TIMEOUT);
-      expect(await activeSession.captureFullScrollback()).toContain("Could not create trace.");
+      // fx heals a temp folder it cannot write: the trace goes to its own private traces folder.
+      // The helper lists the folder before it sends /trace, so the folder is there, but open to others; fx makes it
+      // private before it writes there.
+      const fallback = join(root.home, ".fx", "traces");
+      mkdirSync(fallback, { mode: 0o755 });
+      const healed = await runTrace(activeSession, fallback, TIMEOUT);
+      expect(healed.path.startsWith(`${fallback}/fx-trace-`)).toBe(true);
+      expect(statSync(fallback).mode & 0o777).toBe(0o700);
+      expect(await activeSession.captureFullScrollback()).not.toContain("Could not create trace");
       expect(existsSync(tmpDir)).toBe(false);
+
+      // With that folder blocked too, the status line names the temp folder's cause, and the transcript keeps the
+      // folder and the fix.
+      rmSync(fallback, { recursive: true, force: true });
+      writeFileSync(fallback, "not a folder");
+      const fix = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+      const compact = (text: string) => text.replace(/\s+/g, "");
+      await runFailingTrace(activeSession, TIMEOUT);
+      let scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp folder does not exist.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: the folder does not exist. ${fix}`));
+      expect(existsSync(tmpDir)).toBe(false);
+
+      // A file where the folder should be is named as such.
+      writeFileSync(tmpDir, "not a folder");
+      await runFailingTrace(activeSession, TIMEOUT);
+      scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp path is not a folder.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: it is not a folder. ${fix}`));
+      rmSync(tmpDir);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
@@ -3656,7 +3745,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
     },
-    TIMEOUT,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
