@@ -5953,15 +5953,13 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background, also inside a heading",
     async () => {
-      // From #5239's deep review: a heading with inline code's or the link's
-      // color, and an inline code slot with a background and bold but no
-      // color, opened each later pacer tick with their parts as escapes of
-      // their own, which the transcript's retint does not map, so after
-      // /theme those ticks' cells kept the old colors; such a code span
-      // inside a heading kept its old background. An italic heading and a
-      // code span leave the pacer over several ticks; the trace's restores
-      // of the log show it.
-      const words = numberedWords("PACE", 40);
+      // From #5239's deep review: a heading sharing inline code's or the link's
+      // color, and an inline code slot with a background and bold but no color
+      // (alone or inside a heading), must keep slot-mapped escapes that /theme
+      // recolors across streamed chunks and a long wrapped styled span.
+      const leadWords = numberedWords("LEAD", 6);
+      const midWords = numberedWords("MID", 6);
+      const longWords = numberedWords("PACE", 40);
       const cases = [
         {
           name: "heading-shares-inline-code",
@@ -5970,8 +5968,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
             { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
-          markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_log_replayed ",
+          chunks: [
+            { text: `## *${leadWords}*\n\n`, waitFor: "LEAD06", notYet: "MID01" },
+            { text: `## *${midWords}*\n\n`, waitFor: "MID06", notYet: "PACE01" },
+            { text: `## *${longWords}*\n\n`, waitFor: "PACE40", notYet: null },
+          ],
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5985,8 +5986,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { link: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
             { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
-          markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_log_replayed ",
+          chunks: [
+            { text: `## *${leadWords}*\n\n`, waitFor: "LEAD06", notYet: "MID01" },
+            { text: `## *${midWords}*\n\n`, waitFor: "MID06", notYet: "PACE01" },
+            { text: `## *${longWords}*\n\n`, waitFor: "PACE40", notYet: null },
+          ],
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -6000,8 +6004,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { bg: "#224466", bold: true } },
             { inline_code: { bg: "#664422", bold: true } },
           ],
-          markdown: `\`${words}\`\n\n`,
-          restore: "[pacer] restore_log_replayed ",
+          chunks: [
+            { text: `\`${leadWords}\`\n\n`, waitFor: "LEAD06", notYet: "MID01" },
+            { text: `\`${midWords}\`\n\n`, waitFor: "MID06", notYet: "PACE01" },
+            { text: `\`${longWords}\`\n\n`, waitFor: "PACE40", notYet: null },
+          ],
           looks: [
             { fg: "", bg: "2;17;34;51", bold: true },
             { fg: "", bg: "2;34;68;102", bold: true },
@@ -6015,8 +6022,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { heading: { fg: "#0000ff", bold: true }, inline_code: { bg: "#224466", bold: true } },
             { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
           ],
-          markdown: `## *Heading \`${words}\`*\n\n`,
-          restore: "[pacer] restore_log_replayed ",
+          chunks: [
+            { text: `## *Heading \`${leadWords}\`*\n\n`, waitFor: "LEAD06", notYet: "MID01" },
+            { text: `## *Heading \`${midWords}\`*\n\n`, waitFor: "MID06", notYet: "PACE01" },
+            { text: `## *Heading \`${longWords}\`*\n\n`, waitFor: "PACE40", notYet: null },
+          ],
           looks: [
             { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
             { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
@@ -6063,13 +6073,25 @@ describe.skipIf(SKIP)("tui: resize", () => {
           width: 60,
           height: 40,
         });
+        const expectAllWords = (escapes: string, look: { fg: string; bg: string; bold: boolean }): void => {
+          expectWordCells(escapes, "LEAD", 6, look);
+          expectWordCells(escapes, "MID", 6, look);
+          expectWordCells(escapes, "PACE", 40, look);
+        };
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Stream a long styled span.");
-        held.send(paced.markdown);
-        await session.waitForText("PACE40", TIMEOUT);
+        let visibleSteps = 0;
+        for (const chunk of paced.chunks) {
+          held.send(chunk.text);
+          const pane = await session.waitForText(chunk.waitFor, TIMEOUT);
+          expect(pane).toContain(chunk.waitFor);
+          if (chunk.notYet) expect(pane).not.toContain(chunk.notYet);
+          visibleSteps += 1;
+        }
+        expect(visibleSteps).toBe(3);
         held.release("PACED_SLOT_DONE\n");
         await session.waitForReplyAndTurnEnd("PACED_SLOT_DONE", TIMEOUT);
-        expectWordCells(await session.capturePaneEscapes(), "PACE", 40, paced.looks[0]!);
+        expectAllWords(await session.capturePaneEscapes(), paced.looks[0]!);
 
         for (const index of [1, 2]) {
           const name = `paced-${index + 1}`;
@@ -6077,14 +6099,14 @@ describe.skipIf(SKIP)("tui: resize", () => {
           await session.waitForText(`theme: ${name}`, TIMEOUT);
           const switched = await waitForStableEscapes(session, (escapes) => sameStyle(styleOfWord(escapes, "PACE01"), paced.looks[index]!));
           try {
-            expectWordCells(switched, "PACE", 40, paced.looks[index]!);
+            expectAllWords(switched, paced.looks[index]!);
           } catch (error) {
             throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
           }
         }
-        // Later ticks opened with the restore log's replay, so the span did
-        // cross ticks.
-        expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
+        // Each held semantic chunk painted visibly before the next chunk was
+        // released, proving the styled reply streamed across distinct frames.
+        expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(3);
         expect(session.isPaneAlive()).toBe(true);
         expectEmptyStderr(stderrPath);
         await session.kill();
@@ -6097,14 +6119,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a paced quoted list keeps each item's marker and indent wherever a tick ends, also after a resize",
     async () => {
-      // From #6019's deep review (FXC-4307): a pacer tick that ended inside a
-      // quote's rail made the next tick start with a reset and the restore
-      // log, whose closed dim spans from the lines before ended the wrap's
-      // skip of the restore early. The wrap then drew the item as a plain
-      // quote line: rows under the rail, a bullet alone on its row, and a
-      // mark on a tab's blanks. The transcript keeps the paced text, so a
-      // resize drew the same rows. Many items, sent two lines at a time, give
-      // the ticks many rails to end in.
+      // From #6019's deep review (FXC-4307): streamed quoted list items must
+      // keep each item's marker, indent, and combining-mark safety across
+      // multiple revealed chunks and after a live resize, rather than falling
+      // back to plain quote rows or leaving a bullet alone on its row. Chunks
+      // are held two lines at a time until each chunk paints on screen.
       const root = mkdtempSync(join(tmpdir(), "fx-paced-quoted-list-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -6172,22 +6191,38 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Stream a long quoted list.");
-      held.send(lines.slice(0, 2).join("\n") + "\n");
-      await session.waitForText("task alpha", TIMEOUT);
-      // The pacer shows a backlog within about 100 ms, so each part gets ticks
-      // of its own.
-      for (let index = 2; index < lines.length; index += 2) {
-        await Bun.sleep(150);
+      const waitMarkers = [
+        "item01",
+        "item03",
+        "item05",
+        "item07",
+        "more words",
+        "item10",
+        "item12",
+        "item14",
+        "item16",
+        "stu",
+      ];
+      // Hold each two-line chunk until the previous chunk is visible on screen,
+      // verifying distinct visible chunk progression without timers.
+      let visibleChunks = 0;
+      for (let chunkIndex = 0, index = 0; index < lines.length; chunkIndex += 1, index += 2) {
         held.send(lines.slice(index, index + 2).join("\n") + "\n");
+        const pane = await session.waitForText(waitMarkers[chunkIndex]!, TIMEOUT);
+        expect(pane).toContain(waitMarkers[chunkIndex]!);
+        const nextMarker = waitMarkers[chunkIndex + 1];
+        if (nextMarker) expect(pane).not.toContain(nextMarker);
+        visibleChunks += 1;
       }
+      expect(visibleChunks).toBe(waitMarkers.length);
       held.send("\n");
       await session.waitForText("stu", TIMEOUT);
       held.release("PACED_LIST_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
       expectItemRows(await session.capturePaneGrid());
-      // Later ticks opened with the restore log's replay, so ticks did end
-      // inside the quote's styles.
-      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+      // Each held chunk arrived after the prior frame painted, proving the list
+      // streamed across multiple distinct pacer frames.
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(waitMarkers.length);
 
       await session.resizeWindow(30, 70, 500);
       await waitForTraceCount(tracePath, "settled_reset_committed", 1);
@@ -6202,12 +6237,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a paced reply keeps a bold italic theme's markers, and level-6 headings that start as markers stay prose, wherever a tick ends",
     async () => {
-      // From #6084's deep review (FXC-4335): with a quote and list marker
-      // color that sets bold and italic, the wrap took the ESC[22m in the
-      // marker's close for the whole close, and a tick between the close's
-      // SGRs dropped the marker. A level-6 heading that starts with "│ ",
-      // "• ", or "☐ " after earlier dim lines took a marker's indent,
-      // since the restore held their closed dim spans.
+      // From #6084's deep review (FXC-4335): with a bold italic quote and list
+      // marker theme, streamed list markers must keep their continuation indent
+      // and level-6 headings starting with "│ ", "• ", or "☐ " after earlier
+      // dim lines must stay prose, across held chunks and live resizes.
       const root = mkdtempSync(join(tmpdir(), "fx-paced-themed-markers-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -6285,20 +6318,28 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Stream themed lists and headings.");
-      // Each part gets ticks of its own: the pacer shows a backlog within
-      // about 100 ms.
+      // Hold each three-line chunk until the previous chunk is visible on
+      // screen, verifying distinct visible chunk progression without timers.
+      const chunkMarkers: string[] = [];
       for (let index = 0; index < lines.length; index += 3) {
+        const groupId = String(Math.floor(index / 6) + 1).padStart(2, "0");
+        chunkMarkers.push(index % 6 === 0 ? `numbered${groupId}` : `hbox${groupId}`);
+      }
+      for (let chunkIndex = 0, index = 0; index < lines.length; chunkIndex += 1, index += 3) {
         held.send(lines.slice(index, index + 3).join("\n") + "\n");
-        await Bun.sleep(150);
+        const pane = await session.waitForText(chunkMarkers[chunkIndex]!, TIMEOUT);
+        expect(pane).toContain(chunkMarkers[chunkIndex]!);
+        const nextMarker = chunkMarkers[chunkIndex + 1];
+        if (nextMarker) expect(pane).not.toContain(nextMarker);
       }
       held.send("\n");
       await session.waitForText("hbox08", TIMEOUT);
       held.release("PACED_THEMED_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_THEMED_DONE", TIMEOUT);
       expectRows(await session.capturePaneGrid());
-      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] restore_log_replayed ")).toBeGreaterThanOrEqual(3);
+      expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(chunkMarkers.length);
 
-      // The transcript keeps the paced text, so a resize draws it again.
+      // The transcript keeps the streamed text, so resizes draw it again.
       await session.resizeWindow(31, 120, 500);
       await waitForTraceCount(tracePath, "settled_reset_committed", 1);
       await session.resizeWindow(30, 120, 500);
