@@ -114,11 +114,11 @@ pub fn login(s: Status) ?[]const u8 {
     return if (holdsSavedLogin(s)) "saved" else null;
 }
 
-/// The `tools` count of `fx mcp list --json`: the count of a ready server, and of an idle one once fx knows its
-/// list; null otherwise.
+/// The `tools` count of `fx mcp list --json`: the count of a ready server once its first list came, and of an idle
+/// one once fx knows its list; null otherwise.
 pub fn toolCount(s: Status) ?usize {
     return switch (wordOf(s)) {
-        .ready => s.tools,
+        .ready => if (firstListPending(s)) null else s.tools,
         .idle => if (s.tools_known) s.tools else null,
         else => null,
     };
@@ -194,8 +194,9 @@ fn writeWords(w: *Writer, s: Status, form: Form) Writer.Error!void {
 }
 
 /// `· 3 tools`, and a refused newest list: `· tool list refused` with no list served, else
-/// `· 3 tools · newer list refused`.
+/// `· 3 tools · newer list refused`. No count while the first list is on its way, since fx doesn't know it yet.
 fn writeReadyFacts(w: *Writer, s: Status) Writer.Error!void {
+    if (firstListPending(s)) return;
     if (s.tools_error == null) return writeCount(w, s.tools);
     if (s.tools == 0) return w.print("{s}{s}", .{ separator, faultText(s, .tool_list, .whole) });
     try writeCount(w, s.tools);
@@ -289,6 +290,12 @@ fn with(base: Status, change: anytype) Status {
     return s;
 }
 
+/// A ready server's first tool list is on its way (`Status.tools_pending`): its `tools` says 0 only because none came
+/// yet. After a refused list, the refusal is what fx knows.
+fn firstListPending(s: Status) bool {
+    return s.tools_pending and s.tools == 0 and s.tools_error == null;
+}
+
 const refused_words = "the server answered the list with HTTP 403";
 const unavailable_words = "the server answered the list with HTTP 503, which is temporary";
 
@@ -302,8 +309,10 @@ test "each status has one row, one JSON status, a login only when idle with one 
         .{ .s = with(stdio, .{ .state = .ready, .tools = 3, .tools_known = true }), .row = "ready · 3 tools", .token = "ready", .tools = 3 },
         .{ .s = with(http, .{ .state = .ready, .tools = 1, .tools_known = true }), .row = "ready · 1 tool", .token = "ready", .tools = 1 },
         .{ .s = with(http, .{ .state = .ready, .tools = 0, .tools_known = true }), .row = "ready · 0 tools", .token = "ready", .tools = 0 },
-        // The first list is on its way: ready counts what it has.
-        .{ .s = with(stdio, .{ .state = .ready, .tools_pending = true }), .row = "ready · 0 tools", .token = "ready", .tools = 0 },
+        // The first list is on its way: fx doesn't know the count yet, so it says none.
+        .{ .s = with(stdio, .{ .state = .ready, .tools_pending = true }), .row = "ready", .token = "ready" },
+        // A refused first list stays what fx knows while it lists again.
+        .{ .s = with(http, .{ .state = .ready, .tools_pending = true, .tools_error = refused_words }), .row = "ready · tool list refused", .token = "ready", .tools = 0 },
         // fx refused the newest list: the refusal keeps its facts.
         .{ .s = with(http, .{ .state = .ready, .tools_error = refused_words }), .row = "ready · tool list refused", .token = "ready", .tools = 0 },
         .{ .s = with(http, .{ .state = .ready, .tools = 3, .tools_known = true, .tools_error = refused_words }), .row = "ready · 3 tools · newer list refused", .token = "ready", .tools = 3 },

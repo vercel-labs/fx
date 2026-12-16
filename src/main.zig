@@ -9718,18 +9718,58 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     try std.testing.expect(owned.requester == null);
 }
 
-/// Gives `agent` a prompt that passed its credential check and waits, as one waiting for its skill refresh does.
-/// Stands in for an agent's worker busy with another turn until `done` is
-/// set, so work an admission queues for the agent starts no thread of its
-/// own and stays queued. A test spawns it as the agent's worker thread.
+/// Stands in for an agent's worker busy with another turn until it is let
+/// go, so work an admission queues for the agent starts no thread of its own
+/// and stays queued. `deinit` joins the thread when no close did, so a test
+/// that fails before its close never leaves the thread running on the
+/// test's stack (R3.9).
 const BusyTestWorker = struct {
     done: std.Io.Event = .unset,
+    /// The agent whose worker thread this is, until a close joins it and frees the agent.
+    agent: ?*agents.Agent = null,
+
+    fn start(self: *BusyTestWorker, agent: *agents.Agent) !void {
+        agent.worker_thread = try std.Thread.spawn(.{}, run, .{self});
+        self.agent = agent;
+    }
 
     fn run(self: *BusyTestWorker) void {
         self.done.waitUncancelable(io_mod.getIo());
     }
+
+    /// Lets the worker end, then closes `child`, which joins the thread.
+    fn closeInstance(self: *BusyTestWorker, app: *App, child: *app_agents_runtime.ChildAgent) !void {
+        self.done.set(io_mod.getIo());
+        try App.AgentsAppRuntime.closeInstance(app, child);
+        self.agent = null;
+    }
+
+    fn deinit(self: *BusyTestWorker) void {
+        self.done.set(io_mod.getIo());
+        const agent = self.agent orelse return;
+        const thread = agent.worker_thread orelse return;
+        thread.join();
+        agent.worker_thread = null;
+    }
 };
 
+test "a test that fails before its close still joins its busy worker" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    {
+        var busy: BusyTestWorker = .{};
+        try busy.start(&second.agent);
+        defer busy.deinit();
+        // The test fails here, before its close, and `busy` leaves scope.
+    }
+    try std.testing.expect(second.agent.worker_thread == null);
+}
+
+/// Gives `agent` a prompt that passed its credential check and waits, as one waiting for its skill refresh does.
 fn giveTestAdmittedPrompt(alloc: Allocator, agent: *agents.Agent, turn_id: u64) !void {
     agent.submission.pending = .{
         .draft = .{ .turn_id = turn_id, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} },
@@ -10181,16 +10221,15 @@ test "a close does not count the prompts the off-screen pass already queued as n
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     var busy: BusyTestWorker = .{};
-    second.agent.worker_thread = try std.Thread.spawn(.{}, BusyTestWorker.run, .{&busy});
-    defer busy.done.set(io_mod.getIo());
+    try busy.start(&second.agent);
+    defer busy.deinit();
 
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
     try std.testing.expectEqual(input_submit_runtime.PendingPhase.queued, second.agent.submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
     try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
 
-    busy.done.set(io_mod.getIo());
-    try App.AgentsAppRuntime.closeInstance(&app, second);
+    try busy.closeInstance(&app, second);
 
     // The worker had both prompts, so neither is one that had not started, and the close says it had them queued.
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
@@ -10739,15 +10778,14 @@ test "closing an instance counts the queued prompts whose accepted-input write f
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     var busy: BusyTestWorker = .{};
-    second.agent.worker_thread = try std.Thread.spawn(.{}, BusyTestWorker.run, .{&busy});
-    defer busy.done.set(io_mod.getIo());
+    try busy.start(&second.agent);
+    defer busy.deinit();
 
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
     try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
     for (second.agent.worker.queued_prompts.items) |queued| try std.testing.expectEqual(@as(?u64, null), queued.input_id);
 
-    busy.done.set(io_mod.getIo());
-    try App.AgentsAppRuntime.closeInstance(&app, second);
+    try busy.closeInstance(&app, second);
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
