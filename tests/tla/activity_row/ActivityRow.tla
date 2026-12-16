@@ -30,6 +30,11 @@
 (* turn's phase for the request that will read it (app_worker_runtime.zig  *)
 (* `append_user_feedback`): Steer.                                         *)
 (*                                                                         *)
+(* A step after a tool begins with a working update. The screen keeps      *)
+(* Running for it until the step shows its own phase, so a burst of calls  *)
+(* never flips Running, Working, Running (activity_status.zig              *)
+(* `shownTurnPhase`): Deliver. A message that joined still shows Working.  *)
+(*                                                                         *)
 (* Design "a" is the code. Design "b" is the alternative it was weighed   *)
 (* against, kept for the comparison; it has no code.                       *)
 (***************************************************************************)
@@ -39,12 +44,13 @@ CONSTANTS
   Design,    \* "current" | "a" | "b"
   Mutant,    \* "none" | "admit_thinking" | "settle_on_thinking" | "no_start_event"
              \* | "steer_thinking" | "b_no_thought_guard" | "b_no_metric_guard"
+             \* | "no_burst_hold"
   Class,     \* "all" | "ideal" | "nonideal"
   MaxSends   \* sends in one turn
 
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "admit_thinking", "settle_on_thinking", "no_start_event",
-                   "steer_thinking", "b_no_thought_guard", "b_no_metric_guard"}
+                   "steer_thinking", "b_no_thought_guard", "b_no_metric_guard", "no_burst_hold"}
 ASSUME Class \in {"all", "ideal", "nonideal"}
 ASSUME MaxSends \in 1..4
 
@@ -64,9 +70,10 @@ VARIABLES
   ui,            \* the phase the screen shows (StreamState.phase)
   uiSend,        \* the send of the last update the screen applied
   emptyThought,  \* a reasoning chunk with no text reached ACP or the token count
-  over           \* the turn ended or was cancelled
+  over,          \* the turn ended or was cancelled
+  joined         \* a message joined the turn after its last tool
 
-vars == <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, over>>
+vars == <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, over, joined>>
 
 NoSend == [adm |-> FALSE, reason |-> FALSE, rtext |-> FALSE, text |-> FALSE, tool |-> FALSE,
            first |-> FALSE, metric |-> FALSE, pub |-> "none"]
@@ -113,17 +120,17 @@ Enter ==
   /\ ~started
   /\ started' = TRUE /\ grace' = TRUE /\ startWait' = TRUE
   /\ send' = 1 /\ ui' = DefaultPhase /\ uiSend' = 1
-  /\ UNCHANGED <<kind, retrying, sends, q, emptyThought, over>>
+  /\ UNCHANGED <<kind, retrying, sends, q, emptyThought, over, joined>>
 
 GraceEnds ==
   /\ Live /\ grace
   /\ grace' = FALSE
-  /\ UNCHANGED <<kind, started, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, over, joined>>
 
 Admit ==
   /\ Live /\ ~Cur.adm
   /\ Step([Cur EXCEPT !.adm = TRUE], AdmitPhase)
-  /\ UNCHANGED <<kind, started, grace, retrying, send, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, retrying, send, ui, uiSend, emptyThought, over, joined>>
 
 \* The provider begins a reasoning block.
 ReasonStart ==
@@ -141,38 +148,40 @@ ReasonStart ==
                             !.metric = (Mutant # "b_no_metric_guard") \/ r.metric], "thinking")
           /\ retrying' = FALSE
           /\ emptyThought' = (emptyThought \/ Mutant = "b_no_thought_guard")
-  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, over>>
+  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, over, joined>>
 
 \* Reasoning text, once; it may come after answer text (interleaved).
 ReasonText ==
   /\ Live /\ Cur.reason /\ ~Cur.rtext /\ ~Cur.tool /\ kind = "text"
   /\ Step(Output([Cur EXCEPT !.rtext = TRUE]), "thinking")
   /\ retrying' = FALSE
-  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, emptyThought, over, joined>>
 
 Text ==
   /\ Live /\ Cur.adm /\ ~Cur.text /\ ~Cur.tool
   /\ Step(Output([Cur EXCEPT !.text = TRUE]), "generating")
   /\ retrying' = FALSE
-  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, emptyThought, over, joined>>
 
 Tool ==
   /\ Live /\ Cur.adm /\ ~Cur.tool /\ send < MaxSends
   /\ Step(Output([Cur EXCEPT !.tool = TRUE]), "running")
   /\ retrying' = FALSE
+  /\ joined' = FALSE
   /\ UNCHANGED <<kind, started, grace, send, ui, uiSend, emptyThought, over>>
 
 \* After the tool runs, the next step's send begins (the phase resets).
 NextStep ==
   /\ Live /\ Cur.tool /\ send < MaxSends
   /\ send' = send + 1
-  /\ UNCHANGED <<kind, started, grace, startWait, retrying, sends, q, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, startWait, retrying, sends, q, ui, uiSend, emptyThought, over, joined>>
 
 \* A message joins the turn after a tool; the screen sets the phase itself,
 \* with no update of a send.
 Steer ==
   /\ Live /\ Cur.tool
   /\ ui' = SteerPhase
+  /\ joined' = TRUE
   /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, q, uiSend, emptyThought, over>>
 
 \* The send fails before it ends, and fx sends it again
@@ -182,33 +191,40 @@ Fail ==
   /\ Live /\ Cur.adm /\ ~Cur.tool /\ ~Cur.text /\ send < MaxSends
   /\ send' = send + 1
   /\ retrying' = TRUE
-  /\ UNCHANGED <<kind, started, grace, startWait, sends, q, ui, uiSend, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, startWait, sends, q, ui, uiSend, emptyThought, over, joined>>
+
+\* The phase the screen shows when update p reaches it while it shows s: a
+\* step's working update keeps Running (activity_status.zig `shownTurnPhase`).
+\* Mutant "no_burst_hold" shows every update as it comes.
+HoldsBurst == Design # "current" /\ Mutant # "no_burst_hold"
+Shown(s, p) == IF HoldsBurst /\ p = "working" /\ s = "running" THEN s ELSE p
 
 Deliver ==
   /\ Len(q) > 0
   /\ LET e == Head(q) IN
      IF e[1] >= uiSend
-     THEN ui' = e[2] /\ uiSend' = e[1]
+     THEN ui' = Shown(ui, e[2]) /\ uiSend' = e[1]
      ELSE UNCHANGED <<ui, uiSend>>
   /\ q' = Tail(q)
-  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, emptyThought, over>>
+  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, emptyThought, over, joined>>
 
 Finish ==
   /\ Live /\ Cur.text /\ ~Cur.tool
   /\ over' = TRUE
-  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought>>
+  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, joined>>
 
 Cancel ==
   /\ Class # "ideal"
   /\ Live
   /\ over' = TRUE
-  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought>>
+  /\ UNCHANGED <<kind, started, grace, startWait, retrying, send, sends, q, ui, uiSend, emptyThought, joined>>
 
 Init ==
   /\ kind \in Kinds
   /\ started = FALSE /\ grace = FALSE /\ startWait = FALSE /\ retrying = FALSE
   /\ send = 1 /\ sends = [i \in 1..MaxSends |-> NoSend]
   /\ q = << >> /\ ui = "none" /\ uiSend = 0 /\ emptyThought = FALSE /\ over = FALSE
+  /\ joined = FALSE
 
 Next ==
   \/ Enter \/ GraceEnds \/ Admit \/ ReasonStart \/ ReasonText \/ Text \/ Tool
@@ -233,6 +249,10 @@ ThinkingNeedsReason == Row = "Thinking" => sends[uiSend].reason
 ThinkingOnSignal ==
   (Live /\ ~retrying /\ ~startWait /\ q = << >> /\ kind \in Signals
    /\ Cur.reason /\ ~Cur.text /\ ~Cur.tool) => Row = "Thinking"
+
+\* Within a burst of calls the row never goes from Running to Working: only
+\* a message that joined the turn brings Working back (Pranit, Dec 15).
+NoWorkingInBurst == [][(Row = "Running" /\ Row' = "Working") => joined']_vars
 
 \* The provider's admission ends the start wait.
 StartWaitEnds == (Live /\ Cur.adm) => ~startWait
