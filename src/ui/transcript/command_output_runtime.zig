@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -1451,24 +1452,63 @@ fn discardEmptyProvisionalRecord(
     }
 }
 
-/// For each id, how many of its first uses leave each of two id lists.
-const IdRemovals = std.AutoHashMapUnmanaged(u32, [2]u32);
+/// The ids a trim takes out of a block's two id lists: one use of each id
+/// for each dropped line, sorted, with a flag for each use and list.
+const IdRemovals = struct {
+    ids: []u32,
+    taken: [2][]bool,
 
-/// Removes from `ids`, in one pass, the first uses of each id that list
-/// `which` of `removals` counts, and uses those counts up: what calling
-/// `removeEntryId` that many times for each id does, without a scan and a
-/// shift for each call. It allocates nothing.
+    fn init(alloc: Allocator, dropped: []const ?u32) !IdRemovals {
+        var count: usize = 0;
+        for (dropped) |id| count += @intFromBool(id != null);
+        const ids = try alloc.alloc(u32, count);
+        errdefer alloc.free(ids);
+        const live_taken = try alloc.alloc(bool, count);
+        errdefer alloc.free(live_taken);
+        const source_taken = try alloc.alloc(bool, count);
+        var filled: usize = 0;
+        for (dropped) |maybe_id| if (maybe_id) |id| {
+            ids[filled] = id;
+            filled += 1;
+        };
+        sort_utils.sort(u32, ids, {}, std.sort.asc(u32));
+        @memset(live_taken, false);
+        @memset(source_taken, false);
+        return .{ .ids = ids, .taken = .{ live_taken, source_taken } };
+    }
+
+    fn deinit(self: *IdRemovals, alloc: Allocator) void {
+        alloc.free(self.ids);
+        for (self.taken) |taken| alloc.free(taken);
+    }
+
+    /// Takes one use of `id` for list `which`, when one is left.
+    fn take(self: *IdRemovals, id: u32, which: usize) bool {
+        var low: usize = 0;
+        var high = self.ids.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.ids[middle] < id) low = middle + 1 else high = middle;
+        }
+        while (low < self.ids.len and self.ids[low] == id) : (low += 1) {
+            if (self.taken[which][low]) continue;
+            self.taken[which][low] = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// Removes from `ids`, in one pass, the first uses of each id that
+/// `removals` holds for list `which`: what calling `removeEntryId` once for
+/// each use does, without a scan and a shift for each call. It allocates
+/// nothing.
 fn removeEachIdsFirstUses(ids: *std.ArrayList(u32), removals: *IdRemovals, which: usize) void {
-    if (removals.count() == 0) return;
+    if (removals.ids.len == 0) return;
     var kept: usize = 0;
     for (ids.items) |id| {
         if (builtin.is_test) id_list_steps_for_test += 1;
-        if (removals.getPtr(id)) |counts| {
-            if (counts[which] > 0) {
-                counts[which] -= 1;
-                continue;
-            }
-        }
+        if (removals.take(id, which)) continue;
         ids.items[kept] = id;
         kept += 1;
     }
@@ -3019,19 +3059,12 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
 
     const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
     defer alloc.free(tail_entry_ids);
-    // How many times each trimmed line's id leaves each id list. Every
-    // allocation comes before the block changes.
-    var removals: IdRemovals = .empty;
-    defer removals.deinit(alloc);
     for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
-        const entry_id = commandOutputLineEntryId(block.*, line_index);
-        tail_entry_ids[offset] = entry_id;
-        if (entry_id) |id| {
-            const result = try removals.getOrPut(alloc, id);
-            if (!result.found_existing) result.value_ptr.* = @splat(0);
-            for (result.value_ptr) |*count| count.* += 1;
-        }
+        tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
     }
+    // Every allocation comes before the block changes.
+    var removals = try IdRemovals.init(alloc, tail_entry_ids);
+    defer removals.deinit(alloc);
 
     noteBlock(shell, index);
     for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
@@ -3760,11 +3793,8 @@ test "a finished command's trim takes its dropped lines' ids out in one pass" {
 test "removing ids in one pass matches removing them one at a time" {
     const alloc = std.testing.allocator;
     const start = [_]u32{ 4, 7, 7, 9, 4, 12, 7, 15 };
-    var removals: IdRemovals = .empty;
+    var removals = try IdRemovals.init(alloc, &.{ 7, 99, 4, 7 });
     defer removals.deinit(alloc);
-    try removals.put(alloc, 7, .{ 2, 0 });
-    try removals.put(alloc, 4, .{ 1, 0 });
-    try removals.put(alloc, 99, .{ 1, 0 });
 
     var one_pass: std.ArrayList(u32) = .empty;
     defer one_pass.deinit(alloc);
