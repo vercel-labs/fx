@@ -63,6 +63,10 @@ pub fn InterruptRuntime(comptime App: type) type {
             if (comptime @hasField(App, "hook_job")) {
                 if (app.hook_job.cancelable()) return true;
             }
+            // So is a `/skills install` that still clones or copies.
+            if (comptime @hasField(App, "skills_install_job")) {
+                if (app.skills_install_job.cancelable()) return true;
+            }
             return activeCancellationTarget(agent) != .none;
         }
 
@@ -109,6 +113,12 @@ pub fn InterruptRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "hook_job")) {
                 if (app.hook_job.cancel()) {
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
+            }
+            if (comptime @hasField(App, "skills_install_job")) {
+                if (app.skills_install_job.cancel()) {
                     app.shell.render_requests.request(.footer);
                     return;
                 }

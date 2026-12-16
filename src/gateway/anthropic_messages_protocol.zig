@@ -481,8 +481,16 @@ const Deltas = struct {
     content: ?[]const u8 = null,
     reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
-    tool_started: ?struct { id: []const u8, name: []const u8 } = null,
+    tool_started: ?struct {
+        id: []const u8,
+        name: []const u8,
+        arguments_json: ?[]const u8 = null,
+    } = null,
     tool_input: ?[]const u8 = null,
+    tool_input_progress: ?struct {
+        id: []const u8,
+        arguments: []const u8,
+    } = null,
 };
 
 const Block = struct {
@@ -740,7 +748,8 @@ const Reducer = struct {
         self.tools.appendAssumeCapacity(tool);
         if (structured) return .{};
         const stored = &self.tools.items[self.tools.items.len - 1];
-        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+        if (stored.name.?.len == 0) return .{};
+        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
     /// The id the server gave a call, or null when it gave none fx can keep:
@@ -787,7 +796,11 @@ const Reducer = struct {
             }
             const start = tool.arguments.items.len;
             try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
-            return .{ .tool_input = if (partial.len == 0) null else tool.arguments.items[start..] };
+            if (partial.len == 0) return .{};
+            return .{
+                .tool_input = tool.arguments.items[start..],
+                .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
+            };
         }
         if (block.kind != .thinking) return error.InvalidEvent;
         const part = &self.thinking.items[block.slot];
@@ -1060,7 +1073,7 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
+        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
     }
     if (deltas.reasoning_started) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -1077,6 +1090,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
     if (deltas.tool_input) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
+    }
+    if (deltas.tool_input_progress) |progress| {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
     }
 }
 
@@ -2299,4 +2316,71 @@ test "anthropic messages finish frees the reply's tool calls when an allocation 
     }
     // The calls and the served name each take an allocation.
     try std.testing.expect(finish_allocations >= 2);
+}
+
+test "anthropic messages reports complete tool_use blocks and input progress once per request before message_stop" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom"),
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    const wire = sse_wire(&.{
+        test_start,
+        // Call 0: complete input on content_block_start.
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"write_file\",\"input\":{\"path\":\"a.txt\"}}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        // Call 1: empty start followed by partial deltas.
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c2\",\"name\":\"read_file\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"b.txt\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+        // Call 2: repeated id gets distinct fx id.
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"grep_files\",\"input\":{\"pattern\":\"x\"}}}",
+        "{\"type\":\"content_block_stop\",\"index\":2}",
+        test_tool_use_stop,
+        test_message_stop,
+    });
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var result = try test_consume(alloc, wire, test_tool_request(), .{ .context = &sink, .emit_fn = Sink.emit });
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;fx_call_1:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+
+    // Empty tool name never emits a guessed start before finish rejects it.
+    var empty_sink: Sink = .{ .alloc = alloc };
+    defer empty_sink.deinit();
+    const empty_wire = sse_wire(&.{
+        test_start,
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c0\",\"name\":\"\",\"input\":{}}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        test_tool_use_stop,
+        test_message_stop,
+    });
+    try std.testing.expectError(error.InvalidToolName, test_consume(alloc, empty_wire, test_tool_request(), .{ .context = &empty_sink, .emit_fn = Sink.emit }));
+    try std.testing.expectEqualStrings("", empty_sink.started.items);
 }
