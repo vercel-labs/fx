@@ -2659,6 +2659,46 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("fx ask --resume sends the instructions the session saved and carries a rule file edited between the runs on its message", async () => {
+    const root = createFixtureRoot("closed-rule-edit");
+    const firstMarker = "CLOSED_EDIT_FIRST_SENTINEL";
+    const closedMarker = "CLOSED_EDIT_BETWEEN_RUNS_SENTINEL";
+    const rulesPath = join(root.workspace, "AGENTS.md");
+    writeFileSync(rulesPath, `${firstMarker}\n`);
+    const gateway = startGateway(() => fakeGatewayFinalText("CLOSED_EDIT_COMPLETE"));
+    try {
+      const ask = (args: string[], trace: string) => runFx(["ask", "--json", "--auto", ...args], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, trace)), FX_TRACE_SCOPES: "agent,context" },
+        timeoutMs: 30_000,
+      });
+      const first = await ask(["Run the probe before the edit."], "first.log");
+      expect(first.code).toBe(0);
+      expect(first.stderr).toBe("");
+      writeFileSync(rulesPath, `${firstMarker}\n${closedMarker}\n`);
+      const second = await ask(["--resume", parseAskJson(first.stdout).session_id, "Run the probe after the edit."], "second.log");
+      expect(second.code).toBe(0);
+      expect(second.stderr).toBe("");
+      expect(gateway.requests).toHaveLength(2);
+
+      // The resumed run sends the instructions the provider cached
+      // (PromptCache.tla closed_edit); the edit rides on its turn's message.
+      const firstPrompt = parseGatewayRequest(gateway.requests[0]!.body).prompt;
+      const secondPrompt = parseGatewayRequest(gateway.requests[1]!.body).prompt;
+      const instructions = (prompt: typeof firstPrompt) =>
+        JSON.stringify(prompt.filter((message) => message.role === "system"));
+      expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+      expect(instructions(secondPrompt)).not.toContain(closedMarker);
+      const secondTurn = JSON.stringify(secondPrompt.at(-1));
+      expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+      expect(secondTurn).toContain(closedMarker);
+      expect(readFileSync(join(root.root, "second.log"), "utf8")).toContain("saved rules restored");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("a launch ancestor's and a later folder's AGENTS.md each reach the model with fx's repository note after them", async () => {
     const root = createFixtureRoot("scoped-grant");
     const tracePath = join(root.root, "trace.log");
@@ -3710,7 +3750,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nReading skill resource references/contract-design.md\n`,
+        `Loading skill ${skillName}\nReading skill resource references/contract-design.md\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(withoutCallDetails(json.tool_calls)).toEqual([
@@ -3776,14 +3816,15 @@ describe("gateway stream lifecycle", () => {
       await tui.sendText("Read the workflow and its supporting rules.");
       await tui.waitForPane((pane) => pane.includes("SKILL_LABEL_CHECK_COMPLETE") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
       const scrollback = await tui.captureFullScrollback();
-      expect(scrollback).toContain(`Opened ${skillName}`);
+      expect(scrollback).toContain(`Loaded skill ${skillName}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
       // The group's header counts what the calls opened as skills.
-      expect(scrollback).toContain("● Opened skills");
-      expect(scrollback).not.toContain("pened tools");
+      expect(scrollback).toContain("● Loaded skills");
+      expect(scrollback).not.toContain("loaded a tool");
+      expect(scrollback).not.toContain("Opened ");
       expect(scrollback).not.toContain("Loaded skill skill");
       expect(scrollback).not.toContain("Loaded skill different-directory");
-      for (const name of additionalSkills) expect(scrollback).toContain(`Opened ${name}`);
+      for (const name of additionalSkills) expect(scrollback).toContain(`Loaded skill ${name}`);
       expect(scrollback).not.toContain("Failed");
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
@@ -3805,7 +3846,8 @@ describe("gateway stream lifecycle", () => {
       await tui.waitForComposer(15_000);
       await tui.waitForText("SKILL_LABEL_CHECK_COMPLETE", 15_000);
       const restored = await tui.captureFullScrollback();
-      expect(restored).toContain(`Opened ${skillName}`);
+      expect(restored).toContain(`Loaded skill ${skillName}`);
+      expect(restored).not.toContain("loaded a tool");
       expect(restored).toContain("Read skill resource references/rules.md");
       expect(restored).not.toContain("Loaded skill skill");
       expect(gateway.requestCount()).toBe(2);
@@ -3972,7 +4014,7 @@ describe("gateway stream lifecycle", () => {
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
             expect(completed).not.toMatch(/skill:[0-9a-f]{16}:/);
-            if (!attached) expect(completed).toContain(`Opened ${skillName}`);
+            if (!attached) expect(completed).toContain(`Loaded skill ${skillName}`);
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
@@ -4068,7 +4110,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nOpening ${skillName}\n`,
+        `Loading skill ${skillName}\nLoading skill ${skillName}\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
@@ -14178,7 +14220,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
 
         expect(result.code).toBe(0);
-        expect(result.stderr).toContain("Opening Fixture to echo\n");
+        expect(result.stderr).toContain("Loading Fixture echo tool\n");
         expect(json.output).toContain("MCP argument handling complete.");
         // The open, then the run. A run whose arguments don't parse never
         // reaches the tool, so it stays toolbox's; one the server refuses is
