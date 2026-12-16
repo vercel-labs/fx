@@ -14249,7 +14249,7 @@ test "a failed open shows on its row while that row is selected, and in a notice
     // The selected row is another session, which did not fail.
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
     try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
-    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "This session is open in another fx") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "Session is open elsewhere.") != null);
 
     try std.testing.expect(picker.moveVisibleItems("", -1, 5));
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
@@ -14325,7 +14325,7 @@ test "a failure notice that names a moved-from session shows its saved title as 
     try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
     // A joined emoji keeps its joiner.
-    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: This session is open in another fx") != null);
+    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: Session is open elsewhere.") != null);
 }
 
 test "a conversion's notices, problem, and exit reason show v1 file names as terminal-safe text" {

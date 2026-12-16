@@ -5335,7 +5335,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-const BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+const BUSY_ROW = "Session is open elsewhere. Close it first, or fork it.";
 
 test.skipIf(!tmuxAvailable())(
   "a launch resume of a session another fx holds shows the picker's busy row and opens the session once the owner quits",
@@ -5569,7 +5569,7 @@ test.skipIf(!tmuxAvailable())(
       await contender.sendKeys("Enter");
       await contender.waitForPane(
         (pane) => stripAnsi(pane).includes(
-          "This session is open in another fx. Fork it, or close it there and retry.",
+          "Session is open elsewhere. Close it first, or fork it.",
         ),
         1_000,
       );
@@ -5578,7 +5578,7 @@ test.skipIf(!tmuxAvailable())(
       const contendedPicker = stripAnsi(await contender.capturePane());
       expect(contendedPicker).toContain(savedTitle);
       expect(contendedPicker).toContain(
-        "This session is open in another fx. Fork it, or close it there and retry.",
+        "Session is open elsewhere. Close it first, or fork it.",
       );
       expect(contendedPicker).not.toContain("SessionBusy");
       const contendedEntries = visibleSessionPickerEntries(

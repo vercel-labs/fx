@@ -1060,7 +1060,10 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.selection_failure == .open_elsewhere)
-        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.busy_row_hint_variants)
+        (if (ctx.ctrl_c_pending)
+            try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, true, &.{})
+        else
+            try resume_menu_presentation.composeBusyHintRow(alloc, shell.layout.cols))
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)

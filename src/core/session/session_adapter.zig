@@ -555,6 +555,16 @@ pub const Store = struct {
         return store.manager.isBusy(id) catch true;
     }
 
+    /// Whether another process held session `id`'s lock at one try, for the
+    /// picker's mark. Unlike `sessionBusy`, a session it cannot check counts
+    /// as free: the mark only informs, and the open's own try decides.
+    pub fn heldElsewhere(store: *Store, id: []const u8) bool {
+        return store.manager.isBusy(id) catch |err| {
+            debug_trace.logf("session", "event=busy_probe_unread session={s} err={s}", .{ id, @errorName(err) });
+            return false;
+        };
+    }
+
     /// The PID of the process that has session `id` open, with one try of
     /// its lock and no wait (`lockStatus`); null when the lock is free, the
     /// holder recorded no PID, or the try fails, which is traced.
@@ -9539,7 +9549,12 @@ pub fn listSummariesWith(
         for (page.items) |item| {
             if (item.role != .root) continue;
             if (active_id) |active| if (std.mem.eql(u8, active, item.id)) continue;
-            list.appendAssumeCapacity(try summaryOf(alloc, scratch.allocator(), item));
+            if (cancel.load(.acquire)) return error.Cancelled;
+            var summary = try summaryOf(alloc, scratch.allocator(), item);
+            // A few file calls and no log read, so each row knows before
+            // it is chosen whether another fx has it open.
+            summary.busy = store.heldElsewhere(item.id);
+            list.appendAssumeCapacity(summary);
         }
     }
     session_summary_codec.sortSummariesNewestFirst(list.items);
@@ -23700,6 +23715,54 @@ test "the picker lists saved root sessions newest first, without the open one" {
 
     cancel.store(true, .release);
     try testing.expectError(error.Cancelled, listSummaries(&t.store, testing.allocator, null, &cancel));
+}
+
+test "the picker's listing marks a session another fx has open as busy, and a closed one as free" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const closed = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try closed.commitTurn(assistantTurn("closed", "a"), types.ConversationLanguage.default());
+    const closed_id = try testing.allocator.dupe(u8, closed.id());
+    defer testing.allocator.free(closed_id);
+    closed.close();
+    // Its lock is held for as long as it stays open, as another fx holds it.
+    const held = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer held.close();
+    try held.commitTurn(assistantTurn("held", "b"), types.ConversationLanguage.default());
+
+    const Seen = struct {
+        held_id: []const u8,
+        first_busy: ?bool = null,
+
+        pub fn v2Listed(self: *@This(), listed: []const session_store.SessionSummary) void {
+            for (listed) |summary| {
+                if (std.mem.eql(u8, summary.id, self.held_id)) self.first_busy = summary.busy;
+            }
+        }
+    };
+    var seen: Seen = .{ .held_id = held.id() };
+    var cancel = std.atomic.Value(bool).init(false);
+    var listed = try listSummariesWith(&t.store, testing.allocator, null, &cancel, &seen);
+    defer {
+        for (listed.items) |*summary| summary.deinit(testing.allocator);
+        listed.deinit(testing.allocator);
+    }
+    // Found by id: the two may share a millisecond, so their order is not pinned.
+    try testing.expectEqual(@as(usize, 2), listed.items.len);
+    var held_busy: ?bool = null;
+    var closed_busy: ?bool = null;
+    for (listed.items) |summary| {
+        if (std.mem.eql(u8, summary.id, held.id())) held_busy = summary.busy;
+        if (std.mem.eql(u8, summary.id, closed_id)) closed_busy = summary.busy;
+    }
+    try testing.expectEqual(@as(?bool, true), held_busy);
+    try testing.expectEqual(@as(?bool, false), closed_busy);
+    // The first part, v2's sessions alone, already carries the mark.
+    try testing.expectEqual(@as(?bool, true), seen.first_busy);
+    // The probe let go of the free session's lock.
+    try testing.expect(!try t.store.manager.isBusy(closed_id));
 }
 
 test "-c resumes the session this host last worked in" {

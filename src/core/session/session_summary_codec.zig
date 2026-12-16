@@ -40,6 +40,7 @@ pub fn cloneSessionSummary(
         .history_len = source.history_len,
         .has_checkpoint = source.has_checkpoint,
         .has_managed_children = source.has_managed_children,
+        .busy = source.busy,
     };
 }
 
@@ -230,8 +231,10 @@ test "summary clone owns every string" {
         .updated_at_ms = 2,
         .conversation_language = .literal("en"),
         .history_len = 3,
+        .busy = true,
     });
     defer clone.deinit(alloc);
+    try std.testing.expect(clone.busy);
     try std.testing.expectEqualStrings("session", clone.id);
     try std.testing.expectEqualStrings("Title", clone.title.?);
     try std.testing.expectEqualStrings("Preview", clone.preview.?);

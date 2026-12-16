@@ -67,6 +67,10 @@ pub const SessionSummary = struct {
     history_len: usize,
     has_checkpoint: bool = false,
     has_managed_children: bool = false,
+    /// Another fx held the session's lock when the picker's listing read
+    /// it, so its row says so (`session_adapter.listSummariesWith`). A
+    /// listing fact, never saved: the open's own lock try stays the authority.
+    busy: bool = false,
 
     pub fn hasResumableContent(self: SessionSummary) bool {
         return self.history_len != 0 or self.has_checkpoint or self.has_managed_children;

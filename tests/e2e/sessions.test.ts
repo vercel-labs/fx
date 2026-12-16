@@ -2798,7 +2798,7 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
   const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);
-  const busy = "This session is open in another fx. Fork it, or close it there and retry.";
+  const busy = "Session is open elsewhere. Close it first, or fork it.";
   let contender: TmuxSession | null = null;
   try {
     const owner = await startApp(fixture, gateway, []);
@@ -2815,11 +2815,21 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
       stderrPath: contenderStderr,
     });
     await contender.waitForPane((pane) => pane.includes("Hold this session open.") && pane.includes("enter resume"), TIMEOUT);
+    // The row's glyph says so before Enter tries the session.
+    const listed = await contender.capturePane();
+    expect(listed.split("\n").find((line) => line.includes("Hold this session open."))).toMatch(/^ {2}◷ Hold this session open\./);
+    expect(listed).not.toContain(busy);
     // v1's picker takes no lock wait, and neither does v2's (D38).
     const pressed = Date.now();
     await contender.sendKeys("Enter");
-    await contender.waitForPane((pane) => pane.includes(busy), 1_000);
+    const refused = await contender.waitForPane((pane) => pane.includes(busy), 1_000);
     expect(Date.now() - pressed).toBeLessThan(1_000);
+    // The footer keeps the keys on the left and the error on the right.
+    expect(refused.split("\n").find((line) => line.includes(busy))).toMatch(/^enter retry {5}f fork {5}esc back +◷ Session is open elsewhere\. Close it first, or fork it\.$/);
+    // Narrower, the error starts one key gap after the keys and ends in "…".
+    await contender.resizeWindow(80, 24);
+    const cut = await contender.waitForPane((pane) => pane.includes("esc back     ◷ Session is open elsewhere."), TIMEOUT);
+    expect(cut.split("\n").find((line) => line.includes("esc back     ◷"))).toMatch(/^enter retry {5}f fork {5}esc back {5}◷ Session is open elsewhere\.[^.]*…$/);
     expect(owner.session.isPaneAlive()).toBe(true);
 
     await quitApp(owner);
@@ -9777,13 +9787,13 @@ const REAL_FULL_DISK = process.platform === "darwin";
 
 /// The row the app's picker shows for a session another fx holds, which a
 /// launch that names that session opens on.
-const GRID_BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+const GRID_BUSY_ROW = "Session is open elsewhere. Close it first, or fork it.";
 
 /// What each host says when it refuses, by cause.
 const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost, RegExp>> = {
   damaged: { ask: /InvalidSessionFormat/, app: /saved session is unreadable/, acp: /^Session could not be loaded$/ },
   denied: { ask: /AccessDenied/, app: /permission denied|AccessDenied/, acp: /permission denied/ },
-  busy: { ask: /SessionBusy/, app: /^This session is open in another fx\./, acp: /^Session is busy$/ },
+  busy: { ask: /SessionBusy/, app: /^Session is open elsewhere\./, acp: /^Session is busy$/ },
   // The app's pattern leaves out the terminal recording's line, which names
   // the same fault: a recording that started on the full disk is a leak from
   // the environment, not the session's refusal this row checks.
