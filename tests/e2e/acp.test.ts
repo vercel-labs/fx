@@ -14114,6 +14114,60 @@ describe("acp: model-independent", () => {
     );
   }
 
+  // Before, an ACP session's host had no folder for the names of each server's tools, so it neither kept them nor named
+  // them at the next launch, as the terminal app and fx ask do.
+  test(
+    "ACP keeps the names of a server's tools, and the next session names them while the server has not answered",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-tool-names-");
+      const hold = join(root.root, "hold");
+      // While `hold` is there, the server waits before it starts, so it answers nothing.
+      const server = {
+        name: "fixture",
+        command: "/bin/sh",
+        args: ["-c", 'while [ -e "$FX_TEST_HOLD" ]; do sleep 0.05; done; exec "$0" "$1"', process.execPath, MCP_STDIO_FIXTURE],
+        env: [{ name: "FX_TEST_HOLD", value: hold }],
+        // A server that is always loaded is waited for before the turn; this one's tools show in the toolbox menu.
+        _meta: { fx: { shared: false, alwaysLoaded: false } },
+      };
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_fixture_echo" }),
+        finalText("LISTED"),
+        finalText("NAMED"),
+      ]);
+      const savedDir = join(root.home, ".fx", "mcp-tools");
+      const startSession = async () => {
+        const started = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await started.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await started.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        return started;
+      };
+      let client: AcpClient | undefined;
+      try {
+        client = await startSession();
+        const listed = await runPrompt(client, "Open the fixture's echo tool.", TIMEOUT);
+        expect(listed.promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+        const files = existsSync(savedDir) ? readdirSync(savedDir) : [];
+        expect(files).toHaveLength(1);
+        expect(JSON.parse(readFileSync(join(savedDir, files[0]!), "utf8"))).toEqual({ version: 1, names: ["echo"] });
+
+        writeFileSync(hold, "");
+        client = await startSession();
+        const named = await runPrompt(client, "Which MCP tools are there?", TIMEOUT);
+        expect(named.promptResult.result.stopReason).toBe("end_turn");
+        expect(acpTaggedBlock(gateway.requests.at(-1)!.body, "toolbox")).toContain("- fixture (1 tool): echo");
+      } finally {
+        rmSync(hold, { force: true });
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
   // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
   // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
   test(
