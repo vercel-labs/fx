@@ -1090,7 +1090,11 @@ fn needStatus(need: Status.Need) Status {
             "Blocked by content filter · Esc, then rephrase",
         ),
         // Enter is a plain continue here and sends the request again.
-        .rejected => needOf(need, "The provider rejected this request · enter retry · esc stop", ""),
+        .rejected => needOf(
+            need,
+            "The provider rejected this request · enter retry · esc stop",
+            "Request rejected · enter retry · esc stop",
+        ),
         .too_long => needOf(
             need,
             "Still too long after compacting · press Esc and shorten your message",
