@@ -2240,6 +2240,7 @@ pub fn Runtime(comptime App: type) type {
             // The next session's trace counts only its own work; another
             // instance's records and totals stay.
             closeTraceChat(agent);
+            if (comptime agents.hasAgentField(App, "trace_restored")) agent.trace_restored = null;
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
@@ -4136,6 +4137,11 @@ pub fn Runtime(comptime App: type) type {
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             noteConversationChoice(app);
+            // The trace's records begin in this process, so it says what the
+            // session held before them.
+            if (comptime agents.hasAgentField(App, "trace_restored")) {
+                agent.trace_restored = .{ .turns = state.history.len, .saved_at_ms = state.updated_at_ms };
+            }
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
