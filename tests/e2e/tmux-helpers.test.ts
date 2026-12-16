@@ -2204,7 +2204,6 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
-    "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });

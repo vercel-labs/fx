@@ -931,9 +931,15 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// resets and `38;05;0` is a color, and with a color's own parameters only
 /// after a `5` or a `2` that as many parameters follow, so the 0 of `38;5;0`
 /// is no reset, but the 0 of `38;0` is, and a bare `38` or `38;2;0;0` sets
-/// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
-/// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
-/// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
+/// no color. A mode or an operand with a colon is no such `5`, `2`, or
+/// operand, so `38;5:1;0` and `38;2;1:2;0;0` end styles, as tmux 3.6 reads
+/// them (`theme.semicolonColorOperands`). A parameter with a colon is read as
+/// tmux 3.6 reads one (`theme.colonParameter`): `4:0` ends the underline, and
+/// any other starts something, even a form tmux reads as nothing, such as
+/// `0:1` or `:1`, since what a colon means is not settled (FXC-3602). So
+/// `38;2;1;2;0:1` starts dim and bold. `ESC[1;0m` ends styles; `ESC[0;1m`
+/// starts bold. A sequence with a private marker, such as `ESC[>4;0m`, is no
+/// SGR.
 pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
@@ -950,23 +956,22 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
             color_operands -= 1;
             continue;
         }
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            if (shared_theme.colonParameter(group) != .underline_off) ends = false;
+            continue;
+        }
         switch (sgrParameterValue(group)) {
             0 => ends = true,
             22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
             38, 48, 58 => {
-                // The colon form holds its own operands. `38;5;N` and
-                // `38;2;R;G;B` take theirs when that many follow with no
-                // colon in them; any other form is the introducer alone,
-                // which sets no color, and the parameters after it count on
-                // their own.
-                if (std.mem.findScalar(u8, group, ':') != null) {
+                // `38;5;N` and `38;2;R;G;B` take their operands when that
+                // many follow with no colon in them; any other form is the
+                // introducer alone, which sets no color, and the parameters
+                // after it count on their own.
+                const operands = shared_theme.semicolonColorOperands(groups.rest());
+                if (operands > 0) {
                     ends = false;
-                } else {
-                    const operands = shared_theme.semicolonColorOperands(groups.rest());
-                    if (operands > 0) {
-                        ends = false;
-                        color_operands = operands;
-                    }
+                    color_operands = operands;
                 }
             },
             else => ends = false,
@@ -975,12 +980,11 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
     return ends;
 }
 
-/// The value of an SGR parameter, before any colon: an empty one is 0, and one
+/// The value of an SGR parameter with no colon: an empty one is 0, and one
 /// too large to read is no style fx knows.
 fn sgrParameterValue(group: []const u8) u16 {
-    const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+    if (group.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, group, 10) catch std.math.maxInt(u16);
 }
 
 /// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
@@ -3248,16 +3252,25 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     return .{ .end = index, .next = index };
 }
 
-fn noticeLabelStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
+/// The color of a notice's label, its glyph and "topic:", from its tone's
+/// theme slot: the label slot for neutral and information notices. The glyph
+/// draws bold (`notice_glyph_bold`) and the topic without (`notice_label_weight`).
+fn noticeGlyphStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
     return switch (tone) {
         .information => styles.notice_information_style,
+        .neutral => styles.system_notice_label_style,
         .success => styles.notice_success_style,
         .warning => styles.notice_warning_style,
         .@"error" => styles.notice_error_style,
         .cancelled => styles.notice_cancelled_style,
-        .neutral => styles.system_notice_text_style,
     };
 }
+
+/// Turns bold off after a label's glyph, so a theme slot that is bold, as
+/// the label slot is by default, keeps a bold glyph but draws the topic at
+/// the normal weight.
+const notice_label_weight = "\x1b[22m";
+const notice_glyph_bold = "\x1b[1m";
 
 fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     if (cols <= 2 or cursor >= text.len) return 0;
@@ -3337,6 +3350,7 @@ fn appendNoticeRow(
     out: *std.ArrayList(u8),
     alloc: Allocator,
     logical: []const u8,
+    glyph_end: usize,
     label_end: usize,
     start: usize,
     end: usize,
@@ -3363,11 +3377,25 @@ fn appendNoticeRow(
         }
     }
     if (start < @min(end, label_end)) {
-        const label_style = noticeLabelStyle(styles, tone);
-        const label = logical[start..@min(end, label_end)];
-        try out.appendSlice(alloc, label_style);
-        try link_rows.appendRowText(alloc, out, label, &on_row);
-        try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0 or containsSgr(label)));
+        const label_row_end = @min(end, label_end);
+        const topic_start = @min(@max(start, glyph_end), label_row_end);
+        const label_style = noticeGlyphStyle(styles, tone);
+        if (start < topic_start) {
+            // The glyph carries the tone in its own slot and always draws
+            // bold; unstyled output, such as plain text, gets no escape.
+            try out.appendSlice(alloc, label_style);
+            if (label_style.len > 0) try out.appendSlice(alloc, notice_glyph_bold);
+            try out.appendSlice(alloc, logical[start..topic_start]);
+            try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0));
+        }
+        if (topic_start < label_row_end) {
+            // The "topic:" draws in the glyph's color at the normal weight.
+            const topic = logical[topic_start..label_row_end];
+            try out.appendSlice(alloc, label_style);
+            if (label_style.len > 0) try out.appendSlice(alloc, notice_label_weight);
+            try link_rows.appendRowText(alloc, out, topic, &on_row);
+            try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0 or containsSgr(topic)));
+        }
         // A link the topic opens ends with the label, as its styles do
         // (FXC-3836).
         if (end >= label_end and on_row != null) {
@@ -3442,6 +3470,8 @@ fn renderSemanticNoticeForPresentationInterruptible(
     defer logical.deinit(alloc);
     try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
     try logical.append(alloc, ' ');
+    // The glyph keeps its slot's weight; the "topic:" after it does not.
+    const glyph_end = logical.items.len;
     // An empty topic drops the "topic:" label and renders the body alone.
     if (notice.topic.len > 0) {
         try logical.appendSlice(alloc, notice.topic);
@@ -3496,6 +3526,7 @@ fn renderSemanticNoticeForPresentationInterruptible(
             &out,
             alloc,
             logical.items,
+            glyph_end,
             label_end,
             cursor,
             line.end,
@@ -5194,6 +5225,7 @@ fn appendWithoutAsciiWhitespace(out: *std.ArrayList(u8), alloc: Allocator, text:
 test "semantic notice renders every tone and resets before following content" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -5203,10 +5235,10 @@ test "semantic notice renders every tone and resets before following content" {
         .notice_cancelled_style = "\x1b[90m",
     };
     const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
-    const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
-    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
+    const glyph_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
+    const glyphs = [_][]const u8{ "i", "✓", "!", "✗", "⊘" };
 
-    for (tones, label_styles, glyphs) |tone, label_style, glyph| {
+    for (tones, glyph_styles, glyphs) |tone, glyph_style, glyph| {
         const rendered = try renderSemanticNotice(alloc, .{
             .topic = "topic",
             .tone = tone,
@@ -5215,8 +5247,8 @@ test "semantic notice renders every tone and resets before following content" {
         defer alloc.free(rendered);
 
         const expected = try alloc.print(
-            "{s}{s} topic:\x1b[0m\x1b[37m body\x1b[0m",
-            .{ label_style, glyph },
+            "{s}\x1b[1m{s} \x1b[0m{s}\x1b[22mtopic:\x1b[0m\x1b[37m body\x1b[0m",
+            .{ glyph_style, glyph, glyph_style },
         );
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, rendered);
@@ -5239,6 +5271,7 @@ test "semantic notice renders every tone and resets before following content" {
 test "semantic notice glyph grid regression locks tone markers and lowercase topic" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -5252,14 +5285,14 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         topic: []const u8,
         body: []const u8,
         row_text: []const u8,
-        label_fg: u8,
+        glyph_fg: u8,
     }{
-        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
-        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
-        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
-        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
-        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
+        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "» session: renamed to \"custom models\"", .glyph_fg = 5 },
+        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .glyph_fg = 6 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .glyph_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "! skills: 1 discovery issue", .glyph_fg = 3 },
+        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .glyph_fg = 1 },
+        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .glyph_fg = 8 },
     };
 
     for (cases) |case| {
@@ -5279,7 +5312,7 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         try grid.rowTextTrimmed(1, &row);
         try std.testing.expectEqualStrings(case.row_text, row.items);
 
-        // The glyph and lowercase topic carry the tone color; the body is grey.
+        // The glyph and its topic carry the tone color; the body is grey.
         // Columns are 1-based: glyph, space, topic cells, then the colon.
         const colon_col: u16 = @intCast(3 + case.topic.len);
         const fg_index = struct {
@@ -5290,15 +5323,49 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
                 };
             }
         }.get;
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, 1).?));
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, colon_col).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 1).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 3).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, colon_col).?));
         try std.testing.expectEqual(@as(u8, 7), fg_index(grid.cellAt(1, colon_col + 2).?));
     }
+}
+
+test "a notice glyph and its topic take the tone's theme slot, the glyph bold and the topic at the normal weight" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_label_style = "<L>",
+        .system_notice_text_style = "<T>",
+        .reset_style = "<R>",
+        .notice_information_style = "<I>",
+        .notice_success_style = "<S>",
+        .notice_warning_style = "<W>",
+        .notice_error_style = "<E>",
+        .notice_cancelled_style = "<C>",
+    };
+    const cases = [_]struct { tone: types.NoticeTone, row: []const u8 }{
+        .{ .tone = .neutral, .row = "<L>\x1b[1m» <R><L>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .information, .row = "<I>\x1b[1mi <R><I>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .success, .row = "<S>\x1b[1m✓ <R><S>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .warning, .row = "<W>\x1b[1m! <R><W>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .@"error", .row = "<E>\x1b[1m✗ <R><E>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .cancelled, .row = "<C>\x1b[1m⊘ <R><C>\x1b[22mauth:<R><T> connected<R>" },
+    };
+    for (cases) |case| {
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = case.tone, .body = "connected" }, styles, 40);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.row, rendered);
+    }
+
+    // With no styles, as in plain output, the label gets no escape at all.
+    const plain = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = .warning, .body = "connected" }, .{}, 40);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("! auth: connected", plain);
 }
 
 test "semantic notice detail renders dim on its own indented rows" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "<L>",
         .system_notice_text_style = "<T>",
         .dim_style = "<D>",
         .reset_style = "<R>",
@@ -5311,7 +5378,7 @@ test "semantic notice detail renders dim on its own indented rows" {
     }, styles, 20);
     defer alloc.free(rendered);
     try std.testing.expectEqualStrings(
-        "<T>* <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
+        "<L>\x1b[1m» <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
         rendered,
     );
 
@@ -5355,7 +5422,7 @@ test "a warning notice leads with the status line's warning sign" {
         .body = "x",
     }, .{}, 80);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "! "));
 }
 
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
@@ -5394,7 +5461,7 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     try grid.rowTextTrimmed(1, &row);
-    try std.testing.expectEqualStrings("* feedback: Open feedback form.", row.items);
+    try std.testing.expectEqualStrings("» feedback: Open feedback form.", row.items);
 
     const link_cell = grid.cellAt(1, 13).?;
     try std.testing.expectEqual(@as(u21, 'O'), link_cell.codepoint);
@@ -5571,7 +5638,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try compact_grid.feed(compact);
     const compact_row = try gridFirstRowText(alloc, &compact_grid);
     defer alloc.free(compact_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass", compact_row);
     try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
 
     const full = try renderSemanticNoticeForPresentation(alloc, .{
@@ -5585,7 +5652,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try full_grid.feed(full);
     const full_row = try gridFirstRowText(alloc, &full_grid);
     defer alloc.free(full_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
 }
 
 test "a notice row that breaks after a slash keeps the end right after it" {
@@ -6182,11 +6249,33 @@ test "an SGR ends styles when it resets them or only turns them off" {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
     }
-    // There the 5 of a 38 that takes no operands turns on blink, and the 1
-    // of `1:0` bold.
+    // There the 38 or 58 takes no operands, so the parameters after it count
+    // on their own: the 5 turns on blink, the `2;1;2` dim and bold, and the
+    // colon group resets nothing.
     for ([_][]const u8{ "\x1b[38;5;1:0m", "\x1b[58;2;1;2;3:4m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // From #6620's deep review (FXC-4832): a colon group was read by the
+    // value before its colon, so `0:1` and `:1` reset the styles the
+    // parameters before them started. tmux 3.6 reads them as nothing.
+    for ([_][]const u8{
+        "\x1b[38;2;1;2;0:1m",
+        "\x1b[48;2;1;2;0:1m",
+        "\x1b[58;2;1;2;0:1m",
+        "\x1b[38;2;1;2;:1m",
+        "\x1b[48;2;1;2;:1m",
+        "\x1b[38;5;0:1m",
+        "\x1b[1;0:1m",
+        "\x1b[1;:m",
+    }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // `4:0` ends an underline, so it ends styles, as a 24 does.
+    for ([_][]const u8{ "\x1b[4:0m", "\x1b[0;4:0m", "\x1b[1;0;4:0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
     }
     // A private marker makes it no SGR. A 38 that too few parameters follow
     // sets no color, but the parameters after it count on their own, so the
@@ -6316,7 +6405,7 @@ test "a notice keeps a short bare URL whole and still links it" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try std.testing.expectEqualStrings("! Could not open https://fx.sh/feedback. Open it manually.", row);
     try expectLinkedText(alloc, &grid, url, url);
     try expectUnderlinedExactlyWhereLinked(&grid);
 }
@@ -6336,7 +6425,7 @@ test "a notice link shows the real host after userinfo" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try std.testing.expectEqualStrings("! Open evil.example now", row);
     try expectLinkedText(alloc, &grid, "evil.example", url);
 }
 
@@ -6383,7 +6472,7 @@ test "a notice link stops before escaped outside bytes" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqualStrings("» Open https://evil.example\\x07fake now", row);
     try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
     try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
     try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
@@ -6457,10 +6546,10 @@ test "background semantic notices render one topic for launch and failure" {
 test "semantic notice tree branches align with the header while wrapped prose stays indented" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { body: []const u8, cols: u16, expected: []const u8 }{
-        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "* 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
-        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "* Ready\n└ alpha beta\n  gamma" },
-        .{ .body = "alpha └ beta", .cols = 8, .expected = "* alpha\n  └ beta" },
-        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "* Ready\n  ordinary prose" },
+        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "» 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
+        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "» Ready\n└ alpha beta\n  gamma" },
+        .{ .body = "alpha └ beta", .cols = 8, .expected = "» alpha\n  └ beta" },
+        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "» Ready\n  ordinary prose" },
     };
     for (cases) |case| {
         const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = case.body }, .{}, case.cols);
@@ -6476,7 +6565,7 @@ test "semantic notice tree branches align with the header while wrapped prose st
     var grid = try vt_emulator.Grid.init(alloc, 40, 4);
     defer grid.deinit();
     try grid.feed(styled);
-    try std.testing.expectEqual(@as(u21, '*'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '»'), grid.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '├'), grid.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '└'), grid.cellAt(3, 1).?.codepoint);
 }
@@ -7575,6 +7664,14 @@ test "tool status cuts keep the style ends right before their marker" {
         const out = try formatCompactCommandStatus(alloc, text, 6);
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 6, 1, true);
+    }
+    // From #6620's deep review (FXC-4832): the colon group `0:1` read as a
+    // reset, so the SGR that turns on bold and dim stayed before the marker.
+    for ([_][]const u8{ "hello\x1b[38;2;1;2;0:1mworld", "hello\x1b[38;2;1;2;:1mworld", "hello\x1b[1;0:1mworld" }) |text| {
+        errdefer std.debug.print("compact row of {any}\n", .{text});
+        const out = try formatCompactCommandStatus(alloc, text, 6);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("hello\u{2026}", out);
     }
 }
 
@@ -9143,8 +9240,8 @@ test "compact presentation hides context notices while full presentation retains
     defer first_full.deinit(alloc);
     const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
     defer second_full.deinit(alloc);
-    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
-    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
+    try std.testing.expectEqualStrings("! context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("! context: second warning", second_full.bytes);
     try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
 }
 
@@ -11392,7 +11489,7 @@ const sgr_ends_fuzz_semicolon_tokens = [_][]const u8{
 };
 
 /// `sgr_ends_fuzz_semicolon_tokens` with colons, for colon forms.
-const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3" };
+const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3", "4:0", "0:1", "1:0" };
 
 /// The longest SGR the fuzz target builds.
 const sgr_ends_fuzz_sequence_bytes = longest: {
@@ -11401,7 +11498,7 @@ const sgr_ends_fuzz_sequence_bytes = longest: {
     break :longest "\x1b[m".len + max_sgr_ends_fuzz_bytes * token_bytes;
 };
 
-test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states" {
+test "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states" {
     try std.testing.fuzz({}, fuzzSgrEndsStyles, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
@@ -11422,6 +11519,10 @@ test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule 
             "\x1b[65536m",
             "\x1b[38;5:1;0m",
             "\x1b[38:2::1:2:3m",
+            "\x1b[38;2;1;2;0:1m",
+            "\x1b[38;2;1:2;0;0m",
+            "\x1b[1;:1m",
+            "\x1b[4:0m",
             "\x1b[>4;0m",
             "\x1b[1;0",
             "\x1b]8;;\x1b\\",
@@ -11437,8 +11538,7 @@ test "every saved input of the sgr_ends_styles fuzz target starts with the lengt
 /// Reads fuzzed bytes as an SGR, as they come and as the parameters they
 /// pick, one token for each byte, and checks `sgrEndsStyles` on each: it
 /// never fails, and its answer depends only on the bytes and, for an SGR of
-/// digits and semicolons, follows `sgrEndsStylesBySemicolonRule`. A colon
-/// form is only read, since what a colon means is not settled (FXC-3602).
+/// digits, semicolons, and colons, follows `sgrEndsStylesByRule`.
 fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     var input: [max_sgr_ends_fuzz_bytes]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
@@ -11451,7 +11551,9 @@ fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     try expectSgrEndsStylesOf(semicolon);
 
     var colon_buf: [sgr_ends_fuzz_sequence_bytes]u8 = undefined;
-    _ = sgrEndsStyles(sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens));
+    const colon = sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens);
+    errdefer std.debug.print("colon SGR: \"{f}\"\n", .{@import("fuzz_seed").preview(colon)});
+    try expectSgrEndsStylesOf(colon);
 }
 
 /// An SGR in `buf` whose parameters are the tokens that `bytes` pick, one for each byte.
@@ -11468,8 +11570,8 @@ fn sgrOfFuzzTokens(buf: *[sgr_ends_fuzz_sequence_bytes]u8, bytes: []const u8, to
 }
 
 /// Fails unless `sgrEndsStyles` gives a copy of `sequence` with other bytes
-/// around it the same answer and, when it is an SGR of digits and
-/// semicolons, the answer of `sgrEndsStylesBySemicolonRule`.
+/// around it the same answer and, when it is an SGR of digits, semicolons,
+/// and colons, the answer of `sgrEndsStylesByRule`.
 fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     const answer = sgrEndsStyles(sequence);
     var copy: [sgr_ends_fuzz_sequence_bytes + 2]u8 = undefined;
@@ -11477,55 +11579,88 @@ fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     @memcpy(copy[1..][0..sequence.len], sequence);
     copy[1 + sequence.len] = ';';
     try std.testing.expectEqual(answer, sgrEndsStyles(copy[1..][0..sequence.len]));
-    if (semicolonSgrParameters(sequence)) |parameters| {
-        try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(parameters), answer);
+    if (sgrParametersOfDigits(sequence)) |parameters| {
+        try std.testing.expectEqual(sgrEndsStylesByRule(parameters), answer);
     }
 }
 
-/// The parameters of `sequence` when it is an SGR of only digits and semicolons.
-fn semicolonSgrParameters(sequence: []const u8) ?[]const u8 {
+/// The parameters of `sequence` when it is an SGR of only digits, semicolons, and colons.
+fn sgrParametersOfDigits(sequence: []const u8) ?[]const u8 {
     if (sequence.len < 3 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return null;
     const parameters = sequence[2 .. sequence.len - 1];
-    for (parameters) |byte| if (byte != ';' and !std.ascii.isDigit(byte)) return null;
+    for (parameters) |byte| if (byte != ';' and byte != ':' and !std.ascii.isDigit(byte)) return null;
     return parameters;
 }
 
-/// The rule `sgrEndsStyles` states, for an SGR of digits and semicolons,
-/// written apart from it for its tests. Each parameter is read by value, an
-/// empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39, 49, and 59 leave
-/// the answer as it was; a 38, 48, or 58 with `5;N` or `2;R;G;B` after it
-/// starts a color and takes those parameters, and one with fewer after it
-/// leaves the answer as it was; any other value starts something.
-/// `parameters` holds at most `max_sgr_ends_fuzz_bytes + 1` parameters.
-fn sgrEndsStylesBySemicolonRule(parameters: []const u8) bool {
-    var values: [max_sgr_ends_fuzz_bytes + 1]u32 = undefined;
+/// One parameter as `sgrEndsStylesByRule` reads it: its value, or for a
+/// parameter with a colon what tmux 3.6 does with it.
+const RuleParameter = union(enum) {
+    value: u32,
+    colon: shared_theme.ColonParameter,
+};
+
+/// The rule `sgrEndsStyles` states, for an SGR of digits, semicolons, and
+/// colons, written apart from it for its tests. A parameter with no colon is
+/// read by value, an empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39,
+/// 49, and 59 leave the answer as it was; a 38, 48, or 58 with `5;N` or
+/// `2;R;G;B` after it, none of them with a colon, starts a color and takes
+/// those parameters, and one with fewer after it leaves the answer as it
+/// was; any other value starts something. A parameter with a colon is never
+/// a color's mode or operand: `4:0` leaves the answer as it was, and any
+/// other starts something. `parameters` holds at most
+/// `max_sgr_ends_fuzz_bytes + 1` parameters.
+fn sgrEndsStylesByRule(parameters: []const u8) bool {
+    var rule_parameters: [max_sgr_ends_fuzz_bytes + 1]RuleParameter = undefined;
     var count: usize = 0;
     var groups = std.mem.splitScalar(u8, parameters, ';');
     while (groups.next()) |group| : (count += 1) {
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            rule_parameters[count] = .{ .colon = shared_theme.colonParameter(group) };
+            continue;
+        }
         var value: u32 = 0;
         for (group) |digit| value = @min(value * 10 + (digit - '0'), 1_000_000);
-        values[count] = value;
+        rule_parameters[count] = .{ .value = value };
     }
+    const all = rule_parameters[0..count];
     var ends = true;
     var index: usize = 0;
-    while (index < count) : (index += 1) switch (values[index]) {
-        0 => ends = true,
-        22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
-        38, 48, 58 => {
-            const after = count - index - 1;
-            const operands: usize = if (after >= 2 and values[index + 1] == 5) 2 else if (after >= 4 and values[index + 1] == 2) 4 else 0;
-            if (operands > 0) {
-                ends = false;
-                index += operands;
-            }
+    while (index < count) : (index += 1) switch (all[index]) {
+        .colon => |colon| if (colon != .underline_off) {
+            ends = false;
         },
-        else => ends = false,
+        .value => |value| switch (value) {
+            0 => ends = true,
+            22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            38, 48, 58 => {
+                const operands = ruleColorOperands(all[index + 1 ..]);
+                if (operands > 0) {
+                    ends = false;
+                    index += operands;
+                }
+            },
+            else => ends = false,
+        },
     };
     return ends;
 }
 
-test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule it states" {
-    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536" };
+/// How many of `after`, the parameters after a 38, 48, or 58, are its
+/// color's: 2 for `5;N` and 4 for `2;R;G;B` when none of them has a colon.
+fn ruleColorOperands(after: []const RuleParameter) usize {
+    if (after.len == 0 or after[0] != .value) return 0;
+    const operands: usize = switch (after[0].value) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    if (after.len < operands) return 0;
+    for (after[0..operands]) |parameter| if (parameter != .value) return 0;
+    return operands;
+}
+
+test "sgrEndsStyles reads every short SGR of digits, semicolons, and colons by the rule it states" {
+    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536", ":", "0:1", "1:0", "4:0", "4:1", "38:5:1" };
     var buf: [64]u8 = undefined;
     var count: usize = 1;
     while (count <= 4) : (count += 1) {
@@ -11544,7 +11679,7 @@ test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule i
             buf[len] = 'm';
             const sequence = buf[0 .. len + 1];
             errdefer std.debug.print("sequence: \"{f}\"\n", .{@import("fuzz_seed").preview(sequence)});
-            try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
+            try std.testing.expectEqual(sgrEndsStylesByRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
 
             var place: usize = 0;
             while (place < count) : (place += 1) {

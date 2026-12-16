@@ -238,6 +238,19 @@ const JoinedPageStore = struct {
             if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
                 range.start -= 1;
             }
+            // The entries before the command open its page too, while they
+            // fit in half the budget. A page anchored among them takes the
+            // entries before its anchor the same way
+            // (`full_transcript_page.weightedSourceRange`), so both pages
+            // stop at the same trimmed command and paging up shows each
+            // command once.
+            var lead_left: usize = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
+            while (range.start > self.trimmed) {
+                const lead_cost = self.cost(range.start - 1);
+                if (lead_cost > lead_left) break;
+                lead_left -= lead_cost;
+                range.start -= 1;
+            }
         }
         while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
             range.end += 1;
@@ -2193,8 +2206,9 @@ test "full transcript page boundaries preserve monotonic navigation" {
     );
     runtime.full_transcript = selected.state;
     const after_page_up = installed.source.range.start + @as(usize, @intCast(selected.offset));
-    try std.testing.expectEqual(@as(usize, 743), after_page_up);
-    try std.testing.expect(after_page_up < tail_start);
+    // The view ends on the anchor, right above where the page before started.
+    try std.testing.expectEqual(@as(usize, 743 + 1 - 20), after_page_up);
+    try std.testing.expectEqual(tail_start, after_page_up + 20);
 
     const max_offset = installed.projection.measured_total_rows - 20;
     runtime.full_transcript.scroll_rows = max_offset;
@@ -9197,12 +9211,8 @@ pub const TranscriptRuntime = struct {
     ) ?u32 {
         for (self.notebook.command_output_blocks.items) |block| {
             if (!command_output_runtime.commandBlockOwnsEntry(block, source_entry_id)) continue;
-            const lifecycle_id = block.lifecycle_id orelse return null;
             for (self.notebook.tool_details.items) |detail| {
-                if (command_output_runtime.sameLifecycleId(
-                    detail.lifecycle_id,
-                    lifecycle_id,
-                )) return detail.entry_id;
+                if (command_output_runtime.isCommandBlockDetail(block, detail)) return detail.entry_id;
             }
             return null;
         }
@@ -9696,10 +9706,6 @@ pub const TranscriptRuntime = struct {
     /// is an assistant turn; otherwise null. Used by the pacer to
     /// append to the in-progress response instead of opening a new
     /// turn when mid-stream.
-    pub fn tailAssistantSegments(self: *TranscriptRuntime) ?*AssistantTurnSegments {
-        return transcript_store.tailAssistantSegments(self);
-    }
-
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {
@@ -10109,7 +10115,15 @@ pub const TranscriptRuntime = struct {
             debug_trace.logf("full_transcript_cache", "archive_requested back={d} land_index={d} reason=trimmed", .{ back, land_index });
             return;
         };
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
+    }
+
+    /// A page down shows the entry from its start, a page up up to its end.
+    fn landOnPageEntry(self: *TranscriptRuntime, entry_id: u32, land: ArchiveLanding) void {
+        self.full_transcript = switch (land) {
+            .first => self.full_transcript.select_page_boundary(entry_id),
+            .last => self.full_transcript.select_page_end(entry_id),
+        };
     }
 
     /// Installs a cycle the app replayed from the session log for Ctrl+O,
@@ -10185,7 +10199,7 @@ pub const TranscriptRuntime = struct {
             .tail, .entry_index => .{ .entry_index = index },
         };
         const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
-        self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+        self.landOnPageEntry(entry_id, land);
     }
 
     /// The app could not load the requested cycle: Ctrl+O stays on the held
@@ -16114,7 +16128,7 @@ pub const TranscriptRuntime = struct {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
             const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
-            const range = full_transcript_page.weightedSourceRange(request, cycle);
+            const range = cycle.sourceRange(request);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;
@@ -16266,16 +16280,12 @@ pub const TranscriptRuntime = struct {
                     bounds,
                 );
             }
-            if (block.lifecycle_id) |lifecycle_id| {
-                for (self.notebook.tool_details.items) |detail| {
-                    if (!command_output_runtime.sameLifecycleId(
-                        detail.lifecycle_id,
-                        lifecycle_id,
-                    )) continue;
-                    try appendSnapshotToolDetail(alloc, &source, detail);
-                    try appendSnapshotToolHeading(alloc, &source, detail);
-                    break;
-                }
+            for (self.notebook.tool_details.items) |detail| {
+                if (!command_output_runtime.isCommandBlockDetail(block, detail)) continue;
+                try appendSnapshotToolDetail(alloc, &source, detail);
+                try appendSnapshotToolHeading(alloc, &source, detail);
+                try keepSnapshotDetailOutputEntry(alloc, &source.command_blocks.items[block_index], block, detail);
+                break;
             }
         }
         var detail_index: usize = 0;
@@ -16291,7 +16301,8 @@ pub const TranscriptRuntime = struct {
                 else
                     false;
                 if (!same_output_entry and !same_lifecycle) continue;
-                _ = try appendSnapshotCommandBlock(alloc, &source, block, page_block_index);
+                const block_index = try appendSnapshotCommandBlock(alloc, &source, block, page_block_index);
+                try keepSnapshotDetailOutputEntry(alloc, &source.command_blocks.items[block_index], block, detail);
                 break;
             }
         }
@@ -16502,10 +16513,35 @@ pub const TranscriptRuntime = struct {
         for (source.details.items) |existing| {
             if (existing.entry_id == detail.entry_id) return;
         }
-        try source.details.append(
-            alloc,
-            try transcript_store.cloneToolDetailForSnapshot(alloc, detail),
-        );
+        var copy = try transcript_store.cloneToolDetailForSnapshot(alloc, detail);
+        errdefer copy.deinit(alloc);
+        try source.details.append(alloc, copy);
+    }
+
+    /// Gives the page's copy of `block` the entry that `detail` names as its
+    /// output, when the block shows it, so the screen ties the detail to the
+    /// copy as the store ties it to the block. The copy keeps only the live
+    /// and source entries inside the page, and the detail's entry can lie
+    /// outside it.
+    fn keepSnapshotDetailOutputEntry(
+        alloc: Allocator,
+        copy: *CommandOutputBlock,
+        block: CommandOutputBlock,
+        detail: ToolDetailRecord,
+    ) !void {
+        const entry_id = detail.command_output_entry_id orelse return;
+        if (!command_output_runtime.commandBlockOwnsEntry(block, entry_id)) return;
+        if (copy.entry_id == entry_id or command_output_runtime.isPrunedRangeAnchor(copy.*, entry_id)) return;
+        const is_source = std.mem.findScalar(u32, block.source_entry_ids.items, entry_id) != null;
+        try insertEntryIdInOrder(alloc, if (is_source) &copy.source_entry_ids else &copy.live_entry_ids, entry_id);
+    }
+
+    /// Inserts `entry_id` into the ascending `entry_ids` unless it is there.
+    fn insertEntryIdInOrder(alloc: Allocator, entry_ids: *std.ArrayList(u32), entry_id: u32) !void {
+        var index: usize = 0;
+        while (index < entry_ids.items.len and entry_ids.items[index] < entry_id) index += 1;
+        if (index < entry_ids.items.len and entry_ids.items[index] == entry_id) return;
+        try entry_ids.insert(alloc, index, entry_id);
     }
 
     fn appendSnapshotToolHeading(
@@ -16543,10 +16579,9 @@ pub const TranscriptRuntime = struct {
         page_block_index: *?usize,
     ) !usize {
         if (page_block_index.*) |index| return index;
-        try source.command_blocks.append(
-            alloc,
-            try full_transcript_worker.cloneCommandBlockForPageSnapshot(alloc, block),
-        );
+        var copy = try full_transcript_worker.cloneCommandBlockForPageSnapshot(alloc, block);
+        errdefer copy.deinit(alloc);
+        try source.command_blocks.append(alloc, copy);
         page_block_index.* = source.command_blocks.items.len - 1;
         return source.command_blocks.items.len - 1;
     }
@@ -21251,6 +21286,10 @@ test "a Ctrl+O page with a command detail takes the block whose pruned range's a
     defer source.deinit(std.heap.c_allocator);
     try std.testing.expectEqual(@as(usize, 1), source.details.items.len);
     try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
+    // #6578's deep review: the page's copy counted, not what the screen shows.
+    const page = try testRenderPage(alloc, &source);
+    defer alloc.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "full output available when command finishes") != null);
 }
 
 test "a finished command with a stored copy trims the block whose live entry its detail names" {
@@ -21275,4 +21314,139 @@ test "a finished command with a stored copy trims the block whose live entry its
     var resolved: ?[]u8 = null;
     runtime.settleToolDetailAfterTerminal(alloc, runtime.toolActivityRecord(id).?.entry_id, id, .command, null, &resolved);
     try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
+}
+
+/// What Ctrl+O shows for the page `source`, built as the page worker builds
+/// it. The caller owns the result.
+fn testRenderPage(alloc: Allocator, source: *const full_transcript_worker.Source) ![]u8 {
+    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, source.details.items, source.command_blocks.items, source.styles, 80, null);
+    defer projection.deinit(alloc);
+    return full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 40, 0, null);
+}
+
+fn testSnapshotRange(runtime: *const TranscriptRuntime, start: usize, end: usize) !full_transcript_worker.Source {
+    return runtime.snapshotEntryRange(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 80,
+        .anchor = .tail,
+    }, .{ .start = start, .end = end }, null, null);
+}
+
+fn testEntryIndex(runtime: *const TranscriptRuntime, entry_id: u32) usize {
+    var index: usize = 0;
+    while (runtime.notebook.entries.items[index].id() != entry_id) index += 1;
+    return index;
+}
+
+/// Starts the command `id` and writes `text` to a command output block that
+/// no lifecycle owns. Returns the command's status entry.
+fn testStartCommandWithUnownedOutput(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, text: []const u8) !u32 {
+    try testStartCommand(runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, text, true);
+    try std.testing.expectEqual(@as(?types.ToolLifecycleId, null), runtime.notebook.command_output_blocks.items[0].lifecycle_id);
+    return runtime.toolActivityRecord(id).?.entry_id;
+}
+
+test "a Ctrl+O page shows the output of a command whose detail names a live entry past the page" {
+    // #6578's deep review: the page's copy of the block kept only the live
+    // entries inside the page, so the screen found no block for the detail.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 8, .call_id = "command-live" };
+    const status_entry_id = try testStartCommandWithUnownedOutput(&runtime, alloc, id, "LIVE_LINE_ALPHA\nLIVE_LINE_BETA\n");
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?u32, null), block.entry_id);
+    runtime.attachCommandOutputEntryForLifecycle(id, block.live_entry_ids.items[0]);
+    const status_index = testEntryIndex(&runtime, status_entry_id);
+
+    var source = try testSnapshotRange(&runtime, status_index, status_index + 1);
+    defer source.deinit(std.heap.c_allocator);
+    const page = try testRenderPage(alloc, &source);
+    defer alloc.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "LIVE_LINE_ALPHA") != null);
+    try std.testing.expect(std.mem.find(u8, page, "LIVE_LINE_BETA") != null);
+}
+
+test "a Ctrl+O page shows the output of a command whose detail names a later source entry past the page" {
+    // #6578's deep review: the page's copy of the block kept only the source
+    // entries inside the page, so the screen found no block for the detail.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 9, .call_id = "command-source" };
+    const status_entry_id = try testStartCommandWithUnownedOutput(&runtime, alloc, id, "SOURCE_LINE_ALPHA\nSOURCE_LINE_BETA\n");
+    var metrics: Metrics = .{};
+    try runtime.flushCommandOutputSummary(alloc, &metrics, test_command_output_styles, true);
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, 2), block.source_entry_ids.items.len);
+    try std.testing.expectEqual(@as(?u32, block.source_entry_ids.items[0]), block.entry_id);
+    runtime.attachCommandOutputEntryForLifecycle(id, block.source_entry_ids.items[1]);
+    const status_index = testEntryIndex(&runtime, status_entry_id);
+
+    var source = try testSnapshotRange(&runtime, status_index, status_index + 1);
+    defer source.deinit(std.heap.c_allocator);
+    const page = try testRenderPage(alloc, &source);
+    defer alloc.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "SOURCE_LINE_ALPHA") != null);
+    try std.testing.expect(std.mem.find(u8, page, "SOURCE_LINE_BETA") != null);
+}
+
+test "a Ctrl+O page that holds a command's output takes the detail that names it when no lifecycle owns the block" {
+    // #6578's deep review: the page took a block's detail only by the
+    // block's lifecycle.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 10, .call_id = "command-unowned" };
+    const status_entry_id = try testStartCommandWithUnownedOutput(&runtime, alloc, id, "UNOWNED_ALPHA\nUNOWNED_BETA\n");
+    runtime.attachCommandOutputEntryForLifecycle(id, runtime.notebook.command_output_blocks.items[0].live_entry_ids.items[0]);
+    const status_index = testEntryIndex(&runtime, status_entry_id);
+
+    var source = try testSnapshotRange(&runtime, status_index + 1, runtime.notebook.entries.items.len);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(@as(usize, 1), source.details.items.len);
+    try std.testing.expectEqual(status_entry_id, source.details.items[0].entry_id);
+    try std.testing.expectEqual(status_entry_id, source.entries.items[0].id());
+}
+
+test "a command's output entry finds the detail that names the block's output when no lifecycle owns the block" {
+    // #6578's deep review: the lookup found a block's detail only by the
+    // block's lifecycle.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 11, .call_id = "command-lookup" };
+    const status_entry_id = try testStartCommandWithUnownedOutput(&runtime, alloc, id, "one\ntwo\n");
+    const block = runtime.notebook.command_output_blocks.items[0];
+    runtime.attachCommandOutputEntryForLifecycle(id, block.live_entry_ids.items[0]);
+    try std.testing.expectEqual(@as(?u32, status_entry_id), runtime.detailEntryIdForCommandOutputSource(block.live_entry_ids.items[1]));
+}
+
+fn testCopyCommandBlockIntoPage(alloc: Allocator, block: CommandOutputBlock) !void {
+    var source: full_transcript_worker.Source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 }, .styles = test_command_output_styles };
+    defer source.deinit(alloc);
+    var page_block_index: ?usize = null;
+    _ = try TranscriptRuntime.appendSnapshotCommandBlock(alloc, &source, block, &page_block_index);
+}
+
+fn testCopyToolDetailIntoPage(alloc: Allocator, detail: ToolDetailRecord) !void {
+    var source: full_transcript_worker.Source = .{ .request = .{ .content_revision = 0, .cols = 80, .anchor = .tail }, .range = .{ .start = 0, .end = 0 }, .styles = test_command_output_styles };
+    defer source.deinit(alloc);
+    try TranscriptRuntime.appendSnapshotToolDetail(alloc, &source, detail);
+}
+
+test "a Ctrl+O page frees its copy of a command block and a tool detail when it cannot take them" {
+    // #6578's deep review: a failed append leaked the copy.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 12, .call_id = "command-copy" };
+    try testStartCommand(&runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, test_command_output_styles, id, .stdout, "one\ntwo\n", true);
+
+    try testing_allocator.expectEachAllocationFailureReturned(testCopyCommandBlockIntoPage, .{runtime.notebook.command_output_blocks.items[0]});
+    try testing_allocator.expectEachAllocationFailureReturned(testCopyToolDetailIntoPage, .{runtime.notebook.tool_details.items[0]});
 }
