@@ -19,7 +19,17 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, runTeardown, tapTextStream } from "./eval-helpers";
+import {
+  awaitBoundedPending,
+  canonicalJson,
+  DEFAULT_PROXY_FLUSH_TIMEOUT_MS,
+  fxChildEnv,
+  parseStreamToolCalls,
+  plainEnv,
+  runTeardown,
+  tapTextStream,
+  type ResponseToolCall,
+} from "./eval-helpers";
 import { reportedCount, sumOrUnknown } from "./prompt-cache-ab";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
@@ -182,43 +192,6 @@ export interface RecordedRequest {
   status: number;
   /** The tool calls of the response, as the model streamed them. */
   responseCalls?: ResponseToolCall[];
-}
-
-/** One tool call of a response stream, with the arguments the model wrote. */
-export interface ResponseToolCall {
-  id: string;
-  name: string;
-  inputRaw: string;
-  providerExecuted: boolean;
-}
-
-/**
- * The tool calls of one response stream, in order: each `tool-call` part,
- * and a call whose `tool-input-*` parts never ended in one, with its streamed
- * input. These are the arguments before fx repairs them.
- */
-export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
-  const calls = new Map<string, ResponseToolCall & { final: boolean }>();
-  for (const line of stream.split("\n")) {
-    if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
-    let part: Record<string, unknown>;
-    try {
-      part = JSON.parse(line.slice(6)) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const providerExecuted = part.providerExecuted === true;
-    if (part.type === "tool-call" && typeof part.toolCallId === "string") {
-      const inputRaw = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? null);
-      calls.set(part.toolCallId, { id: part.toolCallId, name: String(part.toolName ?? ""), inputRaw, providerExecuted, final: true });
-    } else if (part.type === "tool-input-start" && typeof part.id === "string" && !calls.has(part.id)) {
-      calls.set(part.id, { id: part.id, name: String(part.toolName ?? ""), inputRaw: "", providerExecuted, final: false });
-    } else if (part.type === "tool-input-delta" && typeof part.id === "string" && typeof part.delta === "string") {
-      const call = calls.get(part.id);
-      if (call && !call.final) call.inputRaw += part.delta;
-    }
-  }
-  return [...calls.values()].map(({ final: _, ...call }) => call);
 }
 
 /** The usage the stream's last `finish` part reports, or null when it reports no count. */
@@ -765,10 +738,19 @@ export interface ToolCallRecord {
   resultType: string | null;
   resultText: string;
   error: boolean;
-  /** The arguments as the model streamed them; `input` is what fx ran. Null when no recorded response had the call. */
+  /**
+   * The arguments as the model streamed them; `input` is what fx ran, or the
+   * model's own for a call that ended the turn (`runToolCalls`). Null when no
+   * recorded response had the call.
+   */
   modelInputRaw?: string | null;
   /** fx changed the model's arguments before it ran the call. */
   repaired?: boolean;
+  /**
+   * fx reported the shell command's result, so the command started. Set only
+   * on a call that ended the turn, whose result fx may show cut.
+   */
+  commandStarted?: boolean;
 }
 
 /** One entry of the `tool_calls` that `fx ask --json` reports. */
@@ -776,75 +758,68 @@ export interface FxToolCall {
   name: string;
   status: string;
   callId?: string;
-  arguments?: unknown;
   resultText?: string;
+  commandStarted?: boolean;
 }
 
-export function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
+function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
   if (!Array.isArray(doc.tool_calls)) return [];
   return doc.tool_calls.map((c: Record<string, unknown>) => ({
     name: String(c.name),
     status: String(c.status),
     ...(typeof c.call_id === "string" ? { callId: c.call_id } : {}),
-    ...(c.arguments !== undefined ? { arguments: c.arguments } : {}),
     ...(typeof (c.result as { text?: unknown } | undefined)?.text === "string" ? { resultText: (c.result as { text: string }).text } : {}),
+    ...(c.command_result !== undefined ? { commandStarted: true } : {}),
   }));
 }
 
-/** JSON text with every object's keys sorted, or the text itself when it is not JSON. */
-function canonicalJson(raw: string): string {
-  const sorted = (value: unknown): unknown =>
-    Array.isArray(value)
-      ? value.map(sorted)
-      : value && typeof value === "object"
-        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as Record<string, unknown>)[key])]))
-        : value;
-  try {
-    return JSON.stringify(sorted(JSON.parse(raw)));
-  } catch {
-    return raw.trim();
-  }
-}
-
 /**
- * Every tool call of the root agent's turn: the calls in the root request,
- * with their results, and the calls of its response that no later request
- * carries, because the turn ended after them, with the outcome fx reported.
- * Each call gets the arguments the model streamed, so a call fx repaired
- * counts as repaired, not as one the model wrote right.
+ * Every tool call of the root agent's turn, in order: the calls in the last
+ * root request, with their results, then the calls of its response, which no
+ * later request carries because the turn ended after them, with the outcome
+ * fx reported last for their id. Each call gets the arguments the model
+ * streamed for it in a root response, so a call fx repaired counts as
+ * repaired, not as one the model wrote right.
+ *
+ * Only a later request shows the exact arguments fx ran. fx reports a call's
+ * `arguments` masked and cut, a toolbox run as the tool it ran, and arguments
+ * it could not read as null, so a call that ended the turn keeps the model's
+ * own arguments and never counts as repaired.
  */
-export function runToolCalls(requests: RecordedRequest[], root: RecordedRequest | null, fxCalls: FxToolCall[]): ToolCallRecord[] {
+export function runToolCalls(requests: RecordedRequest[], taskPrompt: string, fxCalls: FxToolCall[]): ToolCallRecord[] {
+  const roots = rootRequests(requests, taskPrompt);
+  const root = roots.at(-1);
   const calls = extractToolCalls(root?.prompt ?? []);
-  const known = new Set(calls.map((c) => c.id));
-  for (const streamed of root?.responseCalls ?? []) {
-    if (known.has(streamed.id)) continue;
-    const fx = fxCalls.find((c) => c.callId === streamed.id);
-    const inputRaw = fx?.arguments === undefined ? streamed.inputRaw : JSON.stringify(fx.arguments);
-    let input: Record<string, unknown> | null = null;
-    try {
-      const parsed = JSON.parse(inputRaw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) input = parsed;
-    } catch {}
+  // A model can send an id again, so each call takes the first streamed call
+  // with its id that no earlier call took. Subagents' responses stay out:
+  // their ids can repeat the root's.
+  const streamed = roots.slice(0, -1).flatMap((request) => request.responseCalls ?? []);
+  for (const call of calls) {
+    const index = streamed.findIndex((candidate) => candidate.id === call.id);
+    const source = index < 0 ? undefined : streamed.splice(index, 1)[0];
+    call.modelInputRaw = source?.inputRaw ?? null;
+    // fx stores a stand-in for arguments that are not a JSON object and runs
+    // nothing, so only an object it changed counts as repaired.
+    call.repaired = source !== undefined && jsonObject(source.inputRaw) !== null && canonicalJson(source.inputRaw) !== canonicalJson(call.inputRaw);
+  }
+  const unpaired = [...fxCalls];
+  for (const ended of root?.responseCalls ?? []) {
+    const fx = unpaired.filter((c) => c.callId === ended.id).at(-1);
+    if (fx) unpaired.splice(unpaired.indexOf(fx), 1);
     const error = fx?.status === "error";
     calls.push({
-      id: streamed.id,
-      name: streamed.name,
-      input,
-      inputRaw,
-      providerExecuted: streamed.providerExecuted,
+      id: ended.id,
+      name: ended.name,
+      input: jsonObject(ended.inputRaw),
+      inputRaw: ended.inputRaw,
+      providerExecuted: ended.providerExecuted,
       resultType: fx ? (error ? "error-text" : "text") : null,
       resultText: (fx?.resultText ?? "").slice(0, 2000),
       error,
+      modelInputRaw: ended.inputRaw,
+      repaired: false,
+      ...(fx?.commandStarted ? { commandStarted: true } : {}),
     });
-  }
-  const streamedById = new Map<string, ResponseToolCall>();
-  for (const request of requests) for (const call of request.agent ? (request.responseCalls ?? []) : []) streamedById.set(call.id, call);
-  for (const call of calls) {
-    const streamed = streamedById.get(call.id);
-    call.modelInputRaw = streamed?.inputRaw ?? null;
-    // fx stores a stand-in for arguments that are not a JSON object and runs
-    // nothing, so only an object it changed counts as repaired.
-    call.repaired = streamed !== undefined && jsonObject(streamed.inputRaw) !== null && canonicalJson(streamed.inputRaw) !== canonicalJson(call.inputRaw);
   }
   return calls;
 }
@@ -914,12 +889,13 @@ export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCa
  * Why a call failed: fx refused or could not carry it out ("rejected"), or a
  * shell command started and then failed ("exited"): it exited nonzero, timed
  * out, was stopped, or lost its process. A shell result that reports a command
- * state means the command started. The flag on the record counts both, but only
- * a rejection is a tool-call mistake.
+ * state, or a command result fx reported, means the command started. The flag
+ * on the record counts both, but only a rejection is a tool-call mistake.
  */
 export function callFailure(call: ToolCallRecord): "rejected" | "exited" | null {
   if (!call.error) return null;
-  return call.name === "shell" && /"state":"(running|completed|stopped|lost)"/.test(call.resultText) ? "exited" : "rejected";
+  const started = call.commandStarted === true || /"state":"(running|completed|stopped|lost)"/.test(call.resultText);
+  return call.name === "shell" && started ? "exited" : "rejected";
 }
 
 function userText(message: Record<string, unknown>): string {
@@ -928,15 +904,15 @@ function userText(message: Record<string, unknown>): string {
   return (message.content as Array<Record<string, unknown>>).map((p) => (typeof p.text === "string" ? p.text : "")).join("\n");
 }
 
-/** The last root-agent request: the agent request whose user turn is the task. */
-export function rootRequest(requests: RecordedRequest[], taskPrompt: string): RecordedRequest | null {
+/** The root agent's requests, in order: the agent requests whose user turn is the task. */
+function rootRequests(requests: RecordedRequest[], taskPrompt: string): RecordedRequest[] {
   const needle = taskPrompt.slice(0, 80);
-  let found: RecordedRequest | null = null;
-  for (const request of requests) {
-    if (!request.agent || !request.prompt) continue;
-    if (request.prompt.some((m) => m.role === "user" && userText(m).includes(needle))) found = request;
-  }
-  return found;
+  return requests.filter((request) => request.agent && request.prompt?.some((m) => m.role === "user" && userText(m).includes(needle)));
+}
+
+/** The last root-agent request. */
+export function rootRequest(requests: RecordedRequest[], taskPrompt: string): RecordedRequest | null {
+  return rootRequests(requests, taskPrompt).at(-1) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,7 +1525,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     } catch {}
     const fxToolCalls = fxCalls.map(({ name, status }) => ({ name, status }));
     const root_request = rootRequest(proxy.requests, prompt);
-    const calls = runToolCalls(proxy.requests, root_request, fxCalls);
+    const calls = runToolCalls(proxy.requests, prompt, fxCalls);
     let check = { pass: false, reason: "oracle threw" };
     try {
       const webSearched = proxy.requests.some((r) => r.providerSearch);

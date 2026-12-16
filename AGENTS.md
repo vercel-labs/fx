@@ -10,6 +10,28 @@ Read the instructions that apply to your change:
 * [Zig](.fx/skills/zig/SKILL.md) for Zig changes, [CLI shape](.fx/skills/fx-cli-shape/SKILL.md) for commands, flags, settings, environment variables, output fields, or exit codes, and [technical writing](.fx/skills/technical-writer/SKILL.md) for prose. Repository rules take precedence over skills.
 * If you use the [fx development skills](https://github.com/fazxes/fxstack), start with `factory`.
 
+## What we are building
+
+We are building a coding agent harness. The model provides intelligence. fx gives it the tools, context, feedback, and execution environment to complete work reliably.
+
+The goal is to make the agent more capable and independent while keeping the user in control.
+
+Evaluate every change against these principles:
+
+* **Feedback loop:** Give the model accurate, actionable feedback about what happened, what failed, and what it can do next.
+* **Automatic recovery:** Recover from failures without human intervention when safe. Never retry blindly or repeat an action with an unknown outcome.
+* **Durability:** Preserve progress, decisions, and user input across interruptions, crashes, restarts, and context compaction.
+* **Self-correction:** Give the agent enough evidence to recognize mistakes, verify its work, and change its approach.
+* **Efficiency:** Minimize unnecessary model calls, tokens, latency, memory use, and repeated work.
+* **User control:** Let users interrupt, redirect, inspect, and resume work at any point.
+* **Model independence:** Design for different models and providers. Do not depend on one model's strengths to compensate for weaknesses in the harness.
+
+Before implementing a change, ask:
+
+**Does this improve the agent's ability to understand, act, observe, recover, and complete the task?**
+
+Test the entire loop, not just the individual component. A component can work correctly while the overall agent experience gets worse.
+
 ## Map every path first
 
 For every change, map the affected paths before diagnosing, proposing a solution, or editing. One failing path establishes a symptom, not the scope. For documentation and tooling, map the readers, references, and checks that depend on the change.
@@ -102,6 +124,7 @@ Paths in this table are relative to `src/`.
 | Turn lifecycle | `core/recovery/` decides retries. `core/quiesce/` selects safe stops. `core/continuation/` resolves interrupted tool calls and notices. Keep decisions pure. The host runs effects and saves progress. |
 | Steering | `core/live_steering/` owns `State.step(event)`, `core/task_snapshot/` holds bounded task facts, and `core/talker/` sends consultations. Feed masked observations through `core/agent/runtime/task_snapshot_sources.zig`. Resolve the active provider's route with `core/config/fast_talker.zig`, never reviewer settings. Keep each attempt on the connection it started with. |
 | Compaction and usage | `core/compactor/` receives the model caller, record store, and projected turns. `core/session_usage/` counts each provider request once by provider and ID. |
+| Intercom discovery | `core/intercom/` owns `<fx home>/intercom/`: one `<id>.json` per open chat beside `<id>.lock`, which its process holds with an exclusive `flock`; readers try it shared and remove stale records. It imports only `std`, behind `intercom.zig`. `core/app/app_intercom_runtime.zig` offers chats after the first frame and withdraws them at exit. |
 | Terminal | `ui/` draws and handles input. `core/app/` connects terminal features. `core/shortcuts/` owns chord parsing, presets, and validation. Keep command eligibility in `builtins/commands.zig`. |
 | Transcript | Mutate notebook entries and details through `ui/transcript/store.zig`, `command_output_runtime.zig`, and the setters in `runtime.zig`. Read via `toolDetailForEntry`. Record the first changed entry in `derived/` only when content changes. |
 | Tools | `tools/` implements built-ins. `core/tooling/` owns dispatch and contracts. Use `toolbox.isCall` and `toolbox.isAdvertised` instead of matching the tool name. Put specs in `core/tooling/tool_specs.zig` or `builtins/tools.zig`. `core/tool_bridge/` owns the session socket, wire format, and callbacks from child commands. |
