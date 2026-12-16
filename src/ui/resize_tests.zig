@@ -2635,7 +2635,8 @@ test "streamed paragraphs keep words together through shrink and grow" {
 fn applyProvisionalTail(h: *Harness, processor: *const assistant_presentation.MarkdownProcessor) !void {
     var events: std.ArrayList(assistant_presentation.Event) = .empty;
     defer events.deinit(h.alloc);
-    _ = try processor.renderProvisional(h.alloc, &events);
+    const policy: assistant_presentation.OpenLinePreview = if (h.shell.tail_last_line == .closed) .live else .decided;
+    _ = try processor.renderProvisionalWithPolicy(h.alloc, &events, policy);
     const id = h.shell.stageAssistantTail(h.alloc, try events.toOwnedSlice(h.alloc));
     h.shell.applyStagedAssistantTail(h.alloc, id);
 }
@@ -2653,7 +2654,7 @@ fn countRowsContaining(h: *Harness, needle: []const u8) !usize {
     return count;
 }
 
-test "a provisional tail draws an open bold run only once it closes, formatted before the line ends" {
+test "a provisional tail draws an open bold run formatted before the line ends" {
     var h = try Harness.init(std.testing.allocator, 40, 24, 4);
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
@@ -2668,19 +2669,26 @@ test "a provisional tail draws an open bold run only once it closes, formatted b
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    // The run is still open, so its words wait.
-    const open_row = try findRowContaining(&h, "Streaming");
-    try expectRowTrimmedEquals(&h, open_row, "  Streaming");
+    // An open bold run previews bold immediately without exposing raw markers.
+    const open_row = try findRowContaining(&h, "Streaming bold");
+    try expectRowTrimmedEquals(&h, open_row, "  Streaming bold");
+    {
+        var open_buf: std.ArrayList(u8) = .empty;
+        defer open_buf.deinit(h.alloc);
+        try h.vt.rowText(open_row, &open_buf);
+        try std.testing.expect(std.mem.find(u8, open_buf.items, "**") == null);
+        const open_bold_index = std.mem.find(u8, open_buf.items, "bold") orelse return error.TestMissingBoldWord;
+        const open_bold_cell = h.vt.cellAt(open_row, @intCast(open_bold_index + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(open_bold_cell.codepoint == 'b' and open_bold_cell.style.flags.bold);
+    }
 
-    // The last word can still grow, and a later word could still move the
-    // two before it, so those three wait.
     try processor.push(h.alloc, "** run and more", &committed);
     try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
 
-    const row = try findRowContaining(&h, "Streaming bold");
+    const row = try findRowContaining(&h, "Streaming bold run and more");
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(h.alloc);
     try h.vt.rowText(row, &buf);
@@ -2740,9 +2748,7 @@ test "an open line with control bytes draws the row its committed line draws" {
     defer open_processor.deinit(open.alloc);
     var open_committed: std.ArrayList(u8) = .empty;
     defer open_committed.deinit(open.alloc);
-    // The space after the last word shows that word ends, and the wrap holds
-    // only the two words after the line, so the open line draws all of it.
-    try open_processor.push(open.alloc, line ++ " and more ", &open_committed);
+    try open_processor.push(open.alloc, line, &open_committed);
     try applyProvisionalTail(&open, &open_processor);
     try open.renderTranscriptFrame();
     try open.flush();
@@ -2772,6 +2778,105 @@ test "an open line with control bytes draws the row its committed line draws" {
     const red_index = std.mem.find(u8, open_text.items, "red") orelse return error.TestMissingRedWord;
     const red_cell = open.vt.cellAt(open_row, @intCast(red_index + 1)) orelse return error.TestMissingCell;
     try std.testing.expect(red_cell.codepoint == 'r' and red_cell.style.eql(.{}));
+}
+
+test "live TUI tail shows partial words, ten bold words, live rewrap, and preserves open hold for ask" {
+    // Partial word growth and ten-word bold sentence at wide width.
+    {
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(h.alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(h.alloc);
+
+        try processor.push(h.alloc, "read", &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try expectRowTrimmedEquals(&h, try findRowContaining(&h, "read"), "  read");
+
+        try processor.push(h.alloc, "ing", &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try expectRowTrimmedEquals(&h, try findRowContaining(&h, "reading"), "  reading");
+
+        try processor.push(h.alloc, "\n\nI will check the project files before running **the tests.**", &committed);
+        if (committed.items.len > 0) {
+            _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
+            committed.clearRetainingCapacity();
+        }
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        const bold_row = try findRowContaining(&h, "I will check the project files before running the tests.");
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(h.alloc);
+        try h.vt.rowText(bold_row, &buf);
+        try std.testing.expect(std.mem.find(u8, buf.items, "**") == null);
+        const tests_at = std.mem.find(u8, buf.items, "tests.") orelse return error.TestMissingBoldWord;
+        const tests_cell = h.vt.cellAt(bold_row, @intCast(tests_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(tests_cell.codepoint == 't' and tests_cell.style.flags.bold);
+        const running_at = std.mem.find(u8, buf.items, "running") orelse return error.TestMissingPlainWord;
+        const running_cell = h.vt.cellAt(bold_row, @intCast(running_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(running_cell.codepoint == 'r' and running_cell.style.eql(.{}));
+    }
+
+    // Live rewrap and in-place style transition at narrow width.
+    {
+        var h = try Harness.init(std.testing.allocator, 20, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(h.alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(h.alloc);
+
+        try processor.push(h.alloc, "alpha **beta", &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        const first_row = try findRowContaining(&h, "alpha beta");
+        try expectRowTrimmedEquals(&h, first_row, "  alpha beta");
+
+        try processor.push(h.alloc, "** gamma delta", &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        const wrapped_first = try findRowContaining(&h, "alpha beta");
+        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta");
+        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  gamma delta");
+        var second_buf: std.ArrayList(u8) = .empty;
+        defer second_buf.deinit(h.alloc);
+        try h.vt.rowText(wrapped_first + 1, &second_buf);
+        const gamma_at = std.mem.find(u8, second_buf.items, "gamma") orelse return error.TestMissingPlainWord;
+        const gamma_cell = h.vt.cellAt(wrapped_first + 1, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
+    }
+
+    // Open wrap mode (fx ask) still holds the last two words of an open line.
+    {
+        var h = try Harness.init(std.testing.allocator, 48, 24, 4);
+        defer h.deinit();
+        h.shell.tail_last_line = .open;
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(h.alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(h.alloc);
+        try processor.push(h.alloc, "Streaming bold words here ", &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "Streaming bold"));
+        try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "words"));
+    }
 }
 
 test "an open line of block markers draws no rule row" {
@@ -2829,10 +2934,10 @@ test "a long open tail never enters native history and its line commits once" {
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    // The tail draws every word but the last, which can still grow, and the
-    // two before it, which a later word could still move.
+    // The live tail draws every word, including the final partial word, without
+    // pushing any tail row into native history.
     _ = try findRowContaining(&h, "victor whiskey xray");
-    try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "TAIL_END"));
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "TAIL_END"));
     try std.testing.expectEqual(early_rows, h.shell.transcriptCommitDiagnostic().history_visual_offset);
 
     try processor.push(alloc, "\n", &committed);
@@ -2883,8 +2988,6 @@ test "a provisional tail continues the committed text of its turn without a seco
     try processor.push(h.alloc, "Committed line\nsecond line\n", &committed);
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
     committed.clearRetainingCapacity();
-    // The last word can still grow, and a later word could still move the two
-    // before it, so the tail draws the first two words.
     try processor.push(h.alloc, "third words more and then", &committed);
 
     try applyProvisionalTail(&h, &processor);
@@ -2893,9 +2996,9 @@ test "a provisional tail continues the committed text of its turn without a seco
 
     try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "Committed line"));
     try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "second line"));
-    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "third words"));
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "third words more and then"));
     const second_row = try findRowContaining(&h, "second line");
-    try expectRowTrimmedEquals(&h, second_row + 1, "  third words");
+    try expectRowTrimmedEquals(&h, second_row + 1, "  third words more and then");
 }
 
 test "a provisional tail keeps the blank rows its committed text ends with" {
@@ -9134,6 +9237,50 @@ test "file picker moves its status row and results left together so the status i
         const indent = @min(2 + prefix.len, cols - status.len);
         try expectFilePickerTextAt(&h, status, indent);
         try expectFilePickerTextAt(&h, "sources.js", indent);
+    }
+}
+
+test "file picker with room for one row hides its status and keeps results under @" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 6, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const status = "Selection unavailable. navigate to choose; tab to retry.";
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completion_status = status;
+    ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
+    try h.shell.initViewport(&h.metrics, 1);
+    const anchored = 2 + prefix.len;
+    // Six rows leave one picker row, so the status is hidden; seven rows
+    // leave two, so the status shows and moves the results left with it.
+    for ([_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 80, .rows = 6 },
+        .{ .cols = 44, .rows = 6 },
+        .{ .cols = 80, .rows = 7 },
+        .{ .cols = 120, .rows = 6 },
+    }) |size| {
+        try h.driveResize(size.cols, size.rows, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        if (size.rows == 6) {
+            try expectGridNotContains(&h, status);
+            try expectFilePickerTextAt(&h, "sources.js", anchored);
+        } else {
+            const indent = size.cols - status.len;
+            try expectFilePickerTextAt(&h, status, indent);
+            try expectFilePickerTextAt(&h, "sources.js", indent);
+        }
     }
 }
 
