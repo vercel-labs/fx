@@ -247,6 +247,28 @@ pub const ImageSink = struct {
     }
 };
 
+/// The images a bash program's `fx tool view` requests add. The bridge's registration of the
+/// program owns them, so they outlive the bash call that started the program: a shell call that
+/// follows the program takes them when it returns (`take_fn`). The bridge only holds the owner;
+/// the bash tool implements it, and `destroy_fn` runs when the registration ends.
+pub const ImageOwner = struct {
+    context: *anyopaque,
+    sink: ImageSink,
+    take_fn: *const fn (context: *anyopaque, alloc: std.mem.Allocator) anyerror![]types.ToolImage,
+    pending_fn: *const fn (context: *anyopaque) usize,
+    destroy_fn: *const fn (context: *anyopaque) void,
+};
+
+/// Makes the owner of one bash program's images, when the program registers with the bridge.
+pub const ImageOwnerFactory = struct {
+    context: *anyopaque,
+    create_fn: *const fn (context: *anyopaque) anyerror!ImageOwner,
+
+    pub fn create(self: ImageOwnerFactory) anyerror!ImageOwner {
+        return self.create_fn(self.context);
+    }
+};
+
 /// What one request's open is given besides the agent.
 pub const Opening = struct {
     /// The agent's id, so an agent that serves several in turn, such as an

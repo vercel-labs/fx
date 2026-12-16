@@ -409,7 +409,8 @@ pub const DispatchContext = struct {
     mcp_call_row: ?mcp_call_capability.RowTarget = null,
     /// Where the bash tool's `fx tool view` images of a command this call runs go,
     /// set for a bash program only. Valid while this call runs.
-    mcp_call_images: ?mcp_call_capability.ImageSink = null,
+    /// Makes the owner of a bash program's `fx tool view` images when the program registers with the bridge.
+    mcp_call_image_factory: ?mcp_call_capability.ImageOwnerFactory = null,
     /// The user's requests as this tool call's turn saw them, which the
     /// command's calls' automatic review trusts. Valid while this call runs.
     mcp_call_root_user_intent_context: []const u8 = "",

@@ -1062,8 +1062,6 @@ fn executeRegisteredTool(
     var mcp_progress_bridge = McpProgressBridge{ .ctx = ctx };
     var mcp_execution_error: ?anyerror = null;
     var dispatch_metadata: DispatchMetadata = .{};
-    var bridge_images = BridgeImages{};
-    defer bridge_images.deinit();
     var bridge_usage: BridgeUsage = .{};
     var subagent_provider = SubagentProviderState{
         .runtime = ctx,
@@ -1099,7 +1097,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or bash_program) {
         mcp_call_bridge.file_ops = bash_program;
         mcp_call_bridge.usage = &bridge_usage;
-        if (bash_program) dispatch_ctx.mcp_call_images = bridge_images.imageSink();
+        if (bash_program) dispatch_ctx.mcp_call_image_factory = bridge_image_factory;
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
     // A command reaches the bridge when the session has MCP tools, and with
@@ -1112,6 +1110,15 @@ fn executeRegisteredTool(
             .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
         else
             null;
+    }
+    // A shell call that follows a bash program holds its registration while it runs, so the images
+    // the program views during this call stay for this call's result (`attachViewedImages`).
+    var followed_program: ?*tool_bridge.bridge.Registration = null;
+    defer if (followed_program) |registration| tool_bridge.bridge.unfollow(registration);
+    if (comptime tool_bridge.supported) {
+        if (bash_program) if (dispatch_ctx.bash_session) |session| if (session.bridgeCommand()) |command| {
+            if (dispatch_ctx.mcp_call_agent) |agent| followed_program = tool_bridge.bridge.follow(command, agent.id, dispatch_ctx.mcp_call_row);
+        };
     }
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
@@ -1177,10 +1184,13 @@ fn executeRegisteredTool(
             execution.cancelled = true;
         }
     }
-    // The bash call has returned, so its bridge calls are finished and no handler writes the
-    // images now. A canceled call keeps them in bridge_images, which its defer frees (R3.9).
+    // The bash call has returned. The images its program's `fx tool view` requests added since
+    // the last shell call are its result's; a program that is still running keeps the rest in its
+    // registration for the next shell call.
     if (comptime tool_bridge.supported) {
-        if (bash_program) try attachBridgeImages(arena, &execution, &bridge_images);
+        if (bash_program) if (dispatch_ctx.bash_session) |session| {
+            if (session.bridgeCommand()) |command| try attachViewedImages(arena, &execution, command);
+        };
     }
     return execution;
 }
@@ -1263,19 +1273,69 @@ const BridgeImages = struct {
     }
 };
 
-/// Attaches the images a bash call's `fx tool view` requests read to the call's result,
-/// once the call has returned. A canceled call's images are dropped, and the drop is
-/// logged (R3.8). The images stay in `images` until its deinit frees them (R3.9).
-fn attachBridgeImages(alloc: Allocator, execution: *ToolExecutionResult, images: *BridgeImages) !void {
-    const count = images.images.items.items.len;
-    if (count == 0) return;
+/// Attaches the images a bash program's `fx tool view` requests added to the shell call's result,
+/// once the call has returned. A canceled call takes none: they stay in the program's registration
+/// for the next shell call, or are dropped when it ends (R3.8).
+fn attachViewedImages(alloc: Allocator, execution: *ToolExecutionResult, command: u64) !void {
     if (execution.cancelled) {
-        debug_trace.logf("mcp-call", "dropped {d} viewed images of a canceled bash call: they are not attached", .{count});
+        debug_trace.logf("mcp-call", "a canceled bash call leaves its viewed images in its program's registration", .{});
         return;
     }
+    try attachTakenImages(execution, try tool_bridge.bridge.takeImages(command, alloc));
+}
+
+/// Attaches `images` to the result. An empty list attaches nothing.
+fn attachTakenImages(execution: *ToolExecutionResult, images: []types.ToolImage) !void {
+    if (images.len == 0) return;
     var memory = execution.tool_result_memory orelse types.ToolResultMemory{};
-    memory.tool_images = try images.take(alloc);
+    memory.tool_images = images;
     execution.tool_result_memory = memory;
+}
+
+/// Makes the image owner of a bash program when it registers. The owner lives on the heap,
+/// since it outlives the bash call that starts the program.
+const bridge_image_factory: mcp_call_capability.ImageOwnerFactory = .{
+    .context = @ptrCast(&bridge_image_owner_marker),
+    .create_fn = createBridgeImageOwner,
+};
+var bridge_image_owner_marker: u8 = 0;
+
+fn createBridgeImageOwner(_: *anyopaque) anyerror!mcp_call_capability.ImageOwner {
+    const store = try std.heap.page_allocator.create(BridgeImages);
+    store.* = .{};
+    errdefer std.heap.page_allocator.destroy(store);
+    return .{
+        .context = store,
+        .sink = .{ .context = store, .add_fn = BridgeImages.addThroughSink },
+        .take_fn = takeOwnedImages,
+        .pending_fn = pendingOwnedImages,
+        .destroy_fn = destroyOwnedImages,
+    };
+}
+
+fn takeOwnedImages(context: *anyopaque, alloc: Allocator) anyerror![]types.ToolImage {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    const copied = try types.dupeToolImages(alloc, store.images.items.items);
+    store.images.deinit();
+    store.images = .{ .alloc = std.heap.page_allocator };
+    return copied;
+}
+
+fn pendingOwnedImages(context: *anyopaque) usize {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    return store.images.items.items.len;
+}
+
+fn destroyOwnedImages(context: *anyopaque) void {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    store.deinit();
+    std.heap.page_allocator.destroy(store);
 }
 
 fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
@@ -4056,7 +4116,7 @@ test "images taken from a bridged view stay valid after its BridgeImages is dein
     try std.testing.expectEqualStrings("image/png", taken[0].mime_type);
 }
 
-test "a finished bash call attaches the images its views read, and a canceled one drops them with a trace line" {
+test "a finished bash call attaches the images its views read, and a canceled one leaves them with a trace line" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4075,7 +4135,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer kept.deinit();
     try kept.add(png, "image/png");
     var finished = ToolExecutionResult{ .status = .success, .model_output = "" };
-    try attachBridgeImages(alloc, &finished, &kept);
+    try attachTakenImages(&finished, try kept.take(alloc));
     const attached = finished.tool_result_memory orelse return error.TestExpectedAttachedImages;
     defer types.freeToolImages(alloc, attached.tool_images);
     try std.testing.expectEqual(@as(usize, 1), attached.tool_images.len);
@@ -4084,7 +4144,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer dropped.deinit();
     try dropped.add(png, "image/png");
     var canceled = ToolExecutionResult{ .status = .success, .model_output = "", .cancelled = true };
-    try attachBridgeImages(alloc, &canceled, &dropped);
+    try attachViewedImages(alloc, &canceled, 0);
     try std.testing.expect(canceled.tool_result_memory == null);
 
     debug_trace.shutdown();
@@ -4092,7 +4152,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "dropped 1 viewed images of a canceled bash call") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "a canceled bash call leaves its viewed images in its program's registration") != null);
 }
 
 /// Waits, with a deadline, until the worker shows a question. A test thread answers or cancels it then.

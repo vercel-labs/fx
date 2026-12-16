@@ -7332,6 +7332,45 @@ describe("slice 8: fx tool view", () => {
     expect(gateway.requests[1]!.body).toContain(readFileSync(PNG).toString("base64"));
   }, TIMEOUT);
 
+  test("fx tool view after a yield attaches its image to the wait_more result, and the next model request carries it", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "img.png"), readFileSync(PNG));
+    // The program runs past the 30 s yield. Its view happens after the first bash call returned and
+    // before the model sends wait_more: the model's reply waits until the program has viewed the image.
+    let step = 0;
+    const gateway = startDynamicFakeGateway(
+      async () => {
+        step += 1;
+        if (step === 1) {
+          return fakeGatewayToolCall("b_run", "bash", {
+            command: `sleep 31; ${JSON.stringify(FX_BIN)} tool view img.png; echo "exit=$?"; touch viewed.txt; sleep 3`,
+          });
+        }
+        if (step === 2) {
+          const viewed = Date.now() + 45_000;
+          while (!existsSync(join(root.workspace, "viewed.txt")) && Date.now() < viewed) await Bun.sleep(50);
+          return fakeGatewayToolCall("b_wait", "bash", { command: "wait_more" });
+        }
+        return fakeGatewayFinalText("Waited.\n");
+      },
+      { models: IMAGE_MODELS },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Run a slow view, then wait for it."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: 180_000,
+    });
+
+    expect(result.code).toBe(0);
+    expect(toolResultText(gateway.requests[1]!.body, "b_run")).toContain("still running after 30 s");
+    const waited = toolResultText(gateway.requests[2]!.body, "b_wait");
+    expect(waited).toContain("exit=0");
+    expect(waited).toContain("img.png (image/png,");
+    expect(gateway.requests[2]!.body).toContain(readFileSync(PNG).toString("base64"));
+  }, 180_000);
+
   test("fx tool view on a text file exits 6 and names the next step", async () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "notes.txt"), "plain text\n");

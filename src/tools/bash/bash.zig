@@ -32,6 +32,11 @@ const fx_version = @import("../../version.zig").version;
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
+    // The registration takes the image owner, and destroys it when it fails.
+    const images = if (ctx.mcp_call_image_factory) |factory| factory.create() catch |err| {
+        traceError("bash call's image owner not made", err);
+        return null;
+    } else null;
     return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
         .chat = ctx.program_identity.session_id,
         .agent = ctx.program_identity.agent,
@@ -39,7 +44,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .fx_version = fx_version,
         .mcp_tools = ctx.mcp_call_capability != null,
         .file_ops = ctx.captured_command_host == .bash_session,
-        .images = ctx.mcp_call_images,
+        .images = images,
     }) catch |err| {
         traceError("bash call not registered with the bridge", err);
         return null;
@@ -324,6 +329,8 @@ fn callRunLimited(
     // `fx mcp call` (`src/core/tool_bridge/bridge.zig`). Its end tells the
     // bridge, so the registration lasts as long as the program.
     const bridge_registration = registerWithBridge(ctx);
+    // The shell call after this one takes the program's viewed images from its registration.
+    session.setBridgeCommand(if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| mcp_call_bridge.commandId(registration) else null) else null);
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));

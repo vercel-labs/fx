@@ -143,6 +143,9 @@ pub const Session = struct {
     /// The id of this session's last program, so a new program waits its
     /// turn and wait_more finds it. Owned.
     program_id: ?[]u8 = null,
+    /// The bridge command of `program_id`, whose `fx tool view` images a following call takes, or
+    /// null when the program did not register with the bridge.
+    bridge_command: ?u64 = null,
     /// Whether a call reported the end of `program_id`: its result, or the notice that
     /// saved its output before the next program started. `setProgram` clears it.
     program_end_delivered: bool = false,
@@ -268,6 +271,15 @@ pub const Session = struct {
     /// The id of this session's last program, or null before one is set.
     pub fn program(self: *const Session) ?[]const u8 {
         return self.program_id;
+    }
+
+    /// Records the bridge command of the program that `setProgram` just named.
+    pub fn setBridgeCommand(self: *Session, command: ?u64) void {
+        self.bridge_command = command;
+    }
+
+    pub fn bridgeCommand(self: *const Session) ?u64 {
+        return self.bridge_command;
     }
 
     /// Records that a call reported the end of the session's last program.
