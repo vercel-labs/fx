@@ -9,6 +9,7 @@ const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 
@@ -894,7 +895,10 @@ fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) c
         error.FileNotFound => error.FileNotFound,
         error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
-            compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
+            // The store cannot name the chat it serves, so the detail goes to
+            // the opt-in trace log; its caller records the failure in its own
+            // chat's `/trace`.
+            debug_trace.logf("context_compaction", "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
             return error.StoreFailed;
         },
     };

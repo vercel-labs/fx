@@ -7566,10 +7566,10 @@ const RouteBinds = struct {
 /// The model whose reasoning `provider`'s route binds in a raw turn fx's own
 /// summary kept in `history`, or null. A compaction of such a history
 /// summarizes every turn (`compactor.Request.fold_every_turn`), whether the
-/// next turn or `/compact` starts it.
-pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn) !?[]const u8 {
+/// next turn or `/compact` starts it. `trace_ctx` names the compaction's chat.
+pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn, trace_ctx: TraceContext) !?[]const u8 {
     const model = (try compactor.keptReasoningToRefold(arena, history, RouteBinds{ .provider = provider })) orelse return null;
-    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={f} binds; fx compacts them first", .{text_utils.terminalSafe(model)});
+    compactor.traceLog(trace_ctx, false, "kept turns after fx's summary hold reasoning that model={f} binds; fx compacts them first", .{text_utils.terminalSafe(model)});
     return model;
 }
 
@@ -11200,12 +11200,13 @@ pub const BeforeSummary = struct {
 /// switch to a provider that no request reached yet, it resolves them as a
 /// turn's first request does. When they cannot be resolved, it goes on with
 /// the ones at hand; a cancel stops the compaction by its own flag.
-pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) model_capabilities.Capabilities {
+/// `trace_ctx` names the compaction's chat.
+pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8, trace_ctx: TraceContext) model_capabilities.Capabilities {
     const available = deps.available_model_capabilities(deps.ctx, model);
     if (available.context_window != null) return available;
-    compactor.traceLog(false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
+    compactor.traceLog(trace_ctx, false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
     return deps.resolve_model_capabilities(deps.ctx, arena, model) catch |err| {
-        compactor.traceLog(false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
+        compactor.traceLog(trace_ctx, false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
         return available;
     };
 }
@@ -11232,15 +11233,15 @@ test "a /compact resolves capabilities that name no context window, and keeps th
     deps.ctx = &unused;
     deps.available_model_capabilities = Stand.available;
     deps.resolve_model_capabilities = Stand.resolve;
-    try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model", .{}).context_window);
     try std.testing.expectEqual(@as(usize, 1), Stand.resolves);
 
     Stand.fails = true;
-    try std.testing.expectEqual(@as(?u32, null), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(?u32, null), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model", .{}).context_window);
 
     // Capabilities that name a window need no resolve.
     deps.available_model_capabilities = Stand.known;
-    try std.testing.expectEqual(@as(?u32, 8192), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(?u32, 8192), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model", .{}).context_window);
     try std.testing.expectEqual(@as(usize, 2), Stand.resolves);
 }
 
@@ -11319,7 +11320,7 @@ pub fn compactContext(
     };
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .preparation);
     return compactWithProgress(alloc, work, deps, request, &progress) catch |err| {
-        if (progress.stage == .publication) compactor.traceLog(true, "dropping a finished compaction: its save failed origin={s} err={s}", .{ @tagName(request.activity_origin), @errorName(err) });
+        if (progress.stage == .publication) compactor.traceLog(trace_ctx, true, "dropping a finished compaction: its save failed origin={s} err={s}", .{ @tagName(request.activity_origin), @errorName(err) });
         if (err == error.Cancelled) {
             compactor.traceEvent(trace_ctx, .transaction_failed, "stage={s} origin={s} err={s}", .{ @tagName(progress.stage), @tagName(request.activity_origin), @errorName(err) });
         } else {
@@ -11354,7 +11355,7 @@ fn compactWithProgress(
     // A finished summary is saved even when a cancel came while it was
     // written: the save is quick, and dropping it would make the next turn
     // ask the model for the same summary again.
-    if (cancel_flag.load(.seq_cst)) compactor.traceLog(false, "saving a finished compaction after a cancel origin={s}", .{@tagName(request.activity_origin)});
+    if (cancel_flag.load(.seq_cst)) compactor.traceLog(trace_ctx, false, "saving a finished compaction after a cancel origin={s}", .{@tagName(request.activity_origin)});
     progress.stage = .publication;
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .publication);
     try commitContextCompaction(deps, result.checkpoint, request.compactor.active, result.cut);
@@ -12202,7 +12203,7 @@ fn processQueuedPromptLoop(
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
-    var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history, .{ .turn_id = turn_id, .subagent_id = config.subagent_id, .chat = config.trace_chat });
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
@@ -13192,7 +13193,7 @@ fn processQueuedPromptLoop(
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
-                if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                if (just_rebuilt_request) compactor.traceLog(step_ctx, false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
                 const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
@@ -14927,7 +14928,7 @@ fn processQueuedPromptLoop(
         } else null;
         if (successful_request_cost) |request_cost| {
             if (completion.usage.input_tokens) |exact_input_tokens| {
-                if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
+                if (trace_count_after_compaction) compactor.traceLog(step_ctx, false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
                 agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                     .request = request_cost,
