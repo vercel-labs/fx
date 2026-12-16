@@ -8,7 +8,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TmuxSession, shellQuote, startFakeGateway, type FakeGatewayResponse } from "../../tmux-helpers";
-import { NONBLOCKING_TTY } from "../../busy-terminal";
+import { NONBLOCKING_TTY, stopBusyReader } from "../../busy-terminal";
 import type { Run } from "./run";
 import { STDOUT, RESIZE, headerFor, screenOfFrames, type Screen } from "./screen";
 import { until, WAIT_MS } from "./tui";
@@ -104,6 +104,13 @@ export class Ask {
   /// Stops the run's own tmux server: the terminal reads and answers nothing.
   stopTerminal(): void {
     process.kill(this.serverPid, "SIGSTOP");
+    this.stopped = true;
+  }
+
+  /// Stops the run's own tmux server once fx ask is busy writing to it and
+  /// its trace `scopes` show that (`stopBusyReader`).
+  async stopBusyTerminal(scopes: string): Promise<void> {
+    await stopBusyReader(this.serverPid, () => this.trace(), scopes);
     this.stopped = true;
   }
 

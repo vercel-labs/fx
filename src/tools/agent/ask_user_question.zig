@@ -34,7 +34,7 @@ pub const no_answer_route_text = "ask_user_question is not available in this run
 pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the host's form cannot show its questions in full.
 pub const too_long_text = std.fmt.comptimePrint(
-    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
     .{ question_form.max_title_bytes, question_form.max_message_bytes },
 );
 
@@ -111,22 +111,40 @@ pub fn validate(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
+    // Where no one can answer, call says so before any field is read: a
+    // refusal of a field would have the model fix it and call again.
+    if (!canAsk(ctx)) return null;
     const input = erased.as(Input);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A batch that is not an object is left for call to explain.
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, input.args_json, .{}) catch |err| switch (err) {
+    const refusal = try findFieldRefusal(arena, input.args_json) orelse return null;
+    return switch (refusal) {
+        .legacy_permission_request => try ctx.allocator.dupe(u8, legacy_permission_request_sentinel),
+        .unknown_fields => |*unknown| try unknownFieldsText(ctx.allocator, unknown),
+    };
+}
+
+/// Why `validate` refuses a batch by its fields, before call parses it.
+const FieldRefusal = union(enum) {
+    /// The legacy `permission_request_id` field, which the tool no longer takes.
+    legacy_permission_request,
+    unknown_fields: UnknownFields,
+};
+
+/// The field refusal for `args_json`, or null. A batch that is not an object
+/// is left for call to explain. Scratch memory comes from `arena`, and the
+/// names borrow from it.
+fn findFieldRefusal(arena: Allocator, args_json: []const u8) Allocator.Error!?FieldRefusal {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (parsed != .object) return null;
-    if (parsed.object.get("permission_request_id") != null) {
-        return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
-    }
+    if (parsed.object.get("permission_request_id") != null) return .legacy_permission_request;
     const unknown = try findUnknownFields(arena, parsed.object);
     if (unknown.count == 0) return null;
-    return try unknownFieldsText(ctx.allocator, &unknown);
+    return .{ .unknown_fields = unknown };
 }
 
 /// The most places, the batch, a question, or an option, that one refusal
@@ -225,12 +243,17 @@ fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.I
     return out.print(" {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
 }
 
+/// Whether someone can answer a question in `ctx`: the parent of a subagent,
+/// or the person through the host's asker.
+fn canAsk(ctx: tool_dispatch.DispatchContext) bool {
+    return ctx.questions_go_to_parent or ctx.ask_question_batch != null;
+}
+
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
+    if (!canAsk(ctx)) return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
     if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
-    const request = ctx.ask_question_batch orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
-    };
+    const request = ctx.ask_question_batch.?;
     const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
         .call_id = ctx.tool_call_id,
@@ -404,7 +427,7 @@ test "validate looks for a legacy permission request in the scratch allocator, n
     const batch = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"" ++ note ++ "\"},{\"label\":\"No\"}]}]";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator };
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator, .ask_question_batch = requesterCancel };
     for ([_]struct { args: []const u8, refused: bool }{
         .{ .args = batch ++ "}", .refused = false },
         .{ .args = batch ++ ",\"permission_request_id\":\"p1\"}", .refused = true },
@@ -464,7 +487,7 @@ test "validate refuses a field outside the schema in the batch, a question, or a
     }) |case| {
         const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
         defer input.deinit(std.testing.allocator);
-        const reason = try validate(.{ .allocator = std.testing.allocator }, input);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
         defer if (reason) |text| std.testing.allocator.free(text);
         if (case.refusal) |expected| {
             try std.testing.expectEqualStrings(expected, reason orelse return error.TestExpectedRefusal);
@@ -500,15 +523,16 @@ test "FXC-4866: validate names every field outside the schema, in every place, i
     }) |case| {
         const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
         defer input.deinit(std.testing.allocator);
-        const reason = try validate(.{ .allocator = std.testing.allocator }, input);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
         defer if (reason) |text| std.testing.allocator.free(text);
         try std.testing.expectEqualStrings(case.refusal, reason orelse return error.TestExpectedRefusal);
     }
 }
 
 /// Whether `args_json` is a question batch this tool would ask, by the same
-/// rules. Scratch memory comes from `arena`.
+/// rules as `validate` and call. Scratch memory comes from `arena`.
 pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    if (try findFieldRefusal(arena, args_json) != null) return false;
     var position: ParsePosition = .{};
     _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -991,7 +1015,7 @@ fn expectValidateTakesOrNamesField(args_json: []const u8) !void {
     const alloc = std.testing.allocator;
     const input = (try decode(.{ .allocator = alloc }, args_json)).input;
     defer input.deinit(alloc);
-    const reason = (try validate(.{ .allocator = alloc }, input)) orelse return;
+    const reason = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse return;
     defer alloc.free(reason);
     try std.testing.expect(std.mem.startsWith(u8, reason, "ask_user_question "));
     // " has no field " for one name, " has no fields " for more.
@@ -1502,7 +1526,7 @@ test "ask_user_question validation rejects legacy permission references before p
         .input => |owned| owned,
     };
     defer input.deinit(alloc);
-    const failure = (try validate(.{ .allocator = alloc }, input)) orelse
+    const failure = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse
         return error.TestExpectedEqual;
     defer alloc.free(failure);
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);

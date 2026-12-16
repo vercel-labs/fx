@@ -97,22 +97,29 @@ Min(a, b) == IF a < b THEN a ELSE b
 GroupVals(n, st) == {n[j].val : j \in {k \in DOMAIN n : n[k].step = st /\ n[k].kind = "tool"}}
 \* A call of a later step closes step st's group, and so does the reply
 \* the screen shows after the last step from the assistant tail (t). A
-\* command's output row belongs to its call and closes nothing.
+\* command's output row belongs to its call and closes nothing, and so does
+\* a loose row, which no group holds, such as a subagent's report or a call
+\* core has not grouped yet.
 Closed(n, st, t) ==
     \/ \E k \in DOMAIN n : n[k].step > st /\ n[k].kind = "tool"
     \/ t /\ \A k \in DOMAIN n : n[k].kind = "tool" => n[k].step <= st
 Out(n, i, c, e, t) ==
     IF n[i].kind = "output" THEN <<"output", n[i].out, c>>
+    ELSE IF n[i].kind = "loose" THEN <<"loose", c>>
     ELSE <<n[i].val, n[i].det, c, e, GroupVals(n, n[i].step), Closed(n, n[i].step, t)>>
 Full(n, c, e, t) == [i \in 1..Len(n) |-> Out(n, i, c, e, t)]
 GroupStart(n, i) == CHOOSE j \in 1..i :
     /\ n[j].step = n[i].step
     /\ \A k \in 1..i : n[k].step = n[i].step => j <= k
-\* The last call before row f, past the output rows between them
+\* The last call before row f, past the output and loose rows between them
 \* (`tool_group_projection.zig` `groupedCallRightBefore`); 0 when none.
+\* Mutant "stops-at-loose" stops at a loose row, as a scan that takes a call
+\* core did not group for the end of the run does.
 CallBefore(n, f) ==
     LET calls == {k \in 1..(f - 1) : n[k].kind = "tool"}
-    IN IF calls = {} THEN 0 ELSE CHOOSE k \in calls : \A j \in calls : j <= k
+        last == IF calls = {} THEN 0 ELSE CHOOSE k \in calls : \A j \in calls : j <= k
+        loose == \E k \in (last + 1)..(f - 1) : n[k].kind = "loose"
+    IN IF Mutant = "stops-at-loose" /\ loose THEN 0 ELSE last
 \* Where a rebuild from row f starts: the group of the call before f, which
 \* reads whether f's call is there (`Closed`), or f's own group when it
 \* starts first (`incrementalRebuildStart`). Mutant "skips-closed-group"
@@ -317,6 +324,29 @@ OutputWrite(s, kind, i, v) ==
     /\ work' = NoWork
     /\ UNCHANGED <<ended, steps, onScreen, cols, screen, memo, floor, pending, tail>>
 
+\* Design c: a loose row, which the store appends and notes as any other
+\* row. One per notebook shows every case: a second one adds none.
+LooseAppend(s) ==
+    /\ Design = "c"
+    /\ pending = NoMutation
+    /\ ~ended[s]
+    /\ Len(notes[s]) < Cap(s)
+    /\ LiveCount(s) < StepCap
+    /\ \A k \in DOMAIN notes[s] : notes[s][k].kind # "loose"
+    /\ LET i == Len(notes[s]) + 1
+           st == steps[s]
+           call == CallBefore(notes[s], i)
+           before == IF call > 0 THEN notes[s][call].step ELSE st
+       IN /\ notes' = [notes EXCEPT ![s] = Append(@, [val |-> 0, det |-> 0, step |-> st, kind |-> "loose", out |-> 0])]
+          /\ floor' = [floor EXCEPT ![s] = Min(@, i)]
+          /\ touched' = [touched EXCEPT ![s] = Min(@, Min(st, before))]
+          /\ rowTouched' = [rowTouched EXCEPT ![s] = Min(@, i)]
+    /\ exempt' = ExemptAfter(FALSE)
+    /\ prepared' = FALSE
+    /\ reprint' = ReprintAfter
+    /\ work' = NoWork
+    /\ UNCHANGED <<ended, steps, onScreen, cols, screen, memo, pending, rowFloor, tail>>
+
 -----------------------------------------------------------------------------
 \* Other events.
 
@@ -350,14 +380,15 @@ TurnEnd(s) ==
                    rowFloor, rowTouched, tail>>
 
 \* A streamed word: only the assistant tail changes, never the notebook. Its
-\* coming or going closes or opens the last group, so the store notes the
-\* last row (`store.zig` `noteTailShownChange`); mutant "tail-notes-nothing"
+\* coming or going closes or opens the group the rows end with, past output
+\* and loose rows, so the store notes the last row (`store.zig`
+\* `noteTailShownChange`, `endsInGroupedCall`); mutant "tail-notes-nothing"
 \* notes nothing.
 StreamWord(s, shown) ==
     /\ pending = NoMutation
     /\ tail' = [tail EXCEPT ![s] = shown]
     /\ LET n == notes[s]
-           changed == tail[s] # shown /\ Len(n) > 0
+           changed == tail[s] # shown /\ CallBefore(n, Len(n) + 1) > 0
        IN /\ floor' = IF changed /\ Floored /\ Mutant # "tail-notes-nothing"
                       THEN [floor EXCEPT ![s] = Min(@, Len(n))] ELSE floor
           \* The rebuild from the last row starts at the call before it
@@ -433,15 +464,24 @@ PrepareA(s, n, c, e, t) ==
 \* bound is then the rows from the first row a write reached. Mutant
 \* "row-widens-to-group" widens the rows-only rebuild to the group's start,
 \* as the running step's boundary and the widening do today.
-PrepareC(s, n, c, e, t) ==
+RowsOnlyC(s, n, c, fl) == memo[s].valid /\ Len(memo[s].outs) <= Len(n) /\ memo[s].cols = c /\ fl = Clean
+StartC(s, n, c, fl, rfl) ==
     LET m == memo[s]
         ok == m.valid /\ Len(m.outs) <= Len(n) /\ m.cols = c
-        rowsOnly == ok /\ floor[s] = Clean
-        f == IF ok THEN Min(Min(floor[s], rowFloor[s]), Len(m.outs) + 1) ELSE 1
-        start == IF f > Len(n) THEN Len(n) + 1
-                 ELSE IF rowsOnly /\ Mutant # "row-widens-to-group" THEN f
-                 ELSE RebuildStart(n, f)
-        new == [i \in 1..Len(n) |-> IF i < start THEN m.outs[i] ELSE Out(n, i, c, e, t)]
+        f == IF ok THEN Min(Min(fl, rfl), Len(m.outs) + 1) ELSE 1
+    IN IF f > Len(n) THEN Len(n) + 1
+       ELSE IF RowsOnlyC(s, n, c, fl) /\ Mutant # "row-widens-to-group" THEN f
+       ELSE RebuildStart(n, f)
+\* The rows of notebook n with group floor fl and row floor rfl: slot s's
+\* memo before the start, and n's own rows from there.
+RowsC(s, n, c, e, t, fl, rfl) ==
+    LET start == StartC(s, n, c, fl, rfl)
+    IN [i \in 1..Len(n) |-> IF i < start THEN memo[s].outs[i] ELSE Out(n, i, c, e, t)]
+
+PrepareC(s, n, c, e, t) ==
+    LET rowsOnly == RowsOnlyC(s, n, c, floor[s])
+        start == StartC(s, n, c, floor[s], rowFloor[s])
+        new == RowsC(s, n, c, e, t, floor[s], rowFloor[s])
         rowBound == IF rowTouched[s] > Len(n) THEN 0 ELSE Len(n) + 1 - rowTouched[s]
     IN /\ screen' = new
        /\ memo' = [memo EXCEPT ![s] = [outs |-> new, keys |-> <<>>, cols |-> c, valid |-> TRUE]]
@@ -489,18 +529,26 @@ Prepare ==
 
 -----------------------------------------------------------------------------
 
+\* Design c checks the assistant tail and loose rows only in the ideal class
+\* (design-c-ideal.cfg and the mutants that need them). With the rare events
+\* as well, design-c.cfg passed 116M states in 20 minutes without an end;
+\* without them it ends at 68M.
+TailAndLooseChecked == Design # "c" \/ Class = "ideal"
+
 Next ==
     \/ \E s \in Slots, v \in Vals : Begin(s, "append", Len(notes[s]) + 1, v)
     \/ \E s \in Slots, i \in 1..MaxItems, v \in Vals : Begin(s, "live", i, v)
     \/ Class = "nonideal" /\ \E s \in Slots, i \in 1..MaxItems, v \in Vals : Begin(s, "old", i, v)
     \/ Reserve \/ Commit \/ Fail \/ ShadowPrepare
+    \* The subagent's notebook adds no loose case the main one lacks.
+    \/ TailAndLooseChecked /\ LooseAppend(1)
     \* The subagent's one-row notebook adds no output case the main one lacks.
     \/ \E v \in Vals : OutputWrite(1, "append", Len(notes[1]) + 1, v)
     \/ \E i \in 1..MaxItems, v \in Vals : OutputWrite(1, "live", i, v)
     \/ \E s \in Slots : NewStep(s)
     \/ Class = "nonideal" /\ \E s \in Slots : TurnEnd(s)
     \* The subagent's notebook adds no tail case the main one lacks.
-    \/ \E shown \in BOOLEAN : StreamWord(1, shown)
+    \/ TailAndLooseChecked /\ \E shown \in BOOLEAN : StreamWord(1, shown)
     \/ Class = "nonideal" /\ Resize
     \/ Class = "nonideal" /\ Swap
     \/ Prepare
@@ -519,6 +567,22 @@ TypeOK ==
 \* The rows shown are byte-identical to a full render.
 ShownMatchesFull ==
     prepared => screen = Full(notes[onScreen], cols, ended[onScreen], tail[onScreen])
+
+\* Design c: what a pending shadow prepares for its commit, from its source's
+\* memo and floors with its own notes (`source_preparation.zig`
+\* `takeProjectionFromMemo`), is a full render of what it holds: every test
+\* build compares the two (`projection_oracle`). It projects the reply its
+\* commit leaves on screen (`replyFollows`). Late output keeps the source's
+\* reply until a handoff or turn boundary. Mutant "shadow-drops-tail" projects
+\* none, as a shadow that reads its own empty tail does, and so reuses a
+\* memo its source built with the reply.
+ShadowTail(s) == IF Mutant = "shadow-drops-tail" THEN FALSE ELSE tail[s]
+ShadowMatchesFull ==
+    Design = "c" /\ pending # NoMutation /\ pending.phase = "shadow" =>
+        LET s == pending.slot
+            n == Written(s, pending.index, pending.val, FALSE)
+            t == ShadowTail(s)
+        IN RowsC(s, n, cols, ended[s], t, FloorAfter(pending)[s], RowFloorAfter(pending)[s]) = Full(n, cols, ended[s], t)
 
 \* A failed allocation never leaves a mutation half-applied.
 Atomic ==

@@ -1,5 +1,6 @@
 const std = @import("std");
 const text_utils = @import("../../../shared/text_utils.zig");
+const debug_trace = @import("../../../shared/debug_trace.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -926,12 +927,16 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The next pieces `append_turn_piece` takes fail, as a session log whose
     /// write does not land.
     session_log_piece_failures: usize = 0,
-    /// Wires `sync_session_log`, which returns `session_sync_error` when set.
+    /// Wires `sync_session_log`, which returns `session_sync_error` when set,
+    /// once `session_syncs_before_error` syncs passed.
     enable_session_sync: bool = false,
     session_sync_error: ?anyerror = null,
+    session_syncs_before_error: usize = 0,
+    session_syncs: usize = 0,
     /// What reached the session, and each request, in order: `T` a turn
-    /// piece, `S` a record the module saved, `Y` a sync of the log, and `R` a
-    /// request the gateway took (`FakeGateway.send_order_to`).
+    /// piece, `S` a record the module saved, `Y` a sync of the log, `X` a tool
+    /// the executor ran, and `R` a request the gateway took
+    /// (`FakeGateway.send_order_to`).
     send_order: [64]u8 = @splat(0),
     send_order_count: usize = 0,
     /// Records the session log took with its pieces: a send's record goes in
@@ -1207,6 +1212,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .turn_handed_off = turnHandedOff,
             .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
@@ -1568,7 +1574,8 @@ pub const FakeAgentRuntimeDeps = struct {
     fn syncSessionLog(raw: *anyopaque) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.noteSendOrder('Y');
-        if (self.session_sync_error) |err| return err;
+        self.session_syncs += 1;
+        if (self.session_sync_error) |err| if (self.session_syncs > self.session_syncs_before_error) return err;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1662,6 +1669,12 @@ pub const FakeAgentRuntimeDeps = struct {
         self.finalized_disposition = disposition;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
+    }
+
+    fn turnHandedOff(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.steering_worker) |worker| return worker.handedOff(turn_id);
+        return self.steering_handoff and self.steering_take_count >= self.steering_take_at;
     }
 
     fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {
@@ -2199,6 +2212,7 @@ pub const FakeAgentRuntimeDeps = struct {
             else
                 .{ .result = .{ .model_output = "ok" } };
             self.exec_index += 1;
+            self.noteSendOrder('X');
             if (self.set_on_exec) |flag| flag.store(true, .seq_cst);
             should_cancel = (self.cancel_on_execute_index == null or
                 self.cancel_on_execute_index.? == execution_index) and if (self.cancel_on_execute != null)
@@ -2327,14 +2341,14 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
-    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.rejected_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.rejected_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("rejected:{s}", .{call.name});
     }
 
-    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.failed_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.failed_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
@@ -2498,7 +2512,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.record("status:finished:{s}", .{terminal.outcome.summary});
                 if (self.fail_status_finished) return error.TestStatusPublicationFailure;
             },
-            .progress, .turn_finished => {},
+            .progress, .command_status, .turn_finished => {},
         }
         const owned = try worker_runtime.dupeToolLifecycleEvent(self.alloc, event);
         errdefer worker_runtime.freeToolLifecycleEvent(self.alloc, owned);
@@ -2812,6 +2826,20 @@ pub fn runFakePromptWithLifecycle(
     job: QueuedPrompt,
     lifecycle: runtime_lifecycle.LifecycleContext,
 ) !void {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(hooks.alloc);
+    try runFakePromptOnAgent(&agent, gateway, hooks, config, job, lifecycle);
+}
+
+/// Runs `job` on `agent`, which keeps what it learned for the next prompt.
+pub fn runFakePromptOnAgent(
+    agent: *runtime_agent.Agent,
+    gateway: *FakeGateway,
+    hooks: *FakeAgentRuntimeDeps,
+    config: Config,
+    job: QueuedPrompt,
+    lifecycle: runtime_lifecycle.LifecycleContext,
+) !void {
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
@@ -2821,13 +2849,11 @@ pub fn runFakePromptWithLifecycle(
             set_provider(delegate.ctx, deps.agent_stream_provider);
         }
     }
-    var agent: runtime_agent.Agent = .{};
-    defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = &agent;
+    hooks.pending_compaction = agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
-        &agent,
+        agent,
         &deps,
         null,
         lifecycle,

@@ -24,6 +24,14 @@
 //!   "masked": obvious secrets in it are replaced with `[redacted]`. A byte that
 //!   is not valid UTF-8 in any string is written as the text `\xNN`.
 //! - Internal search tool names are written as `web_search`.
+//! - A trace covers the chat it was taken in. With several instances open
+//!   (`current_state.instances`), the records of model calls, tool calls,
+//!   subagent turns, compaction events, output limit stops, and auto reviews,
+//!   and their totals, are only that chat's. A record that names no chat,
+//!   such as the safety reviewer's own model call, is in every chat's trace
+//!   and totals. When fx keeps totals for more than 32 chats, a chat without
+//!   its own totals writes its `session` object as {`status`: `unavailable`,
+//!   `reason`: `too_many_chats`}.
 //!
 //! A reader skips record types and fields it does not know. Adding a type or a
 //! field keeps `format_version`; removing or renaming one, or changing what a
@@ -45,13 +53,15 @@
 //! - `summary`: `os`, `arch`, `build` (`Debug`, `ReleaseSafe`, `ReleaseFast`,
 //!   or `ReleaseSmall`), `model`, `fast_mode`, `permission_mode`, `workspace`.
 //! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
-//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`; `auth`
+//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`,
+//!   `instances` (the number of open instances, each a chat); `auth`
 //!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
 //!   2 seconds. A crash report writes `memory` as {`status`: `unavailable`}
 //!   and runs no `ps`}; `worker` {`processing`, `queued`, `cancel_requested`,
-//!   `pending_permission` (masked)}, or {`status`: `unavailable`} while
+//!   `pending_permission` (masked), and `wait` {`name`, `started_at`}, what
+//!   the running turn waits for, when it waits}, or {`status`: `unavailable`} while
 //!   another thread held the worker lock; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
@@ -72,7 +82,8 @@
 //!   calls, with `call` holding the `network_call` fields; `os_error`, for
 //!   the newest 3, with the `os_error` fields; `tool_call`, for
 //!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause`, `call_id`}, from the kept
+//!   `outcome`, `duration_ms`, `source`, `turn_id`, `step_id`, `cause`,
+//!   `call_id`, `call_id_bytes`, `call_id_sha256`}, from the kept
 //!   failures that later successful calls do not remove; `compaction` {`event`,
 //!   `turn_id`, `detail`}, for the newest 3 failures; `mcp_server` {`issue`
 //!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`,
@@ -84,6 +95,14 @@
 //!   `detail`}, for the newest 3 failed `sign_in_event` records;
 //!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
 //!   while another thread held the worker lock.
+//! - `in_flight_calls`: `count`, the model requests and tool calls that have
+//!   started and not ended, at most 32, and `untracked`, the calls this
+//!   process could not list because 32 were open. Then an `in_flight` per
+//!   call: `kind` (`model_request` or `tool_call`), `name` (the model or the
+//!   tool), `call_id`, `source`, `turn_id`, `step_id`, `try`, `phase`
+//!   (`waiting_for_output` or `streaming` for a request, `running` for a
+//!   tool), `started_at`, `age_ms`, and when known `first_output_at`,
+//!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
@@ -94,6 +113,12 @@
 //!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
 //!   a `last_crash_record` per embedded line, with the line's object as
 //!   `record`.
+//! - `coverage`: `covers` (`this_process`: the call, tool, and event records
+//!   hold only what this fx process recorded) and `turn_ids` (`this_process`:
+//!   turn and step ids count from 1 in each process). A resumed session also
+//!   has `restored_turns`, the turns the session held before this process,
+//!   and `restored_saved_at`, when it was saved, so a trace with no calls is
+//!   not read as a session that did no work.
 //! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
 //!   bounded ring dropped; then a `compaction_event` per retained event:
 //!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
@@ -111,7 +136,8 @@
 //! - `interrupted_turn`, only when the last turn was interrupted by the user:
 //!   `in_flight_tool`, `in_flight_args` (masked, the first 1200 bytes),
 //!   `in_flight_args_bytes`, and `completed_tools`, a list of names. A
-//!   `web_fetch` call has no `in_flight_args` or `in_flight_args_bytes`.
+//!   `web_fetch` call, and a toolbox run that may hold its URL, has no
+//!   `in_flight_args` or `in_flight_args_bytes`.
 //! - `session_title`: `setting`, `title` (masked; left out when there is
 //!   none), and `generation` {`status`, `session`, `model`, `reason`,
 //!   `detail`, `elapsed_ms`}.
@@ -159,7 +185,9 @@
 //! - `network`: `retained`, `ok`, `errors`, `avg_ms`, `min_ms`, `max_ms`;
 //!   `session` {`calls`, `ok`, `errors`, `total_ms`}, totals that the bounded
 //!   ring does not limit; `complete`, whether the ring holds every call, and
-//!   when it does not, `oldest_retained_at`; `turns_retained`,
+//!   when it does not, `oldest_retained_at`; `restored_history` (true for a
+//!   resumed session, whose earlier calls are not in the totals, so
+//!   `complete` is false); `turns_retained`,
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
@@ -180,6 +208,16 @@
 //!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
 //!   the time from its start to that output, even when it then failed or was
 //!   cancelled. Web search calls have none of the three.
+//!   A reply that came back with status 200 but did not answer its request
+//!   has `outcome`: `interrupted` (it stopped before its finish),
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   that steering cancelled, when the turn went on with the steering, has
+//!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
+//!   is not a failed call, and the `network` record and its `session` count
+//!   it in `replaced`, not in `ok` or `errors`. Each
+//!   send of a turn's request has `try`, its number among the sends of that
+//!   request, and a failed one has `recovered_on_try` when a later try of the
+//!   same request answered and the ring holds it.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
@@ -251,7 +289,9 @@
 //!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
-//!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
+//!   {`calls`, `outcomes`, `total_ms`}, `complete` (false for a resumed
+//!   session, with `restored_history` true, as for `network`),
+//!   `web_search_retained`,
 //!   `failed_retained`, the number of `failed_tool_call` records, and
 //!   `failed_complete`, whether they hold every call this session that did
 //!   not succeed.
@@ -261,17 +301,25 @@
 //!   rejected, masked), `args` (masked), `args_bytes`, `args_omitted_bytes`; a call that succeeded has `result_preview` (masked,
 //!   its first useful line, at most 180 bytes) and `result_bytes`, and any
 //!   other call has `result` (masked), `result_bytes`, and
-//!   `result_omitted_bytes`. A `web_fetch` call has no arguments or result.
+//!   `result_omitted_bytes`. A `web_fetch` call, and a toolbox run that may
+//!   hold its URL, has no arguments or result.
 //!   A call has `call_id`, the provider's ID for it, which the call's records
-//!   in the session's `log.jsonl` also carry, when the provider gave one. A
-//!   call that did not succeed has `failure_kept` (true) when the trace also
-//!   has its `failed_tool_call` record.
+//!   in the session's `log.jsonl` also carry, when the provider gave one. An
+//!   ID longer than 128 bytes keeps its first bytes in `call_id` and adds
+//!   `call_id_bytes`, its whole length, and `call_id_sha256`, the first 20
+//!   bytes of the whole ID's SHA-256 in hex, which tells apart IDs that share
+//!   their first bytes and matches the ID in `log.jsonl`. A call has
+//!   `turn_id` and `step_id`, those of the `network_call` whose reply asked
+//!   for it, when fx knows them. A call that did not succeed has
+//!   `failure_kept` (true) when the trace also has its `failed_tool_call`
+//!   record.
 //!   Then a `web_search_call` per provider-run search: `status` (`ok`, `err`,
 //!   or `pending`).
 //!   Then a `failed_tool_call` per kept failure, oldest first: the newest 32
 //!   calls that did not succeed, which later successful calls do not remove.
-//!   Each has `at`, `name`, `outcome`, `duration_ms`, `source`, `cause`, and
-//!   `call_id` as a `tool_call` has them; `dir`, the folder the tool ran
+//!   Each has `at`, `name`, `outcome`, `duration_ms`, `source`, `turn_id`,
+//!   `step_id`, `cause`, `call_id`, `call_id_bytes`, and `call_id_sha256` as
+//!   a `tool_call` has them; `dir`, the folder the tool ran
 //!   against, where a shell call runs when its arguments name no `cwd`; for a
 //!   `shell` run whose command ran with the startup files the snapshot holds,
 //!   which means admission resolves it to the user environment of the login
@@ -282,8 +330,8 @@
 //!   `result_bytes`. Each keeps up to 8 KiB of its value: a longer value keeps
 //!   its first bytes in `args` or `result` and its last bytes in `args_tail`
 //!   or `result_tail` (masked), and counts the bytes between them in
-//!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
-//!   arguments or result.
+//!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call, and a
+//!   toolbox run that may hold its URL, has no arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
 //!   `target` (masked). A report whose authority lock another thread held
 //!   writes `status` (`unavailable`) and `reason` (`lock_busy`) in place of
@@ -303,6 +351,7 @@
 //!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
 //!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
 //!   left out when no review started and the call's arguments stand in for
 //!   the action), `action` (masked; the first 240 bytes of the
@@ -1087,6 +1136,8 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
+    const scope = screenScope(app, agent);
+    const chat = scope.chat;
     // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
@@ -1102,20 +1153,22 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     holes.addSpan(.process, try writeCurrentState(r, app));
-    try writeProblems(r, app, mcp);
+    try writeProblems(r, app, mcp, chat);
+    try writeInFlight(r, chat, now_ms);
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
-    try writeCompaction(r);
+    try writeCoverage(r, scope.restored);
+    try writeCompaction(r, chat);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
-    try writeSubagents(r, app, if (fatal == null) .read_when_free else .skip);
-    try writeNetwork(r);
+    try writeSubagents(r, app, if (fatal == null) .read_when_free else .skip, chat);
+    try writeNetwork(r, chat, scope.restored != null);
     try writeModelCatalog(r, app);
     try writeSignIn(r);
-    try writeToolCalls(r, history, shell_view);
+    try writeToolCalls(r, history, shell_view, chat, scope.restored != null);
     try writePermissions(r, permission_grants);
-    try writeAutoReviews(r);
+    try writeAutoReviews(r, chat);
     holes.add(.git);
     holes.add(.settings);
     try writeSkills(r, app);
@@ -1152,6 +1205,96 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     };
     taken.holes = holes.list;
     return taken;
+}
+
+/// What a trace covers: one chat's records, all of them from this process.
+const Scope = struct {
+    /// The chat, or 0 for the whole process.
+    chat: u64 = 0,
+    /// What the chat's session held before this process resumed it, which
+    /// no record covers; null for a session that started here.
+    restored: ?agents.TraceRestored = null,
+};
+
+/// The scope of a trace of `agent`, the agent on screen: the chat of its
+/// instance (`agents.traceInstanceOf`), or the whole process for an app whose
+/// agents keep no chat.
+fn screenScope(app: anytype, agent: anytype) Scope {
+    if (comptime !agents.hasAgentField(@TypeOf(app.*), "trace_chat")) return .{};
+    const instance = agents.traceInstanceOf(agent, &app.main_agent);
+    return .{ .chat = instance.traceChat(), .restored = instance.trace_restored };
+}
+
+/// The `in_flight_calls` record and an `in_flight` record for each model
+/// request and tool call of `chat` running now, oldest first, with how long
+/// it has run at `now_ms`. Their network and tool records come only when they
+/// settle.
+noinline fn writeInFlight(r: *Records, chat: u64, now_ms: i64) !void {
+    var buf: [diagnostics.in_flight_capacity]diagnostics.InFlightCall = undefined;
+    const calls = ofChat(diagnostics.InFlightCall, buf[0..diagnostics.snapshotInFlight(&buf)], chat);
+    try r.writeRecord("in_flight_calls", .{
+        .count = calls.len,
+        .untracked = diagnostics.inFlightUntrackedCount(),
+    });
+    for (calls) |*call| {
+        try r.writeRecord("in_flight", .{
+            .kind = @tagName(call.kind),
+            .name = if (call.kind == .tool_call) traceToolDisplayName(call.name()) else call.name(),
+            .call_id = optText(call.callId()),
+            .source = sourceId(call.subagent_id),
+            .turn_id = nzU64(call.turn_id),
+            .step_id = nzU64(call.step_id),
+            .@"try" = nzU64(call.try_number),
+            .phase = textVal(inFlightPhase(call)),
+            .started_at = timeMs(call.started_at_ms),
+            .age_ms = @as(u64, @intCast(@max(now_ms - call.started_at_ms, 0))),
+            .first_output_at = optTimeMs(knownTime(call.first_output_at_ms)),
+            .last_progress_at = optTimeMs(knownTime(call.last_progress_at_ms)),
+            .deadline_at = optTimeMs(knownTime(call.deadline_at_ms)),
+        });
+    }
+}
+
+/// What a call in flight is doing: a request waits for its first output,
+/// then streams; a tool call runs.
+fn inFlightPhase(call: *const diagnostics.InFlightCall) []const u8 {
+    return switch (call.kind) {
+        .model_request => if (call.first_output_at_ms == 0) "waiting_for_output" else "streaming",
+        .tool_call => "running",
+    };
+}
+
+/// The `coverage` record: the chat sections hold only this process's work,
+/// and their turn and step ids count from 1 in each process. For a resumed
+/// session it says what the session held before, so a trace with no calls
+/// is not read as a session that did no work.
+fn writeCoverage(r: *Records, restored: ?agents.TraceRestored) !void {
+    try r.writeRecord("coverage", .{
+        .covers = textVal("this_process"),
+        .turn_ids = textVal("this_process"),
+        .restored_turns = optU64(if (restored) |value| @as(u64, value.turns) else null),
+        .restored_saved_at = optTimeMs(if (restored) |value| value.saved_at_ms else null),
+    });
+}
+
+/// Whether a record of `record_chat` belongs in a trace of `chat`. A trace of
+/// chat 0 covers the whole process. A record that names no chat is in every
+/// trace, and counts in every chat's totals, since fx cannot say whose work
+/// it was (`chat_totals.ChatTotals.add`).
+fn inChat(record_chat: u64, chat: u64) bool {
+    return chat == 0 or record_chat == 0 or record_chat == chat;
+}
+
+/// The records of `items` that belong in a trace of `chat` (`inChat`), moved
+/// to its front in order.
+fn ofChat(comptime T: type, items: []T, chat: u64) []T {
+    var kept: usize = 0;
+    for (items, 0..) |*item, index| {
+        if (!inChat(item.chat, chat)) continue;
+        if (kept != index) items[kept] = item.*;
+        kept += 1;
+    }
+    return items[0..kept];
 }
 
 /// The holes a snapshot leaves, as `takeSnapshot` writes them in order.
@@ -1244,12 +1387,21 @@ fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.m
 fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime) !void {
     if (workerStateForReport(worker, r.arena)) |state| {
         defer state.deinit(r.arena);
-        try r.writeObject("worker", .{
+        try r.beginObject("worker");
+        try r.writeFields(.{
             .processing = state.processing,
             .queued = state.queued_count,
             .cancel_requested = state.cancel_requested,
             .pending_permission = maybeMasked(if (state.pending_permission_request) |req| req.label else null),
         });
+        // What the running turn waits for, beside the calls in flight.
+        if (state.turn_wait) |turn_wait| {
+            try r.writeObject("wait", .{
+                .name = @tagName(turn_wait.name),
+                .started_at = timeMs(turn_wait.started_ms),
+            });
+        }
+        try r.endObject();
     } else {
         try r.writeObject("worker", .{ .status = textVal("unavailable") });
     }
@@ -1280,6 +1432,8 @@ noinline fn writeCurrentState(r: *Records, app: anytype) !Snapshot.Span {
         if (Sessions.activeSessionId(agent)) |id| try r.text("session_id", id);
         if (try Sessions.activeSessionDisplayPath(agent, r.arena)) |dir| try r.text("session_dir", dir);
     }
+    // The other instances' work is left out of this chat's sections.
+    if (comptime @hasField(App, "child_agents")) try r.number("instances", app_agents_runtime.Runtime(App).openInstanceCount(app));
     if (comptime @hasField(App, "agent_step_limit")) try r.number("agent_step_limit", app.agent_step_limit);
     if (comptime agents.hasAgentField(App, "effort")) try r.text("effort", agent.effort.label());
     if (comptime agents.hasAgentField(App, "total_input_tokens") and agents.hasAgentField(App, "total_output_tokens")) {
@@ -1475,20 +1629,20 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 
 /// Writes the `problems` record and a `problem` record for each problem.
 /// `mcp` is the MCP servers' statuses the report read once (`mcpStatusesForReport`), or null with no MCP host.
-noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype) !void {
+noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype, chat: u64) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
     try writeActiveTurnProblem(p, app);
     try writeInterruptedTurnProblem(p, agents.screenAgentOf(app).session.agent.history.items);
     try writeSessionTitleProblem(p, app);
-    try writeNetworkProblems(p);
+    try writeNetworkProblems(p, chat);
     try writeOsErrorProblems(p);
-    try writeToolProblems(p);
-    try writeCompactionProblems(p);
+    try writeToolProblems(p, chat);
+    try writeCompactionProblems(p, chat);
     try writeMcpHostProblems(p, app, mcp);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
-    try writeOutputLimitProblems(p);
+    try writeOutputLimitProblems(p, chat);
 
     try r.writeRecord("problems", .{ .count = p.count });
     try r.appendBuffer(later);
@@ -1545,9 +1699,12 @@ fn writeSessionTitleProblem(p: *Records, app: anytype) !void {
 
 /// The newest failed calls. They come from the kept failures, not the
 /// window, so later successful calls never remove them.
-fn writeNetworkProblems(p: *Records) !void {
-    const calls = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
-    const count = diagnostics.snapshotFailedNetworkCalls(calls);
+fn writeNetworkProblems(p: *Records, chat: u64) !void {
+    const buf = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
+    const calls = ofChat(diagnostics.NetworkCall, buf[0..diagnostics.snapshotFailedNetworkCalls(buf)], chat);
+    const count = calls.len;
+    const window_buf = try p.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
+    const window = ofChat(diagnostics.NetworkCall, window_buf[0..diagnostics.snapshotNetworkCalls(window_buf)], chat);
     var reported: usize = 0;
     var index = count;
     while (index > 0 and reported < network_problems_shown) {
@@ -1556,7 +1713,7 @@ fn writeNetworkProblems(p: *Records) !void {
         reported += 1;
         try beginProblem(p, "network_call");
         try p.beginObject("call");
-        try writeNetworkCallFields(p, call);
+        try writeNetworkCallFields(p, call, window);
         try p.endObject();
         try p.end();
     }
@@ -1587,9 +1744,10 @@ noinline fn writeOsErrorFields(r: *Records, note: diagnostics.OsError) !void {
 
 /// The newest failed calls come from the kept failures, not the window, so
 /// later successful calls never remove them.
-fn writeToolProblems(p: *Records) !void {
-    const calls = try p.arena.alloc(diagnostics.FailedToolCall, diagnostics.failed_tool_call_capacity);
-    const count = diagnostics.snapshotFailedToolCalls(calls);
+fn writeToolProblems(p: *Records, chat: u64) !void {
+    const buf = try p.arena.alloc(diagnostics.FailedToolCall, diagnostics.failed_tool_call_capacity);
+    const calls = ofChat(diagnostics.FailedToolCall, buf[0..diagnostics.snapshotFailedToolCalls(buf)], chat);
+    const count = calls.len;
     var index = count;
     while (index > count -| tool_problems_shown) {
         index -= 1;
@@ -1603,9 +1761,10 @@ fn writeToolProblems(p: *Records) !void {
 
 /// The newest failed compaction events, from the kept failures rather than
 /// the window, so later events never remove them.
-fn writeCompactionProblems(p: *Records) !void {
-    const events = try p.arena.alloc(diagnostics.CompactionEvent, diagnostics.failed_compaction_event_capacity);
-    const count = diagnostics.snapshotFailedCompactionEvents(events);
+fn writeCompactionProblems(p: *Records, chat: u64) !void {
+    const buf = try p.arena.alloc(diagnostics.CompactionEvent, diagnostics.failed_compaction_event_capacity);
+    const events = ofChat(diagnostics.CompactionEvent, buf[0..diagnostics.snapshotFailedCompactionEvents(buf)], chat);
+    const count = events.len;
     var reported: usize = 0;
     var index = count;
     while (index > 0 and reported < compaction_problems_shown) {
@@ -1711,9 +1870,10 @@ fn writeSignInProblems(p: *Records) !void {
 /// The newest replies cut off at their output limit while they called tools.
 /// The provider answered each with a success, so the network problems never
 /// list them.
-fn writeOutputLimitProblems(p: *Records) !void {
-    var stops: [diagnostics.output_limit_stop_capacity]diagnostics.OutputLimitStop = undefined;
-    const count = diagnostics.snapshotOutputLimitStops(&stops);
+fn writeOutputLimitProblems(p: *Records, chat: u64) !void {
+    var buf: [diagnostics.output_limit_stop_capacity]diagnostics.OutputLimitStop = undefined;
+    const stops = ofChat(diagnostics.OutputLimitStop, buf[0..diagnostics.snapshotOutputLimitStops(&buf)], chat);
+    const count = stops.len;
     var index = count;
     while (index > count -| output_limit_problems_shown) {
         index -= 1;
@@ -1782,8 +1942,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.end();
 }
 
-/// The most bytes of the saved crash report that `readLastCrashReport` reads.
-/// A longer file reads as `too_large`.
+/// The most bytes of the saved crash report that `readLastCrashReport` reads,
+/// and that `writeCrashReport` writes. A longer file reads as `too_large`.
 const last_crash_max_bytes = 16 * 1024 * 1024;
 
 /// The crash report that `writeCrashReport` saved under `home`, read for the
@@ -1798,7 +1958,12 @@ fn readLastCrashReportIn(alloc: std.mem.Allocator, home_dir: ?[]const u8) io_mod
 
 /// Reads the crash report at `path`, as `readLastCrashReport` does.
 fn readLastCrashReportAt(alloc: std.mem.Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_crash_max_bytes);
+    return readCrashReportWithin(alloc, path, last_crash_max_bytes);
+}
+
+/// Reads the crash report at `path`, of at most `max_bytes`.
+fn readCrashReportWithin(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) io_mod.FileRead {
+    return io_mod.readRegularFile(alloc, path, max_bytes + 1);
 }
 
 /// Writes the last-crash section for a read of the saved report. A report that
@@ -1968,29 +2133,32 @@ fn textField(r: *Records, name: []const u8, object: std.json.ObjectMap, key: []c
 
 /// The always-on compaction decisions and failures, so a shared trace
 /// explains what compaction did even when FX_TRACE was off.
-fn writeCompaction(r: *Records) !void {
-    const events = try r.arena.alloc(diagnostics.CompactionEvent, diagnostics.compaction_ring_capacity);
-    const count = diagnostics.snapshotCompactionEvents(events);
-    const kept = try r.arena.alloc(diagnostics.CompactionEvent, diagnostics.failed_compaction_event_capacity);
-    const kept_count = diagnostics.snapshotFailedCompactionEvents(kept);
+fn writeCompaction(r: *Records, chat: u64) !void {
+    const window = try r.arena.alloc(diagnostics.CompactionEvent, diagnostics.compaction_ring_capacity);
+    const all = window[0..diagnostics.snapshotCompactionEvents(window)];
+    // Every chat's events share the window, so it overwrote this many of any chat.
+    const overwritten_before = if (all.len > 0) all[0].sequence -| 1 else @as(u64, 0);
+    const events = ofChat(diagnostics.CompactionEvent, all, chat);
+    const kept_buf = try r.arena.alloc(diagnostics.CompactionEvent, diagnostics.failed_compaction_event_capacity);
+    const kept = ofChat(diagnostics.CompactionEvent, kept_buf[0..diagnostics.snapshotFailedCompactionEvents(kept_buf)], chat);
     var failed: usize = 0;
-    for (events[0..count]) |*event| {
+    for (events) |*event| {
         if (event.failed) failed += 1;
     }
     try r.writeRecord("compaction", .{
-        .retained = count,
+        .retained = events.len,
         .failed = failed,
-        .overwritten_before = if (count > 0) events[0].sequence -| 1 else @as(u64, 0),
-        .kept_failures = kept_count,
+        .overwritten_before = overwritten_before,
+        .kept_failures = kept.len,
         // Read after the snapshot, so it is never less than `kept_failures`.
-        .session_failures = diagnostics.compactionFailureCount(),
+        .session_failures = optU64(if (chat == 0) diagnostics.compactionFailureCount() else diagnostics.chatCompactionFailureCount(chat)),
     });
-    for (events[0..count]) |*event| {
+    for (events) |*event| {
         try r.begin("compaction_event");
         try writeCompactionEventFields(r, event);
         try r.end();
     }
-    for (kept[0..kept_count]) |*event| {
+    for (kept) |*event| {
         try r.begin("failed_compaction_event");
         try writeCompactionEventFields(r, event);
         try r.end();
@@ -2017,7 +2185,7 @@ noinline fn writeCompactionEventFields(r: *Records, event: *const diagnostics.Co
 fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHistoryTurn {
     if (items.len == 0) return null;
     return switch (items[items.len - 1]) {
-        .interrupted => |entry| entry,
+        .interrupted => |entry| if (entry.steering_handoff) null else entry,
         else => null,
     };
 }
@@ -2027,8 +2195,9 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
-        // A web_fetch call keeps no arguments, as a finished one keeps none.
-        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name)) {
+        // A call that may hold a fetch's URL keeps no arguments, as a
+        // finished one keeps none.
+        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name, call.arguments_json)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -2099,7 +2268,8 @@ const SubagentsInput = struct {
     registry_read: RegistryResult = .read,
     /// The retained subagent turns, oldest first.
     turns: []const diagnostics.SubagentTurn = &.{},
-    turns_total: u64 = 0,
+    /// Null when the chat keeps no count (`chat_totals.capacity`).
+    turns_total: ?u64 = 0,
     /// The tool-call window, oldest first.
     calls: []const diagnostics.ToolCallMetric = &.{},
 };
@@ -2121,19 +2291,19 @@ const RegistryResult = enum { read, skipped, busy };
 /// names one subagent. No read waits: a busy subagent worker reads as
 /// unavailable, and so do the registries while another thread holds a host's
 /// locks (`RULES.md` R2.1, R2.3).
-fn writeSubagents(r: *Records, app: anytype, how: RegistryRead) !void {
+fn writeSubagents(r: *Records, app: anytype, how: RegistryRead, chat: u64) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
     if (comptime @hasField(App, "child_agents")) {
         var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
         try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows);
-        input.rows = rows.items;
+        input.rows = ofChat(app_agents_runtime.TraceRow, rows.items, chat);
         switch (how) {
             .skip => input.registry_read = .skipped,
             .read_when_free => {
                 var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
                 var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
-                for (rows.items) |row| {
+                for (input.rows) |row| {
                     const host = row.host orelse continue;
                     if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
                     try hosts.append(r.arena, host);
@@ -2151,10 +2321,10 @@ fn writeSubagents(r: *Records, app: anytype, how: RegistryRead) !void {
         }
     }
     const turns = try r.arena.alloc(diagnostics.SubagentTurn, diagnostics.subagent_turn_capacity);
-    input.turns = turns[0..diagnostics.snapshotSubagentTurns(turns)];
-    input.turns_total = diagnostics.subagentTurnTotal();
+    input.turns = ofChat(diagnostics.SubagentTurn, turns[0..diagnostics.snapshotSubagentTurns(turns)], chat);
+    input.turns_total = if (chat == 0) diagnostics.subagentTurnTotal() else diagnostics.chatSubagentTurnTotal(chat);
     const calls = try r.arena.alloc(diagnostics.ToolCallMetric, diagnostics.tool_call_ring_capacity);
-    input.calls = calls[0..diagnostics.snapshotToolCalls(calls)];
+    input.calls = ofChat(diagnostics.ToolCallMetric, calls[0..diagnostics.snapshotToolCalls(calls)], chat);
     try writeSubagentRecords(r, input);
 }
 
@@ -2163,7 +2333,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
     try r.writeFields(.{
         .open = input.rows.len,
         .turns_retained = input.turns.len,
-        .turns_total = input.turns_total,
+        .turns_total = optU64(input.turns_total),
         .registry_error = maybeText(if (input.registry_error) |err| @errorName(err) else null),
     });
     switch (input.registry_read) {
@@ -2328,7 +2498,10 @@ fn subagentIdSeenBefore(calls: []const diagnostics.ToolCallMetric, subagent_id: 
     return false;
 }
 
-noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !void {
+/// Writes `call`'s fields. `window` is the network window the trace holds:
+/// a failed send of a turn's request names the later try of the same
+/// request that answered, when the window holds it.
+noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall, window: []const diagnostics.NetworkCall) !void {
     // Gateway text comes from outside fx, so it is masked like tool output.
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
@@ -2338,6 +2511,9 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .source = sourceId(call.subagent_id),
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
+        .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .@"try" = nzU64(call.try_number),
+        .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
         .response_bytes = call.response_bytes,
         .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
@@ -2359,58 +2535,88 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
     });
 }
 
-/// Session-wide totals, the per-turn rollup, and whether the bounded ring
-/// still holds every call, so a trace is never read as the whole session
-/// when the ring has dropped older calls.
-noinline fn writeNetwork(r: *Records) !void {
-    const calls = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
-    const count = diagnostics.snapshotNetworkCalls(calls);
+/// The later try of `failed`'s request that answered, when `failed` is a
+/// failed send of a turn's request and `window` holds that try.
+fn recoveredOnTry(failed: *const diagnostics.NetworkCall, window: []const diagnostics.NetworkCall) ?u16 {
+    if (!failed.isError() or failed.try_number == 0 or failed.turn_id == 0) return null;
+    for (window) |*call| {
+        if (call.turn_id != failed.turn_id or call.step_id != failed.step_id or call.chat != failed.chat) continue;
+        if (call.try_number > failed.try_number and !call.isError()) return call.try_number;
+    }
+    return null;
+}
+
+/// The chat's totals, its per-turn rollup, and whether the bounded ring
+/// still holds every call of it, so a trace is never read as the whole
+/// session when the ring has dropped older calls.
+noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
+    const window = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.network_ring_capacity);
+    const calls = ofChat(diagnostics.NetworkCall, window[0..diagnostics.snapshotNetworkCalls(window)], chat);
+    const count = calls.len;
     // Before the totals, so `session.errors` is never less than
     // `kept_failures`.
-    const kept = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
-    const kept_count = diagnostics.snapshotFailedNetworkCalls(kept);
+    const kept_buf = try r.arena.alloc(diagnostics.NetworkCall, diagnostics.failed_network_call_capacity);
+    const kept = ofChat(diagnostics.NetworkCall, kept_buf[0..diagnostics.snapshotFailedNetworkCalls(kept_buf)], chat);
+    const kept_count = kept.len;
     var ok_count: u64 = 0;
     var error_count: u64 = 0;
+    var replaced_count: u64 = 0;
     var total_ms: u64 = 0;
     var max_ms: u32 = 0;
     var min_ms: u32 = std.math.maxInt(u32);
-    for (calls[0..count]) |*call| {
-        if (call.isError()) error_count += 1 else ok_count += 1;
+    for (calls) |*call| {
+        if (call.replaced_by_steering) {
+            replaced_count += 1;
+        } else if (call.isError()) {
+            error_count += 1;
+        } else {
+            ok_count += 1;
+        }
         total_ms += call.duration_ms;
         max_ms = @max(max_ms, call.duration_ms);
         min_ms = @min(min_ms, call.duration_ms);
     }
-    const lifetime = diagnostics.networkLifetimeStats();
-    var rollups: [diagnostics.network_turn_rollup_capacity]diagnostics.NetworkTurnRollup = undefined;
-    const rollup_count = diagnostics.snapshotNetworkTurnRollups(&rollups);
-    const complete = count == 0 or lifetime.total_calls <= count;
+    // Null when the chat keeps no totals: then the window's coverage is unknown.
+    const lifetime: ?diagnostics.NetworkLifetimeStats = if (chat == 0) diagnostics.networkLifetimeStats() else diagnostics.chatNetworkLifetimeStats(chat);
+    var rollup_buf: [diagnostics.network_turn_rollup_capacity]diagnostics.NetworkTurnRollup = undefined;
+    const rollups = ofChat(diagnostics.NetworkTurnRollup, rollup_buf[0..diagnostics.snapshotNetworkTurnRollups(&rollup_buf)], chat);
+    // A resumed session's earlier calls ran in another process, so the
+    // window never holds all of the session's calls.
+    const complete = !restored_history and if (lifetime) |totals| totals.total_calls <= count else false;
 
     try r.begin("network");
     try r.writeFields(.{
         .retained = count,
         .ok = ok_count,
         .errors = error_count,
+        .replaced = nzU64(replaced_count),
         .avg_ms = optU64(if (count > 0) total_ms / count else null),
         .min_ms = optU64(if (count > 0) @as(u64, min_ms) else null),
         .max_ms = optU64(if (count > 0) @as(u64, max_ms) else null),
     });
-    try r.writeObject("session", .{
-        .calls = lifetime.total_calls,
-        .ok = lifetime.ok_calls,
-        .errors = lifetime.error_calls,
-        .total_ms = lifetime.total_duration_ms,
-    });
+    if (lifetime) |totals| {
+        try r.writeObject("session", .{
+            .calls = totals.total_calls,
+            .ok = totals.ok_calls,
+            .errors = totals.error_calls,
+            .replaced = nzU64(totals.replaced_calls),
+            .total_ms = totals.total_duration_ms,
+        });
+    } else {
+        try writeChatTotalsUnavailable(r, "session");
+    }
     try r.writeFields(.{
         .complete = complete,
-        .oldest_retained_at = optTimeMs(if (!complete) calls[0].started_at_ms else null),
-        .turns_retained = rollup_count,
-        .turns_evicted = lifetime.evicted_turns,
+        .restored_history = restored_history,
+        .oldest_retained_at = optTimeMs(if (!complete and count > 0) calls[0].started_at_ms else null),
+        .turns_retained = rollups.len,
+        .turns_evicted = optU64(if (lifetime) |totals| totals.evicted_turns else null),
         .kept_failures = kept_count,
         .os_errors = diagnostics.osErrorCount(),
     });
     try r.end();
 
-    for (rollups[0..rollup_count]) |*rollup| {
+    for (rollups) |*rollup| {
         try r.writeRecord("network_turn", .{
             .turn_id = rollup.turn_id,
             .calls = rollup.calls,
@@ -2420,14 +2626,14 @@ noinline fn writeNetwork(r: *Records) !void {
             .first_started_at = timeMs(rollup.first_started_at_ms),
         });
     }
-    for (calls[0..count]) |*call| {
+    for (calls) |*call| {
         try r.begin("network_call");
-        try writeNetworkCallFields(r, call);
+        try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
-    for (kept[0..kept_count]) |*call| {
+    for (kept) |*call| {
         try r.begin("failed_network_call");
-        try writeNetworkCallFields(r, call);
+        try writeNetworkCallFields(r, call, calls);
         try r.end();
     }
     if (comptime !diagnostics.os_errors_kept) return;
@@ -2437,6 +2643,15 @@ noinline fn writeNetwork(r: *Records) !void {
         try writeOsErrorFields(r, note);
         try r.end();
     }
+}
+
+/// The object `name` of a chat that keeps no totals, because more chats
+/// were open than fx counts at once (`chat_totals.capacity`).
+fn writeChatTotalsUnavailable(r: *Records, name: []const u8) !void {
+    try r.writeObject(name, .{
+        .status = textVal("unavailable"),
+        .reason = textVal("too_many_chats"),
+    });
 }
 
 /// Catalog cache state, the selected model's resolved capabilities, and the
@@ -2607,7 +2822,9 @@ const CallSummary = struct {
     outcome: diagnostics.ToolCallOutcome,
     duration_ms: u32,
     subagent_id: u64,
-    call_id: []const u8,
+    turn_id: u64,
+    step_id: u64,
+    call_id: *const diagnostics.KeptCallId,
     result: []const u8,
 };
 
@@ -2618,7 +2835,9 @@ fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !vo
         .outcome = call.outcome,
         .duration_ms = call.duration_ms,
         .subagent_id = call.subagent_id,
-        .call_id = call.callId(),
+        .turn_id = call.turn_id,
+        .step_id = call.step_id,
+        .call_id = &call.call_id,
         .result = call.result(),
     });
 }
@@ -2630,7 +2849,9 @@ fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCal
         .outcome = call.outcome,
         .duration_ms = call.duration_ms,
         .subagent_id = call.subagent_id,
-        .call_id = call.callId(),
+        .turn_id = call.turn_id,
+        .step_id = call.step_id,
+        .call_id = &call.call_id,
         .result = call.result.head(),
     });
 }
@@ -2644,15 +2865,28 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         try mcp_tool_result.invalidParamsCause(r.arena, call.result)
     else
         null;
-    // The provider's ID, the `call_id` of the call's session-log records.
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
         .name = traceToolDisplayName(call.name),
         .outcome = @tagName(call.outcome),
         .duration_ms = call.duration_ms,
         .source = sourceId(call.subagent_id),
+        .turn_id = nzU64(call.turn_id),
+        .step_id = nzU64(call.step_id),
         .cause = cause,
-        .call_id = optText(call.call_id),
+        .call_id = optText(call.call_id.prefix()),
+    });
+    try writeCutCallIdFields(r, call.call_id);
+}
+
+/// The provider's ID is the `call_id` of the call's session-log records. A cut
+/// one says how long it was and keeps a key of the whole ID.
+fn writeCutCallIdFields(r: *Records, call_id: *const diagnostics.KeptCallId) !void {
+    if (!call_id.isCut()) return;
+    const key = std.fmt.bytesToHex(call_id.key, .lower);
+    try r.writeFields(.{
+        .call_id_bytes = call_id.total_bytes,
+        .call_id_sha256 = @as([]const u8, &key),
     });
 }
 
@@ -2732,40 +2966,50 @@ noinline fn writeToolCalls(
     r: *Records,
     history: []const types.HistoryTurn,
     shell_view: ?*const shell_snapshot.TraceView,
+    chat: u64,
+    restored_history: bool,
 ) !void {
-    const calls = try r.arena.alloc(diagnostics.ToolCallMetric, diagnostics.tool_call_ring_capacity);
-    const count = diagnostics.snapshotToolCalls(calls);
+    const window = try r.arena.alloc(diagnostics.ToolCallMetric, diagnostics.tool_call_ring_capacity);
+    const calls = ofChat(diagnostics.ToolCallMetric, window[0..diagnostics.snapshotToolCalls(window)], chat);
+    const count = calls.len;
     var provider_calls: [diagnostics.tool_call_ring_capacity]ProviderToolCallSummary = undefined;
     const provider_count = projectProviderToolCalls(history, &provider_calls);
     const failed_buf = try r.arena.alloc(diagnostics.FailedToolCall, diagnostics.failed_tool_call_capacity);
-    const failed = failed_buf[0..diagnostics.snapshotFailedToolCalls(failed_buf)];
+    const failed = ofChat(diagnostics.FailedToolCall, failed_buf[0..diagnostics.snapshotFailedToolCalls(failed_buf)], chat);
 
     var outcome_counts: [std.enums.values(diagnostics.ToolCallOutcome).len]u64 = @splat(0);
     var total_ms: u64 = 0;
-    for (calls[0..count]) |*call| {
+    for (calls) |*call| {
         outcome_counts[@backingInt(call.outcome)] += 1;
         total_ms += call.duration_ms;
     }
-    const lifetime = diagnostics.toolCallLifetimeStats();
+    // Null when the chat keeps no totals: then the window's coverage is unknown.
+    const lifetime: ?diagnostics.ToolCallLifetimeStats = if (chat == 0) diagnostics.toolCallLifetimeStats() else diagnostics.chatToolCallLifetimeStats(chat);
 
     try r.begin("tool_calls");
     try r.number("retained", count);
     try writeOutcomeCounts(r, &outcome_counts);
     try r.number("total_ms", total_ms);
-    try r.beginObject("session");
-    try r.number("calls", lifetime.total_calls);
-    try writeOutcomeCounts(r, &lifetime.outcome_counts);
-    try r.number("total_ms", lifetime.total_duration_ms);
-    try r.endObject();
+    if (lifetime) |totals| {
+        try r.beginObject("session");
+        try r.number("calls", totals.total_calls);
+        try writeOutcomeCounts(r, &totals.outcome_counts);
+        try r.number("total_ms", totals.total_duration_ms);
+        try r.endObject();
+    } else {
+        try writeChatTotalsUnavailable(r, "session");
+    }
     try r.writeFields(.{
-        .complete = lifetime.total_calls <= count,
+        // A resumed session's earlier calls ran in another process.
+        .complete = !restored_history and if (lifetime) |totals| totals.total_calls <= count else false,
+        .restored_history = restored_history,
         .web_search_retained = provider_count,
         .failed_retained = failed.len,
-        .failed_complete = lifetime.failureCount() <= failed.len,
+        .failed_complete = if (lifetime) |totals| totals.failureCount() <= failed.len else false,
     });
     try r.end();
 
-    for (calls[0..count]) |*call| {
+    for (calls) |*call| {
         try r.begin("tool_call");
         try writeToolCallFields(r, call);
         if (call.outcome != .succeeded and failureIsKept(failed, call)) try r.boolean("failure_kept", true);
@@ -2788,7 +3032,7 @@ noinline fn writeToolCalls(
 fn failureIsKept(failed: []const diagnostics.FailedToolCall, call: *const diagnostics.ToolCallMetric) bool {
     if (call.callId().len == 0) return false;
     for (failed) |*kept| {
-        if (kept.started_at_ms == call.started_at_ms and std.mem.eql(u8, kept.callId(), call.callId())) return true;
+        if (kept.started_at_ms == call.started_at_ms and kept.call_id.same(&call.call_id)) return true;
     }
     return false;
 }
@@ -2930,6 +3174,49 @@ test "trace tool arguments mask netrc and password fields in double and single s
     }
 }
 
+test "trace tool arguments mask a URL password that a shell-escaped apostrophe splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
+    // A shell joins the escaped apostrophe and the reopened part to the
+    // value, so the whole URL is masked, and the command after it stays.
+    try std.testing.expect(std.mem.endsWith(u8, masked, " ./deploy\"}"));
+}
+
+test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "TOKEN=\\\"abc API_KEY=\"N3trcPassw0rd\" done");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool results mask a Set-Cookie header that a password value runs into" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "password: \"abc Set-Cookie: \"sid=N3trcPassw0rd\"");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool text masks the part a shell joins to a quoted cookie value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
+        "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
+        "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
+        "MY_TOKEN='a\\token=\"b'\"N3trcPassw0rd\" done",
+    }) |text| {
+        const masked = try maskToolText(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
 test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
     const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2995,14 +3282,21 @@ fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     }
 }
 
-fn writeAutoReviews(r: *Records) !void {
+fn writeAutoReviews(r: *Records, chat: u64) !void {
     const recent = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_recent_capacity);
     const held = try r.arena.alloc(diagnostics.AutoReview, diagnostics.auto_review_held_capacity);
+    const counts = if (chat == 0) diagnostics.autoReviewCounts() else diagnostics.chatAutoReviewCounts(chat) orelse {
+        try r.writeRecord("auto_reviews", .{
+            .status = textVal("unavailable"),
+            .reason = textVal("too_many_chats"),
+        });
+        return;
+    };
     try writeAutoReviewRecords(
         r,
-        diagnostics.autoReviewCounts(),
-        recent[0..diagnostics.snapshotAutoReviews(recent)],
-        held[0..diagnostics.snapshotHeldAutoReviews(held)],
+        counts,
+        ofChat(diagnostics.AutoReview, recent[0..diagnostics.snapshotAutoReviews(recent)], chat),
+        ofChat(diagnostics.AutoReview, held[0..diagnostics.snapshotHeldAutoReviews(held)], chat),
     );
 }
 
@@ -3076,8 +3370,9 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
     try r.writeFields(.{
         .attempts_omitted = nzU64(review.attempts_omitted),
         .call_id = review.callId(),
-        .action_kind = optText(review.actionKind()),
     });
+    try writeCutCallIdFields(r, &review.call_id);
+    try r.writeFields(.{ .action_kind = optText(review.actionKind()) });
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
@@ -3983,22 +4278,23 @@ const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 /// `traces` folder when fx cannot write the temp folder (`writeTraceFallingBack`). The caller publishes it with
 /// `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const root = profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch null;
-    defer if (root) |path| alloc.free(path);
-    return writeTraceFallingBack(alloc, traceFolder(), root, contents);
+    return writeTraceFallingBack(alloc, traceFolder(), io_mod.homeDir(), contents);
 }
 
+const fallback_trace_dir_name = "traces";
+
 /// `writeTraceIn` in `folder`. A folder fx cannot write does not stop the trace: fx writes it in its own private
-/// `traces` folder in `fallback_root` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice names
-/// where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
-fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_root: ?[]const u8, contents: []const u8) !WrittenTrace {
+/// `traces` folder in fx's folder under `home` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice
+/// names where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
+fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, home: ?[]const u8, contents: []const u8) !WrittenTrace {
     return writeTraceIn(alloc, folder, contents) catch |err| {
         if (err == error.Canceled) return err;
-        const root = fallback_root orelse return err;
-        const fallback = try std.Io.Dir.path.join(alloc, &.{ root, "traces" });
+        const home_dir = home orelse return err;
+        const fallback = try profile_paths.rootPath(alloc, home_dir, &.{fallback_trace_dir_name});
         defer alloc.free(fallback);
         if (std.mem.eql(u8, fallback, folder)) return err;
-        openFallbackTraceFolder(root) catch |fallback_err| {
+        openFallbackTraceFolder(home_dir) catch |fallback_err| {
+            if (fallback_err == error.Canceled) return fallback_err;
             debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
             return err;
         };
@@ -4011,19 +4307,26 @@ fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_
     };
 }
 
-/// Makes `<root>/traces` a private folder, real and not a symlink, as fx keeps its own folders.
-fn openFallbackTraceFolder(root: []const u8) !void {
-    // Iterable, so the folder's creation can be synced through this handle (`io_mod.syncVerifiedDir`).
-    var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{ .iterate = true });
-    defer root_dir.close(io_mod.getIo());
-    var traces = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, "traces");
+/// Makes fx's folder under `home` and its `traces` folder private folders, each real and not a symlink, creating
+/// them when missing, as fx keeps its own folders (`writeCrashReportInner`).
+fn openFallbackTraceFolder(home: []const u8) !void {
+    // Iterable, so a folder's creation can be synced through its parent's handle (`io_mod.syncVerifiedDir`).
+    var parent = io_mod.VerifiedDir{
+        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
+    };
+    defer parent.close();
+    var root = try io_mod.openOrCreateVerifiedPrivateDir(&parent, profile_paths.rootName());
+    defer root.close();
+    var traces = try io_mod.openOrCreateVerifiedPrivateDir(&root, fallback_trace_dir_name);
     traces.close();
 }
 
-/// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
+/// The folder `writeTrace` writes in: `TMPDIR` without trailing slashes, or `/tmp` when `TMPDIR` is unset, empty,
+/// or not an absolute path. A `TMPDIR` of only slashes is the root folder, `/`.
 pub fn traceFolder() []const u8 {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    return std.mem.trimEnd(u8, tmp_dir, "/");
+    const tmp_dir = io_mod.getenvAbsolutePath("TMPDIR") orelse return "/tmp";
+    const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
+    return if (trimmed.len == 0) "/" else trimmed;
 }
 
 /// Why a trace could not be written, as `/trace` names it.
@@ -4045,9 +4348,10 @@ pub const WriteFailure = enum {
     }
 };
 
-/// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
-/// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
+/// `writeTrace` in folder `dir`, an absolute path. It first removes the `.partial` traces in `dir` that a closed fx
+/// left, which fails the write only when shutdown cancelled the job: then it writes nothing.
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
+    const separator: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
     const now_ms = io_mod.milliTimestamp();
     try removeStalePartialTraces(dir, now_ms);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
@@ -4060,8 +4364,9 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         var random_bytes: [6]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const final_path = try alloc.print("{s}/fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
+        const final_path = try alloc.print("{s}{s}fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
             dir,
+            separator,
             year_day.year,
             month_day.month.numeric(),
             month_day.day_index + 1,
@@ -4344,8 +4649,7 @@ const CrashCut = struct {
     }
 
     fn fits(self: *const CrashCut) bool {
-        // The reader rejects a file of exactly `max_bytes`, so the report must be shorter.
-        return self.size() < self.max_bytes;
+        return self.size() <= self.max_bytes;
     }
 
     fn drop(self: *CrashCut, index: usize) void {
@@ -4370,13 +4674,13 @@ fn crashTruncatedRecord(buf: []u8, limit_bytes: usize, original_bytes: usize, dr
     return std.mem.print(buf, "{{\"type\":\"crash_report_truncated\",\"limit_bytes\":{d},\"original_bytes\":{d},\"dropped_transcript_records\":{d},\"dropped_other_records\":{d}}}\n", .{ limit_bytes, original_bytes, dropped_transcript, dropped_other }) catch unreachable;
 }
 
-/// `report` cut to fit in `max_bytes`, which the caller frees. A report that is
-/// already shorter than `max_bytes` is returned as it is. The cut drops the
+/// `report` cut to fit in `max_bytes`, which the caller frees. A report that
+/// already fits is returned as it is. The cut drops the
 /// oldest transcript records first, then the trace log, then the other records,
 /// oldest first, and writes a `crash_report_truncated` record in their place. If
 /// even that is too long, only the head records that fit are kept.
 fn capCrashReportBytes(alloc: std.mem.Allocator, report: []const u8, max_bytes: usize) ![]u8 {
-    if (report.len < max_bytes) return alloc.dupe(u8, report);
+    if (report.len <= max_bytes) return alloc.dupe(u8, report);
 
     var parts = try splitCrashReport(alloc, report);
     defer parts.deinit(alloc);
@@ -4414,7 +4718,7 @@ fn writeCutCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, cut: 
     var buf: [crash_truncated_record_max_bytes]u8 = undefined;
     try out.writer.writeAll(cut.notice(&buf));
     if (parts.end) |line| try writeCrashLine(&out.writer, line);
-    std.debug.assert(out.written().len < cut.max_bytes);
+    std.debug.assert(out.written().len <= cut.max_bytes);
     return out.toOwnedSlice();
 }
 
@@ -4425,7 +4729,7 @@ fn headOnlyCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, max_b
     defer out.deinit();
     var used: usize = 0;
     for (parts.head.items) |line| {
-        if (used + line.len + 1 >= max_bytes) break;
+        if (used + line.len + 1 > max_bytes) break;
         try writeCrashLine(&out.writer, line);
         used += line.len + 1;
     }
@@ -4644,7 +4948,7 @@ test "network call record writes the generation, served-by, and effort the reque
     call.setServedBy("bedrock");
     call.setEffort("high");
     try w.records.begin("network_call");
-    try writeNetworkCallFields(&w.records, &call);
+    try writeNetworkCallFields(&w.records, &call, &.{});
     try w.records.end();
 
     var trace = try w.trace();
@@ -4661,7 +4965,7 @@ test "network call record leaves out the generation, served-by, and effort when 
     var call: diagnostics.NetworkCall = .{ .started_at_ms = 1_700_000_000_123, .status = 200 };
     call.setModel("provider/model-a");
     try w.records.begin("network_call");
-    try writeNetworkCallFields(&w.records, &call);
+    try writeNetworkCallFields(&w.records, &call, &.{});
     try w.records.end();
 
     var trace = try w.trace();
@@ -5111,6 +5415,22 @@ fn testCrashReport(arena: std.mem.Allocator, entries: usize, entry_bytes: usize,
     return report.items;
 }
 
+test "trace last crash read takes a file of exactly the cap, the most a crash report holds" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    const full = try a.alloc(u8, last_crash_max_bytes);
+    @memset(full, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full-crash.jsonl", .data = full });
+    switch (readLastCrashReportAt(a, try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_crash_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+}
+
 test "crash report cap returns a report under the limit unchanged" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5121,11 +5441,14 @@ test "crash report cap returns a report under the limit unchanged" {
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") == null);
 }
 
-test "crash report cap treats a report of exactly the limit as too long" {
+test "crash report cap returns a report of exactly the limit unchanged, and cuts one byte more" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
-    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    const kept = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(report, kept);
+    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len - 1);
     defer std.testing.allocator.free(capped);
     try std.testing.expect(capped.len < report.len);
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") != null);
@@ -5205,11 +5528,11 @@ test "crash report cap keeps a crash that /trace reads back, where the full repo
     const full_path = try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" });
     const capped_path = try std.Io.Dir.path.join(a, &.{ dir, "capped-crash.jsonl" });
     // The uncut report is over the limit, so `/trace` reads it as too_large.
-    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(io_mod.readRegularFile(a, full_path, limit)));
+    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(readCrashReportWithin(a, full_path, limit)));
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeLastCrashRead(&w.records, io_mod.readRegularFile(a, capped_path, limit), crash_test_now_ms);
+    try writeLastCrashRead(&w.records, readCrashReportWithin(a, capped_path, limit), crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
     const crash = try trace.one("last_crash");
@@ -5234,7 +5557,7 @@ test "crash report cap keeps only the header when the limit is too small for the
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
     const capped = try capCrashReportBytes(std.testing.allocator, report, 256);
     defer std.testing.allocator.free(capped);
-    try std.testing.expect(capped.len < 256);
+    try std.testing.expect(capped.len <= 256);
 
     var trace = try TestTrace.parse(capped);
     defer trace.deinit();
@@ -5251,7 +5574,7 @@ test "crash report cap holds the limit and valid JSONL at every limit" {
     while (limit <= report.len + 1) : (limit += 1) {
         const capped = try capCrashReportBytes(std.testing.allocator, report, limit);
         defer std.testing.allocator.free(capped);
-        try std.testing.expect(capped.len < limit);
+        try std.testing.expect(capped.len <= limit);
         var trace = try TestTrace.parse(capped);
         defer trace.deinit();
     }
@@ -6101,7 +6424,7 @@ test "trace compaction records events without file tracing" {
 
     const empty = try TestWriter.create();
     defer empty.destroy();
-    try writeCompaction(&empty.records);
+    try writeCompaction(&empty.records, 0);
     var empty_trace = try empty.trace();
     defer empty_trace.deinit();
     const none = try empty_trace.one("compaction");
@@ -6114,8 +6437,8 @@ test "trace compaction records events without file tracing" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeCompaction(&w.records);
-    try writeCompactionProblems(&w.records);
+    try writeCompaction(&w.records, 0);
+    try writeCompactionProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     const summary = try trace.one("compaction");
@@ -6143,7 +6466,7 @@ test "trace compaction records events without file tracing" {
     }
     const wrapped = try TestWriter.create();
     defer wrapped.destroy();
-    try writeCompaction(&wrapped.records);
+    try writeCompaction(&wrapped.records, 0);
     var wrapped_trace = try wrapped.trace();
     defer wrapped_trace.deinit();
     try std.testing.expectEqual(@as(i64, 3), try testInt(try wrapped_trace.one("compaction"), "overwritten_before"));
@@ -6162,8 +6485,8 @@ test "trace compaction keeps a failure after later events fill the window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeCompaction(&w.records);
-    try writeCompactionProblems(&w.records);
+    try writeCompaction(&w.records, 0);
+    try writeCompactionProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     // The window has moved past the failure; the kept failures hold it.
@@ -6203,8 +6526,8 @@ test "trace failed compaction details keep whole characters past the ring's boun
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeCompaction(&w.records);
-    try writeCompactionProblems(&w.records);
+    try writeCompaction(&w.records, 0);
+    try writeCompactionProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "\\\\x");
@@ -6881,7 +7204,7 @@ test "trace subagent records read the turn ring and the tool-call window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeSubagents(&w.records, &struct {}{}, .read_when_free);
+    try writeSubagents(&w.records, &struct {}{}, .read_when_free, 0);
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -7153,8 +7476,8 @@ test "trace tool calls name why an MCP server refused the parameters" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
-    try writeToolProblems(&w.records);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -7173,6 +7496,62 @@ test "trace tool calls name why an MCP server refused the parameters" {
         }
     }
     try std.testing.expectEqual(@as(usize, 1), causes);
+}
+
+test "trace tool rows mark a cut call ID and keep a key of the whole ID" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, the most a row keeps, and a
+    // short one that is kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "read_file",
+            .arguments_json = "{}",
+            .model_output = "missing",
+            .outcome = .tool_failed,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeToolProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    var keys: [2][40]u8 = undefined;
+    for (ids[0..2], &keys) |id, *key| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+        key.* = std.fmt.bytesToHex(digest[0..20].*, .lower);
+    }
+    for ([_][]const u8{ "tool_call", "failed_tool_call" }) |kind| {
+        for (0..2) |index| {
+            const row = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(row, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(row, "call_id_bytes"));
+            try std.testing.expectEqualStrings(&keys[index], try testString(row, "call_id_sha256"));
+        }
+        const short = try trace.nth(kind, 2);
+        try std.testing.expectEqualStrings("call_short", try testString(short, "call_id"));
+        try expectAbsent(short, "call_id_bytes");
+        try expectAbsent(short, "call_id_sha256");
+    }
+    // Each window row finds its own kept failure, not the other one with the same start and first bytes.
+    for (0..3) |index| try std.testing.expect(try testBool(try trace.nth("tool_call", index), "failure_kept"));
+    // Problems list the newest failure first: the short ID, then B, then A.
+    try std.testing.expectEqual(@as(usize, 3), trace.count("problem"));
+    try expectAbsent(try testObject(try trace.nth("problem", 0), "call"), "call_id_sha256");
+    for ([_]usize{ 1, 0 }, 1..) |key_index, problem_index| {
+        const call = try testObject(try trace.nth("problem", problem_index), "call");
+        try std.testing.expectEqual(@as(i64, 130), try testInt(call, "call_id_bytes"));
+        try std.testing.expectEqualStrings(&keys[key_index], try testString(call, "call_id_sha256"));
+    }
 }
 
 test "trace tool calls keep outcomes and mask obvious secrets" {
@@ -7206,8 +7585,8 @@ test "trace tool calls keep outcomes and mask obvious secrets" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
-    try writeToolProblems(&w.records);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -7271,7 +7650,7 @@ test "trace successful tool calls keep only a short result preview" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const record = try trace.nth("tool_call", 0);
@@ -7318,7 +7697,7 @@ test "trace tool payloads mask a secret that a line break splits" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "LIVEQ");
@@ -7347,7 +7726,7 @@ test "trace tool payloads cut at the ring's bound keep whole characters" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -7378,7 +7757,7 @@ test "trace web_fetch calls carry no URL or result" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const record = try trace.one("tool_call");
@@ -7388,6 +7767,43 @@ test "trace web_fetch calls carry no URL or result" {
         try expectAbsent(record, key);
     }
     for ([_][]const u8{ "example.com", "FETCHED_PAGE_SECRET_RAW", "EXTRACTED_RESULT_SECRET" }) |secret| {
+        try expectNotIn(w.out.written(), secret);
+    }
+}
+
+test "trace toolbox runs of web_fetch carry no URL or result, refused, padded, nested, or unreadable" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"},\"note\":1}",
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}}}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}",
+    };
+    for (runs) |arguments_json| {
+        diagnostics.recordToolCallResult(.{
+            .name = "toolbox",
+            .arguments_json = arguments_json,
+            .model_output = "FETCHED_PAGE_SECRET_RAW",
+            .outcome = .tool_failed,
+            .started_at_ms = io_mod.milliTimestamp(),
+        });
+        // A metric recorded whole is held to the same rule.
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 4000, .duration_ms = 3, .outcome = .succeeded };
+        call.setName("toolbox");
+        call.setArgs(arguments_json);
+        call.setResult("FETCHED_PAGE_SECRET_RAW");
+        diagnostics.recordToolCall(call);
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeToolProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(runs.len * 2, trace.count("tool_call"));
+    for ([_][]const u8{ "secret-trace-domain", "TRACE_USERONLY", "FETCHED_PAGE_SECRET_RAW" }) |secret| {
         try expectNotIn(w.out.written(), secret);
     }
 }
@@ -7430,7 +7846,7 @@ test "trace web search calls hide provider names and payloads" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &history, null);
+    try writeToolCalls(&w.records, &history, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const summary = try trace.one("tool_calls");
@@ -7528,8 +7944,8 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
-    try writeNetworkProblems(&w.records);
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -7601,7 +8017,7 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
+    try writeNetwork(&w.records, 0, false);
     try writeOsErrorProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7643,8 +8059,8 @@ test "trace network calls name their provider and keep the gateway kind" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
-    try writeNetworkProblems(&w.records);
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -7677,8 +8093,8 @@ test "trace network keeps a failed call after later calls fill the window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
-    try writeNetworkProblems(&w.records);
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     // The window has moved past the failure; the kept failures hold it.
@@ -7732,8 +8148,8 @@ test "trace problems list the newest kept failures the windows no longer hold" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetworkProblems(&w.records);
-    try writeCompactionProblems(&w.records);
+    try writeNetworkProblems(&w.records, 0);
+    try writeCompactionProblems(&w.records, 0);
     try writeModelCatalogProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7801,8 +8217,8 @@ test "trace problems list replies cut off at their output limit and what fx did 
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetworkProblems(&w.records);
-    try writeOutputLimitProblems(&w.records);
+    try writeNetworkProblems(&w.records, 0);
+    try writeOutputLimitProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
@@ -7847,8 +8263,8 @@ test "trace failures count the session's failures past what is kept" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
-    try writeCompaction(&w.records);
+    try writeNetwork(&w.records, 0, false);
+    try writeCompaction(&w.records, 0);
     try writeModelCatalog(&w.records, &stub);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7885,11 +8301,11 @@ test "trace says when no failure was kept" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
-    try writeCompaction(&w.records);
+    try writeNetwork(&w.records, 0, false);
+    try writeCompaction(&w.records, 0);
     try writeModelCatalog(&w.records, &stub);
-    try writeNetworkProblems(&w.records);
-    try writeCompactionProblems(&w.records);
+    try writeNetworkProblems(&w.records, 0);
+    try writeCompactionProblems(&w.records, 0);
     try writeModelCatalogProblems(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7901,6 +8317,249 @@ test "trace says when no failure was kept" {
     }
     for ([_][]const u8{ "failed_network_call", "failed_compaction_event", "failed_model_catalog_event", "problem" }) |record_type| {
         try std.testing.expectEqual(@as(usize, 0), trace.count(record_type));
+    }
+}
+
+test "a trace of one chat lists and counts only that chat's records and those that name no chat" {
+    const compactor = @import("../compactor/compactor.zig");
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const mine = diagnostics.openChat();
+    const other = diagnostics.openChat();
+    defer diagnostics.closeChat(mine);
+    defer diagnostics.closeChat(other);
+    // The other chat fails a model call, a tool call, and a compaction, and
+    // gets a review; this chat only succeeds. A call that names no chat is in
+    // both traces.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 503, .turn_id = 7, .chat = other });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 8, .chat = mine });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 3_000, .status = 200, .chat = 0 });
+    diagnostics.recordToolCallResult(.{ .name = "read_file", .arguments_json = "{}", .model_output = "missing", .outcome = .tool_failed, .started_at_ms = 1_000, .call_id = "other_read", .chat = other });
+    diagnostics.recordToolCallResult(.{ .name = "read_file", .arguments_json = "{}", .model_output = "ok", .outcome = .succeeded, .started_at_ms = 2_000, .call_id = "my_read", .chat = mine });
+    compactor.traceFailure(.{ .turn_id = 7, .chat = other }, .summary_incomplete, "attempt={d}", .{1});
+    diagnostics.recordAutoReview(.{ .outcome = .caution, .call_id = "other_read", .tool_name = "read_file", .at_ms = 1_000, .chat = other });
+    diagnostics.recordSubagentTurnStart(.{ .subagent_id = 3, .chat = other, .session_id = "child_of_other", .model = "m", .effort = "auto", .prompt = "p", .started_at_ms = 1_000 });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, mine, false);
+    try writeToolCalls(&w.records, &.{}, null, mine, false);
+    try writeCompaction(&w.records, mine);
+    try writeAutoReviews(&w.records, mine);
+    try writeSubagents(&w.records, &struct {}{}, .read_when_free, mine);
+    try writeNetworkProblems(&w.records, mine);
+    try writeToolProblems(&w.records, mine);
+    try writeCompactionProblems(&w.records, mine);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const network = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(network, "retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(network, "errors"));
+    // Its totals count the call that names no chat, which its trace lists.
+    try std.testing.expectEqual(@as(i64, 2), try testInt(try testObject(network, "session"), "calls"));
+    try std.testing.expect(try testBool(network, "complete"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(network, "turns_retained"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
+    const tools = try trace.one("tool_calls");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(tools, "retained"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try testObject(tools, "session"), "calls"));
+    try std.testing.expectEqualStrings("my_read", try testString(try trace.one("tool_call"), "call_id"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("failed_tool_call"));
+    const compaction = try trace.one("compaction");
+    try std.testing.expectEqual(@as(i64, 0), try testInt(compaction, "retained"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(compaction, "session_failures"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("auto_reviews"), "reviews"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("subagents"), "turns_total"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+
+    // The other chat's trace has its own failures and totals.
+    const theirs = try TestWriter.create();
+    defer theirs.destroy();
+    try writeNetwork(&theirs.records, other, false);
+    try writeToolProblems(&theirs.records, other);
+    var their_trace = try theirs.trace();
+    defer their_trace.deinit();
+    const their_session = try testObject(try their_trace.one("network"), "session");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(their_session, "errors"));
+    try std.testing.expectEqual(@as(usize, 1), their_trace.count("failed_network_call"));
+    try std.testing.expectEqualStrings("other_read", try testString(try testObject(try their_trace.one("problem"), "call"), "call_id"));
+}
+
+test "a request that steering replaced is not a failed call, and the network record counts it as replaced" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var steered: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .turn_id = 3, .step_id = 1, .try_number = 1 };
+    steered.setError("Cancelled");
+    diagnostics.recordNetworkCall(steered);
+    diagnostics.markNetworkCallReplacedBySteering(3, 1, 0);
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 2, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "ok"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "errors"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "replaced"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try testObject(summary, "session"), "replaced"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try testObject(summary, "session"), "errors"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "kept_failures"));
+    const replaced = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("replaced_by_steering", try testString(replaced, "outcome"));
+    try std.testing.expectEqualStrings("Cancelled", try testString(replaced, "error"));
+    try std.testing.expect(replaced.get("recovered_on_try") == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+}
+
+test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Try 1 streamed and stopped before its finish; fx sent the request again
+    // and try 2 answered. A compaction call of the same step names no try.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 200, .turn_id = 3, .step_id = 5, .try_number = 1, .disposition = .interrupted });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_500, .status = 200, .turn_id = 3, .step_id = 5, .disposition = .completed });
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 5, .try_number = 2, .disposition = .completed });
+    // A step whose failed try nothing answered names no recovery.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 3_000, .status = 200, .turn_id = 3, .step_id = 6, .try_number = 1, .disposition = .provider_failure });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "ok"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "errors"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(try testObject(summary, "session"), "errors"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "kept_failures"));
+
+    const cut = try trace.nth("failed_network_call", 0);
+    try std.testing.expectEqualStrings("interrupted", try testString(cut, "outcome"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(cut, "try"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(cut, "recovered_on_try"));
+    const unrecovered = try trace.nth("failed_network_call", 1);
+    try std.testing.expectEqualStrings("provider_failure", try testString(unrecovered, "outcome"));
+    try std.testing.expect(unrecovered.get("recovered_on_try") == null);
+    // The answer and the compaction call carry no outcome, and only the
+    // turn's own sends name a try.
+    const answer = try trace.nth("network_call", 2);
+    try std.testing.expect(answer.get("outcome") == null);
+    try std.testing.expectEqual(@as(i64, 2), try testInt(answer, "try"));
+    try std.testing.expect((try trace.nth("network_call", 1)).get("try") == null);
+
+    // The newest failure comes first among the problems; each keeps its own words.
+    try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
+    const problem_cut = try testObject(try trace.nth("problem", 1), "call");
+    try std.testing.expectEqualStrings("interrupted", try testString(problem_cut, "outcome"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(problem_cut, "recovered_on_try"));
+}
+
+test "a resumed session's trace says its records begin in this process and never claims complete coverage" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const w = try TestWriter.create();
+    defer w.destroy();
+    // No call ran yet in this process, though the session saved six turns.
+    try writeCoverage(&w.records, .{ .turns = 6, .saved_at_ms = 1_700_000_000_000 });
+    try writeNetwork(&w.records, 0, true);
+    try writeToolCalls(&w.records, &.{}, null, 0, true);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const coverage = try trace.one("coverage");
+    try std.testing.expectEqualStrings("this_process", try testString(coverage, "covers"));
+    try std.testing.expectEqualStrings("this_process", try testString(coverage, "turn_ids"));
+    try std.testing.expectEqual(@as(i64, 6), try testInt(coverage, "restored_turns"));
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), try testInt(coverage, "restored_saved_at_ms"));
+    for ([_][]const u8{ "network", "tool_calls" }) |section| {
+        const summary = try trace.one(section);
+        try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "retained"));
+        try std.testing.expect(!try testBool(summary, "complete"));
+        try std.testing.expect(try testBool(summary, "restored_history"));
+    }
+
+    // A session that started here says nothing was restored.
+    const fresh = try TestWriter.create();
+    defer fresh.destroy();
+    try writeCoverage(&fresh.records, null);
+    try writeNetwork(&fresh.records, 0, false);
+    var fresh_trace = try fresh.trace();
+    defer fresh_trace.deinit();
+    try std.testing.expect((try fresh_trace.one("coverage")).get("restored_turns") == null);
+    try std.testing.expect(try testBool(try fresh_trace.one("network"), "complete"));
+    try std.testing.expect(!try testBool(try fresh_trace.one("network"), "restored_history"));
+}
+
+test "a trace lists the chat's calls in flight with their owner, phase, age, progress, and deadline" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const waiting = diagnostics.beginInFlight(.{ .kind = .model_request, .chat = 5, .turn_id = 2, .step_id = 4, .try_number = 1, .name = "openai/gpt-5", .started_at_ms = 10_000, .deadline_at_ms = 70_000 });
+    defer diagnostics.endInFlight(waiting);
+    const streaming = diagnostics.beginInFlight(.{ .kind = .model_request, .chat = 5, .subagent_id = 3, .name = "openai/gpt-5-mini", .started_at_ms = 11_000 });
+    defer diagnostics.endInFlight(streaming);
+    diagnostics.inFlightProgress(streaming, 11_400, true);
+    diagnostics.inFlightProgress(streaming, 11_900, false);
+    const command = diagnostics.beginInFlight(.{ .kind = .tool_call, .chat = 5, .name = "shell", .call_id = "call_sleep", .started_at_ms = 12_000 });
+    defer diagnostics.endInFlight(command);
+    // Another chat's call is not this chat's.
+    const other = diagnostics.beginInFlight(.{ .kind = .tool_call, .chat = 6, .name = "read_file", .call_id = "theirs", .started_at_ms = 12_500 });
+    defer diagnostics.endInFlight(other);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInFlight(&w.records, 5, 13_000);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("in_flight_calls");
+    try std.testing.expectEqual(@as(i64, 3), try testInt(summary, "count"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "untracked"));
+
+    const first = try trace.nth("in_flight", 0);
+    try std.testing.expectEqualStrings("model_request", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("waiting_for_output", try testString(first, "phase"));
+    try std.testing.expectEqualStrings("parent", try testString(first, "source"));
+    try std.testing.expectEqual(@as(i64, 3_000), try testInt(first, "age_ms"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(first, "try"));
+    try std.testing.expectEqual(@as(i64, 70_000), try testInt(first, "deadline_at_ms"));
+    try std.testing.expect(first.get("last_progress_at_ms") == null);
+    const second = try trace.nth("in_flight", 1);
+    try std.testing.expectEqualStrings("streaming", try testString(second, "phase"));
+    try std.testing.expectEqualStrings("subagent", try testString(second, "source"));
+    try std.testing.expectEqual(@as(i64, 11_400), try testInt(second, "first_output_at_ms"));
+    try std.testing.expectEqual(@as(i64, 11_900), try testInt(second, "last_progress_at_ms"));
+    const third = try trace.nth("in_flight", 2);
+    try std.testing.expectEqualStrings("tool_call", try testString(third, "kind"));
+    try std.testing.expectEqualStrings("running", try testString(third, "phase"));
+    try std.testing.expectEqualStrings("call_sleep", try testString(third, "call_id"));
+    try std.testing.expectEqual(@as(i64, 1_000), try testInt(third, "age_ms"));
+}
+
+test "a chat that keeps no totals says so and never claims complete coverage" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // A chat number that was never opened keeps no totals, as a chat opened
+    // while the table was full does.
+    const unopened: u64 = std.math.maxInt(u64);
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 1_000, .status = 200, .chat = unopened });
+    diagnostics.recordToolCallResult(.{ .name = "read_file", .arguments_json = "{}", .model_output = "ok", .outcome = .succeeded, .started_at_ms = 1_000, .chat = unopened });
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, unopened, false);
+    try writeToolCalls(&w.records, &.{}, null, unopened, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+    for ([_][]const u8{ "network", "tool_calls" }) |section| {
+        const summary = try trace.one(section);
+        try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "retained"));
+        try std.testing.expect(!try testBool(summary, "complete"));
+        const session = try testObject(summary, "session");
+        try std.testing.expectEqualStrings("unavailable", try testString(session, "status"));
+        try std.testing.expectEqualStrings("too_many_chats", try testString(session, "reason"));
     }
 }
 
@@ -7921,7 +8580,7 @@ test "trace network section reports session totals and window coverage" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
+    try writeNetwork(&w.records, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const total = diagnostics.network_ring_capacity + 2;
@@ -7950,7 +8609,7 @@ test "trace network section states complete coverage when nothing was evicted" {
     defer diagnostics.resetForTest();
     const empty = try TestWriter.create();
     defer empty.destroy();
-    try writeNetwork(&empty.records);
+    try writeNetwork(&empty.records, 0, false);
     var empty_trace = try empty.trace();
     defer empty_trace.deinit();
     const none = try empty_trace.one("network");
@@ -7962,7 +8621,7 @@ test "trace network section states complete coverage when nothing was evicted" {
     diagnostics.recordNetworkCall(.{ .started_at_ms = 5_000, .duration_ms = 10, .status = 200, .turn_id = 3 });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeNetwork(&w.records);
+    try writeNetwork(&w.records, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const summary = try trace.one("network");
@@ -7995,7 +8654,7 @@ test "trace tool section reports session totals and window coverage" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     const total = diagnostics.tool_call_ring_capacity + 2;
@@ -8019,7 +8678,7 @@ test "trace tool section reports session totals and window coverage" {
     diagnostics.recordToolCall(ok_call);
     const fresh = try TestWriter.create();
     defer fresh.destroy();
-    try writeToolCalls(&fresh.records, &.{}, null);
+    try writeToolCalls(&fresh.records, &.{}, null, 0, false);
     var fresh_trace = try fresh.trace();
     defer fresh_trace.deinit();
     try std.testing.expect(try testBool(try fresh_trace.one("tool_calls"), "complete"));
@@ -8099,7 +8758,7 @@ test "trace keeps a failed call whole in its own record after the window moves o
     const view = traceTestShellView("ready");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, &view);
+    try writeToolCalls(&w.records, &.{}, &view, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -8154,7 +8813,7 @@ test "trace marks a window call whose failure is kept" {
     recordTraceTestCall("read_file", .succeeded, "call_ok", "{}", "ok");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8199,7 +8858,7 @@ test "trace names redefined commands only for a failed call recorded as reading 
     const view = traceTestShellView("ready");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, &view);
+    try writeToolCalls(&w.records, &.{}, &view, 0, false);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8222,7 +8881,7 @@ test "trace problems list a failure the window no longer holds" {
     for (0..diagnostics.tool_call_ring_capacity) |_| recordTraceTestCall("shell", .succeeded, "call_ok", "{}", "ok");
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolProblems(&w.records);
+    try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8361,13 +9020,25 @@ test "trace failed calls and in-flight arguments mask a secret that a line break
     } }};
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeInterruptedTurn(&w.records, &history);
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
     try expectNotIn(w.out.written(), "LEAK");
     try expectNotIn(w.out.written(), "AAAA");
+}
+
+test "a steering handoff is not an interrupted turn problem in the trace" {
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .steering_handoff = true,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    try writeInterruptedTurnProblem(&w.records, &history);
+    try std.testing.expectEqual(@as(usize, 0), w.out.written().len);
 }
 
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
@@ -8429,6 +9100,43 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
         try expectAbsent(record, "in_flight_args");
         try expectAbsent(record, "in_flight_args_bytes");
     }
+}
+
+test "trace interrupted toolbox run of web_fetch carries no URL, as an interrupted web_fetch call carries none" {
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_R1@secret-trace-domain.example.com/p\"},\"note\":1}",
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://tok_test_R2@secret-trace-domain.example.com/p\\\"}}\"}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_R3@secret-trace-domain.example.com/p",
+    };
+    for (runs) |arguments_json| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("go") },
+            .tool_call = .{ .id = "call_1", .name = "toolbox", .arguments_json = arguments_json },
+            .completed_tool_names = &.{},
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "tok_test_");
+        try expectNotIn(w.out.written(), "secret-trace-domain");
+        const record = try trace.one("interrupted_turn");
+        try expectAbsent(record, "in_flight_args");
+        try expectAbsent(record, "in_flight_args_bytes");
+    }
+    // A toolbox open keeps its arguments.
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "toolbox", .arguments_json = "{\"open\":\"zig\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqualStrings("{\"open\":\"zig\"}", try testString(try trace.one("interrupted_turn"), "in_flight_args"));
 }
 
 test "a report does not say an MCP server is signed out before fx has read the saved logins" {
@@ -8669,8 +9377,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
 
 fn testAutoReview(outcome: diagnostics.AutoReviewOutcome, call_id: []const u8, action: []const u8, rationale: []const u8) diagnostics.AutoReview {
     var review: diagnostics.AutoReview = .{ .at_ms = 1000, .elapsed_ms = 42, .outcome = outcome, .risk = if (outcome == .caution) .high else .none };
-    @memcpy(review.call_id_buf[0..call_id.len], call_id);
-    review.call_id_len = @intCast(call_id.len);
+    review.call_id = .of(call_id);
     @memcpy(review.tool_name_buf[0.."shell".len], "shell");
     review.tool_name_len = "shell".len;
     const kept_action = action[0..@min(action.len, review.action_buf.len)];
@@ -8783,6 +9490,59 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
 }
 
+test "trace auto reviews mark a cut call ID as its tool call row does" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, and a short one kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = "{}",
+            .model_output = "held",
+            .outcome = .rejected,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+        diagnostics.recordAutoReview(.{
+            .outcome = .caution,
+            .call_id = id,
+            .tool_name = "shell",
+            .at_ms = 1_700_000_000_000,
+        });
+    }
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeAutoReviews(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for (ids, 0..) |id, index| {
+        const call = try trace.nth("tool_call", index);
+        for ([_][]const u8{ "held_auto_review", "auto_review" }) |kind| {
+            const review = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(try testString(call, "call_id"), try testString(review, "call_id"));
+            if (index == 2) {
+                try std.testing.expectEqualStrings(id, try testString(review, "call_id"));
+                try expectAbsent(review, "call_id_bytes");
+                try expectAbsent(review, "call_id_sha256");
+                continue;
+            }
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(review, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(review, "call_id_bytes"));
+            try std.testing.expectEqualStrings(try testString(call, "call_id_sha256"), try testString(review, "call_id_sha256"));
+        }
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        try testString(try trace.nth("auto_review", 0), "call_id_sha256"),
+        try testString(try trace.nth("auto_review", 1), "call_id_sha256"),
+    ));
+}
+
 test "a review record masks a secret in AI Gateway's reason" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
@@ -8798,7 +9558,7 @@ test "a review record masks a secret in AI Gateway's reason" {
     });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeAutoReviews(&w.records);
+    try writeAutoReviews(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -8835,7 +9595,7 @@ test "a review record lists each send to the reviewer" {
     });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeAutoReviews(&w.records);
+    try writeAutoReviews(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
 
@@ -9143,7 +9903,7 @@ fn checkReviewAndSetupRecords(input: []const u8) !void {
     });
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeAutoReviews(&w.records);
+    try writeAutoReviews(&w.records, 0);
     try writeGitParts(&w.records, .{ .in_git_repo = true, .branch = @constCast(input), .status = @constCast(input), .log = @constCast(input) });
     const entries = [_]settings_entries.Entry{.{ .key = input, .value = .{ .string = input }, .origin = .env, .variable = "FX_MODEL" }};
     try writeSettingRecords(&w.records, &entries, &.{}, input);
@@ -9242,25 +10002,163 @@ test "a trace that cannot use the temp folder goes to fx's traces folder, and na
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "blocked/.fx");
     (try tmp.dir.createFile(io_mod.getIo(), "blocked/.fx/traces", .{})).close(io_mod.getIo());
-    const root = try alloc.print("{s}/home/.fx", .{dir});
-    defer alloc.free(root);
-    const blocked_root = try alloc.print("{s}/blocked/.fx", .{dir});
-    defer alloc.free(blocked_root);
+    const home = try alloc.print("{s}/home", .{dir});
+    defer alloc.free(home);
+    const blocked_home = try alloc.print("{s}/blocked", .{dir});
+    defer alloc.free(blocked_home);
 
     // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
-    var written = try writeTraceFallingBack(alloc, missing, root, "{}\n");
+    var written = try writeTraceFallingBack(alloc, missing, home, "{}\n");
     defer written.deinit(alloc);
-    const traces = try alloc.print("{s}/traces/", .{root});
+    const traces = try alloc.print("{s}/.fx/traces/", .{home});
     defer alloc.free(traces);
     try expectStartsWith(written.final_path, traces);
     try publishTrace(&written);
-    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), traces, .{});
-    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
-    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    try expectPrivateFolder(traces);
 
     // With fx's traces folder blocked too, or no folder of fx's own, the error is the temp folder's.
-    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_root, "{}\n"));
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_home, "{}\n"));
     try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, null, "{}\n"));
+}
+
+fn expectPrivateFolder(path: []const u8) !void {
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+}
+
+test "the trace fallback creates a missing fx folder privately and never writes through a linked one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    try tmp.dir.createDirPath(io_mod.getIo(), "fresh");
+    try tmp.dir.createDirPath(io_mod.getIo(), "linked");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    try tmp.dir.symLink(io_mod.getIo(), "../outside", "linked/.fx", .{ .is_directory = true });
+    const fresh = try alloc.print("{s}/fresh", .{dir});
+    defer alloc.free(fresh);
+    const linked = try alloc.print("{s}/linked", .{dir});
+    defer alloc.free(linked);
+
+    // A profile with no fx folder yet gets one, private, with the traces folder in it.
+    var written = try writeTraceFallingBack(alloc, missing, fresh, "{}\n");
+    defer written.deinit(alloc);
+    discardTrace(&written);
+    const fx_folder = try alloc.print("{s}/.fx", .{fresh});
+    defer alloc.free(fx_folder);
+    const traces = try alloc.print("{s}/traces/", .{fx_folder});
+    defer alloc.free(traces);
+    try expectStartsWith(written.final_path, traces);
+    try expectPrivateFolder(fx_folder);
+    try expectPrivateFolder(traces);
+
+    // A link in place of the fx folder is refused: the error is the temp folder's, and the link's target is untouched.
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, linked, "{}\n"));
+    var outside = try tmp.dir.openDir(io_mod.getIo(), "outside", .{ .iterate = true });
+    defer outside.close(io_mod.getIo());
+    var entries = outside.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(io_mod.getIo()));
+}
+
+test "the trace folder is an absolute TMPDIR without trailing slashes, the root kept, and /tmp otherwise" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqualStrings("/tmp", traceFolder());
+
+    const cases = [_]struct { tmp_dir: []const u8, folder: []const u8 }{
+        .{ .tmp_dir = "", .folder = "/tmp" },
+        .{ .tmp_dir = "relative/tmp", .folder = "/tmp" },
+        .{ .tmp_dir = "./tmp", .folder = "/tmp" },
+        .{ .tmp_dir = "/", .folder = "/" },
+        .{ .tmp_dir = "///", .folder = "/" },
+        .{ .tmp_dir = "/var/tmp/", .folder = "/var/tmp" },
+        .{ .tmp_dir = "/var/tmp", .folder = "/var/tmp" },
+    };
+    for (cases) |case| {
+        try environ.put("TMPDIR", case.tmp_dir);
+        try std.testing.expectEqualStrings(case.folder, traceFolder());
+    }
+}
+
+test "a trace in a folder named with a trailing slash has one slash before its file name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const with_slash = try alloc.print("{s}/", .{dir});
+    defer alloc.free(with_slash);
+
+    var written = try writeTraceIn(alloc, with_slash, "{}\n");
+    defer written.deinit(alloc);
+    discardTrace(&written);
+    try expectStartsWith(written.final_path, with_slash);
+    try std.testing.expect(std.mem.find(u8, written.final_path, "//") == null);
+}
+
+test "a trace with an empty or relative HOME and no FX_HOME names the temp folder's error" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+
+    profile_paths.resetFxHomeForTest();
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try environ.put("TMPDIR", missing);
+    for ([_][]const u8{ "", "relative/home" }) |home| {
+        try environ.put("HOME", home);
+        try std.testing.expectError(error.FileNotFound, writeTrace(alloc, "{}\n"));
+    }
+}
+
+/// Waits for the test's cancel, then writes the trace with the cancel still pending, into a temp folder whose name
+/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (R7.3).
+fn writeTraceFallingBackTask(io: std.Io, alloc: std.mem.Allocator, folder: []const u8, home: []const u8) anyerror!WrittenTrace {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return writeTraceFallingBack(alloc, folder, home, "{}\n");
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a shutdown cancel while the trace fallback folder is made returns the cancel, not the temp folder's error" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // Longer than any platform's path limit, so the temp folder fails on the name, before the file system.
+    const too_long = try alloc.alloc(u8, 5000);
+    defer alloc.free(too_long);
+    @memset(too_long, 'a');
+    too_long[0] = '/';
+
+    var task = try io.concurrent(writeTraceFallingBackTask, .{ io, alloc, too_long, home });
+    if (task.cancel(io)) |written| {
+        var left = written;
+        discardTrace(&left);
+        left.deinit(alloc);
+        return error.TestExpectedCanceled;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(std.testing.io));
 }
 
 test "trace log tail leaves out a line its read starts inside" {
@@ -9570,11 +10468,11 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app, null);
-    try writeCompaction(&w.records);
-    try writeNetwork(&w.records);
+    try writeProblems(&w.records, &app, null, 0);
+    try writeCompaction(&w.records, 0);
+    try writeNetwork(&w.records, 0, false);
     try writeModelCatalog(&w.records, &struct {}{});
-    try writeToolCalls(&w.records, &.{}, null);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeRendererEvents(&w.records);
     var command_lines: CommandLines = .empty;
     var secrets: text_utils.SecretValues = .{};
@@ -9660,7 +10558,7 @@ test "crash-mode problems do not wait while a worker holds its lock" {
             try r.begin("current_state");
             try writeWorkerState(r, &self.app.main_agent.worker);
             try r.end();
-            try writeProblems(r, self.app, null);
+            try writeProblems(r, self.app, null, 0);
         }
     };
     const w = try TestWriter.create();
@@ -9749,7 +10647,7 @@ test "MCP records do not wait for saved logins to be read" {
                 self.failure = err;
                 return;
             };
-            writeProblems(r, self.app, mcp) catch |err| {
+            writeProblems(r, self.app, mcp, 0) catch |err| {
                 self.failure = err;
                 return;
             };
@@ -9949,13 +10847,13 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     nc_full.setGatewaySchemaDiagnostic("missing field");
     nc_full.setGatewayRequestShape("messages=2");
     try r.begin("network_call");
-    try writeNetworkCallFields(r, &nc_full);
+    try writeNetworkCallFields(r, &nc_full, &.{});
     try r.end();
 
     var nc_min: diagnostics.NetworkCall = .{ .started_at_ms = 0 };
     nc_min.setModel("openai/gpt-5");
     try r.begin("network_call");
-    try writeNetworkCallFields(r, &nc_min);
+    try writeNetworkCallFields(r, &nc_min, &.{});
     try r.end();
 
     // 7. writeSignInEventFields + writeModelCatalogEventFields.
@@ -9979,8 +10877,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
         .outcome = .succeeded,
     };
     tc.setName("read_file");
-    @memcpy(tc.call_id_buf[0.."call_1".len], "call_1");
-    tc.call_id_len = "call_1".len;
+    tc.call_id = .of("call_1");
     tc.setArgs("{\"path\":\"a.txt\"}");
     tc.setResult("hello world\nsecond line");
     try r.begin("tool_call");
@@ -10026,8 +10923,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     ar.tool_name_len = "shell".len;
     @memcpy(ar.reason_buf[0.."rm command".len], "rm command");
     ar.reason_len = "rm command".len;
-    @memcpy(ar.call_id_buf[0.."call_99".len], "call_99");
-    ar.call_id_len = "call_99".len;
+    ar.call_id = .of("call_99");
     @memcpy(ar.action_kind_buf[0.."shell".len], "shell");
     ar.action_kind_len = "shell".len;
     @memcpy(ar.action_buf[0.."rm -rf /tmp/x".len], "rm -rf /tmp/x");

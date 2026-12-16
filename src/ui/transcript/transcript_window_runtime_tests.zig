@@ -1032,6 +1032,8 @@ test "transcript window: between turns the newest Ctrl+O page reads the cycle it
     try runtime.installTranscriptArchive(alloc, 1, true, try numberedCycle(alloc, 300), false);
     try std.testing.expectEqual(@as(usize, 0), runtime.transcript_archive.?.trimmed);
     try std.testing.expectEqual(@as(?u32, runtime_mod.archiveEntryIdBase(1) + 44), runtime.full_transcript.bookmark_entry_id);
+    // It was a page up: the entry's end lands at the bottom of the view.
+    try std.testing.expect(runtime.full_transcript.bookmark_at_end);
     const above = try pageTexts(alloc, &runtime, .{ .entry_index = 44 });
     defer alloc.free(above);
     try std.testing.expect(std.mem.startsWith(u8, above, "older 0\n"));
@@ -1743,7 +1745,7 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
             .name = "toolbox",
             .kind = .read,
             .args = "{\"open\":\"ste-english\"}",
-            .label = "Opened ste-english",
+            .label = "Loaded skill ste-english",
             .status = .completed,
             .outcome = .completed,
             .result = "<skill_content name=\"ste-english\" resource=\"SKILL.md\">\n---\nname: ste-english\n",
@@ -2056,9 +2058,10 @@ test "full transcript page stays bounded over many trimmed command blocks" {
     try std.testing.expect(segment_bytes <= 581_000);
 }
 
-/// Finished commands whose 700 output lines each compact into one trimmed
-/// row, with the replay Ctrl+O draws them from. It stays where `init` put
-/// it: the capture holds a pointer to its capability.
+/// Finished commands whose output lines, 700 unless `initLines` says
+/// otherwise, each compact into one trimmed row, with the replay Ctrl+O
+/// draws them from. It stays where `init` put it: the capture holds a
+/// pointer to its capability.
 const TrimmedCommands = struct {
     tmp: std.testing.TmpDir,
     session_dir: std.Io.Dir,
@@ -2069,9 +2072,11 @@ const TrimmedCommands = struct {
     replay: types.CommandOutputReplay,
     calls: usize = 0,
 
-    const output_lines = 700;
-
     fn init(self: *TrimmedCommands, alloc: Allocator) !void {
+        try self.initLines(alloc, 700);
+    }
+
+    fn initLines(self: *TrimmedCommands, alloc: Allocator, output_lines: usize) !void {
         self.* = .{
             .tmp = std.testing.tmpDir(.{}),
             .session_dir = undefined,
@@ -2267,6 +2272,60 @@ test "Ctrl+O pages up and down over trimmed commands one whole command at a time
     }
 }
 
+/// Whether a page that starts or ends at `index` cuts one of the fixture's
+/// commands in two: each command's output rows follow its status row.
+fn splitsCommandAt(runtime: *const TranscriptRuntime, index: usize) bool {
+    const entries = runtime.notebook.entries.items;
+    return index > 0 and index < entries.len and isCommandOutputRow(entries[index]);
+}
+
+test "Ctrl+O pages hold each trimmed command whole, whatever its length" {
+    const alloc = std.testing.allocator;
+    // 130 and 133 lines trim to 125 and 128 rows, about half a page, so a
+    // page reaches into the head of the command before; 400 trim to more
+    // than a page.
+    for ([_]usize{ 130, 133, 400 }) |lines| {
+        var fixture: TrimmedCommands = undefined;
+        try fixture.initLines(alloc, lines);
+        defer fixture.deinit(alloc);
+        for ([_]?[]const u8{ null, "Running the next one.\n" }) |note| {
+            var runtime = testRuntime(alloc);
+            defer runtime.deinit(alloc);
+            try fixture.run(alloc, &runtime, 4, note);
+            const total = runtime.notebook.entries.items.len;
+
+            var newer: ?full_transcript_page.Anchor = .{ .entry_index = 0 };
+            var covered_end: usize = 0;
+            while (newer) |current| {
+                const range = try pageRange(&runtime, &fixture, current);
+                try std.testing.expect(range.end > covered_end);
+                // A page cut inside a command draws the whole command under a
+                // made-up heading, and the next page lands back inside it.
+                try std.testing.expect(!splitsCommandAt(&runtime, range.start));
+                try std.testing.expect(!splitsCommandAt(&runtime, range.end));
+                covered_end = range.end;
+                newer = runtime.newerPageAnchor(current, range);
+            }
+            try std.testing.expectEqual(total, covered_end);
+
+            var older: ?full_transcript_page.Anchor = .tail;
+            var covered_start: usize = total;
+            while (older) |current| {
+                const range = try pageRange(&runtime, &fixture, current);
+                try std.testing.expect(range.start < covered_start);
+                // A page up lands on the end of the entry above the page
+                // before: inside that page's first command, it jumps down to
+                // the command's end.
+                try std.testing.expect(!splitsCommandAt(&runtime, range.start));
+                try std.testing.expect(!splitsCommandAt(&runtime, range.end));
+                covered_start = range.start;
+                older = runtime.olderPageAnchor(current, range);
+            }
+            try std.testing.expectEqual(@as(usize, 0), covered_start);
+        }
+    }
+}
+
 test "Ctrl+O shows a trimmed command whole on an older cycle's page" {
     const alloc = std.testing.allocator;
     var fixture: TrimmedCommands = undefined;
@@ -2300,10 +2359,37 @@ test "Ctrl+O shows a trimmed command whole on an older cycle's page" {
         .content_revision = 0,
         .cols = 90,
         .anchor = .{ .archive = .{ .back = 2, .entry_index = trimmed_indexes[1] } },
-    }, null, null);
+    }, &fixture.capability, null);
     defer source.deinit(std.heap.c_allocator);
     try std.testing.expectEqual(full_transcript_page.SourceRange{ .start = trimmed_indexes[0] + 1, .end = trimmed_indexes[1] + 1 }, source.range);
     try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
+
+    // The page draws the command's whole output from its replay, which it
+    // reads through the session the page carries, as the page worker does.
+    const capability = if (source.capability) |*value| value else return error.TestExpectedPageCapability;
+    var projection = try full_transcript_screen.buildProjection(
+        std.heap.c_allocator,
+        source.entries.items,
+        source.details.items,
+        source.command_blocks.items,
+        source.styles,
+        90,
+        null,
+    );
+    defer projection.deinit(std.heap.c_allocator);
+    const measurement = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &projection, capability, 90, null);
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        std.heap.c_allocator,
+        &projection,
+        capability,
+        90,
+        @intCast(measurement.total_rows),
+        0,
+        null,
+    );
+    defer std.heap.c_allocator.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "LONG_001") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "LONG_700") != null);
 }
 
 test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+O shows all 7 lines" {

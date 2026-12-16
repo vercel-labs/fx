@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
   fakeGatewayFinalText,
@@ -489,7 +490,7 @@ async function waitForTtyAskExit(
 
 describe("modern MCP stdio compatibility", () => {
   test.skipIf(!tmuxAvailable())(
-    "a toolbox run of an MCP tool streams into that tool's row, with no toolbox row of its own",
+    "a toolbox run of an MCP tool updates its pending row in place without a duplicate",
     async () => {
       // The shell can ask, so it says so in every request's capabilities.
       const root = createRoot("tui-streamed-toolbox-run", MODERN_FIXTURE, {
@@ -498,11 +499,19 @@ describe("modern MCP stdio compatibility", () => {
       const stderrPath = join(root.root, "stderr.log");
       const encoder = new TextEncoder();
       let timer: ReturnType<typeof setInterval> | undefined;
+      let sendTarget: (() => void) | undefined;
       let sendRest: (() => void) | undefined;
+      const second = createHeldSseStream();
+      second.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "call_2",
+        toolName: "toolbox",
+        input: { run: TOOL_NAME, arguments: { text: "second" } },
+      }));
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
         fakeGatewayToolCall("call_1", "toolbox", { run: TOOL_NAME, arguments: { text: "first" } }),
-        fakeGatewayToolCall("call_2", "toolbox", { run: TOOL_NAME, arguments: { text: "second" } }),
+        second.response,
         () =>
           new Response(
             new ReadableStream<Uint8Array>({
@@ -510,8 +519,10 @@ describe("modern MCP stdio compatibility", () => {
                 const send = (event: object) =>
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
                 send({ type: "tool-input-start", id: "call_3", toolName: "toolbox" });
-                send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
                 timer = setInterval(() => controller.enqueue(encoder.encode(": hold-toolbox-arguments\n\n")), 50);
+                sendTarget = () => {
+                  send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
+                };
                 sendRest = () => {
                   clearInterval(timer);
                   send({ type: "tool-input-delta", id: "call_3", delta: '"arguments":{"text":"third"}}' });
@@ -549,25 +560,65 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
-      // The tool's own row; the open before it names the tool too.
-      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW) && !line.includes(`Opened ${TOOL_ROW}`));
-      // The held call's arguments name its tool and nothing more: it waits
-      // in that tool's row, which says it runs, and shows no row of its own.
-      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Using ${TOOL_ROW} ×3`), 20_000);
+      try {
+        await tui.waitForText(`├ Used ${TOOL_ROW}\n└ Pending use ${TOOL_ROW}`, 20_000);
+        second.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        second.close();
+      }
+      // The tool's own rows; the load before them names the tool definition.
+      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
+      const completedRows = [`├ Used ${TOOL_ROW}`, `├ Used ${TOOL_ROW}`];
+      // Before any arguments arrive, the third request shows Pending toolbox
+      // without claiming execution or altering the two completed calls.
+      const beforeTarget = await tui.waitForPane(
+        (pane) => sendTarget !== undefined && pane.includes("Pending toolbox"),
+        20_000,
+      );
+      expect(toolRows(beforeTarget)).toEqual(completedRows);
+      expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+
+      // Once arguments name the MCP tool, that same pending row updates in
+      // place to the resolved MCP label without leaving a separate toolbox row
+      // or claiming execution before finish.
+      sendTarget?.();
+      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Pending use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        // The only row that says it uses something is the tool's own.
-        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([`└ Using ${TOOL_ROW} ×3`]);
-        expect(toolRows(pane)).toHaveLength(1);
+        expect(pane).toContain("· 1 pending");
+        expect(pane.split("\n").filter((line) => /^[●├└] Pending\b/.test(line))).toEqual([`└ Pending use ${TOOL_ROW}`]);
+        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+        expect(toolRows(pane)).toEqual([...completedRows, `└ Pending use ${TOOL_ROW}`]);
+        expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
         await Bun.sleep(100);
       }
 
       sendRest?.();
       const done = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
-      expect(toolRows(done)).toEqual([expect.stringContaining(`Used ${TOOL_ROW} ×3`)]);
+      expect(toolRows(done)).toEqual([...completedRows, `└ Used ${TOOL_ROW}`]);
       expect(done).not.toContain(`MCP ${TOOL_NAME}`);
+      expect(done).not.toContain("Pending");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+
+      const resumedStderr = join(root.root, "resumed-stderr.log");
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath: resumedStderr,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForComposer(15_000);
+      const resumed = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
+      expect(toolRows(resumed)).toEqual([`└ Used ${TOOL_ROW} ×3`]);
+      expect(resumed).not.toContain("Pending");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
       await tui.kill();
       tui = null;
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
@@ -3244,7 +3295,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     await tui.waitForReplyAndTurnEnd(finalText, 20_000);
     const live = compactRows(await tui.captureFullScrollback());
     expect(live).toContain(`└ ${row}`);
-    expect(live.filter((line) => line.startsWith("├ Opened "))).toHaveLength(1);
+    expect(live.filter((line) => line.startsWith("├ Loaded "))).toHaveLength(1);
     expect(live.filter((line) => line.includes(alias))).toEqual([]);
     expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toEqual([]);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3511,15 +3562,57 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     tui = null;
   }
 
+  test("fx ask names a message search before the server returns its tool list", async () => {
+    const root = createRoot("cold-search", MODERN_FIXTURE, { expectedElicitation: "both" });
+    configureFixtureServer(root, "slack", { FX_MCP_INITIAL_TOOL_NAME: "slack_search_messages" });
+    const active = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_slack_slack_search_messages" }),
+      fakeGatewayFinalText("LOOKUP_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = active;
+    const result = await runFx(["ask", "--auto", "--no-save", "Look up the tool."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("Loading Slack message search");
+    expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toEqual([]);
+  }, 40_000);
+
+  test.skipIf(!tmuxAvailable())("a saved fx ask keeps MCP labels after the server is removed", async () => {
+    const root = createRoot("ask-resume-labels", MODERN_FIXTURE, { expectedElicitation: "both" });
+    configureFixtureServer(root, "slack", { FX_MCP_INITIAL_TOOL_NAME: "slack_search_messages" });
+    const alias = "mcp_slack_slack_search_messages";
+    const active = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: alias }),
+      fakeGatewayToolCall("search", "toolbox", { run: alias, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("ASK_LABELS_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = active;
+    const env = fixtureEnv(root, active);
+    const result = await runFx(["ask", "--auto", "--json", "Search messages."], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    expect(result.code).toBe(0);
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: {} }));
+    tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, env });
+    await tui.waitForComposer(15_000);
+    await tui.waitForText("ASK_LABELS_DONE", 10_000);
+    const rows = await tui.captureFullScrollback();
+    expect(rows).toContain("Loaded Slack message search");
+    expect(rows).toContain("Searched Slack messages");
+    expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toHaveLength(1);
+  }, 60_000);
+
   // Names a review found read wrong, or as no server, before each call's
   // server and tool were recorded.
   const namedCalls: Array<{ label: string; server: string; tool: string; decision: "clear" | "caution"; row: string }> = [
     { label: "a server with a _", server: "my_srv", tool: "echo", decision: "clear", row: "└ Used My_srv to echo" },
     { label: "a server with a _, held", server: "my_srv", tool: "echo", decision: "caution", row: "└ Didn't use My_srv to echo · safety caution" },
     { label: "a server with a space, held", server: "Team notes", tool: "echo", decision: "caution", row: "└ Didn't use Team notes to echo · safety caution" },
-    { label: "a camelCase tool", server: "fixture", tool: "getHTTPStatus", decision: "clear", row: "└ Used Fixture to get http status" },
+    { label: "a message search", server: "slack", tool: "slack_search_messages", decision: "clear", row: "└ Searched Slack messages" },
+    { label: "a camelCase tool", server: "fixture", tool: "getHTTPStatus", decision: "clear", row: "└ Got Fixture http status" },
     { label: "a tool named as its server", server: "fixture", tool: "fixture", decision: "clear", row: "└ Used Fixture to fixture" },
-    { label: "a tool that repeats its server", server: "fixture", tool: "fixture_list_items", decision: "clear", row: "└ Used Fixture to list items" },
+    { label: "a tool that repeats its server", server: "fixture", tool: "fixture_list_items", decision: "clear", row: "└ Listed Fixture items" },
     { label: "digits", server: "1password", tool: "item2Get_v3", decision: "clear", row: "└ Used 1password to item2 get v3" },
     { label: "a unicode tool", server: "fixture", tool: "café_list", decision: "clear", row: "└ Used Fixture to café list" },
     { label: "a unicode server", server: "ünï", tool: "echo", decision: "clear", row: "└ Used ünï to echo" },
@@ -3541,7 +3634,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
   // An open alone, with no call, still records the tool it opened, so a
   // resume names it before, or without, its server.
-  for (const opened of [{ server: "my_srv", words: "My_srv to echo" }, { server: "ünï", words: "ünï to echo" }]) {
+  for (const opened of [{ server: "my_srv", words: "My_srv echo tool" }, { server: "ünï", words: "ünï echo tool" }]) {
     test.skipIf(!tmuxAvailable())(
       `the TUI names a tool it only opened on ${opened.server} after a resume with its server gone`,
       async () => {
@@ -3563,7 +3656,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await tui.waitForReplyAndTurnEnd(finalText, 25_000);
         await tui.waitForStableComposer(10_000);
         await tui.sendKeys("C-o");
-        expect(await tui.waitForText(`● Opened ${opened.words}`, 10_000)).not.toContain("an MCP tool");
+        expect(await tui.waitForText(`● Loaded ${opened.words}`, 10_000)).not.toContain("an MCP tool");
         await tui.sendKeys("Escape");
         await tui.waitForComposer(10_000);
         await tui.sendText("/quit");
@@ -3576,9 +3669,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await tui.waitForComposer(15_000);
         await tui.waitForText(finalText, 15_000);
         await tui.sendKeys("C-o");
-        const full = await tui.waitForText(`● Opened ${opened.words}`, 10_000);
-        expect(full).not.toContain("Opened an MCP tool");
-        expect(full).not.toContain(`Opened ${alias}`);
+        const full = await tui.waitForText(`● Loaded ${opened.words}`, 10_000);
+        expect(full).not.toContain("Loaded an MCP tool");
+        expect(full).not.toContain(`Loaded ${alias}`);
         await tui.sendKeys("Escape");
         await tui.waitForComposer(10_000);
         expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
@@ -3739,7 +3832,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const tool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
       const list = { resultType: "complete", tools: [tool("get.item"), tool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       configureFixtureServer(root, "fixture", { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` });
-      await expectNamedCallRow(root, "mcp_fixture_get_item", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
+      await expectNamedCallRow(root, "mcp_fixture_get_item", "clear", "└ Got Fixture item", "Got Fixture item");
       const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
       expect(calls.map((entry) => (entry.message.params as { name?: string }).name)).toEqual(["get_item"]);
     },
@@ -6027,9 +6120,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
       const cancelStarted = Date.now();
       await tui.sendInterruptEscapePair(5_000);
-      // The toolbox open is what waits for the restart, so the open is what
-      // Esc cancels: its row names the tool it opened, with no "using".
-      await tui.waitForText(new RegExp(`^● Cancelled ${TOOL_ROW}$`, "m"), 5_000);
+      // Esc cancels the definition lookup before the tool runs.
+      await tui.waitForText(/^● Cancelled loading Fixture echo tool$/m, 5_000);
       expect(Date.now() - cancelStarted).toBeLessThan(5_000);
 
       await tui.kill();

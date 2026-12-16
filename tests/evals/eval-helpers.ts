@@ -114,6 +114,8 @@ export interface EvalOptions {
   setup?: (dir: string) => Promise<void>;
   /** Runs on the eval's fx home before fx starts, such as to write its MCP servers. */
   homeSetup?: (home: string) => Promise<void>;
+  /** Replaces the built-in base prompt for this run, as `fx ask --system` does. */
+  system?: string;
 }
 
 const PREFIX = "fx-eval-";
@@ -234,13 +236,14 @@ export function buildEvalProcessEnv(
   );
 }
 
-export function buildEvalArgs(prompt: string, timeoutSec: number): string[] {
+export function buildEvalArgs(prompt: string, timeoutSec: number, system?: string): string[] {
   // fx reads --timeout in seconds.
   return [
     "ask",
     "--auto",
     "--json",
     "--no-save",
+    ...(system === undefined ? [] : ["--system", system]),
     "--timeout",
     String(timeoutSec),
     prompt,
@@ -251,7 +254,7 @@ export async function runEval(
   prompt: string,
   opts: EvalOptions = {},
 ): Promise<EvalResult> {
-  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup } = opts;
+  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup, system } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
   let home: string | undefined;
@@ -272,7 +275,7 @@ export async function runEval(
       );
     }
 
-    const args = buildEvalArgs(prompt, timeoutSec);
+    const args = buildEvalArgs(prompt, timeoutSec, system);
 
     const result = await new Promise<{
       stdout: string;
@@ -699,6 +702,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A test that sets one passes it explicitly.
   "FX_TEST_ACP_COMMIT_FAIL",
   "FX_TEST_APPROVAL_SCREEN_FAIL",
+  "FX_TEST_AUTHORITATIVE_START_RELEASE",
   "FX_TEST_AUTH_LOCK_CONTENTION",
   "FX_TEST_CACHE_WARMING_TTL_MS",
   "FX_TEST_CLOSER_FINISH_HELD",
@@ -1071,4 +1075,76 @@ export function tapTextStream(
     }
   })();
   return { stream, done };
+}
+
+/** One tool call of a response stream, with the arguments the model wrote. */
+export interface ResponseToolCall {
+  id: string;
+  name: string;
+  inputRaw: string;
+  providerExecuted: boolean;
+}
+
+/** JSON text with every object's keys sorted, or the text itself, trimmed, when it is not JSON. */
+export function canonicalJson(raw: string): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as Record<string, unknown>)[key])]))
+        : value;
+  try {
+    return JSON.stringify(sorted(JSON.parse(raw)));
+  } catch {
+    return raw.trim();
+  }
+}
+
+/**
+ * The tool calls of one response stream, in order, with the arguments the
+ * model wrote, before fx repairs them. It reads the parts as fx's Gateway
+ * client does (`src/gateway/client.zig`): a `tool-call` part that leaves out
+ * its input or tool takes them from the input parts with its id; one whose id
+ * no input part used joins the ended input parts of the same tool and
+ * arguments, which a provider streamed under a provisional id; and input
+ * parts that never end in a `tool-call` part are a call of their own.
+ */
+export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
+  const calls: Array<ResponseToolCall & { state: "open" | "ended" | "final" }> = [];
+  const withId = (id: string) => calls.find((call) => call.id === id);
+  for (const line of stream.split("\n")) {
+    if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
+    let part: Record<string, unknown>;
+    try {
+      part = JSON.parse(line.slice(6)) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const providerExecuted = part.providerExecuted === true;
+    if (part.type === "tool-input-start" && typeof part.id === "string") {
+      if (!withId(part.id)) calls.push({ id: part.id, name: String(part.toolName ?? ""), inputRaw: "", providerExecuted, state: "open" });
+    } else if ((part.type === "tool-input-delta" || part.type === "tool-input-end") && typeof part.id === "string") {
+      const call = withId(part.id);
+      if (call?.state !== "open") continue;
+      if (part.type === "tool-input-end") call.state = "ended";
+      else if (typeof part.delta === "string") call.inputRaw += part.delta;
+    } else if (part.type === "tool-call" && typeof part.toolCallId === "string") {
+      const hasInput = part.input !== undefined;
+      const inputRaw = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? null);
+      const toolName = typeof part.toolName === "string" ? part.toolName : "";
+      const streamed =
+        withId(part.toolCallId) ??
+        (hasInput && toolName ? calls.find((call) => call.state === "ended" && call.name === toolName && canonicalJson(call.inputRaw) === canonicalJson(inputRaw)) : undefined);
+      const call = {
+        id: part.toolCallId,
+        name: part.toolName === undefined ? (streamed?.name ?? "") : toolName,
+        inputRaw: hasInput ? inputRaw : (streamed?.inputRaw ?? "null"),
+        providerExecuted,
+        state: "final" as const,
+      };
+      if (streamed) Object.assign(streamed, call);
+      else calls.push(call);
+    }
+  }
+  return calls.map(({ state: _, ...call }) => call);
 }

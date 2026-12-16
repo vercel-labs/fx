@@ -215,6 +215,23 @@ pub fn classifyCredentialFailure(
     };
 }
 
+/// Why a sign-in or an API key check could not finish, such as "DNS lookup
+/// failed", for a failure that is not the account's, its saved login's, or a
+/// changed authority's. Null when fx has no fixed words for `err`, so a name
+/// fx cannot explain never reaches the person.
+pub fn signInFailureReason(source: credentials.Source, err: anyerror) ?[]const u8 {
+    if (classifyCredentialFailure(source, err).reason != .temporary_unavailable) return null;
+    return types.knownErrorText(@errorName(err));
+}
+
+test "a sign-in failure names a network reason and nothing for a denial or an unknown error" {
+    try std.testing.expectEqualStrings("DNS lookup failed", signInFailureReason(.fx_login, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("connection refused", signInFailureReason(.stored_key, error.ConnectionRefused).?);
+    // A denied sign-in is the account's answer, not a missing permission.
+    try std.testing.expect(signInFailureReason(.fx_login, error.AccessDenied) == null);
+    try std.testing.expect(signInFailureReason(.fx_login, error.OAuthRequestFailed) == null);
+}
+
 pub const FailureReason = enum {
     credential_refresh_failed,
     http_unauthorized,
@@ -917,7 +934,9 @@ pub const ApiKeySaveResult = union(enum) {
     empty,
     saved: SavedApiKey,
     gateway_refused,
-    gateway_unavailable,
+    /// The error that kept the key check from an answer, as
+    /// `api_key_validator.Result.unavailable` gives it.
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -968,7 +987,7 @@ pub const SavedApiKey = struct {
 /// adopt, keeping `selected_credential` single-threaded.
 pub const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
-    gateway_unavailable,
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -1005,7 +1024,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             switch (deps.validator.validate(alloc, key)) {
                 .accepted => {},
                 .refused => return .gateway_refused,
-                .unavailable => return .gateway_unavailable,
+                .unavailable => |cause| return .{ .gateway_unavailable = cause },
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
                 debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
@@ -1760,6 +1779,15 @@ pub const ProviderPreparationIntent = union(enum) {
         index: usize,
         activate_gateway: bool,
     },
+
+    /// Whether it changes the provider: a provider switch, or a team pick
+    /// that turns AI Gateway on.
+    pub fn switchesProvider(self: ProviderPreparationIntent) bool {
+        return switch (self) {
+            .provider => true,
+            .team => |team| team.activate_gateway,
+        };
+    }
 };
 
 /// How long team preparation waits for a slower `/credits` reply after
@@ -3223,8 +3251,10 @@ pub const Runtime = struct {
     /// How many secret entries have opened, counting on and wrapping: an
     /// API key field, inline or staged, or the sign-in code entry. A
     /// clipboard read compares it to learn that one opened while it ran
-    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
-    secret_entries_opened: u32 = 0,
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`). Only the loop bumps
+    /// it; Ctrl+V's text read loads it in its task right before it reads
+    /// (`clipboard_read.SecretGuard`), so it is atomic.
+    secret_entries_opened: std.atomic.Value(u32) = .init(0),
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3338,7 +3368,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
-        storage.secret_entries_opened = 0;
+        storage.secret_entries_opened = .init(0);
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3655,14 +3685,11 @@ pub const Runtime = struct {
         return std.meta.activeTag(task.input.intent);
     }
 
-    /// Whether the preparation that runs changes the provider: a provider
-    /// switch, or a team pick that turns AI Gateway on.
+    /// Whether the preparation that runs changes the provider
+    /// (`ProviderPreparationIntent.switchesProvider`).
     pub fn providerPreparationSwitchesProvider(self: *const Self) bool {
         const task = self.provider_preparation orelse return false;
-        return switch (task.input.intent) {
-            .provider => true,
-            .team => |team| team.activate_gateway,
-        };
+        return task.input.intent.switchesProvider();
     }
 
     pub fn cancelProviderPreparation(self: *Self) bool {
@@ -4138,7 +4165,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
-        self.secret_entries_opened +%= 1;
+        _ = self.secret_entries_opened.fetchAdd(1, .release);
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4294,7 +4321,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
-        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
+        if (self.sign_in_code_visible) _ = self.secret_entries_opened.fetchAdd(1, .release);
         return true;
     }
 
@@ -4369,7 +4396,14 @@ pub const Runtime = struct {
     }
 
     pub fn secretEntriesOpened(self: *const Self) u32 {
-        return self.secret_entries_opened;
+        return self.secret_entries_opened.load(.monotonic);
+    }
+
+    /// The count of secret entries opened, for a task that must see one open
+    /// the moment it does (`clipboard_read.SecretGuard`). Valid while the
+    /// runtime lives.
+    pub fn secretEntriesCounter(self: *const Self) *const std.atomic.Value(u32) {
+        return &self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
@@ -4471,7 +4505,7 @@ pub const Runtime = struct {
         const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
+            .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
             .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
@@ -8529,7 +8563,7 @@ test "api key stage zeroes its allocation on every exit path" {
         const alloc = fixed.allocator();
         var runtime: Runtime = .{};
         defer runtime.deinit(alloc);
-        var fixture: ApiKeySaveFixture = .{ .validation = .unavailable };
+        var fixture: ApiKeySaveFixture = .{ .validation = .{ .unavailable = error.NameServerFailure } };
         try enterTestApiKey(&runtime, alloc, sentinel);
 
         var outcome = performApiKeySave(alloc, runtime.api_key_input.items, .{
@@ -8541,7 +8575,7 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result = apiKeySaveResultForTest(outcome);
-        try std.testing.expect(result == .gateway_unavailable);
+        try std.testing.expectEqual(ApiKeySaveResult{ .gateway_unavailable = error.NameServerFailure }, result);
         try std.testing.expectEqual(@as(usize, 0), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
@@ -9614,7 +9648,7 @@ fn apiKeySaveResultForTest(outcome: ApiKeySaveOutcome) ApiKeySaveResult {
     return switch (outcome) {
         .loaded => .{ .saved = .{ .changed = true } },
         .gateway_refused => .gateway_refused,
-        .gateway_unavailable => .gateway_unavailable,
+        .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
         .store_unsupported_for_keychain => .store_unsupported_for_keychain,
         .store_failed => .store_failed,
         .reload_failed => .reload_failed,

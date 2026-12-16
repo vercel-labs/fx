@@ -13,6 +13,7 @@ const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
@@ -43,6 +44,8 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
+
+pub const AuthoritativeStartHold = authoritative_start_test_controls.Hold;
 
 /// How long one interactive drain applies worker events before it lets the
 /// loop read keys and paint. Late in a long session an event costs several
@@ -96,14 +99,18 @@ pub const EventCosts = struct {
 
     const Kind = std.meta.Tag(WorkerEvent);
     const kind_count = @typeInfo(Kind).@"enum".field_names.len;
+    /// Each lower cost takes this fraction of the estimate off.
+    const decay_divisor: i128 = 8;
 
-    pub fn estimate(self: *const EventCosts, kind: Kind) i128 {
+    fn estimate(self: *const EventCosts, kind: Kind) i128 {
         return self.ns[@backingInt(kind)];
     }
 
-    pub fn observe(self: *EventCosts, kind: Kind, cost_ns: i128) void {
+    /// A negative cost is a step back of the real clock, not a measurement.
+    fn observe(self: *EventCosts, kind: Kind, cost_ns: i128) void {
+        if (cost_ns < 0) return;
         const slot = &self.ns[@backingInt(kind)];
-        slot.* = @max(cost_ns, slot.* - @divTrunc(slot.*, 8));
+        slot.* = @max(cost_ns, slot.* - @divTrunc(slot.*, decay_divisor));
     }
 };
 
@@ -131,6 +138,14 @@ test "an event cost estimate takes a new high at once and decays by an eighth" {
     costs.observe(kind, 900);
     try std.testing.expectEqual(@as(i128, 900), costs.estimate(kind));
     try std.testing.expectEqual(@as(i128, 0), costs.estimate(.command_output));
+}
+
+test "an event cost measured across a backward clock step leaves the estimate" {
+    var costs: EventCosts = .{};
+    const kind: EventCosts.Kind = .command_output_complete;
+    costs.observe(kind, 800);
+    costs.observe(kind, -5);
+    try std.testing.expectEqual(@as(i128, 800), costs.estimate(kind));
 }
 
 /// The hidden agent whose drain a pass guarantees: one of the `waiting_count`
@@ -183,8 +198,8 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
-fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
-    assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+fn discardAssistantTail(_: *anyopaque, update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
+    update.deinit(std.heap.c_allocator);
 }
 fn discardContextCompaction(_: *anyopaque, _: worker_runtime.ContextCompaction) !void {}
 fn discardCredentialRefresh(_: *anyopaque, _: credentials.Credential) !CredentialEvent {
@@ -221,7 +236,7 @@ pub const WorkerEventHandlers = struct {
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
-    append_assistant_tail: *const fn (*anyopaque, []assistant_presentation.Event, i128) anyerror!void = discardAssistantTail,
+    append_assistant_tail: *const fn (*anyopaque, assistant_presentation.AssistantTailUpdate, i128) anyerror!void = discardAssistantTail,
     drain_assistant_text: *const fn (*anyopaque) anyerror!AssistantTextDrainResult,
     /// Holds a call's Ctrl+O line until the paced text before it is shown;
     /// false when nothing is pending and the line is written now.
@@ -516,7 +531,7 @@ fn batchContainsTerminalClosure(
             .turn_finished => |finished| {
                 if (finished.turn_id == id.turn_id) return true;
             },
-            .provisional, .authoritative_started, .progress => {},
+            .provisional, .authoritative_started, .progress, .command_status => {},
         }
     }
     return false;
@@ -564,12 +579,13 @@ const SegmentScan = struct {
     }
 
     /// What a give-back at batch index `head` hands the next drain: a time
-    /// budget carries the scan inside a segment; a blocked event carries it
-    /// only when the scan began at that event, which is the fresh scan the
-    /// next drain would make. Otherwise the next drain scans fresh.
+    /// budget carries the scan inside a segment, and at the drain's first
+    /// event, where the scan began; a blocked event carries it only when the
+    /// scan began at that event, which is the fresh scan the next drain would
+    /// make. Otherwise the next drain scans fresh.
     fn progressFrom(self: SegmentScan, head: usize, budget_stop: bool, head_starts_segment: bool) ?HeadSegmentProgress {
         const starts_at_head = self.origin == head;
-        if (budget_stop and head_starts_segment) return null;
+        if (budget_stop and head_starts_segment and !starts_at_head) return null;
         if (!budget_stop and !starts_at_head) return null;
         std.debug.assert(self.complete or self.end >= head);
         return .{
@@ -589,8 +605,6 @@ fn startsSegment(event: WorkerEvent) bool {
     };
 }
 
-/// Whether a time-bounded drain has passed its deadline; never for an
-/// unbounded one.
 /// Events a segment scan has read, in test builds, so a test can check that
 /// a drain reads each event of a long turn a fixed number of times.
 var segment_scan_steps_for_test: usize = 0;
@@ -607,6 +621,7 @@ fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan 
             .provisional => |value| .{ .turn = value.id.turn_id },
             .authoritative_started => |value| .{ .turn = value.id.turn_id },
             .progress => |value| .{ .turn = value.id.turn_id },
+            .command_status => |value| .{ .turn = value.id.turn_id },
             .terminal => |value| .{ .turn = value.id.turn_id },
         },
         else => state,
@@ -781,7 +796,7 @@ pub fn Runtime(comptime App: type) type {
                 .tool_lifecycle => |lifecycle| switch (lifecycle.*) {
                     .provisional => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
                     .authoritative_started => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
-                    .progress => .drop,
+                    .progress, .command_status => .drop,
                     .terminal => |terminal| if (presenter.record(terminal.id) == null)
                         .drop
                     else
@@ -1050,11 +1065,22 @@ pub fn Runtime(comptime App: type) type {
             try pushEvent(app, agent, .{ .assistant_presentation = .thematic_rule });
         }
 
-        pub fn pushAssistantTail(app: *App, agent: *AppAgent, events: []assistant_presentation.Event) !void {
-            try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = .{
-                .events = events,
-                .queued_ns = io_mod.nanoTimestamp(),
-            } } });
+        pub fn pushAssistantTail(app: *App, agent: *AppAgent, update: assistant_presentation.AssistantTailUpdate) !void {
+            const queued_ns = io_mod.nanoTimestamp();
+            if (update.mode == .replace) {
+                try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = .{
+                    .events = update.events,
+                    .queued_ns = queued_ns,
+                } } });
+                return;
+            }
+            var staged: assistant_presentation.StagedAssistantTail = .{
+                .mode = update.mode,
+                .queued_ns = queued_ns,
+                .prefix_delta = update.prefix_delta,
+                .events = update.events,
+            };
+            try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
         }
 
         pub fn pushCommandOutput(
@@ -1507,8 +1533,8 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             switch (drain) {
-                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, true),
-                .fitting => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, false),
+                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, .always),
+                .fitting => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, .when_it_fits),
                 // The loop must come back for the events at once.
                 .none => agent.worker.noteDrainDeferred(),
             }
@@ -1779,8 +1805,15 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// `first_always`: the first event runs whatever its cost estimate.
-        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128, first_always: bool) !void {
+        /// When a time-bounded drain starts its first event.
+        const FirstEvent = enum {
+            /// Whatever its cost estimate.
+            always,
+            /// Only when its cost estimate fits the budget, like the rest.
+            when_it_fits,
+        };
+
+        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128, first: FirstEvent) !void {
             errdefer if (comptime @hasDecl(@TypeOf(agent.worker), "failPendingHistoryPublication")) {
                 agent.worker.failPendingHistoryPublication(error.HistoryPublicationDeliveryFailed);
             };
@@ -1819,7 +1852,7 @@ pub fn Runtime(comptime App: type) type {
             events: while (batch.claim()) |event| {
                 const event_kind = std.meta.activeTag(event);
                 const event_start_ns = io_mod.nanoTimestamp();
-                if ((!first_event or !first_always) and
+                if ((!first_event or first == .when_it_fits) and
                     !eventFitsBudget(event_start_ns, deadline_ns, costs.estimate(event_kind)))
                 {
                     try retainClaimedEventAndSuffixForBudget(agent, &batch);
@@ -1833,7 +1866,10 @@ pub fn Runtime(comptime App: type) type {
                 }
                 first_event = false;
                 loop_trace.noteEvent(@tagName(event));
-                defer costs.observe(event_kind, io_mod.nanoTimestamp() - event_start_ns);
+                // Only an applied event's cost counts: one given back or
+                // dropped costs almost nothing and would lower the estimate.
+                var applied = false;
+                defer if (applied) costs.observe(event_kind, io_mod.nanoTimestamp() - event_start_ns);
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
@@ -1986,7 +2022,20 @@ pub fn Runtime(comptime App: type) type {
                             .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
                                     drain_owns_current = false;
-                                    try handlers.append_assistant_tail(handlers.ctx, tail.events, tail.queued_ns);
+                                    try handlers.append_assistant_tail(handlers.ctx, .{ .events = tail.events }, tail.queued_ns);
+                                }
+                            },
+                            .staged_assistant_tail => |staged| {
+                                if (!isSubagent(app, agent)) {
+                                    drain_owns_current = false;
+                                    const update: assistant_presentation.AssistantTailUpdate = .{
+                                        .mode = staged.mode,
+                                        .prefix_delta = staged.prefix_delta,
+                                        .events = staged.events,
+                                    };
+                                    const queued_ns = staged.queued_ns;
+                                    std.heap.c_allocator.destroy(staged);
+                                    try handlers.append_assistant_tail(handlers.ctx, update, queued_ns);
                                 }
                             },
                             .attempt_start => {
@@ -2037,6 +2086,11 @@ pub fn Runtime(comptime App: type) type {
                                 return err;
                             };
                             if (!was_active and agent.question_prompt.isActive()) {
+                                if (question_snapshot.source == .agent_question and agents.screenAgentOf(app) == agent) {
+                                    if (comptime @hasDecl(@TypeOf(app.shell), "supersedePendingAskStatuses")) {
+                                        app.shell.supersedePendingAskStatuses();
+                                    }
+                                }
                                 if (comptime @hasDecl(App, "notePromptAsked")) {
                                     if (isSubagent(app, agent)) app.notePromptAsked(agent, .question);
                                 }
@@ -2223,14 +2277,36 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .tool_lifecycle => |lifecycle| {
                         switch (lifecycle.*) {
-                            .provisional, .authoritative_started => {
+                            .provisional => {
                                 if (!try requireAssistantTextDrain(handlers)) {
                                     try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                     drain_owns_current = false;
                                     break :events;
                                 }
                             },
-                            .progress, .terminal, .turn_finished => {},
+                            .authoritative_started => {
+                                if (!try requireAssistantTextDrain(handlers)) {
+                                    try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                                    drain_owns_current = false;
+                                    break :events;
+                                }
+                                if (comptime @hasField(App, "authoritative_start_hold")) {
+                                    if (app.authoritative_start_hold.shouldHold()) {
+                                        const count = batch.claimedAndRemaining().len;
+                                        try batch.giveBack(&agent.worker, false);
+                                        if (app.authoritative_start_hold.claimHoldTrace()) {
+                                            debug_trace.logf(
+                                                "worker",
+                                                "retained detached worker events reason=test_authoritative_start_held count={d}",
+                                                .{count},
+                                            );
+                                        }
+                                        drain_owns_current = false;
+                                        break :events;
+                                    }
+                                }
+                            },
+                            .progress, .command_status, .terminal, .turn_finished => {},
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) {
                             app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle.*);
@@ -2296,6 +2372,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
+                applied = true;
             }
 
             lifecycle_cleanup_attempted = true;
@@ -2441,7 +2518,7 @@ pub fn Runtime(comptime App: type) type {
             lifecycle: types.ToolLifecycleEvent,
         ) !void {
             const tool_work_active = switch (lifecycle) {
-                .provisional, .authoritative_started, .progress => true,
+                .provisional, .authoritative_started, .progress, .command_status => true,
                 .terminal, .turn_finished => false,
             };
             const transition = try presenter.apply(
@@ -2473,7 +2550,8 @@ pub fn Runtime(comptime App: type) type {
                             );
                         }
                     },
-                    .provisional, .authoritative_started, .progress, .turn_finished => {},
+                    // A status is transient: the session keeps none.
+                    .provisional, .authoritative_started, .progress, .command_status, .turn_finished => {},
                 }
             }
 
@@ -3091,7 +3169,7 @@ const FakeShell = struct {
                     self.fail_next_update = false;
                     return error.InjectedTranscriptUpdateFailure;
                 },
-                .provisional, .authoritative_started => {},
+                .provisional, .authoritative_started, .command_status => {},
             }
         }
         return self.lifecycle.applyToolLifecycle(alloc, event);
@@ -3623,7 +3701,7 @@ const NoopBridge = struct {
             .applied_activity_kind = applied_activity_kind,
             .terminal_record = switch (event) {
                 .terminal => |terminal| app.shell.toolActivityRecord(terminal.id),
-                .provisional, .authoritative_started, .progress, .turn_finished => null,
+                .provisional, .authoritative_started, .progress, .command_status, .turn_finished => null,
             },
         };
     }
@@ -7164,11 +7242,17 @@ test "a segment scan carried by any give-back decides like one full scan" {
             // back from `head` on; the worker pushed the rest after the take.
             for (1..len + 1) |taken| {
                 for (0..taken) |head| for ([_]bool{ true, false }) |budget_stop| {
-                    // A time budget stops after the first event, inside a
-                    // segment; a blocked event's scan began at that event.
-                    if (budget_stop and (head == 0 or head >= segment_end)) continue;
+                    // A time budget stops inside the segment the take began,
+                    // at its first event too when the pass does not guarantee
+                    // one; a blocked event's scan began at that event.
+                    if (budget_stop and head >= segment_end) continue;
                     const scanned = if (budget_stop) SegmentScan.fresh(0) else SegmentScan.fresh(head);
-                    const progress = scanned.advance(sequence[0..taken]).progressFrom(head, budget_stop, startsSegment(sequence[head])) orelse continue;
+                    const progress = scanned.advance(sequence[0..taken]).progressFrom(head, budget_stop, startsSegment(sequence[head])) orelse {
+                        // A budget stop always carries its scan, so the next
+                        // drain does not read the segment again.
+                        try std.testing.expect(!budget_stop);
+                        continue;
+                    };
                     const resumed = SegmentScan.carried(progress, 0).advance(sequence[head..]);
                     const expected = if (budget_stop) whole else SegmentScan.fresh(0).advance(sequence[head..]);
                     try std.testing.expectEqual(expected.complete, resumed.complete);
@@ -7375,6 +7459,79 @@ test "an agent the pass does not guarantee starts no event that its share cannot
     // A guaranteed allowance still applies the first event.
     try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .budget_ns = budget_ns });
     try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
+}
+
+test "a drain that leaves a prompt at the head for its cost does not scan the prompt's turn again" {
+    const turn_events = 2_000;
+    const passes = 50;
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{.{ .prompt = "next" }});
+    for (1..turn_events) |_| try queueBudgetEvents(&app, &.{.{ .text = "a" }});
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    app.drain_costs.observe(.begin_prompt, 10 * budget_ns);
+
+    segment_scan_steps_for_test = 0;
+    for (0..passes) |_| {
+        try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .fitting_ns = budget_ns });
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.prompts);
+    try std.testing.expectEqual(@as(usize, turn_events), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(segment_scan_steps_for_test < 2 * turn_events);
+}
+
+test "a drain that a pass does not guarantee still applies a cancelled take whole" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.main_agent.worker.active_turn_id = 6;
+    app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" }, .{ .text = "b" } });
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    app.drain_costs.observe(.turn_phase_update, 10 * budget_ns);
+    app.drain_costs.observe(.assistant_presentation, 10 * budget_ns);
+
+    // A take's cancellation snapshot stays with all the events taken under it.
+    try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .fitting_ns = budget_ns });
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
+    const shown = try capture.joined();
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings("a,b", shown);
+}
+
+test "an event a drain gives back or drops does not lower its kind's cost estimate" {
+    const estimate_ns: i128 = 32 * std.time.ns_per_ms;
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+
+    var blocked_app = FakeApp.init(std.testing.allocator);
+    defer blocked_app.deinit();
+    try queueToolStart(&blocked_app, 1, "call-1", "read_file");
+    var handlers = NoopBridge.handlers(&blocked_app);
+    handlers.drain_assistant_text = struct {
+        fn drain(_: *anyopaque) !AssistantTextDrainResult {
+            return .blocked;
+        }
+    }.drain;
+    blocked_app.drain_costs.observe(.tool_lifecycle, estimate_ns);
+    for (0..3) |_| try Runtime(FakeApp).tickWithinBudget(&blocked_app, (&blocked_app).agent(), handlers, budget_ns);
+    try std.testing.expectEqual(@as(usize, 1), blocked_app.main_agent.worker.events.pending().len);
+    try std.testing.expectEqual(estimate_ns, blocked_app.drain_costs.estimate(.tool_lifecycle));
+
+    var cancelled_app = FakeApp.init(std.testing.allocator);
+    defer cancelled_app.deinit();
+    cancelled_app.main_agent.worker.active_turn_id = 6;
+    cancelled_app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&cancelled_app, &.{ .{ .phase = 6 }, .{ .text = "c" } });
+    cancelled_app.drain_costs.observe(.assistant_presentation, estimate_ns);
+    try Runtime(FakeApp).tickWithinBudget(&cancelled_app, (&cancelled_app).agent(), capture.handlers(&cancelled_app), budget_ns);
+    try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
+    try std.testing.expectEqual(estimate_ns, cancelled_app.drain_costs.estimate(.assistant_presentation));
 }
 
 test "a time-bounded split keeps an earlier turn's tail when a later turn is cancelled" {

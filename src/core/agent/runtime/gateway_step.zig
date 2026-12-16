@@ -66,8 +66,22 @@ pub fn streamModelCompletion(
         return agent_stream_provider.failResult(error.Cancelled);
     }
     const started_at_ms = io_mod.milliTimestamp();
+    // The trace lists the request while it runs; its network record comes
+    // when it settles.
+    const in_flight = diagnostics.beginInFlight(.{
+        .kind = .model_request,
+        .chat = request_value.trace_ctx.chat,
+        .subagent_id = request_value.trace_ctx.subagent_id,
+        .turn_id = request_value.trace_ctx.turn_id,
+        .step_id = request_value.trace_ctx.step_id,
+        .try_number = request_value.trace_ctx.try_number,
+        .name = request_value.model,
+        .started_at_ms = started_at_ms,
+        .deadline_at_ms = deadlineAtMs(request_value.deadline, started_at_ms),
+    });
+    defer diagnostics.endInFlight(in_flight);
     var observed = if (request_value.observer) |observer| observer.beginModelForTool(request_value.data(), request_value.purpose, request_value.parent_call_id) else null;
-    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null };
+    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null, .in_flight = in_flight };
     var admission = InvocationAdmission{
         .attempt_evidence = request_value.attempt_evidence,
         .trace_ctx = request_value.trace_ctx,
@@ -90,7 +104,7 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
         return err;
@@ -115,14 +129,18 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
+    in_flight: ?diagnostics.InFlightTicket = null,
     /// When the call's first reasoning, text, or tool call arrived.
     first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (isOutput(event)) {
-            if (self.first_output_at_ms == null) self.first_output_at_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.milliTimestamp();
+        const output = isOutput(event);
+        if (output) {
+            if (self.first_output_at_ms == null) self.first_output_at_ms = now_ms;
             if (self.observed) |call| call.output();
         }
+        diagnostics.inFlightProgress(self.in_flight, now_ms, output);
         self.upstream.emit(event);
     }
 
@@ -199,9 +217,7 @@ fn recordProviderResultMetric(
         truncated_bytes,
         input_tokens,
         output_tokens,
-        trace_ctx.turn_id,
-        trace_ctx.step_id,
-        trace_ctx.subagent_id,
+        trace_ctx,
         "",
         terminal_stop_reason,
         .{
@@ -213,9 +229,21 @@ fn recordProviderResultMetric(
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
             facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            // The rule the turn takes a reply by, so a reply that did not
+            // answer, such as one cut off before its finish, is no success.
+            if (failure == null) facts.disposition = types.classifyProviderCompletion(completion);
             break :facts facts;
         },
     );
+}
+
+/// The wall-clock time a request with `deadline` gives up, from the time it
+/// started; 0 for a request with no deadline of its own.
+fn deadlineAtMs(deadline: ?std.Io.Clock.Timestamp, started_at_ms: i64) i64 {
+    const at = deadline orelse return 0;
+    const io = io_mod.getIo();
+    const left_ms = at.raw.toMilliseconds() - std.Io.Clock.now(at.clock, io).toMilliseconds();
+    return started_at_ms + @max(left_ms, 0);
 }
 
 /// Milliseconds from a call's start to its first output, or null when none
@@ -362,6 +390,37 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     try std.testing.expectEqualStrings("", calls[0].servedBy());
     try std.testing.expectEqualStrings("gen_01JC7P5XQ2M8VZ000000000001", calls[1].generationId());
     try std.testing.expectEqualStrings("bedrock", calls[1].servedBy());
+}
+
+test "a reply that came back with status 200 but did not answer is a failed call in the trace, with its try" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const ctx: TraceContext = .{ .turn_id = 4, .step_id = 9, .try_number = 1 };
+    // Cut off before its finish, ended by a provider error frame, a finish
+    // that does not match its calls, and two answers.
+    const cut: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "partial" } } };
+    const error_frame: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error } } };
+    const mismatched: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .tool_calls } } };
+    const answered: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    const at_limit: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "long", .finish_reason = .length } } };
+    for ([_]agent_stream_provider.Result{ cut, error_frame, mismatched, answered, at_limit }) |result| {
+        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null);
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 5), diagnostics.snapshotNetworkCalls(&calls));
+    const expected = [_]?types.ProviderCompletionDisposition{ .interrupted, .provider_failure, .invalid_completion, null, null };
+    for (calls[0..5], expected) |*call, unanswered| {
+        try std.testing.expectEqual(@as(u16, 200), call.status);
+        try std.testing.expectEqual(unanswered, call.unanswered());
+        try std.testing.expectEqual(unanswered != null, call.isError());
+        try std.testing.expectEqual(@as(u16, 1), call.try_number);
+    }
+    const totals = diagnostics.networkLifetimeStats();
+    try std.testing.expectEqual(@as(u64, 3), totals.error_calls);
+    try std.testing.expectEqual(@as(u64, 2), totals.ok_calls);
+    var kept: [diagnostics.failed_network_call_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 3), diagnostics.snapshotFailedNetworkCalls(&kept));
 }
 
 test "gateway request scratch is released across success failure cancellation and retries" {
@@ -540,16 +599,14 @@ test "the trace names the provider of a finished and a failed call" {
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with
-/// the credential this call sent masked. Not every provider masks its error
-/// body, a provider can quote the request's key back, and trace output gets
-/// pasted into chats, so this masks it for every provider, in the whole
-/// body, with its JSON escapes decoded, before the clip. The caller owns the
-/// result.
+/// the credential this call sent masked, when it sent one, and every token
+/// of a known shape. Not every provider masks its error body, a provider can
+/// quote a key back, and trace output gets pasted into chats, so this masks
+/// it for every provider, in the whole body, with its JSON escapes decoded,
+/// before the clip. The caller owns the result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
     var key_slot: [1][]const u8 = undefined;
-    const secrets = chat_completions_protocol.secretList(&key_slot, credential);
-    if (secrets.len == 0) return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, detail);
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, secrets);
+    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
     defer secret.zeroAndFree(alloc, masked);
     return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
 }
@@ -570,6 +627,26 @@ test "the trace's error message masks the key before clipping and after decoding
     defer alloc.free(clipped);
     try std.testing.expect(clipped.len < long.len);
     try std.testing.expect(std.mem.find(u8, clipped, "fixture") == null);
+}
+
+test "the trace's error message with no credential still masks a token of a known shape, decoded and before the clip" {
+    const alloc = std.testing.allocator;
+    // A body with no `error.message` is shown whole, escapes and all, so only
+    // a mask after decoding finds these.
+    const escaped = try traceErrorMessage(alloc, .unauthorized, "{\"detail\":\"token \\u0076ck_TraceLeak0123456789 and 1\\/\\/0gTraceRefresh0123456789abcdefg refused\"}", null);
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceLeak") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "TraceRefresh") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "token [redacted] and [redacted] refused") != null);
+    // A token across the clip shows none of its bytes.
+    var long: [700]u8 = @splat('x');
+    const token = "vck_TraceClipLeak0123456789";
+    long[580] = ' ';
+    @memcpy(long[581..][0..token.len], token);
+    long[581 + token.len] = ' ';
+    const clipped = try traceErrorMessage(alloc, .unauthorized, &long, null);
+    defer alloc.free(clipped);
+    try std.testing.expect(std.mem.find(u8, clipped, "vck_") == null);
 }
 
 test "the trace's error message masks a JSON-escaped key before the clip of the decoded message splits it" {

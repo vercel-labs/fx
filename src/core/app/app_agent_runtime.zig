@@ -610,10 +610,9 @@ pub fn Runtime(comptime App: type) type {
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
-                .mcp_progress_ctx = @ptrCast(agent),
-                .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
-                .tool_progress_ctx = @ptrCast(agent),
-                .on_tool_progress = app_callbacks.Bindings(App).onToolProgress,
+                .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
+                .command_status = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus },
+                .tool_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onToolProgress },
                 .nested_tool_lifecycle = .{
                     .context = @ptrCast(agent),
                     .push_fn = app_callbacks.Bindings(App).pushNestedToolLifecycle,
@@ -622,6 +621,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .trace_chat = traceChat(app, agent),
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
@@ -630,16 +630,14 @@ pub fn Runtime(comptime App: type) type {
                 ctx.web_fetch_runtime = &app.web_fetch_runtime;
                 ctx.web_fetch_artifact_store = agent.session.webFetchArtifactStore();
                 ctx.web_fetch_artifact_error = agent.session.webFetchArtifactError();
-                ctx.web_fetch_progress_ctx = @ptrCast(agent);
-                ctx.on_web_fetch_progress = app_callbacks.Bindings(App).onWebFetchProgress;
+                ctx.web_fetch_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebFetchProgress };
             }
             if (comptime @hasField(App, "web_search_runtime")) {
                 if (provider_capabilities.fx_search) {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
                 ctx.web_search_runtime_ready = false;
-                ctx.web_search_progress_ctx = @ptrCast(agent);
-                ctx.on_web_search_progress = app_callbacks.Bindings(App).onWebSearchProgress;
+                ctx.web_search_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebSearchProgress };
             }
             if (comptime runtime_profile.allows(App, .mcp)) app.wireMcp(&ctx);
             if (comptime runtime_profile.allows(App, .mcp) and
@@ -1909,6 +1907,10 @@ pub fn Runtime(comptime App: type) type {
             // the next turn would compact them.
             const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
+            // Restores the conversation's calibration, which tells the size
+            // of the last request its model took.
+            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
+            summary_model.last_taken_bytes = agent.session.agent.lastTakenRequestBytes(job.provider.label(), job.model);
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -1919,11 +1921,11 @@ pub fn Runtime(comptime App: type) type {
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model),
+                    .size = size,
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
-                    .trace_ctx = .{ .turn_id = job.turn_id },
+                    .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
@@ -2322,7 +2324,14 @@ pub fn Runtime(comptime App: type) type {
                 .root_user_messages = if (parent_run) |run| run.root_user_messages else &.{},
                 .root_user_evidence_complete = if (parent_run) |run| run.root_user_evidence_complete else false,
                 .subagent_id = if (parent_run) |run| run.subagent_id else 0,
+                .trace_chat = traceChat(app, agent),
             };
+        }
+
+        /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
+        pub fn traceChat(app: *App, agent: *AppAgent) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            return agents.traceChatOf(agent, &app.main_agent);
         }
     };
 }
@@ -2391,12 +2400,17 @@ fn formatToolAction(
         return formatInvalidArgsToolAction(arena, state, denied_label);
     };
 
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-    const value = display_target orelse
-        call.resolved_display_target orelse
-        try tool_presentation.shownStatusLabelValue(arena, presentation, args, call.mcp_tool) orelse
-        presentation.label_arg_default;
-    return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
+    const action = try tool_presentation.shownAction(arena, ctx.tool_registry, spec, args, call);
+    const value = display_target orelse call.resolved_display_target orelse action.value orelse action.presentation.label_arg_default;
+    const label = presentationLabel(action.presentation, state, denied_label);
+    if (toolbox.isCall(call.name) and std.mem.eql(u8, label, "Cancelled")) {
+        const active = action.presentation.action_label;
+        if (active.len != 0) {
+            const cancelled = try arena.print("Cancelled {c}{s}", .{ std.ascii.toLower(active[0]), active[1..] });
+            return formatToolActionValue(arena, cancelled, value);
+        }
+    }
+    return formatToolActionValue(arena, label, value);
 }
 
 /// The line of a call of an MCP tool, made directly or through a toolbox
@@ -3296,8 +3310,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(!ctx.web_search_runtime_ready);
     try std.testing.expect(ctx.web_search_backend != null);
     try std.testing.expect(ctx.web_fetch_runtime.? == &app.web_fetch_runtime);
-    try std.testing.expect(ctx.web_fetch_progress_ctx != null);
-    try std.testing.expect(ctx.on_web_fetch_progress != null);
+    try std.testing.expect(ctx.web_fetch_progress != null);
     // Building a context leaves the shared web-search runtime as it is: the
     // call configures it from its own sign-in when it runs
     // (`src/core/app/app_agent_runtime.zig` "a tool call keeps the sign-in a
@@ -3786,9 +3799,10 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
     try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
     try std.testing.expectEqualStrings("● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
-    // An open of an MCP tool names it the same way.
+    const list: ToolCall = .{ .id = "list", .name = "toolbox", .arguments_json = "{\"search\":\"\",\"server\":\"slack\"}" };
+    try std.testing.expectEqualStrings("● Cancelled listing\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Slack tools\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, list, "Cancelled"));
     const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
-    try std.testing.expectEqualStrings("● Opened\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
+    try std.testing.expectEqualStrings("● Loaded\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture echo tool\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
     try std.testing.expectEqualStrings("● Running\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
     try std.testing.expectEqualStrings("● Failed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
@@ -4786,7 +4800,7 @@ test "app direct ask delivers semantic presentation through the runtime sink" {
                 semantic_events[semantic_event_count] = .thematic_rule;
                 semantic_event_count += 1;
             },
-            .text, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+            .text, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
         },
         else => {},
     };

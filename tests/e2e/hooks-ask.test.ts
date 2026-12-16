@@ -346,6 +346,49 @@ describe("fx ask with hooks", () => {
     expect(statSync(log).isFIFO()).toBe(true);
   }, TIMEOUT);
 
+  for (const matcher of ["glob_files", "read_file", "shell"]) {
+    test(`read_file sibling hints respect a PreToolUse hook for ${matcher}`, async () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "branch_store.rs"), "");
+      const command = `echo ran >> '${root.hookRan}'; exit ${matcher === "read_file" ? 0 : 2}`;
+      writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } });
+
+      const { result, bodies } = await ask(root, "Read store.rs.", [
+        fakeGatewayToolCall("missing", "read_file", { path: "store.rs" }),
+        fakeGatewayFinalText("not found"),
+      ]);
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toContain("Path not found: store.rs");
+      expect(bodies[1].includes("branch_store.rs")).toBe(matcher === "shell");
+      expect(existsSync(root.hookRan) ? lineCount(root.hookRan) : 0).toBe(matcher === "read_file" ? 1 : 0);
+    }, TIMEOUT);
+  }
+
+  test("parallel read_file sibling hints respect PermissionRequest hooks without prompting", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeFileSync(join(root.workspace, "branch_store.rs"), "");
+    writeFileSync(join(root.workspace, "note.txt"), "ordinary read");
+    const command = `touch '${root.hookRan}'; exit 2`;
+    writeProjectHooks(root, { hooks: { PermissionRequest: [{ matcher: "glob_files", hooks: [{ type: "command", command }] }] } });
+
+    const { result, bodies } = await ask(root, "Read both files.", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "note", toolName: "read_file", input: { path: "note.txt" } },
+        { type: "tool-call", toolCallId: "missing", toolName: "read_file", input: { path: "store.rs" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("done"),
+    ], ["--auto", "--no-save"]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies[1]).toContain("ordinary read");
+    expect(bodies[1]).toContain("Path not found: store.rs");
+    expect(bodies[1]).not.toContain("branch_store.rs");
+    expect(existsSync(root.hookRan)).toBe(false);
+  }, TIMEOUT);
+
   test("a PreToolUse hook denies a shell call, and the model sees the reason", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -1432,7 +1475,7 @@ describe("fx ask with a deep updatedInput", () => {
 
   // read_file has no field "a", so its refusal of the hook's deep "a" shows
   // that the hook's input, and not the model's, reached the tool.
-  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
 
   test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
@@ -2143,4 +2186,23 @@ describe("fx ask StopFailure hooks and provider keys", () => {
     expect([payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual(["StopFailure", 403, false, false]);
     expect(payload.error.startsWith(filler)).toBe(true);
   }, TIMEOUT);
+
+  test("a StopFailure hook gets no start of a key whose `…` marker fx's 4096-byte clip splits or drops", async () => {
+    // The provider cut the key short with `…`, three bytes, which starts
+    // 2, 1, or 0 bytes before fx's clip.
+    for (const markerBeforeClip of [2, 1, 0]) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const payloadPath = join(root.workspace, "stop-failure.json");
+      writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+      const filler = "a".repeat(4096 - markerBeforeClip - "vck_E2eEllip".length - 1);
+      const body = `${filler} vck_E2eEllip\u2026 and more of the provider's text`;
+
+      const { result } = await ask(root, "Say hi.", [new Response(body, { status: 403 })]);
+
+      expect(result.code).not.toBe(0);
+      const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+      expect([markerBeforeClip, payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual([markerBeforeClip, "StopFailure", 403, false, false]);
+      expect(payload.error.startsWith(filler)).toBe(true);
+    }
+  }, TIMEOUT * 3);
 });

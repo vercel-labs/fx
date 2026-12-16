@@ -1,11 +1,13 @@
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
+const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
-const max_recovery_diagnostic_bytes: usize = 600;
+const max_recovery_diagnostic_bytes = types.provider_failure_detail_max_bytes;
 
 pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (detail.len == 0) return null;
@@ -187,6 +189,69 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     ));
     try std.testing.expect(!namesOutOfCredits(alloc, "credit_card_required"));
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
+}
+
+/// What an error body's message says when it gives no reason: nothing, or
+/// only the words of HTTP 400 itself.
+const no_cause_messages = [_][]const u8{ "", "Bad Request" };
+/// The AI SDK names its error before the provider's message.
+const sdk_error_prefix = "AI_APICallError:";
+
+/// Whether an HTTP error body gives no reason for the refusal: a JSON body
+/// whose `error.message` is missing or says only what the status does, or a
+/// plain text body that says no more. Some providers refuse a request past
+/// their context window this way.
+pub fn namesNoCause(alloc: Allocator, detail: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return saysOnlyTheStatus(detail);
+    defer parsed.deinit();
+    const root = objectValue(parsed.value) orelse return false;
+    const error_object = objectValue(root.get("error") orelse return false) orelse return false;
+    return saysOnlyTheStatus(stringField(error_object, "message") orelse "");
+}
+
+/// Whether `message` says nothing more than HTTP 400 itself, once the AI
+/// SDK's name for its error is off.
+fn saysOnlyTheStatus(message: []const u8) bool {
+    var text = std.mem.trim(u8, message, " \t\r\n");
+    if (std.mem.startsWith(u8, text, sdk_error_prefix)) text = std.mem.trim(u8, text[sdk_error_prefix.len..], " \t\r\n");
+    for (no_cause_messages) |bare| {
+        if (std.ascii.eqlIgnoreCase(text, bare)) return true;
+    }
+    return false;
+}
+
+test "namesNoCause reads only a refusal that gives no reason" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"Bad Request","type":"AI_APICallError","param":{"statusCode":400}},"providerMetadata":{"gateway":{}}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"AI_APICallError: Bad Request"}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"type":"invalid_request_error"}}
+    ));
+    try std.testing.expect(namesNoCause(alloc,
+        \\{"error":{"message":"  "}}
+    ));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":{"message":"refused for the test"}}
+    ));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":{"message":"Bad Request: invalid tool schema"}}
+    ));
+    // A provider that answers in plain text, or with no body at all.
+    try std.testing.expect(namesNoCause(alloc, "Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, " bad request\n"));
+    try std.testing.expect(namesNoCause(alloc, "AI_APICallError: Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, ""));
+    try std.testing.expect(!namesNoCause(alloc, "Bad Request: prompt has an unsupported part"));
+    try std.testing.expect(!namesNoCause(alloc, "<html><body>400 Bad Request</body></html>"));
+    // Valid JSON that is no error body names nothing either way.
+    try std.testing.expect(!namesNoCause(alloc, "\"Bad Request\""));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":"Bad Request"}
+    ));
 }
 
 /// What the AI Gateway says when it sent a GPT-6 request on to a fallback
@@ -436,6 +501,49 @@ test "every saved input of the out_of_credits fuzz target starts with the length
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").out_of_credits, out_of_credits_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzNamesNoCause` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const no_cause_buffer_bytes = 4095;
+
+fn fuzzNamesNoCause(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [no_cause_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..no_cause_buffer_bytes]))];
+    if (!namesNoCause(alloc, detail)) return;
+    // A body that gives no reason is a whole JSON error body or text with no
+    // more than the status's words, so one more byte after it, or one fewer
+    // at its end, gives a reason or is no body fx reads.
+    buffer[detail.len] = 'x';
+    try std.testing.expect(!namesNoCause(alloc, buffer[0 .. detail.len + 1]));
+    const body = std.mem.trimEnd(u8, detail, " \t\r\n");
+    if (body.len > 0) try std.testing.expect(!namesNoCause(alloc, body[0 .. body.len - 1]));
+}
+
+test "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies" {
+    try std.testing.fuzz({}, fuzzNamesNoCause, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            \\{"error":{"message":"Bad Request","type":"AI_APICallError"}}
+            ,
+            \\{"error":{"message":"AI_APICallError: Bad Request"}}
+            ,
+            \\{"error":{"message":"refused for the test"}}
+            ,
+            \\{"error":{"message":7}}
+            ,
+            \\{"error":"Bad Request"}
+            ,
+            \\[{"error":{"message":"Bad Request"}}]
+            ,
+            "",
+            "\xff\x00{",
+        }) ++ @import("fuzz_corpus").no_cause.*),
+    });
+}
+
+test "every saved input of the no_cause fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").no_cause, no_cause_buffer_bytes);
+}
+
 /// The most bytes of an input that `fuzzFormatHttpDiagnostic` reads. A saved input past it
 /// reads as empty.
 const http_diagnostic_buffer_bytes = 4096;
@@ -592,6 +700,29 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     try std.testing.expectEqualStrings("Restricted.", notice.body);
 }
 
+test "an HTTP error text leaves out a link that its cut would split" {
+    const alloc = std.testing.allocator;
+    const link = "https://example.com/" ++ text_utils.repeat("a", 60);
+    // Every word is the link, so a cut that splits a word splits a link.
+    const body = "{\"error\":{\"message\":\"" ++ text_utils.repeat(link ++ " ", 20) ++ "\"}}";
+    const recovery = try formatHttpRecoveryDiagnostic(alloc, .bad_request, body);
+    defer alloc.free(recovery);
+    const message = try formatHttpErrorMessage(alloc, .bad_request, body);
+    defer alloc.free(message);
+    const notice = try formatHttpErrorNotice(alloc, .bad_request, body);
+    defer notice.deinit(alloc);
+    const Case = struct { text: []const u8, limit: usize };
+    for ([_]Case{
+        .{ .text = recovery, .limit = max_recovery_diagnostic_bytes },
+        .{ .text = message, .limit = max_published_error_bytes },
+        .{ .text = notice.body, .limit = max_published_error_bytes },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expect(case.text.len <= case.limit);
+        try std.testing.expect(std.mem.endsWith(u8, case.text, link ++ "..."));
+    }
+}
+
 fn formatFallbackBounded(
     alloc: Allocator,
     status: std.http.Status,
@@ -608,12 +739,15 @@ fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]
     // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
     // which `maskSecrets` finds only whole. A later cut that drops the `...`
     // would leave a start that no mask finds, so both forms go here (R4.8).
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const masked = try text_utils.maskSecretsCutShort(arena.allocator(), raw);
-
-    const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
-    return encoded.bytes;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try url_reader.maskForDisplay(arena, raw);
+    // Each cut keeps a link whole or leaves it out. The first one bounds the
+    // text to encode, and the second one bounds the escapes the encoding adds.
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
+    return alloc.dupe(u8, text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), encoded.bytes));
 }
 
 fn objectValue(value: std.json.Value) ?std.json.ObjectMap {

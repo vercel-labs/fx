@@ -107,6 +107,7 @@ const tool_args = @import("../tooling/tool_args.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
@@ -628,6 +629,7 @@ const PendingToolProgress = struct {
     tool_name: []u8,
     text: ?[]u8 = null,
     visible: bool = false,
+    provisional_only: bool = false,
     stream_started: bool = false,
     /// When plain text output last showed the call's command's status line,
     /// on the awake clock, or 0 before the first (`writeCommandStatusLine`).
@@ -958,6 +960,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
+    tool_identities: tool_call_identities.SessionRecord = .{},
     mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
@@ -1118,6 +1121,7 @@ const AskContext = struct {
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (self.user_hooks) |*rt| rt.deinit();
+        self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -1477,8 +1481,7 @@ const AskContext = struct {
             .context_registry = self.deps.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
             .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
@@ -1488,12 +1491,10 @@ const AskContext = struct {
             .web_fetch_runtime = &self.web_fetch_runtime,
             .web_fetch_artifact_store = self.session.webFetchArtifactStore(),
             .web_fetch_artifact_error = self.session.webFetchArtifactError(),
-            .web_fetch_progress_ctx = @ptrCast(self),
-            .on_web_fetch_progress = onWebFetchProgress,
+            .web_fetch_progress = .{ .context = @ptrCast(self), .on_progress = onWebFetchProgress },
             .web_search_runtime_ready = false,
             .web_search_backend = if (provider_capabilities.fx_search) self.web_search_runtime.dispatchBackend() else null,
-            .web_search_progress_ctx = @ptrCast(self),
-            .on_web_search_progress = onWebSearchProgress,
+            .web_search_progress = .{ .context = @ptrCast(self), .on_progress = onWebSearchProgress },
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -2412,7 +2413,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            if (startup.provider == .gateway) {
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+            }
         } else |_| {}
     }
 
@@ -2702,6 +2705,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
     scope.token_pass_run = &token_pass_run;
+    var token_pass_start = false;
     // Unit tests share the real provider bundles, so a test's check would ask
     // AI Gateway, and a request it walked away from frees into the test
     // allocator after the test ended.
@@ -2740,6 +2744,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             if (token_pass_run.?.has_pass and nothing_chose_model) {
                 debug_trace.logf("token_pass", "start model={s}", .{token_pass.default_model});
                 ctx.model = token_pass.default_model;
+                token_pass_start = true;
                 // Token Pass credit pays only for standard speed.
                 if (options.fast_override == null) ctx.turn_settings.fast_mode = false;
                 if (options.ultrafast_override == null) ctx.turn_settings.ultrafast_mode = false;
@@ -2766,6 +2771,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer ctx.session_write_mutex.unlock(io_mod.getIo());
             try saveRunChoices(alloc, v2, run_choices);
+        }
+        if (token_pass_start) {
+            ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer ctx.session_write_mutex.unlock(io_mod.getIo());
+            try saveStartModel(alloc, v2, ctx.model);
         }
         if (run_choices.provider_not_kept) |not_kept| {
             const line = try not_kept.text(alloc);
@@ -3390,6 +3400,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
+        .push_turn_failure_notice = pushTurnFailureNotice,
         .turn_failure_told = &ctx.turn_failure_told,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
@@ -3548,6 +3559,13 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
     var current = try v2.currentPreferences(alloc);
     defer current.deinit(alloc);
     try v2.setPreferences(current.withRunChoices(choices));
+}
+
+/// Saves the Token Pass start model as the new session's model: a resume
+/// runs the saved model and never the start model, so it goes on with the
+/// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
+fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const u8) !void {
+    try saveRunChoices(alloc, v2, .{ .pair = .{ .provider = .gateway, .model = model } });
 }
 
 /// Why `--effort` names a level the run's model does not list, or null, by
@@ -3839,6 +3857,7 @@ fn finishCliPermissionOutcome(
         "Permission required",
         null,
         null,
+        .{},
     );
     return failPermissionOutcome(error.NonInteractivePermissionRequired);
 }
@@ -4107,6 +4126,18 @@ fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
 }
 
+/// The first lookup can start the server. Its identity is known only after it returns.
+fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
+    const session = ctx.v2 orelse return;
+    const h = ctx.mcp_host orelse return;
+    if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
+    var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer scratch.deinit();
+    const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
+    const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
+    try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
+}
+
 fn executeToolCallAuthorized(
     raw_ctx: *anyopaque,
     request: agent_runtime.ToolExecutionRequest,
@@ -4132,6 +4163,9 @@ fn executeToolCallAuthorized(
     ) catch |err| {
         captureToolExecutionError(ctx, request, err);
         return err;
+    };
+    rememberMcpTool(ctx, request.call) catch |err| {
+        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
     };
     captureToolExecutionResult(ctx, request, result);
     return result;
@@ -4206,6 +4240,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
@@ -4230,6 +4265,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
@@ -4824,13 +4860,13 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| if (!ctx.output_mode.isTerminal()) {
             if (provisional.tool_name) |tool_name| {
-                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name);
+                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name, true);
             }
         },
         .authoritative_started => |started| {
             ctx.step_count += 1;
             if (!ctx.output_mode.isTerminal()) {
-                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name);
+                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name, false);
             }
             if (ctx.output_mode.capturesJson()) {
                 const started_ms = try noteToolCallStarted(ctx, started.id.call_id);
@@ -4841,6 +4877,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         .progress => |progress| if (!ctx.output_mode.isTerminal()) {
             try publishPendingToolProgress(ctx, progress.id.call_id, progress.text);
         },
+        // The other modes show a status from `onCommandStatus`.
+        .command_status => {},
         .turn_finished => {
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
@@ -5104,7 +5142,7 @@ fn flushUnclosedStreamToolEnds(
     }
 }
 
-fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8) !void {
+fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8, provisional_only: bool) !void {
     ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
     const already_started = if (findPendingToolProgressLocked(ctx, call_id)) |existing|
@@ -5120,6 +5158,7 @@ fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []
     try ctx.pending_tool_progress.append(ctx.alloc, .{
         .call_id = owned_id,
         .tool_name = owned_name,
+        .provisional_only = provisional_only,
         .stream_started = already_started,
     });
 }
@@ -5129,6 +5168,11 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
 
     const pending = findPendingToolProgressLocked(ctx, call_id) orelse return;
+    // Non-terminal ask modes print plain authoritative execution progress to
+    // stderr, never TUI-styled provisional labels from early tool starts.
+    if (pending.provisional_only and (ctx.output_mode.capturesJson() or
+        ctx.output_mode == .quiet or
+        std.mem.findScalar(u8, text, 0x1b) != null)) return;
     const owned_text = try ctx.alloc.dupe(u8, text);
     if (pending.text) |previous| ctx.alloc.free(previous);
     pending.text = owned_text;
@@ -5244,6 +5288,19 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         .body = text,
     });
     try writeNoticeLine(ctx, text);
+}
+
+/// The text that ends a turn on an error. A terminal shows it as an error
+/// line, as the TUI does; text and `--json` output keep it a system notice.
+fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const presenter = ctx.presenter orelse return pushSystemNotice(raw_ctx, text);
+    recordNotice(ctx, "system", "neutral", text);
+    return presenter.pushNotice(.{
+        .topic = "",
+        .tone = .@"error",
+        .body = text,
+    });
 }
 
 fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
@@ -5501,20 +5558,26 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
 /// stderr, so a command that sets its status in a loop cannot flood it.
 const command_status_min_interval_ms: i64 = 1000;
 
-/// A command's status line (`fx session status`), from a bridge task. Plain
-/// text output shows it on stderr, at most once a second for each command;
+/// A command's status line (`fx session status`), from a bridge task. The
+/// terminal view shows it on the call's row, as the TUI does; plain text
+/// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing, and the terminal view shows none yet. A status that is not
-/// shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (R3.8).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
         .raw => writeCommandStatusLine(ctx, lifecycle_id.call_id, text),
         .stream_events => emitCommandStatusEvent(ctx, lifecycle_id.call_id, text),
-        .terminal, .terminal_no_color => error.TerminalViewShowsNoStatus,
+        .terminal, .terminal_no_color => showCommandStatusOnRow(ctx, lifecycle_id, text),
         .quiet, .json => return,
     };
     shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+}
+
+/// The terminal view's row of the call shows the status after its own line.
+fn showCommandStatusOnRow(ctx: *AskContext, lifecycle_id: types.ToolLifecycleId, text: []const u8) !void {
+    const presenter = ctx.presenter orelse return error.NoTerminalView;
+    try presenter.pushToolLifecycle(.{ .command_status = .{ .id = lifecycle_id, .text = text } });
 }
 
 /// The status line of the command that the call `call_id` runs or follows,
@@ -7062,8 +7125,7 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &ctx.web_fetch_runtime);
-    try std.testing.expect(tool_ctx.web_fetch_progress_ctx != null);
-    try std.testing.expect(tool_ctx.on_web_fetch_progress != null);
+    try std.testing.expect(tool_ctx.web_fetch_progress != null);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(std.testing.allocator);
         defer live.deinit(std.testing.allocator);
@@ -7505,7 +7567,7 @@ test "fx ask lines name an MCP tool by its server and name, never its alias" {
     const cases = [_]struct { call: ToolCall, line: []const u8 }{
         .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}" }, .line = "Using ünï to echo" },
         .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using ünï to echo" },
-        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Loading ünï echo tool" },
         // With no names, a guess from the alias.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
     };
@@ -11670,7 +11732,7 @@ test "fx ask JSON records permission-denied tool calls as error status" {
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}");
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}", .{});
 
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -11763,7 +11825,7 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
             .id = "toolbox-fetch",
             .name = "toolbox",
             .arguments_json = arguments,
-        }, "toolbox does not take the field \"note\"", null, null);
+        }, "toolbox does not take the field \"note\"", null, null, .{});
     }
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -11815,7 +11877,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .id = "shell-invalid-action",
         .name = "shell",
         .arguments_json = "{\"action\":\"legacy\"}",
-    }, "Invalid shell action", null, null);
+    }, "Invalid shell action", null, null, .{});
 
     const records = try takeToolCallRecords(&ctx, alloc);
     const result = PromptRunResult{
@@ -11945,7 +12007,7 @@ test "fx ask JSON permission-denied capture is best effort under allocation fail
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, .{});
 
     try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_records.items.len);
 }
@@ -13578,6 +13640,49 @@ test "CLI nonterminal progress preserves distinct not-run labels without duplica
     );
 }
 
+test "CLI nonterminal modes omit TUI-styled provisional tool progress lines and keep authoritative progress" {
+    const alloc = std.testing.allocator;
+    for ([_]OutputMode{ .json, .stream_events, .quiet, .raw }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_tool_lifecycle(deps.ctx, .{ .provisional = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "\xe2\x97\x8f Reading\x1b[0m \x1b[38;5;000245ma.txt\x1b[0m",
+        } });
+        try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+
+        try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "Reading a.txt",
+        } });
+        try std.testing.expectEqualStrings("Reading a.txt\n", stderr_capture.bytes.items);
+        try std.testing.expect(!deps.early_tool_request_notices);
+    }
+}
+
 test "CLI output mode selection preserves machine output precedence" {
     try std.testing.expectEqual(OutputMode.json, selectOutputMode(true, true, true, true));
     try std.testing.expectEqual(OutputMode.stream_events, selectAskOutputMode(.{
@@ -14004,6 +14109,11 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
         .{ .working, .working },
         .{ .thinking, .thinking },
         .{ .running, .hidden },
+        // The step after a call begins as working before its model does
+        // anything: the row stays hidden, as the TUI keeps Running.
+        .{ .working, .hidden },
+        .{ .thinking, .thinking },
+        .{ .generating, .hidden },
         .{ .working, .working },
     };
     for (steps) |step| {

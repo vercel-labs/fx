@@ -483,6 +483,8 @@ pub const FileTargetResolutionFailure = enum {
     hooks_trust_file,
     /// Inside the control dir (`--control-dir`): a command there acts for the person, so no file tool writes it.
     control_dir,
+    /// fx cannot resolve the control dir, such as behind a folder it may not search, so any target could be inside it.
+    control_dir_unchecked,
 };
 
 pub const Kind = enum {
@@ -546,9 +548,14 @@ pub const WriteInput = struct {
     content: []u8,
 };
 
+pub const EditTarget = union(enum) {
+    old_string: []u8,
+    edit_range: []u8,
+};
+
 pub const EditInput = struct {
     path: []u8,
-    old_string: []u8,
+    target: EditTarget,
     new_string: []u8,
 };
 
@@ -570,7 +577,10 @@ pub const FileMutationInput = union(Kind) {
             },
             .edit => |edit| {
                 alloc.free(edit.path);
-                alloc.free(edit.old_string);
+                switch (edit.target) {
+                    .old_string => |old_string| alloc.free(old_string),
+                    .edit_range => |edit_range| alloc.free(edit_range),
+                }
                 alloc.free(edit.new_string);
             },
         }
@@ -596,16 +606,27 @@ test "file mutation input owns write and edit fields" {
     const new_string = "goodbye";
     var edit_input: FileMutationInput = .{ .edit = .{
         .path = try std.testing.allocator.dupe(u8, edit_path),
-        .old_string = try std.testing.allocator.dupe(u8, old_string),
+        .target = .{ .old_string = try std.testing.allocator.dupe(u8, old_string) },
         .new_string = try std.testing.allocator.dupe(u8, new_string),
     } };
     try std.testing.expectEqualStrings(edit_path, edit_input.path());
-    try std.testing.expectEqualStrings(old_string, edit_input.edit.old_string);
+    try std.testing.expectEqualStrings(old_string, edit_input.edit.target.old_string);
     try std.testing.expectEqualStrings(new_string, edit_input.edit.new_string);
     try std.testing.expect(edit_input.edit.path.ptr != edit_path.ptr);
-    try std.testing.expect(edit_input.edit.old_string.ptr != old_string.ptr);
+    try std.testing.expect(edit_input.edit.target.old_string.ptr != old_string.ptr);
     try std.testing.expect(edit_input.edit.new_string.ptr != new_string.ptr);
     edit_input.deinit(std.testing.allocator);
+
+    const edit_range_text = "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000";
+    var range_input: FileMutationInput = .{ .edit = .{
+        .path = try std.testing.allocator.dupe(u8, edit_path),
+        .target = .{ .edit_range = try std.testing.allocator.dupe(u8, edit_range_text) },
+        .new_string = try std.testing.allocator.dupe(u8, new_string),
+    } };
+    try std.testing.expectEqualStrings(edit_path, range_input.path());
+    try std.testing.expectEqualStrings(edit_range_text, range_input.edit.target.edit_range);
+    try std.testing.expect(range_input.edit.target.edit_range.ptr != edit_range_text.ptr);
+    range_input.deinit(std.testing.allocator);
 }
 
 pub const Preimage = union(enum) {

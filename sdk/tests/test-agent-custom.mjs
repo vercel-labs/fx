@@ -404,6 +404,37 @@ for (const status of [302, 307]) {
   }
 }
 
+// 13. A refusal that quotes tokens of a known shape, JSON-escaped in a field
+// other than `error.message`, never gets them into the turn, its events, or
+// the saved session, though the engine holds no key of its own to mask.
+{
+  const world = server({
+    answer: () => new Response(
+      `{"detail":"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde"}`,
+      { status: 400, headers: { "content-type": "application/json" } },
+    ),
+  });
+  const durability = memory();
+  const events = [];
+  const streamed = [];
+  const agent = createFxAgent({ ...backendOptions, durability, provider, model: "local-model", fetch: world.fetch, onEvent: (event) => events.push(event) });
+  let sessionId;
+  try {
+    const turn = agent.session().prompt("say ok");
+    ({ sessionId } = await turn.accepted);
+    for await (const event of turn) streamed.push(event);
+    assert.notEqual((await turn.result).stopReason, "end_turn");
+  } finally {
+    await agent.close();
+  }
+  assert.match(JSON.stringify(streamed), /rejected \[redacted\] and \[redacted\]/, "the refusal reaches the turn with the tokens masked");
+  const stored = await durability.create().session(sessionId);
+  const log = JSON.stringify(await stored.readSince(0), (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : value);
+  for (const [where, text] of [["the stream", JSON.stringify(streamed)], ["the events", JSON.stringify(events)], ["the saved log", log]]) {
+    for (const piece of ["HostCustomLeak", "HostCustomRefresh"]) assert.equal(text.includes(piece), false, `${where} must not repeat ${piece}`);
+  }
+}
+
 // 10. Options are checked before anything starts.
 const base = { ...backendOptions, model: "local-model" };
 for (const name of ["gateway", "google", "codex", "grok", "Google"]) {
@@ -423,6 +454,18 @@ await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: 
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: { "local-model": { reasoningEfforts: { high: "high" } } } } }), /reasoningEfforts must map each effort level/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: { "local-model": { outputLimitField: "limit" } } } }), /outputLimitField must be/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, titleModel: "" } }), /provider.titleModel must be a model id/);
+// The provider is read once, though node.js and the engine both check the
+// options, and a model's limits once, so what is checked is what the engine
+// gets.
+{
+  const reads = {};
+  const counted = (name, value) => ({ enumerable: true, get() { reads[name] = (reads[name] ?? 0) + 1; return value; } });
+  const model = Object.defineProperties({}, { contextWindow: counted("contextWindow", 32768), maxOutputTokens: counted("maxOutputTokens", 4096) });
+  const counting = Object.defineProperties({}, { name: counted("name", "local"), baseUrl: counted("baseUrl", baseUrl), models: counted("models", { "local-model": model }) });
+  const engine = await createFxEngine({ ...base, provider: counting, fetch: server().fetch });
+  await engine.close();
+  assert.deepEqual(reads, { name: 1, baseUrl: 1, models: 1, contextWindow: 1, maxOutputTokens: 1 });
+}
 // The engine applies the CLI's complete rules to what passes the quick checks.
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, baseUrl: "https://models_example.test/v1" } }));
 // A field fx writes itself cannot be replaced.

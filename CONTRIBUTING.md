@@ -188,6 +188,27 @@ FX_CACHE_AB_BASELINE_BIN=/abs/path/to/base/fx FX_CACHE_AB_CANDIDATE_BIN=/abs/pat
 
 `FX_CACHE_AB_SCENARIOS` picks scenarios by name, and `FX_CACHE_AB_OUTPUT_DIR` keeps each run's requests and summary. One run per scenario varies, so compare several.
 
+### Compare two base prompts
+
+From the repository root, build fx and save the old prompt from the revision you want to compare. These checks use no model. The benchmark captures the first request at a local gateway and reports bytes, not tokens or cost.
+
+```bash
+zig build
+git show origin/main:src/builtins/system_prompt.md > .zig-cache/baseline.md
+bun test benchmarks/system_prompt.test.ts tests/evals/base-prompt-cases.test.ts
+FX_SOUND=0 bun benchmarks/system_prompt.ts --baseline .zig-cache/baseline.md
+```
+
+For a billed comparison, pass one or more model IDs. Each model runs six tasks twice in fresh folders, once with the built-in prompt and once with the baseline via `--system`. The order alternates. Both sides use the same binary, so changes to tool descriptions and runtime instructions are common to both.
+
+```bash
+FX_SOUND=0 bun tests/evals/base-prompt-ab.ts .zig-cache/baseline.md "$EVAL_MODEL"
+```
+
+Use `--task fix-and-verify` before the baseline path to run only that pair per model. The script saves a copy of the code after both assertions pass. `check.passed_on_final_file` compares that copy with the expected final code. `check.exact_command` tracks a separate successful run of the requested command, so a combined shell command can pass the first check and miss the second. The strict score requires both.
+
+Each JSON line records a task, model, variant, result and elapsed time. Compare `pass` and `fail` only for pairs where both runs finished. Other statuses indicate incomplete runs and cause a nonzero exit. Repeat the comparison before drawing conclusions about a model.
+
 ## Open a pull request
 
 1. Sign every commit before you push it. `main` accepts only commits with verified signatures, and squash merging is turned off, so a single unsigned commit blocks the merge. GitHub explains how to set up [commit signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification) with an SSH or GPG key.
@@ -269,8 +290,8 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 
 The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel, take 10 to 14 minutes, and run their checks when the change touches:
 
-- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/session_manager/log.zig`, or `src/core/session_manager/storage.zig`
-- The models in `tests/tla/subagent/` and `tests/tla/turn_cancel/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
+- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, or `src/core/session_manager/session.zig`
+- The models in `tests/tla/subagent/`, `tests/tla/turn_cancel/`, and `tests/tla/submit_gate/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
 - The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:

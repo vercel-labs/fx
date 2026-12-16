@@ -4,8 +4,6 @@ const Allocator = std.mem.Allocator;
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const types = @import("../../core/shared/types.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -35,14 +33,13 @@ pub const DeferredPresentation = struct {
             .token_progress = if (finished.summary) |s| s.token_progress else null,
         };
     }
+
+    pub fn completesReply(self: DeferredPresentation) bool {
+        return self.is_assistant and self.terminal_outcome == .completed;
+    }
 };
 
 pub const FinishFn = *const fn (*anyopaque, DeferredPresentation) anyerror!FinishResult;
-
-const FlushResult = enum {
-    drained,
-    blocked,
-};
 
 pub const TickCallbacks = struct {
     emit_ctx: *anyopaque,
@@ -54,172 +51,17 @@ pub const TickCallbacks = struct {
     model_call_fn: ?*const fn (*anyopaque, types.ModelCallRecord) anyerror!void = null,
     /// Reports that the tail with this id is due. The caller applies it, with `emit_ctx`.
     tail_due_fn: ?*const fn (*anyopaque, u64) anyerror!void = null,
-    /// Shows the first word pieces of the tail with this id while it reveals,
-    /// with `emit_ctx`; 0 words clears the tail.
-    tail_cut_fn: ?*const fn (*anyopaque, u64, usize) anyerror!void = null,
-    /// The screen's rows and columns. With 0 rows every backlog is paced; with
-    /// 0 columns a line counts as one row.
-    screen_rows: usize = 0,
-    screen_cols: usize = 0,
 };
 
-/// Whether the text waiting to show needs more rows than the screen shows,
-/// counted after wrapping at the screen's width. Its first rows would scroll
-/// off during a paced reveal, where nobody can read them move, so pacing it
-/// would only delay the reply (`tests/tla/assistant_stream/StreamTail.tla`
-/// BurstShowsAtOnce).
-fn backlogOverflowsScreen(waiting: []const u8, screen_rows: usize, screen_cols: usize) bool {
-    if (screen_rows == 0) return false;
-    var rows: usize = 0;
-    var lines = std.mem.splitScalar(u8, waiting, '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0 and lines.index == null) break;
-        const width = display_width.visibleWidthIgnoringAnsi(line);
-        rows += if (screen_cols == 0 or width == 0) 1 else @divCeil(width, screen_cols);
-        if (rows > screen_rows) return true;
-    }
-    return false;
-}
-
-/// One word step of a model chunk. Its text ends at `released_target`, and
-/// the screen then shows the first `cut_words` word pieces of the chunk's
-/// tail, staged under `id`, or the whole tail when it is null. `chunk_words`
-/// is the whole tail's count.
+/// One staged tail waiting for every committed byte enqueued before it
+/// (`released_target`) to leave `pending`.
 const TailSlot = struct {
     id: u64,
     released_target: u64,
-    arrived_ns: ?i128 = null,
-    cut_words: ?usize = null,
-    chunk_words: usize = 0,
 };
-
-/// What a model chunk's tail shows: its word pieces
-/// (`assistant_presentation.wordCount`) and the bytes of its text.
-pub const TailShape = struct {
-    words: usize,
-    bytes: usize = 0,
-};
-
-/// A chunk splits into at most this many steps, its words in even groups.
-const max_steps_per_chunk: usize = 32;
-/// A tail this long shows whole, since each cut copies it.
-const max_cut_tail_bytes: usize = 8 * 1024;
 
 const max_tail_slots: usize = 4096;
 pub const reveal_frame_ns: i128 = 16 * std.time.ns_per_ms;
-const reveal_max_tick_elapsed_ns: i128 = 1 * std.time.ns_per_s;
-const reveal_drain_window_ns: i128 = 100 * std.time.ns_per_ms;
-const reveal_rate_window_ns: i128 = 100 * std.time.ns_per_ms;
-const reveal_finish_window_ns: i128 = 100 * std.time.ns_per_ms;
-const max_rate_samples: usize = 64;
-/// The frames that start inside the drain window: W in
-/// `tests/tla/assistant_stream/StreamTail.tla`, whose trace check sets it
-/// the same way.
-const reveal_window_frames: i128 = @divCeil(reveal_drain_window_ns, reveal_frame_ns);
-/// How long a queued step, a tail slot or a word with none, waits before
-/// it shows. StreamTail.tla shows a step that waited W - 1 reveals on the
-/// next one (`ExpiredPrefixLen`, `BoundedStall`), and a tick reveals at most
-/// once a frame, so such a step waited at least this long; at one reveal a
-/// frame it is that same reveal.
-const reveal_age_cap_ns: i128 = (reveal_window_frames - 1) * reveal_frame_ns;
-const max_word_arrivals: usize = 64;
-
-/// Words of the backlog with no tail slot that arrived on one tick.
-const WordArrival = struct {
-    words: usize,
-    at_ns: i128,
-};
-
-const RateSample = struct {
-    at_ns: i128,
-    arrived: usize,
-};
-
-fn windowRate(entries: []const RateSample, now_ns: i128) f64 {
-    const cutoff_ns = now_ns - reveal_rate_window_ns;
-    var total_arrived: usize = 0;
-    for (entries) |entry| {
-        if (entry.at_ns > cutoff_ns and entry.at_ns <= now_ns) {
-            total_arrived +|= entry.arrived;
-        }
-    }
-    if (total_arrived == 0) return 0.0;
-    const window_s: f64 = @as(f64, @floatFromInt(reveal_rate_window_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
-    return @as(f64, @floatFromInt(total_arrived)) / window_s;
-}
-
-const RevealPlan = struct {
-    steps: usize,
-    rate_steps: usize,
-    window_steps: usize,
-    finish_steps: usize,
-};
-
-fn revealPlan(
-    backlog: usize,
-    rate_steps_per_s: f64,
-    tick_elapsed_ns: i128,
-    finish_remaining_ns: ?i128,
-    age_steps: usize,
-) RevealPlan {
-    if (backlog == 0) return .{ .steps = 0, .rate_steps = 0, .window_steps = 0, .finish_steps = 0 };
-    const clamped_elapsed_ns: i128 = std.math.clamp(tick_elapsed_ns, reveal_frame_ns, reveal_max_tick_elapsed_ns);
-    const backlog_u128: u128 = @intCast(backlog);
-    const elapsed_u128: u128 = @intCast(clamped_elapsed_ns);
-    const window_u128: u128 = @intCast(reveal_drain_window_ns);
-    const window_steps: usize = @intCast(@min(backlog_u128, @divCeil(backlog_u128 *| elapsed_u128, window_u128)));
-
-    const rate_steps: usize = if (!std.math.isFinite(rate_steps_per_s) or rate_steps_per_s <= 0.0)
-        0
-    else blk: {
-        const elapsed_s: f64 = @as(f64, @floatFromInt(clamped_elapsed_ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
-        const scaled = @ceil(rate_steps_per_s * elapsed_s);
-        if (scaled >= @as(f64, @floatFromInt(backlog))) break :blk backlog;
-        if (scaled <= 0.0) break :blk 0;
-        break :blk @intFromFloat(scaled);
-    };
-
-    const finish_steps: usize = if (finish_remaining_ns) |rem_ns| blk: {
-        if (rem_ns <= 0) break :blk backlog;
-        const frames_left_i128 = @max(@as(i128, 1), @divFloor(rem_ns, reveal_frame_ns));
-        const frames_left_u128: u128 = @intCast(frames_left_i128);
-        break :blk @intCast(@min(backlog_u128, @divCeil(backlog_u128, frames_left_u128)));
-    } else 0;
-
-    return .{
-        .steps = std.math.clamp(@max(@max(rate_steps, window_steps), @max(finish_steps, age_steps)), @as(usize, 1), backlog),
-        .rate_steps = rate_steps,
-        .window_steps = window_steps,
-        .finish_steps = finish_steps,
-    };
-}
-
-fn revealSteps(
-    backlog: usize,
-    rate_steps_per_s: f64,
-    tick_elapsed_ns: i128,
-    finish_remaining_ns: ?i128,
-) usize {
-    return revealPlan(backlog, rate_steps_per_s, tick_elapsed_ns, finish_remaining_ns, 0).steps;
-}
-
-/// Whether `bytes` shows anything other than blanks and line breaks,
-/// skipping escape sequences.
-fn holdsVisibleText(bytes: []const u8) bool {
-    var index: usize = 0;
-    while (index < bytes.len) {
-        if (bytes[index] == 0x1b) {
-            const end = display_width.ansiSequenceEnd(bytes, index);
-            index = if (end > index) end else index + 1;
-            continue;
-        }
-        switch (bytes[index]) {
-            ' ', '\t', '\r', '\n' => index += 1,
-            else => return true,
-        }
-    }
-    return false;
-}
 
 /// An SGR parameter's value, as a terminal reads it: no digits read as 0,
 /// and a value too large for a parameter read as the largest, which no code
@@ -860,6 +702,12 @@ fn stateAfter(bytes: []const u8) SgrState {
 pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
     deferred_presentation: ?DeferredPresentation = null,
+    /// A first reveal or completed reply can paint without another input wait.
+    reply_edge_this_tick: bool = false,
+    /// A reply finished with nothing left to pace, before the tick that
+    /// marks its edge.
+    finished_reply_awaits_tick: bool = false,
+    has_revealed: bool = false,
     deferred_started_ns: ?i128 = null,
     /// Calls whose Ctrl+O lines wait for the text before them, which is still
     /// pending. Owned; written once that text is shown, before a deferred
@@ -876,19 +724,6 @@ pub const AssistantPacer = struct {
     enqueued_bytes: u64 = 0,
     released_bytes: u64 = 0,
     tail_slots: std.ArrayList(TailSlot) = .empty,
-    last_reveal_ns: ?i128 = null,
-    last_tick_ns: ?i128 = null,
-    rate_samples: std.ArrayList(RateSample) = .empty,
-    arrived_tail_steps: usize = 0,
-    /// Word pieces of the live tail on screen. The next chunk's text starts
-    /// with them, so they show again at once, never typed twice.
-    tail_words_shown: usize = 0,
-    prev_word_backlog: usize = 0,
-    /// When the word backlog's words arrived, oldest first, while no tail
-    /// slot paces the reply, so a word waits no longer than a slot does
-    /// (`reveal_age_cap_ns`).
-    word_arrivals: [max_word_arrivals]WordArrival = undefined,
-    word_arrival_count: usize = 0,
 
     pub fn deinit(self: *AssistantPacer, alloc: Allocator) void {
         self.pending.deinit(alloc);
@@ -901,7 +736,6 @@ pub const AssistantPacer = struct {
             );
         }
         self.tail_slots.deinit(alloc);
-        self.rate_samples.deinit(alloc);
         self.dropHeldModelCalls(alloc, "deinit");
         self.held_calls.deinit(alloc);
         if (self.deferred_presentation != null) {
@@ -926,27 +760,6 @@ pub const AssistantPacer = struct {
 
     pub fn hasPending(self: *const AssistantPacer) bool {
         return self.pending.items.len > 0 or self.tail_slots.items.len > 0 or self.deferred_presentation != null or self.held_calls.items.len > 0;
-    }
-
-    /// Whether a boundary, such as a tool row, waits for the reveal. It waits
-    /// only while the newest step arrived less than one reveal window ago;
-    /// older steps may all show at once (`tests/tla/assistant_stream/StreamTail.tla`
-    /// `SmoothReveal`, `BoundedStall`). Text after the newest step has no
-    /// arrival time of its own, so a word in it is waited for; a line break
-    /// or a style change has nothing to reveal.
-    pub fn boundaryWaits(self: *const AssistantPacer, now_ns: i128) bool {
-        const newest = if (self.tail_slots.items.len > 0)
-            self.tail_slots.items[self.tail_slots.items.len - 1]
-        else
-            return self.pending.items.len > 0;
-        if (holdsVisibleText(self.textAfterNewestStep(newest))) return true;
-        const arrived_ns = newest.arrived_ns orelse return true;
-        return now_ns - arrived_ns < reveal_drain_window_ns;
-    }
-
-    fn textAfterNewestStep(self: *const AssistantPacer, newest: TailSlot) []const u8 {
-        const after_bytes: usize = @intCast(self.enqueued_bytes -| newest.released_target);
-        return self.pending.items[self.pending.items.len -| after_bytes..];
     }
 
     /// Holds a call's Ctrl+O line while the text before it is still pending,
@@ -1001,131 +814,12 @@ pub const AssistantPacer = struct {
         self.enqueued_bytes += text.len;
     }
 
-    /// The tail is due once every byte enqueued before this call has left
-    /// `pending`. Appends to the bounded tail FIFO, dropping the oldest on overflow.
-    /// A test chunk that adds one word: its tail holds what the screen shows
-    /// after its text, and one word more.
-    fn setTail(self: *AssistantPacer, alloc: Allocator, tail_id: u64) !void {
-        const text_offset: usize = @intCast(@min(self.textStartOfNextChunk() - self.released_bytes, self.pending.items.len));
-        const text_words = countPendingWords(self.pending.items[text_offset..]);
-        try self.appendChunk(alloc, tail_id, self.last_tick_ns, (self.wordsOnScreenBeforeNextChunk() -| text_words) + 1);
-    }
-
-    /// A model chunk's tail, after the text enqueued with it.
-    pub fn setTailAt(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: i128, shape: TailShape) !void {
-        if (shape.bytes >= max_cut_tail_bytes) {
-            const step: TailSlot = .{ .id = tail_id, .released_target = self.enqueued_bytes, .arrived_ns = arrived_ns, .chunk_words = shape.words };
-            return self.queueStep(alloc, step, .adds_words);
-        }
-        try self.appendChunk(alloc, tail_id, arrived_ns, shape.words);
-    }
-
-    /// Splits a chunk into word steps, so the screen reveals it a few words
-    /// per frame. The words the screen shows already, from the tail before
-    /// it, form the first step, so a line never types itself twice; each
-    /// other word of its text is a step that clears the tail; each new word
-    /// of its tail is a step that shows the tail cut after it; the last step
-    /// shows the whole tail (`tests/tla/assistant_stream/StreamTail.tla`
-    /// `design_chunked`). A step that shows no word its step before it does
-    /// not show takes that step's place in the queue, so it costs no frame.
-    /// A chunk of more than `max_steps_per_chunk` word steps groups them
-    /// evenly into that many.
-    fn appendChunk(self: *AssistantPacer, alloc: Allocator, tail_id: u64, arrived_ns: ?i128, words: usize) !void {
-        const text_start = self.textStartOfNextChunk();
-        const text_offset: usize = @intCast(@min(text_start - self.released_bytes, self.pending.items.len));
-        const text = self.pending.items[text_offset..];
-        const shown_before = self.wordsOnScreenBeforeNextChunk();
-        const step: TailSlot = .{ .id = tail_id, .released_target = self.enqueued_bytes, .arrived_ns = arrived_ns, .chunk_words = words };
-        const text_words = countPendingWords(text);
-        const instant_words = @min(shown_before, text_words);
-        const shown = shown_before -| text_words;
-        const new_text_words = text_words - instant_words;
-        // The last text word ends the chunk, so the last step shows it.
-        const last_step_adds = new_text_words > 0 or words > shown;
-        var text_end = prefixBytesForWords(text, instant_words);
-        const instant_step = instant_words > 0 and !self.endsChunk(text_start + text_end);
-        // With nothing queued to join, the step for the words shown already
-        // is a step of the chunk's own, so it counts toward its groups.
-        const instant_alone = instant_step and self.tail_slots.items.len == 0;
-        var groups = StepGroups.init(@as(usize, @intFromBool(instant_alone)) + (new_text_words -| 1) + (words -| (shown + 1)) + @intFromBool(last_step_adds));
-
-        if (instant_step and (!instant_alone or groups.closes())) {
-            try self.queueStep(alloc, stepThrough(step, text_start + text_end, 0), .adds_none);
-        }
-        for (instant_words..text_words) |_| {
-            text_end = display_width.nextWordPieceEndIgnoringAnsi(text, text_end);
-            if (self.endsChunk(text_start + text_end)) break;
-            if (groups.closes()) try self.queueStep(alloc, stepThrough(step, text_start + text_end, 0), .adds_words);
-        }
-        var cut = shown + 1;
-        while (cut < words) : (cut += 1) {
-            if (groups.closes()) try self.queueStep(alloc, stepThrough(step, self.enqueued_bytes, cut), .adds_words);
-        }
-        try self.queueStep(alloc, step, if (last_step_adds) .adds_words else .adds_none);
-    }
-
-    /// Splits `total` word steps into at most `max_steps_per_chunk` groups
-    /// whose sizes differ by one at most; a step is queued where its group
-    /// closes.
-    const StepGroups = struct {
-        total: usize,
-        groups: usize,
-        index: usize = 0,
-        taken: usize = 0,
-
-        fn init(total: usize) StepGroups {
-            return .{ .total = total, .groups = @max(1, @min(total, max_steps_per_chunk)) };
-        }
-
-        fn closes(self: *StepGroups) bool {
-            self.taken += 1;
-            const size = self.total / self.groups + @intFromBool(self.index < self.total % self.groups);
-            if (self.taken < size) return false;
-            self.index += 1;
-            self.taken = 0;
-            return true;
-        }
-    };
-
-    /// A text step that ends where the chunk ends adds nothing: the tail step
-    /// after it shows the same text and more.
-    fn endsChunk(self: *const AssistantPacer, released_target: u64) bool {
-        return released_target >= self.enqueued_bytes;
-    }
-
-    const StepWords = enum { adds_words, adds_none };
-
-    /// Queues a step. A step that adds no word replaces the step before it
-    /// while that one still waits, and keeps its arrival, so the screen shows
-    /// both in that step's frame (`StreamTail.tla` `RevealChunked` shows
-    /// several steps whole in one reveal).
-    fn queueStep(self: *AssistantPacer, alloc: Allocator, step: TailSlot, words: StepWords) !void {
-        if (words == .adds_none and self.tail_slots.items.len > 0) {
-            const last = &self.tail_slots.items[self.tail_slots.items.len - 1];
-            var merged = step;
-            merged.arrived_ns = last.arrived_ns orelse step.arrived_ns;
-            last.* = merged;
-            return;
-        }
-        try self.appendTailSlot(alloc, step);
-    }
-
-    fn stepThrough(step: TailSlot, released_target: u64, cut_words: usize) TailSlot {
-        var through = step;
-        through.released_target = released_target;
-        through.cut_words = cut_words;
-        return through;
-    }
-
-    fn textStartOfNextChunk(self: *const AssistantPacer) u64 {
-        if (self.tail_slots.items.len == 0) return self.released_bytes;
-        return @max(self.tail_slots.items[self.tail_slots.items.len - 1].released_target, self.released_bytes);
-    }
-
-    /// The tail words on screen once every queued step has shown.
-    fn wordsOnScreenBeforeNextChunk(self: *const AssistantPacer) usize {
-        if (self.tail_slots.items.len == 0) return self.tail_words_shown;
-        return self.tail_slots.items[self.tail_slots.items.len - 1].chunk_words;
+    /// Stages a model chunk's tail, due once every committed byte enqueued
+    /// before this call has left `pending`. Appends to the bounded tail FIFO,
+    /// dropping the oldest on overflow (`tests/tla/assistant_stream/StreamTail.tla`
+    /// `NextFrameShowsAll`).
+    pub fn setTail(self: *AssistantPacer, alloc: Allocator, tail_id: u64) !void {
+        try self.appendTailSlot(alloc, .{ .id = tail_id, .released_target = self.enqueued_bytes });
     }
 
     fn appendTailSlot(self: *AssistantPacer, alloc: Allocator, slot: TailSlot) !void {
@@ -1138,87 +832,10 @@ pub const AssistantPacer = struct {
             );
         }
         try self.tail_slots.append(alloc, slot);
-        self.arrived_tail_steps += 1;
         debug_trace.logf("pacer", "slot_queued backlog={d}", .{self.tail_slots.items.len});
     }
 
-    /// Text with no step of its own reveals word by word too; the trace logs
-    /// each new word as a queued step, as a step's words are
-    /// (`tests/tla/drivers/assistant_stream/paced-trace.test.ts`).
-    fn traceWordsQueued(self: *const AssistantPacer, arrived: usize) void {
-        if (!debug_trace.isScopeEnabled("pacer")) return;
-        for (0..arrived) |index| {
-            debug_trace.logf("pacer", "slot_queued backlog={d}", .{self.prev_word_backlog + index + 1});
-        }
-    }
-
-    fn stampUnstampedTailSlots(self: *AssistantPacer, now_ns: i128) void {
-        for (self.tail_slots.items) |*slot| {
-            if (slot.arrived_ns == null) slot.arrived_ns = now_ns;
-        }
-    }
-
-    fn expiredTailSlotCount(self: *const AssistantPacer, now_ns: i128) usize {
-        var count: usize = 0;
-        for (self.tail_slots.items) |slot| {
-            const arrived_ns = slot.arrived_ns orelse break;
-            if (now_ns - arrived_ns >= reveal_age_cap_ns) {
-                count += 1;
-            } else {
-                break;
-            }
-        }
-        return count;
-    }
-
-    /// Makes `word_arrivals` hold `backlog` words: words that left the
-    /// backlog by another way than a reveal leave from its front, and words
-    /// that came arrived now. A word that finds the list full joins the
-    /// newest arrival, whose older time makes it show sooner, never later.
-    fn noteWordBacklog(self: *AssistantPacer, backlog: usize, now_ns: i128) void {
-        var held: usize = 0;
-        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| held += arrival.words;
-        if (held > backlog) {
-            self.dropOldestWords(held - backlog);
-        } else if (backlog > held) {
-            if (self.word_arrival_count == max_word_arrivals) {
-                self.word_arrivals[max_word_arrivals - 1].words += backlog - held;
-            } else {
-                self.word_arrivals[self.word_arrival_count] = .{ .words = backlog - held, .at_ns = now_ns };
-                self.word_arrival_count += 1;
-            }
-        }
-    }
-
-    fn dropOldestWords(self: *AssistantPacer, count: usize) void {
-        var left = count;
-        var dropped: usize = 0;
-        while (left > 0 and dropped < self.word_arrival_count) {
-            const arrival = &self.word_arrivals[dropped];
-            if (arrival.words > left) {
-                arrival.words -= left;
-                break;
-            }
-            left -= arrival.words;
-            dropped += 1;
-        }
-        const kept = self.word_arrival_count - dropped;
-        @memmove(self.word_arrivals[0..kept], self.word_arrivals[dropped..self.word_arrival_count]);
-        self.word_arrival_count = kept;
-    }
-
-    fn expiredWordCount(self: *const AssistantPacer, now_ns: i128) usize {
-        var count: usize = 0;
-        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| {
-            if (now_ns - arrival.at_ns < reveal_age_cap_ns) break;
-            count += arrival.words;
-        }
-        return count;
-    }
-
     pub fn dropTail(self: *AssistantPacer) void {
-        // The screen lets the tail go, so none of its words show.
-        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1227,11 +844,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-    }
-
-    /// The screen cleared the live tail, so none of its words show.
-    pub fn tailCleared(self: *AssistantPacer) void {
-        self.tail_words_shown = 0;
     }
 
     fn tailAt(self: *const AssistantPacer, index: usize) TailSlot {
@@ -1247,8 +859,16 @@ pub const AssistantPacer = struct {
         self.tail_slots.items.len = remaining;
     }
 
-    pub fn pause(_: *AssistantPacer, _: i128) void {}
+    pub fn pause(self: *AssistantPacer, _: i128) void {
+        self.reply_edge_this_tick = false;
+        self.finished_reply_awaits_tick = false;
+    }
 
+    /// The worker drains a finish before the pacer ticks, so the tick after
+    /// a finish that `deferFinish` refused marks the reply's edge.
+    pub fn noteImmediateFinish(self: *AssistantPacer, presentation: DeferredPresentation) void {
+        self.finished_reply_awaits_tick = presentation.completesReply();
+    }
     /// Rewrites the theme colors of the restore log and of the text not shown
     /// yet from `from` to `to`, as the transcript's retint does for the text
     /// already shown: one `theme_retint.Retint` pass reads the log and then
@@ -1302,41 +922,10 @@ pub const AssistantPacer = struct {
         return failure;
     }
 
-    fn resetRevealRate(self: *AssistantPacer) void {
-        self.last_reveal_ns = null;
-        self.last_tick_ns = null;
-        self.rate_samples.clearRetainingCapacity();
-        self.arrived_tail_steps = 0;
-        self.prev_word_backlog = 0;
-        self.word_arrival_count = 0;
-    }
-
-    fn pruneRateSamples(self: *AssistantPacer, now_ns: i128) void {
-        const cutoff_ns = now_ns - reveal_rate_window_ns;
-        var expired: usize = 0;
-        for (self.rate_samples.items) |sample| {
-            if (sample.at_ns > cutoff_ns) break;
-            expired += 1;
-        }
-        if (expired == 0) return;
-        const remaining = self.rate_samples.items.len - expired;
-        if (remaining > 0) {
-            @memmove(self.rate_samples.items[0..remaining], self.rate_samples.items[expired..]);
-        }
-        self.rate_samples.items.len = remaining;
-    }
-
-    fn recordRateSample(self: *AssistantPacer, alloc: Allocator, now_ns: i128, arrived: usize) !void {
-        self.pruneRateSamples(now_ns);
-        if (arrived == 0) return;
-        if (self.rate_samples.items.len >= max_rate_samples) {
-            _ = self.rate_samples.orderedRemove(0);
-        }
-        try self.rate_samples.append(alloc, .{ .at_ns = now_ns, .arrived = arrived });
-    }
-
-    fn currentWindowRate(self: *const AssistantPacer, now_ns: i128) f64 {
-        return windowRate(self.rate_samples.items, now_ns);
+    fn resetReplyEdge(self: *AssistantPacer) void {
+        self.reply_edge_this_tick = false;
+        self.finished_reply_awaits_tick = false;
+        self.has_revealed = false;
     }
 
     /// Drops text not yet shown, as when the answer it belongs to restarts.
@@ -1344,9 +933,9 @@ pub const AssistantPacer = struct {
     pub fn discardPendingText(self: *AssistantPacer) void {
         self.clearPending();
         self.dropTailWithText("discard_pending_text");
-        self.resetRevealRate();
         self.sgr = .{};
         self.restore_log.clear();
+        self.resetReplyEdge();
     }
 
     pub fn clear(self: *AssistantPacer, alloc: Allocator) void {
@@ -1362,9 +951,9 @@ pub const AssistantPacer = struct {
             self.deferred_presentation = null;
         }
         self.deferred_started_ns = null;
-        self.resetRevealRate();
         self.sgr = .{};
         self.restore_log.clear();
+        self.resetReplyEdge();
     }
 
     pub fn discardDeferredPresentationForVisualEpoch(
@@ -1382,49 +971,42 @@ pub const AssistantPacer = struct {
         self.dropTailWithText("visual_epoch");
         self.dropHeldModelCalls(alloc, "visual_epoch");
         self.deferred_started_ns = null;
-        self.resetRevealRate();
         self.sgr = .{};
         self.restore_log.clear();
+        self.resetReplyEdge();
     }
 
+    const DrainMode = enum { frame, boundary };
+
     pub fn tick(self: *AssistantPacer, alloc: Allocator, now_ns: i128, cb: TickCallbacks) !void {
-        const raw_tick_elapsed_ns: i128 = if (self.last_tick_ns) |prev| now_ns - prev else reveal_frame_ns;
-        const tick_elapsed_ns: i128 = std.math.clamp(raw_tick_elapsed_ns, reveal_frame_ns, reveal_max_tick_elapsed_ns);
-        defer self.last_tick_ns = now_ns;
+        self.reply_edge_this_tick = self.finished_reply_awaits_tick;
+        self.finished_reply_awaits_tick = false;
+        try self.drain(alloc, now_ns, cb, .frame);
+    }
 
-        self.stampUnstampedTailSlots(now_ns);
-        try self.showShownWordsAtOnce(cb);
-        const tail_count = self.tail_slots.items.len;
-        const emittable_len_at_entry = if (tail_count == 0 and self.pending.items.len > 0)
-            self.emittablePrefixLen()
-        else
-            0;
-        const word_backlog_at_entry = if (tail_count == 0 and emittable_len_at_entry > 0)
-            countPendingWords(self.pending.items[0..emittable_len_at_entry])
-        else
-            0;
+    pub fn flushPresentationAtBoundary(
+        self: *AssistantPacer,
+        alloc: Allocator,
+        now_ns: i128,
+        cb: TickCallbacks,
+    ) !void {
+        try self.drain(alloc, now_ns, cb, .boundary);
+    }
 
-        const arrived: usize = if (tail_count > 0 or self.arrived_tail_steps > 0)
-            self.arrived_tail_steps
-        else if (self.pending.items.len > 0)
-            word_backlog_at_entry -| self.prev_word_backlog
-        else
-            0;
-
-        const rate_for_reveal = self.currentWindowRate(now_ns);
-        try self.recordRateSample(alloc, now_ns, arrived);
-        // The arrivals are counted from here on, so a later step of this
-        // tick that fails does not count them again on the retry (FXC-4029).
-        self.arrived_tail_steps = 0;
-        if (tail_count == 0) {
-            self.traceWordsQueued(arrived);
-            self.noteWordBacklog(word_backlog_at_entry, now_ns);
-            self.prev_word_backlog = word_backlog_at_entry;
-        } else {
-            self.word_arrival_count = 0;
-        }
-
-        if (self.pending.items.len == 0 and tail_count == 0) {
+    /// Emits all currently complete bytes and due tail slots in chronological
+    /// order. Incomplete trailing UTF-8 or ANSI sequences stay buffered during
+    /// a normal frame and are neutralized at a presentation boundary or a
+    /// deferred turn finish. A failed emit or tail callback returns before
+    /// advancing past the failed item so the next call retries it cleanly.
+    fn drain(
+        self: *AssistantPacer,
+        alloc: Allocator,
+        now_ns: i128,
+        cb: TickCallbacks,
+        mode: DrainMode,
+    ) !void {
+        const initial_slots = self.tail_slots.items.len;
+        if (self.pending.items.len == 0 and initial_slots == 0) {
             self.writeHeldModelCalls(alloc, cb);
             self.fireDeferredFinish(now_ns, cb);
             return;
@@ -1434,155 +1016,83 @@ pub const AssistantPacer = struct {
             self.deferred_started_ns = now_ns;
         }
 
-        if (tail_count == 0 and emittable_len_at_entry == 0) {
-            if (self.deferred_presentation != null and self.pending.items.len > 0) {
-                try self.neutralizeIncompleteTail(cb);
-                self.writeHeldModelCalls(alloc, cb);
-                self.fireDeferredFinish(now_ns, cb);
-            }
-            return;
-        }
+        const close_incomplete = mode == .boundary or self.deferred_presentation != null;
+        var revealed_slots: usize = 0;
+        var emitted_any = false;
 
-        const reveal_elapsed_ns: i128 = if (self.last_reveal_ns) |prev| now_ns - prev else reveal_frame_ns;
-        if (reveal_elapsed_ns < reveal_frame_ns) return;
-
-        const finish_remaining_ns: ?i128 = if (self.deferred_presentation != null)
-            (self.deferred_started_ns.? + reveal_finish_window_ns) - now_ns
-        else
-            null;
-        const overflows_screen = backlogOverflowsScreen(self.pending.items, cb.screen_rows, cb.screen_cols);
-        if (tail_count > 0) {
-            const age_steps = self.expiredTailSlotCount(now_ns);
-            const plan = revealPlan(tail_count, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, age_steps);
-            const k = if (overflows_screen) tail_count else @min(tail_count, plan.steps);
-            if (k == 0) return;
-
-            const target_slot = self.tailAt(k - 1);
-            const wanted: usize = if (target_slot.released_target > self.released_bytes)
-                @min(self.pending.items.len, @as(usize, @intCast(target_slot.released_target - self.released_bytes)))
+        if (initial_slots > 0) {
+            const last_slot = self.tailAt(initial_slots - 1);
+            const wanted: usize = if (last_slot.released_target > self.released_bytes)
+                @min(self.pending.items.len, @as(usize, @intCast(last_slot.released_target - self.released_bytes)))
             else
                 0;
-            var emit_len = emittablePrefixLenInSlice(self.pending.items[0..wanted]);
-            if (emit_len == 0 and wanted > 0) {
-                // A multi-byte UTF-8 or ANSI sequence can straddle `released_target` when
-                // bytes arrive across `setTail`; emit that single unit once complete so tick does not stall.
-                emit_len = firstCompleteUnitLen(self.pending.items);
-            }
+            const emit_len = emittablePrefixLenCovering(self.pending.items, wanted);
             if (emit_len > 0) {
                 try self.emitLen(cb, emit_len);
+                emitted_any = true;
             }
-            if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
+            if (close_incomplete and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
                 try self.neutralizeIncompleteTail(cb);
+                emitted_any = true;
             }
 
             var due_count: usize = 0;
-            while (due_count < k and self.tailAt(due_count).released_target <= self.released_bytes) : (due_count += 1) {}
+            while (due_count < self.tail_slots.items.len and self.tailAt(due_count).released_target <= self.released_bytes) : (due_count += 1) {}
             if (due_count > 0) {
-                // The steps leave the queue, and the reveal is timed, only
-                // once the screen shows them, so a failed show is tried
-                // again (FXC-4029).
-                try self.showDueSlot(self.tailAt(due_count - 1), cb);
+                // The steps leave the queue only once the screen shows the
+                // newest due tail, so a failed show is tried again (FXC-4029).
+                try reportDueTailSlot(self.tailAt(due_count - 1), cb);
                 self.popOldestTails(due_count);
+                revealed_slots = due_count;
             }
-            if (emit_len > 0 or due_count > 0) {
-                self.last_reveal_ns = now_ns;
-                self.prev_word_backlog = 0;
+            if (mode == .boundary and self.tail_slots.items.len > 0) {
+                const unreached = self.tail_slots.items[self.tail_slots.items.len - 1];
                 debug_trace.logf(
                     "pacer",
-                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d} overflows_screen={d}",
-                    .{ k, tail_count, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null), @intFromBool(overflows_screen) },
+                    "tail slot dropped kind=tail_slot size={d} reason=boundary_unreached tail_id={d}",
+                    .{ self.tail_slots.items.len, unreached.id },
                 );
-            }
-        } else {
-            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
-            const k = if (overflows_screen) word_backlog_at_entry else @min(word_backlog_at_entry, plan.steps);
-            if (k == 0) return;
-
-            const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
-            if (emit_len > 0) {
-                // Only words that went out leave the backlog, so a failed
-                // emit leaves them queued with their arrival times.
-                try self.emitLen(cb, emit_len);
-                self.last_reveal_ns = now_ns;
-                self.prev_word_backlog = word_backlog_at_entry - k;
-                self.dropOldestWords(k);
-                debug_trace.logf(
-                    "pacer",
-                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d} overflows_screen={d}",
-                    .{ k, word_backlog_at_entry, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null), @intFromBool(overflows_screen) },
-                );
-            }
-            if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
-                try self.neutralizeIncompleteTail(cb);
+                self.tail_slots.clearRetainingCapacity();
             }
         }
+
+        if (self.tail_slots.items.len == 0 and self.pending.items.len > 0) {
+            const emit_len = self.emittablePrefixLen();
+            if (emit_len > 0) {
+                try self.emitLen(cb, emit_len);
+                emitted_any = true;
+            }
+            if (close_incomplete and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
+                try self.neutralizeIncompleteTail(cb);
+                emitted_any = true;
+            }
+        }
+
+        if (mode == .frame and (emitted_any or revealed_slots > 0)) {
+            self.reply_edge_this_tick = !self.has_revealed;
+            self.has_revealed = true;
+        }
+
+        if (revealed_slots > 0) {
+            debug_trace.logf(
+                "pacer",
+                "reveal k={d} backlog={d} finishing={d}",
+                .{ revealed_slots, initial_slots, @intFromBool(self.deferred_presentation != null) },
+            );
+        } else if (emitted_any and initial_slots == 0) {
+            debug_trace.logf(
+                "pacer",
+                "reveal k=1 backlog=1 finishing={d}",
+                .{@intFromBool(self.deferred_presentation != null)},
+            );
+        }
+
+        if (mode == .boundary) self.resetReplyEdge();
 
         if (self.pending.items.len == 0 and self.tail_slots.items.len == 0) {
             self.writeHeldModelCalls(alloc, cb);
             self.fireDeferredFinish(now_ns, cb);
         }
-    }
-
-    pub fn flushPresentationAtBoundary(
-        self: *AssistantPacer,
-        alloc: Allocator,
-        now_ns: i128,
-        cb: TickCallbacks,
-    ) !void {
-        if (self.pending.items.len > 0) {
-            switch (try self.emitPendingBlock(cb)) {
-                .drained => {},
-                .blocked => try self.neutralizeIncompleteTail(cb),
-            }
-        }
-        if (self.tail_slots.items.len > 0) {
-            const count = self.tail_slots.items.len;
-            const last_slot = self.tail_slots.items[count - 1];
-            if (last_slot.released_target <= self.released_bytes) {
-                // The steps leave the queue only once the screen shows the
-                // last, so a failed report is tried again (FXC-4029).
-                try reportDueTailSlot(last_slot, cb);
-                self.tail_words_shown = last_slot.chunk_words;
-            } else {
-                self.tail_words_shown = 0;
-                debug_trace.logf(
-                    "pacer",
-                    "tail slot dropped kind=tail_slot size={d} reason=boundary_unreached tail_id={d}",
-                    .{ count, last_slot.id },
-                );
-            }
-            self.tail_slots.clearRetainingCapacity();
-        }
-        self.writeHeldModelCalls(alloc, cb);
-        self.fireDeferredFinish(now_ns, cb);
-        self.resetRevealRate();
-    }
-
-    /// Committed text with no step after it, whose first words the shown tail
-    /// already showed, shows those words at once, as a chunk's text does
-    /// (`appendChunk`), so a line never types itself twice. It counts the
-    /// words and does not compare them: the worker commits the line the tail
-    /// showed, closed, so its first words are the tail's.
-    fn showShownWordsAtOnce(self: *AssistantPacer, cb: TickCallbacks) !void {
-        if (self.tail_slots.items.len > 0 or self.tail_words_shown == 0) return;
-        const emittable = self.pending.items[0..self.emittablePrefixLen()];
-        const shown_words = @min(self.tail_words_shown, countPendingWords(emittable));
-        const len = prefixBytesForWords(emittable, shown_words);
-        if (len == 0) return;
-        try self.emitLen(cb, len);
-        self.prev_word_backlog -|= shown_words;
-    }
-
-    /// Shows the due step's tail: cut while its chunk still reveals, whole at
-    /// the chunk's last step.
-    fn showDueSlot(self: *AssistantPacer, slot: TailSlot, cb: TickCallbacks) !void {
-        if (slot.cut_words) |words| {
-            if (cb.tail_cut_fn) |cut| try cut(cb.emit_ctx, slot.id, words);
-            self.tail_words_shown = words;
-            return;
-        }
-        try reportDueTailSlot(slot, cb);
-        self.tail_words_shown = slot.chunk_words;
     }
 
     fn reportDueTailSlot(tail: TailSlot, cb: TickCallbacks) !void {
@@ -1629,14 +1139,6 @@ pub const AssistantPacer = struct {
         self.held_calls.clearRetainingCapacity();
     }
 
-    fn emitPendingBlock(self: *AssistantPacer, cb: TickCallbacks) !FlushResult {
-        try self.emitCompletePrefix(cb);
-        if (self.pending.items.len == 0) {
-            return .drained;
-        }
-        return .blocked;
-    }
-
     fn neutralizeIncompleteTail(self: *AssistantPacer, cb: TickCallbacks) !void {
         const tail = self.pending.items;
         std.debug.assert(tail.len > 0);
@@ -1664,8 +1166,6 @@ pub const AssistantPacer = struct {
             );
         }
 
-        // The replacement replaces the screen's tail, as committed text does.
-        self.tail_words_shown = 0;
         self.clearPending();
         self.sgr = .{};
         self.restore_log.clear();
@@ -1676,7 +1176,7 @@ pub const AssistantPacer = struct {
             const started_ns = self.deferred_started_ns;
             self.deferred_presentation = null;
             self.deferred_started_ns = null;
-            self.resetRevealRate();
+            self.resetReplyEdge();
 
             var callback_presentation = presentation;
             if (callback_presentation.summary) |*summary| {
@@ -1695,7 +1195,7 @@ pub const AssistantPacer = struct {
                 return;
             };
             switch (result) {
-                .committed => {},
+                .committed => self.reply_edge_this_tick = presentation.completesReply(),
                 .presentation_failed => |err| debug_trace.logf(
                     "pacer",
                     "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -1703,12 +1203,6 @@ pub const AssistantPacer = struct {
                 ),
             }
         }
-    }
-
-    fn emitCompletePrefix(self: *AssistantPacer, cb: TickCallbacks) !void {
-        const i = self.emittablePrefixLen();
-        if (i == 0) return;
-        try self.emitLen(cb, i);
     }
 
     fn emitLen(self: *AssistantPacer, cb: TickCallbacks, len: usize) !void {
@@ -1726,9 +1220,6 @@ pub const AssistantPacer = struct {
         }
 
         try cb.emit_fn(cb.emit_ctx, self.pending.items[0..len]);
-        // Committed text replaces the screen's tail (`store.zig`
-        // `streamAssistantChunk`), so no tail word shows until a step does.
-        self.tail_words_shown = 0;
         self.updateSgrFromEmitted(self.pending.items[0..len]);
         self.consume(len);
     }
@@ -1738,8 +1229,17 @@ pub const AssistantPacer = struct {
     }
 
     fn emittablePrefixLenInSlice(bytes: []const u8) usize {
+        return emittablePrefixLenCovering(bytes, bytes.len);
+    }
+
+    /// Length of the longest complete ANSI/UTF-8 prefix of `bytes` whose final
+    /// unit starts before `target`. When a complete multi-byte UTF-8 or ANSI
+    /// sequence straddles `target`, the whole sequence is included so a tail
+    /// slot's byte target is reached without splitting the sequence.
+    fn emittablePrefixLenCovering(bytes: []const u8, target: usize) usize {
+        const limit = @min(target, bytes.len);
         var i: usize = 0;
-        while (i < bytes.len) {
+        while (i < limit) {
             const first = bytes[i];
             if (first == 0x1b) {
                 // Keep ANSI sequences atomic and hold incomplete tails for a later tick.
@@ -1758,33 +1258,7 @@ pub const AssistantPacer = struct {
     }
 
     fn firstCompleteUnitLen(bytes: []const u8) usize {
-        if (bytes.len == 0) return 0;
-        if (bytes[0] == 0x1b) {
-            const end = display_width.ansiSequenceEnd(bytes, 0);
-            if (end > 0 and display_width.ansiSequenceComplete(bytes, 0, end)) return end;
-            return 0;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch 1;
-        return if (len <= bytes.len) len else 0;
-    }
-
-    fn countPendingWords(emittable: []const u8) usize {
-        var count: usize = 0;
-        var pos: usize = 0;
-        while (pos < emittable.len) {
-            pos = display_width.nextWordPieceEndIgnoringAnsi(emittable, pos);
-            count += 1;
-        }
-        return count;
-    }
-
-    fn prefixBytesForWords(emittable: []const u8, word_count: usize) usize {
-        var pos: usize = 0;
-        var steps: usize = 0;
-        while (steps < word_count and pos < emittable.len) : (steps += 1) {
-            pos = display_width.nextWordPieceEndIgnoringAnsi(emittable, pos);
-        }
-        return pos;
+        return emittablePrefixLenCovering(bytes, 1);
     }
 
     fn updateSgrFromEmitted(self: *AssistantPacer, bytes: []const u8) void {
@@ -1816,8 +1290,6 @@ pub const AssistantPacer = struct {
 
     /// A tail shows the text before it, so it goes with that text.
     fn dropTailWithText(self: *AssistantPacer, reason: []const u8) void {
-        // The screen lets the tail go, so none of its words show.
-        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1850,8 +1322,6 @@ const TestCapture = struct {
     calls_at_finish: usize = 0,
     tail_ids: [16]u64 = undefined,
     tail_count: usize = 0,
-    cut_count: usize = 0,
-    last_cut_words: usize = 0,
 
     fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
@@ -1883,12 +1353,6 @@ const TestCapture = struct {
         self.tail_count += 1;
     }
 
-    fn tailCut(ctx: *anyopaque, _: u64, words: usize) anyerror!void {
-        const self: *TestCapture = @ptrCast(@alignCast(ctx));
-        self.cut_count += 1;
-        self.last_cut_words = words;
-    }
-
     fn callbacks(self: *TestCapture) TickCallbacks {
         return .{
             .emit_ctx = self,
@@ -1897,7 +1361,6 @@ const TestCapture = struct {
             .finish_fn = TestCapture.finish,
             .model_call_fn = TestCapture.modelCall,
             .tail_due_fn = TestCapture.tailDue,
-            .tail_cut_fn = TestCapture.tailCut,
         };
     }
 
@@ -1908,217 +1371,117 @@ const TestCapture = struct {
     }
 };
 
-test "one chunk's tail reveals a few words per frame, never fewer than the frame before, and ends whole" {
+test "complete paragraph, multi-word tail, and back-to-back ticks show immediately without timed word steps" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
-    const CutCapture = struct {
-        shown: usize = 0,
-        frames_with_new_words: usize = 0,
-        most_new_words: usize = 0,
-        whole: bool = false,
+    var cap = TestCapture{};
+    defer cap.deinit();
 
-        fn emit(_: *anyopaque, _: []const u8) anyerror!void {}
+    const paragraph = "I will check the project files before running the tests.\n";
+    try pacer.enqueue(alloc, paragraph);
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqualStrings(paragraph, cap.emitted.items);
+    try std.testing.expect(!pacer.hasPending());
+
+    // A second chunk arriving within the same frame window shows immediately too.
+    try pacer.enqueue(alloc, "Second chunk right away.\n");
+    try pacer.setTail(alloc, 1);
+    try pacer.tick(alloc, 1, cap.callbacks());
+    try std.testing.expectEqualStrings(paragraph ++ "Second chunk right away.\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a multi-word tail and following committed chunk each show whole in one tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTail(alloc, 1);
+    try std.testing.expectEqual(@as(usize, 1), pacer.tail_slots.items.len);
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
+    try std.testing.expect(!pacer.hasPending());
+
+    // The next chunk commits the whole line and updates the tail in one tick.
+    try pacer.enqueue(alloc, "one two three four five\n");
+    try pacer.setTail(alloc, 2);
+    try std.testing.expectEqual(@as(usize, 1), pacer.tail_slots.items.len);
+    try pacer.tick(alloc, 1, cap.callbacks());
+    try std.testing.expectEqualStrings("one two three four five\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "multiple chunks queued before one tick combine into one emit and report only the newest tail" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "one two three\n");
+    try pacer.setTail(alloc, 2);
+    try pacer.enqueue(alloc, "four five six\n");
+    try pacer.setTail(alloc, 3);
+
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqualStrings("one two three\nfour five six\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.emit_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 3), cap.tail_ids[0]);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "complete bytes enqueued after a tail emit after that tail in the same tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    const OrderCapture = struct {
+        events: [4]u8 = undefined,
+        len: usize = 0,
+        emitted: std.ArrayList(u8) = .empty,
+
+        fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events[self.len] = 'E';
+            self.len += 1;
+            try self.emitted.appendSlice(std.testing.allocator, text);
+        }
         fn finish(_: *anyopaque, _: DeferredPresentation) anyerror!FinishResult {
             return .committed;
         }
-        fn cut(ctx: *anyopaque, _: u64, words: usize) anyerror!void {
+        fn tailDue(ctx: *anyopaque, _: u64) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            try std.testing.expect(words >= self.shown);
-            if (words > self.shown) {
-                self.frames_with_new_words += 1;
-                self.most_new_words = @max(self.most_new_words, words - self.shown);
-            }
-            self.shown = words;
-        }
-        fn due(ctx: *anyopaque, _: u64) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.whole = true;
+            self.events[self.len] = 'T';
+            self.len += 1;
         }
     };
-    var capture = CutCapture{};
-    const cb = TickCallbacks{
-        .emit_ctx = &capture,
-        .emit_fn = CutCapture.emit,
-        .finish_ctx = &capture,
-        .finish_fn = CutCapture.finish,
-        .tail_due_fn = CutCapture.due,
-        .tail_cut_fn = CutCapture.cut,
+    var cap = OrderCapture{};
+    defer cap.emitted.deinit(alloc);
+    const cb: TickCallbacks = .{
+        .emit_ctx = &cap,
+        .emit_fn = OrderCapture.emit,
+        .finish_ctx = &cap,
+        .finish_fn = OrderCapture.finish,
+        .tail_due_fn = OrderCapture.tailDue,
     };
-    const chunk_words = 24;
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = chunk_words });
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cb);
 
-    try std.testing.expect(capture.whole);
-    try std.testing.expect(capture.frames_with_new_words >= 4);
-    try std.testing.expect(capture.most_new_words <= 8);
-}
+    try pacer.enqueue(alloc, "first ");
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "second\n");
 
-test "a chunk's text shows the words the tail before it showed at once, then the rest word by word" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    // The first chunk's open line shows three words.
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 3 });
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-
-    // The next chunk ends that line and adds two more words to it.
-    try pacer.enqueue(alloc, "one two three four five\n");
-    try pacer.setTailAt(alloc, 2, 0, .{ .words = 0 });
-    try std.testing.expectEqual(@as(usize, 3), pacer.tail_slots.items.len);
-    try std.testing.expectEqualStrings("one two three ", pacer.pending.items[0..@intCast(pacer.tail_slots.items[0].released_target - pacer.released_bytes)]);
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
-    try std.testing.expectEqualStrings("one two three four five\n", cap.emitted.items);
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
-}
-
-test "a chunk of many words queues at most 32 steps, its words in even groups" {
-    // The worker's per-word split, which this replaced, capped a chunk at
-    // 32 steps, so a long chunk did not reveal slower than it arrived.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    const chunk_words = 200;
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = chunk_words });
-    try std.testing.expectEqual(max_steps_per_chunk, pacer.tail_slots.items.len);
-    var previous: usize = 0;
-    for (pacer.tail_slots.items) |slot| {
-        const shown = slot.cut_words orelse slot.chunk_words;
-        try std.testing.expect(shown - previous <= @divCeil(chunk_words, max_steps_per_chunk));
-        previous = shown;
-    }
-    try std.testing.expectEqual(@as(usize, chunk_words), previous);
-}
-
-test "a chunk of many words after a shown tail queues at most 32 steps" {
-    // From #5423's ship gate: the step for the words the tail already
-    // showed was queued apart from the 32 groups, so the chunk took 33.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 3 });
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    for (0..101) |index| try text.print(alloc, "w{d} ", .{index});
-    try text.append(alloc, '\n');
-    try pacer.enqueue(alloc, text.items);
-    try pacer.setTailAt(alloc, 2, 0, .{ .words = 0 });
-    try std.testing.expect(pacer.tail_slots.items.len <= max_steps_per_chunk);
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
-    try std.testing.expectEqualStrings(text.items, cap.emitted.items);
-}
-
-test "a tail that the screen let go of leaves no words shown for the next chunk" {
-    // From #5423's deep review: after a tail showed whole, a block, a cancel,
-    // or committed text cleared it from the screen, but the pacer still
-    // counted its words as shown, so the next tail showed in one frame.
-    const alloc = std.testing.allocator;
-    const tail_words = 12;
-    for ([_]enum { drop_tail, clear, discard, committed_text }{ .drop_tail, .clear, .discard, .committed_text }) |release| {
-        errdefer std.debug.print("release {t}\n", .{release});
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = TestCapture{};
-        defer cap.deinit();
-        try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
-        const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-        switch (release) {
-            .drop_tail => pacer.dropTail(),
-            .clear => pacer.clear(alloc),
-            .discard => pacer.discardPendingText(),
-            .committed_text => {
-                try pacer.enqueue(alloc, "done\n");
-                _ = try drainPacerWithFrameTicks(&pacer, alloc, end_ns, cap.callbacks());
-            },
-        }
-        try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
-        try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
-    }
-}
-
-test "committed text whose words the tail showed shows at once when no step follows it" {
-    // From #5423's deep review: a block, such as a rule, holds the next
-    // tail until this text shows, and typing the shown words again cost a
-    // frame for each, so the held tail aged past its window and showed whole.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 12 });
-    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    const line = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
-    try pacer.enqueue(alloc, line ++ "\n");
-    try pacer.tick(alloc, end_ns, cap.callbacks());
-    try std.testing.expect(std.mem.startsWith(u8, cap.emitted.items, line));
-}
-
-test "a neutralized incomplete tail leaves no words shown for the next chunk" {
-    // From #5614's deep review: the replacement character that stands in for
-    // an incomplete sequence replaces the screen's tail, as committed text
-    // does, but the pacer still counted the tail's words as shown.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    const tail_words = 3;
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
-    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    try pacer.enqueue(alloc, "\xe2\x82");
-    try pacer.flushPresentationAtBoundary(alloc, end_ns, cap.callbacks());
-    try std.testing.expect(std.mem.endsWith(u8, cap.emitted.items, "\xef\xbf\xbd\x1b[0m"));
-    try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
-    try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
-}
-
-test "a tail of 8 KB or more shows whole in one step" {
-    // The worker's per-word split, which this replaced, did not split an
-    // open line this long, since each cut copies the line.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1500, .bytes = max_cut_tail_bytes });
-    try std.testing.expectEqual(@as(usize, 1), pacer.tail_slots.items.len);
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-}
-
-test "a chunk that adds no word to what its steps before it show takes no frame of its own" {
-    // From #5423's ship gate: a reply's commit, whose words its tail showed
-    // already, cost a frame more than on main, so its turn ended later and
-    // the next turn's events waited behind it.
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-
-    const tail_words = 3;
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
-    try pacer.enqueue(alloc, "one two three\n");
-    try pacer.setTailAt(alloc, 2, 0, .{ .words = 0 });
-    try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
-
-    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
-    try std.testing.expectEqualStrings("one two three\n", cap.emitted.items);
-    try std.testing.expect(@divFloor(end_ns, reveal_frame_ns) <= tail_words);
+    try pacer.tick(alloc, 0, cb);
+    try std.testing.expectEqualStrings("ETE", cap.events[0..cap.len]);
+    try std.testing.expectEqualStrings("first second\n", cap.emitted.items);
+    try std.testing.expect(!pacer.hasPending());
 }
 
 fn drainPacerWithFrameTicks(
@@ -2192,34 +1555,6 @@ test "presentation boundary emits the queued block before continuing" {
     try pacer.flushPresentationAtBoundary(alloc, 0, cap.callbacks());
     try std.testing.expectEqualStrings(paragraph, cap.emitted.items);
     try std.testing.expect(!pacer.hasPending());
-}
-
-test "a boundary waits only for a step that arrived within the reveal window" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    const now_ns: i128 = 10 * std.time.ns_per_s;
-    // The spec's 100 ms window, not the constant, so a change to the window
-    // fails here (FXC-4020).
-    const window_ns: i128 = 100 * std.time.ns_per_ms;
-
-    try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.enqueue(alloc, "text with no step ");
-    try std.testing.expect(pacer.boundaryWaits(now_ns));
-
-    try pacer.setTailAt(alloc, 1, now_ns - window_ns, .{ .words = 1 });
-    try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.enqueue(alloc, "\x1b[0m\n\n");
-    try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.enqueue(alloc, "text after the step ");
-    try std.testing.expect(pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 2, now_ns - window_ns, .{ .words = 1 });
-    try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    // A step that adds no word keeps the age of the step it joins.
-    try pacer.setTailAt(alloc, 3, now_ns, .{ .words = 1 });
-    try std.testing.expect(!pacer.boundaryWaits(now_ns));
-    try pacer.setTailAt(alloc, 4, now_ns - window_ns + 1, .{ .words = 2 });
-    try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 
 test "tick emits a complete UTF-8 block" {
@@ -2364,46 +1699,7 @@ test "presentation boundary preserves callback errors and pending bytes" {
     try std.testing.expectEqualStrings("\x1b[1", pacer.pending.items);
 }
 
-// FXC-3986, from #5553's deep review: a reveal of words with no tail slot
-// dropped their arrival times, moved the backlog on, and noted the reveal
-// before its emit. When the emit failed, the retry took the words for new
-// ones and waited a frame for a reveal that had not happened.
-test "a word reveal whose emit fails leaves the words as they were, so the retry shows them at once" {
-    const alloc = std.testing.allocator;
-    const Flaky = struct {
-        cap: TestCapture = .{},
-        fail: bool = false,
-
-        fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (self.fail) return error.InjectedEmitFailure;
-            try TestCapture.emit(&self.cap, text);
-        }
-    };
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var flaky = Flaky{};
-    defer flaky.cap.deinit();
-    const callbacks: TickCallbacks = .{ .emit_ctx = &flaky, .emit_fn = Flaky.emit, .finish_ctx = &flaky.cap, .finish_fn = TestCapture.finish };
-    try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n");
-    try pacer.tick(alloc, 0, callbacks);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
-
-    // The ten words left waited the age cap, so this tick shows them all,
-    // but its emit fails.
-    flaky.fail = true;
-    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, reveal_age_cap_ns, callbacks));
-    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 10, .at_ns = 0 }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
-    try std.testing.expectEqual(@as(usize, 10), pacer.prev_word_backlog);
-    try std.testing.expectEqual(@as(?i128, 0), pacer.last_reveal_ns);
-
-    // Less than a frame later, the retry shows them.
-    flaky.fail = false;
-    try pacer.tick(alloc, reveal_age_cap_ns + 4 * std.time.ns_per_ms, callbacks);
-    try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
-}
-
-/// A `TestCapture` whose emit, and whose tail callbacks, fail the next
+/// A `TestCapture` whose emit, and whose tail callback, fail the next
 /// `emit_fails` and `tail_fails` calls. Test helper.
 const FlakyCapture = struct {
     cap: TestCapture = .{},
@@ -2428,15 +1724,6 @@ const FlakyCapture = struct {
         try TestCapture.tailDue(&self.cap, tail_id);
     }
 
-    fn tailCut(ctx: *anyopaque, tail_id: u64, words: usize) anyerror!void {
-        const self: *FlakyCapture = @ptrCast(@alignCast(ctx));
-        if (self.tail_fails > 0) {
-            self.tail_fails -= 1;
-            return error.InjectedTailFailure;
-        }
-        try TestCapture.tailCut(&self.cap, tail_id, words);
-    }
-
     fn callbacks(self: *FlakyCapture) TickCallbacks {
         return .{
             .emit_ctx = self,
@@ -2444,100 +1731,114 @@ const FlakyCapture = struct {
             .finish_ctx = &self.cap,
             .finish_fn = TestCapture.finish,
             .tail_due_fn = FlakyCapture.tailDue,
-            .tail_cut_fn = FlakyCapture.tailCut,
         };
     }
 };
 
-/// The words the rate samples hold. Test helper.
-fn arrivedInRateSamples(pacer: *const AssistantPacer) usize {
-    var total: usize = 0;
-    for (pacer.rate_samples.items) |sample| total += sample.arrived;
-    return total;
-}
-
-// FXC-4029, from #5673's deep review: a tick that counted new words and then
-// failed its emit left `prev_word_backlog` behind, so each retry counted the
-// same words again, in the rate samples and in the trace, and the rate they
-// gave revealed words sooner.
-test "a word reveal whose emit fails on the tick its words arrive counts them once, however often it fails" {
+// FXC-3986 / FXC-4029: a failed emit leaves pending text untouched so the next
+// tick shows all of it in order without loss or timer delay.
+test "a reveal whose emit fails leaves pending bytes queued, and the retry shows them all immediately" {
     const alloc = std.testing.allocator;
-    const ms = std.time.ns_per_ms;
-    for ([_]usize{ 1, 3 }) |failures| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
-        defer alloc.free(root);
-        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "pacer.log" });
-        defer alloc.free(trace_path);
-        debug_trace.resetForTest();
-        defer debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, trace_path, "pacer");
-
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var flaky = FlakyCapture{ .emit_fails = failures };
-        defer flaky.cap.deinit();
-        try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n");
-        for (0..failures) |index| {
-            try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, @as(i128, @intCast(index)) * ms, flaky.callbacks()));
-            try std.testing.expectEqual(@as(usize, 12), pacer.prev_word_backlog);
-            try std.testing.expectEqual(@as(usize, 12), arrivedInRateSamples(&pacer));
-        }
-        // The retry shows the first two words, and a frame later the rate of
-        // 12 words, not of a count that grew with each failure, shows two more.
-        try pacer.tick(alloc, 4 * ms, flaky.callbacks());
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
-        try pacer.tick(alloc, 20 * ms, flaky.callbacks());
-        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
-        try std.testing.expectEqual(@as(usize, 12), arrivedInRateSamples(&pacer));
-
-        debug_trace.shutdown();
-        var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-        defer file.close(std.testing.io);
-        var read_buf: [4096]u8 = undefined;
-        var reader = file.reader(std.testing.io, &read_buf);
-        const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
-        defer alloc.free(trace);
-        try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, trace, "slot_queued"));
-    }
-}
-
-test "a word reveal whose emit fails after more words arrived counts only those words, once" {
-    const alloc = std.testing.allocator;
-    const ms = std.time.ns_per_ms;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
-    var flaky = FlakyCapture{};
+    var flaky = FlakyCapture{ .emit_fails = 2 };
     defer flaky.cap.deinit();
-    try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12 ");
-    try pacer.tick(alloc, 0, flaky.callbacks());
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
-    try std.testing.expectEqual(@as(usize, 10), pacer.prev_word_backlog);
 
-    try pacer.enqueue(alloc, "pb13 pb14 pb15 pb16 ");
-    flaky.emit_fails = 1;
-    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 16 * ms, flaky.callbacks()));
-    try std.testing.expectEqual(@as(usize, 14), pacer.prev_word_backlog);
-    try std.testing.expectEqual(@as(usize, 16), arrivedInRateSamples(&pacer));
-    try pacer.tick(alloc, 20 * ms, flaky.callbacks());
-    try std.testing.expectEqual(@as(usize, 16), arrivedInRateSamples(&pacer));
+    const text = "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n";
+    try pacer.enqueue(alloc, text);
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 0, flaky.callbacks()));
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 1, flaky.callbacks()));
+    try std.testing.expectEqualStrings(text, pacer.pending.items);
+
+    try pacer.tick(alloc, 2, flaky.callbacks());
+    try std.testing.expectEqualStrings(text, flaky.cap.emitted.items);
+    try std.testing.expect(!pacer.hasPending());
 }
 
-// FXC-4029: a tail step left the queue, and the reveal was timed, before the
-// screen showed it, so a failed show lost the step.
-test "a tail step whose show fails stays queued with its reveal untimed, and the retry shows it" {
+test "a failed emit followed by further arrivals retries all bytes in order without loss and fires deferred finish" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = FlakyCapture{ .emit_fails = 1 };
+    defer flaky.cap.deinit();
+
+    const turn = try makeAssistantTurn(alloc);
+    defer types.freeHistoryTurn(alloc, turn);
+
+    try pacer.enqueue(alloc, "first chunk ");
+    try pacer.setTail(alloc, 1);
+    try std.testing.expect(pacer.deferFinish(DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
+
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 0, flaky.callbacks()));
+    try std.testing.expectEqual(@as(usize, 0), flaky.cap.emitted.items.len);
+    try std.testing.expectEqual(@as(usize, 0), flaky.cap.tail_count);
+    try std.testing.expectEqual(@as(usize, 0), flaky.cap.finish_count);
+    try std.testing.expect(pacer.hasPending());
+
+    try pacer.enqueue(alloc, "second chunk\n");
+    try pacer.setTail(alloc, 2);
+
+    try pacer.tick(alloc, 1, flaky.callbacks());
+    try std.testing.expectEqualStrings("first chunk second chunk\n", flaky.cap.emitted.items);
+    try std.testing.expectEqualSlices(u64, &.{2}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
+    try std.testing.expectEqual(@as(usize, 1), flaky.cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a failed emit after a reported tail retries only the remaining bytes without re-reporting the tail" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    const FailSecondEmit = struct {
+        cap: TestCapture = .{},
+        emits: usize = 0,
+
+        fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.emits += 1;
+            if (self.emits == 2) return error.InjectedEmitFailure;
+            try TestCapture.emit(&self.cap, text);
+        }
+    };
+    var flaky = FailSecondEmit{};
+    defer flaky.cap.deinit();
+    const cb: TickCallbacks = .{
+        .emit_ctx = &flaky,
+        .emit_fn = FailSecondEmit.emit,
+        .finish_ctx = &flaky.cap,
+        .finish_fn = TestCapture.finish,
+        .tail_due_fn = TestCapture.tailDue,
+    };
+
+    try pacer.enqueue(alloc, "before ");
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "after ");
+
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, 0, cb));
+    try std.testing.expectEqualStrings("before ", flaky.cap.emitted.items);
+    try std.testing.expectEqualSlices(u64, &.{1}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
+    try std.testing.expectEqualStrings("after ", pacer.pending.items);
+    try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
+
+    try pacer.enqueue(alloc, "more\n");
+    try pacer.tick(alloc, 1, cb);
+    try std.testing.expectEqualStrings("before after more\n", flaky.cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), flaky.cap.tail_count);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+// FXC-4029: a tail step stays queued when showing it fails, and the retry shows it.
+test "a tail step whose show fails stays queued, and the retry shows it immediately" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
     var flaky = FlakyCapture{ .tail_fails = 1 };
     defer flaky.cap.deinit();
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
+    try pacer.setTail(alloc, 1);
     try std.testing.expectError(error.InjectedTailFailure, pacer.tick(alloc, 0, flaky.callbacks()));
     try std.testing.expectEqual(@as(usize, 1), pacer.tail_slots.items.len);
-    try std.testing.expectEqual(@as(?i128, null), pacer.last_reveal_ns);
 
-    try pacer.tick(alloc, 4 * std.time.ns_per_ms, flaky.callbacks());
+    try pacer.tick(alloc, 1, flaky.callbacks());
     try std.testing.expectEqualSlices(u64, &.{1}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
     try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
 }
@@ -2548,105 +1849,14 @@ test "a boundary whose tail report fails keeps the tail steps, and the retry rep
     defer pacer.deinit(alloc);
     var flaky = FlakyCapture{ .tail_fails = 1 };
     defer flaky.cap.deinit();
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
-    try pacer.setTailAt(alloc, 2, 0, .{ .words = 2 });
+    try pacer.setTail(alloc, 1);
+    try pacer.setTail(alloc, 2);
     try std.testing.expectError(error.InjectedTailFailure, pacer.flushPresentationAtBoundary(alloc, 0, flaky.callbacks()));
     try std.testing.expectEqual(@as(usize, 2), pacer.tail_slots.items.len);
 
     try pacer.flushPresentationAtBoundary(alloc, 0, flaky.callbacks());
     try std.testing.expectEqualSlices(u64, &.{2}, flaky.cap.tail_ids[0..flaky.cap.tail_count]);
     try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
-}
-
-// FXC-4029: the tail steps that arrived were cleared before the rate sample
-// that counts them was kept, so a failed sample lost them.
-test "tail steps that arrived stay counted when their rate sample cannot be kept" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = 1 });
-    try std.testing.expectEqual(@as(usize, 1), pacer.arrived_tail_steps);
-
-    var refusing = testing_allocator.OneShotFailure{ .child = alloc, .fail_index = 0 };
-    try std.testing.expectError(error.OutOfMemory, pacer.tick(refusing.allocator(), 0, cap.callbacks()));
-    try std.testing.expect(refusing.induced);
-    try std.testing.expectEqual(@as(usize, 1), pacer.arrived_tail_steps);
-
-    try pacer.tick(alloc, 0, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, 1), arrivedInRateSamples(&pacer));
-}
-
-// FXC-3986: the edge cases of the arrival times kept for words with no tail
-// slot.
-test "word arrivals past the list's size join the newest, whose older time shows them sooner, never later" {
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(std.testing.allocator);
-    // One word arrives each millisecond, 70 in all.
-    for (0..70) |index| pacer.noteWordBacklog(index + 1, @as(i128, @intCast(index)) * std.time.ns_per_ms);
-    try std.testing.expectEqual(max_word_arrivals, pacer.word_arrival_count);
-    try std.testing.expectEqual(WordArrival{ .words = 7, .at_ns = 63 * std.time.ns_per_ms }, pacer.word_arrivals[max_word_arrivals - 1]);
-    try std.testing.expectEqual(@as(usize, 63), pacer.expiredWordCount(62 * std.time.ns_per_ms + reveal_age_cap_ns));
-    try std.testing.expectEqual(@as(usize, 70), pacer.expiredWordCount(63 * std.time.ns_per_ms + reveal_age_cap_ns));
-}
-
-test "words that leave the backlog without a reveal leave the arrival list from its front" {
-    const ms = std.time.ns_per_ms;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(std.testing.allocator);
-    pacer.noteWordBacklog(3, 0);
-    pacer.noteWordBacklog(7, 10 * ms);
-    pacer.noteWordBacklog(12, 20 * ms);
-    // Six of the twelve leave: the first arrival's three and three of the
-    // second's four.
-    pacer.noteWordBacklog(6, 30 * ms);
-    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
-    // The same backlog notes nothing, and a larger one adds the new words.
-    pacer.noteWordBacklog(6, 40 * ms);
-    pacer.noteWordBacklog(8, 50 * ms);
-    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms }, .{ .words = 2, .at_ns = 50 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
-}
-
-test "a reveal drops its words from the front of the arrival list, across arrivals and past its end" {
-    const ms = std.time.ns_per_ms;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(std.testing.allocator);
-    pacer.noteWordBacklog(2, 0);
-    pacer.noteWordBacklog(5, 5 * ms);
-    pacer.noteWordBacklog(9, 10 * ms);
-    pacer.dropOldestWords(0);
-    try std.testing.expectEqual(@as(usize, 3), pacer.word_arrival_count);
-    // Two whole arrivals and one word of the third.
-    pacer.dropOldestWords(6);
-    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 3, .at_ns = 10 * ms }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
-    pacer.dropOldestWords(10);
-    try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
-}
-
-// An arrival time kept past them would make the next words show early.
-test "clear, discardPendingText, and a tick with a tail slot forget the word arrivals" {
-    const alloc = std.testing.allocator;
-    for ([_]enum { clear, discard_pending_text, tail_slot }{ .clear, .discard_pending_text, .tail_slot }) |reset| {
-        errdefer std.debug.print("reset {t}\n", .{reset});
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = TestCapture{};
-        defer cap.deinit();
-        try pacer.enqueue(alloc, "pa01 pa02 pa03 pa04 pa05 pa06 ");
-        try pacer.tick(alloc, 0, cap.callbacks());
-        try std.testing.expectEqual(@as(usize, 1), pacer.word_arrival_count);
-        switch (reset) {
-            .clear => pacer.clear(alloc),
-            .discard_pending_text => pacer.discardPendingText(),
-            .tail_slot => {
-                try pacer.setTailAt(alloc, 1, reveal_frame_ns, .{ .words = 1 });
-                try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
-                pacer.dropTail();
-            },
-        }
-        try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
-    }
 }
 
 test "deferred presentation failure clears deferred_presentation, traces, and does not fail tick" {
@@ -3296,22 +2506,34 @@ fn expectSameCellsOnRows(alloc: Allocator, want: []const u8, got: []const u8, ro
     }
 }
 
-/// Paces `reply` drawn in `themes[0]`, flips to the next theme at each tick
-/// of `flip_ticks`, as a live theme change does, with the transcript's retint
-/// of the text already shown, and returns what the transcript then holds.
-/// Caller owns the returned bytes. Test helper.
+/// Streams `reply` drawn in `themes[0]` across chunk ticks, flips to the next
+/// theme at each tick of `flip_ticks` while the rest of `reply` waits in
+/// `pending`, with the transcript's retint of the text already shown, and
+/// returns what the transcript then holds. Caller owns the returned bytes.
+/// Test helper.
 fn pacedAcrossFlips(alloc: Allocator, reply: []const u8, themes: []const shared_theme.Theme, flip_ticks: []const usize) ![]u8 {
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
     var cap = TestCapture{};
     defer cap.deinit();
     shared_theme.activate(themes[0]);
-    try pacer.enqueue(alloc, reply);
+    var future = try alloc.dupe(u8, reply);
+    defer alloc.free(future);
+    var pos: usize = 0;
     var now: i128 = 0;
     var flips: usize = 0;
     var tick: usize = 0;
-    while (flips < flip_ticks.len or pacer.hasPending()) : (tick += 1) {
+    while (flips < flip_ticks.len or pos < future.len or pacer.hasPending()) : (tick += 1) {
         if (tick > 5000) return error.TestUnexpectedResult;
+        if (pos < future.len) {
+            const is_last_flip = flips + 1 == flip_ticks.len and flip_ticks[flips] == tick;
+            const next_pos = if (is_last_flip or flips >= flip_ticks.len)
+                future.len
+            else
+                display_width.nextWordPieceEndIgnoringAnsi(future, pos);
+            try pacer.enqueue(alloc, future[pos..next_pos]);
+            pos = next_pos;
+        }
         while (flips < flip_ticks.len and flip_ticks[flips] == tick) : (flips += 1) {
             const from = themes[flips];
             const to = themes[flips + 1];
@@ -3322,6 +2544,13 @@ fn pacedAcrossFlips(alloc: Allocator, reply: []const u8, themes: []const shared_
                 defer alloc.free(retinted);
                 cap.emitted.clearRetainingCapacity();
                 try cap.emitted.appendSlice(std.testing.allocator, retinted);
+            }
+            if (pos < future.len) {
+                if (try theme_retint.rewrite(alloc, future[pos..], map)) |retinted_future| {
+                    alloc.free(future);
+                    future = retinted_future;
+                    pos = 0;
+                }
             }
             try pacer.retintForTheme(alloc, from, to);
         }
@@ -4390,12 +3619,15 @@ test "an attribute the text set apart from a slot's escape stays on after live f
     defer pacer.deinit(alloc);
     var cap = TestCapture{};
     defer cap.deinit();
+    const chunks = [_][]const u8{
+        "\x1b[1m" ++ headings[0] ++ "\x1b[3mwa wb wc wd we wf wg wh ",
+        "wi wj wk wl wm wn wo wp wq ",
+        "wr ws wt wu wv ww wx wy wz\x1b[23m\x1b[39m\x1b[22m",
+    };
     const words = "wa wb wc wd we wf wg wh wi wj wk wl wm wn wo wp wq wr ws wt wu wv ww wx wy wz";
-    try pacer.enqueue(alloc, "\x1b[1m" ++ headings[0] ++ "\x1b[3m" ++ words ++ "\x1b[23m\x1b[39m\x1b[22m");
     var now_ns: i128 = 0;
-    var tick: usize = 0;
-    while (tick <= 2 or pacer.hasPending()) : (tick += 1) {
-        if (tick > 1000) return error.TestUnexpectedResult;
+    for (chunks, 0..) |chunk, tick| {
+        try pacer.enqueue(alloc, chunk);
         // A flip before the second and the third tick, as the gate's sweep
         // found it: A to B, then B to C.
         if (tick == 1 or tick == 2) try flipThemeWhilePacing(alloc, &pacer, &cap, themes[tick - 1], themes[tick]);
@@ -5512,70 +4744,6 @@ test "a theme retint that changes the pending length makes the tail wait for all
     try expectNoSplitEscapeInEmits(&cap);
 }
 
-test "windowRate computes sliding-window arrival rate over reveal_rate_window_ns" {
-    const samples = [_]RateSample{
-        .{ .at_ns = 0, .arrived = 10 },
-        .{ .at_ns = 50 * std.time.ns_per_ms, .arrived = 4 },
-        .{ .at_ns = 100 * std.time.ns_per_ms, .arrived = 5 },
-        .{ .at_ns = 150 * std.time.ns_per_ms, .arrived = 3 },
-    };
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), windowRate(&.{}, 100 * std.time.ns_per_ms), 0.001);
-    // At 100ms, cutoff is 0ms so t=0 is excluded; t=50ms and t=100ms (9 steps) are inside.
-    try std.testing.expectApproxEqAbs(@as(f64, 90.0), windowRate(&samples, 100 * std.time.ns_per_ms), 0.001);
-    // At 150ms, t=50ms is excluded; t=100ms and t=150ms (8 steps) are inside.
-    try std.testing.expectApproxEqAbs(@as(f64, 80.0), windowRate(&samples, 150 * std.time.ns_per_ms), 0.001);
-    // After 300ms idle gap, all samples are outside the window.
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), windowRate(&samples, 450 * std.time.ns_per_ms), 0.001);
-}
-
-test "revealSteps computes backlog-proportional steps, rate-elapsed steps, and deadline finish steps" {
-    try std.testing.expectEqual(@as(usize, 0), revealSteps(0, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 0), revealSteps(0, 100.0, reveal_frame_ns, 0));
-
-    try std.testing.expectEqual(@as(usize, 1), revealSteps(1, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 1), revealSteps(6, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 4), revealSteps(20, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 160), revealSteps(1000, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 8), revealSteps(44, 0.0, reveal_frame_ns, null));
-    try std.testing.expectEqual(@as(usize, 15), revealSteps(44, 0.0, 32 * std.time.ns_per_ms, null));
-    try std.testing.expectEqual(@as(usize, 39), revealSteps(100, 1200.0, 32 * std.time.ns_per_ms, null));
-    try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 700.0, 100 * std.time.ns_per_ms, null));
-    // Deadline finish: rem=68ms -> frames_left=4 -> ceil(100/4)=25; rem<=0 releases all.
-    try std.testing.expectEqual(@as(usize, 25), revealSteps(100, 0.0, reveal_frame_ns, 68 * std.time.ns_per_ms));
-    try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 0.0, 32 * std.time.ns_per_ms, 0));
-    try std.testing.expectEqual(@as(usize, 100), revealSteps(100, 0.0, 32 * std.time.ns_per_ms, -5 * std.time.ns_per_ms));
-}
-
-test "rate matching drains 24-step burst at 218/s and backlog 134 at rate 0" {
-    // Burst of 24 steps with rate ~218/s drains in <= 7 ticks.
-    {
-        var backlog: usize = 24;
-        var ticks: usize = 0;
-        while (backlog > 0) : (ticks += 1) {
-            const k = revealSteps(backlog, 218.0, reveal_frame_ns, null);
-            try std.testing.expect(k >= 1);
-            backlog -= k;
-        }
-        try std.testing.expect(ticks <= 7);
-    }
-
-    // Backlog 134 at rate 0: window step starts at ceil(134 * 16 / 100) = 22 and drains monotonically.
-    {
-        try std.testing.expectEqual(@as(usize, 22), revealSteps(134, 0.0, reveal_frame_ns, null));
-        var backlog: usize = 134;
-        var ticks: usize = 0;
-        while (backlog > 0) : (ticks += 1) {
-            const k = revealSteps(backlog, 0.0, reveal_frame_ns, null);
-            try std.testing.expect(k >= 1);
-            backlog -= k;
-        }
-        try std.testing.expectEqual(@as(usize, 0), backlog);
-        try std.testing.expect(ticks > 0);
-    }
-
-    try std.testing.expectEqual(@as(usize, 0), revealSteps(0, 218.0, reveal_frame_ns, null));
-}
-
 test "hasPending is true with only tail slots queued" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
@@ -5602,11 +4770,7 @@ test "holdModelCall holds while only tail slots are queued and writes after they
 
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-    try std.testing.expectEqual(@as(usize, 0), cap.call_count);
-    try std.testing.expect(pacer.hasPending());
-
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[0]);
     try std.testing.expectEqual(@as(usize, 1), cap.call_count);
     try std.testing.expect(!pacer.hasPending());
 }
@@ -5623,50 +4787,219 @@ test "deferred finish waits while only tail slots are queued and fires after the
     const turn = try makeAssistantTurn(alloc);
     defer types.freeHistoryTurn(alloc, turn);
     try std.testing.expect(pacer.deferFinish(DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
+    try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
 
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
-    try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
-    try std.testing.expect(pacer.hasPending());
-
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
+    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[0]);
     try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
     try std.testing.expect(!pacer.hasPending());
 }
 
-test "tail FIFO paces multiple slots and reports only the k-th slot due" {
+test "a trailing newline finishes with the last tail, not a frame later" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "\n");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expect(pacer.reply_edge_this_tick);
+}
+
+test "a live stream emits trailing whitespace and styles after its latest tail in the same tick" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\n", "   ", "\x1b[0m" }) |trailing| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, "done\n");
+        try pacer.setTail(alloc, 1);
+        try pacer.enqueue(alloc, trailing);
+        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
+        try expected.appendSlice(alloc, "done\n");
+        try expected.appendSlice(alloc, trailing);
+        try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+        try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+        try std.testing.expect(pacer.reply_edge_this_tick);
+    }
+}
+
+test "a finishing reply ends with its last tail's trailing style reset" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "\x1b[0m");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n\x1b[0m", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a finishing reply never shows a cut escape after its last tail" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTail(alloc, 1);
+    try pacer.enqueue(alloc, "\n\x1b[");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n\n\xef\xbf\xbd\x1b[0m", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expect(pacer.reply_edge_this_tick);
+}
+
+test "a finishing reply with no tail shows its trailing style reset with its last word" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "done\n\x1b[0m", "done \x1b[0m", "done\x1b[0m\n" }) |reply| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, reply);
+        try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqualStrings(reply, cap.emitted.items);
+        try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expect(pacer.reply_edge_this_tick);
+    }
+}
+
+test "a finishing multi-word reply with no tail shows all words and marks its reply edge in one tick" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    const reply = "one two three four five six seven eight nine ten\x1b[0m";
+    try pacer.enqueue(alloc, reply);
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqualStrings(reply, cap.emitted.items);
+    try std.testing.expect(!pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(pacer.reply_edge_this_tick);
+}
+
+test "only a completed assistant reply marks its finish as a reply edge" {
+    const alloc = std.testing.allocator;
+    const Case = struct { presentation: DeferredPresentation, result: enum { committed, failed, callback_error }, edge: bool };
+    const cases = [_]Case{
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .committed, .edge = true },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .interrupted }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .terminal_outcome = .completed }, .result = .committed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .failed, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .result = .callback_error, .edge = false },
+    };
+    for (cases) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        const Finish = struct {
+            result: @TypeOf(case.result),
+            fn run(raw: *anyopaque, _: DeferredPresentation) !FinishResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return switch (self.result) {
+                    .committed => .committed,
+                    .failed => .{ .presentation_failed = error.InjectedPresentationFailure },
+                    .callback_error => error.InjectedPresentationCallbackError,
+                };
+            }
+        };
+        var finish = Finish{ .result = case.result };
+        var callbacks = cap.callbacks();
+        callbacks.finish_ctx = &finish;
+        callbacks.finish_fn = Finish.run;
+        // The first chunk is out, so only the finish can mark this tick.
+        try pacer.enqueue(alloc, "first ");
+        try pacer.tick(alloc, 0, callbacks);
+        try pacer.enqueue(alloc, "done");
+        try std.testing.expect(pacer.deferFinish(case.presentation));
+        try pacer.tick(alloc, reveal_frame_ns, callbacks);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
+    }
+}
+
+test "a pause ends the reply edge of the tick before it" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "first ");
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expect(pacer.reply_edge_this_tick);
+    pacer.pause(reveal_frame_ns);
+    try std.testing.expect(!pacer.reply_edge_this_tick);
+}
+
+test "a reply that finished with nothing to pace marks only the next tick as its edge" {
+    const alloc = std.testing.allocator;
+    const Case = struct { presentation: DeferredPresentation, pause_first: bool, edge: bool };
+    const cases = [_]Case{
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .pause_first = false, .edge = true },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .interrupted }, .pause_first = false, .edge = false },
+        .{ .presentation = .{ .terminal_outcome = .completed }, .pause_first = false, .edge = false },
+        .{ .presentation = .{ .is_assistant = true, .terminal_outcome = .completed }, .pause_first = true, .edge = false },
+    };
+    for (cases) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try std.testing.expect(!pacer.deferFinish(case.presentation));
+        pacer.noteImmediateFinish(case.presentation);
+        if (case.pause_first) pacer.pause(0);
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
+        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        try std.testing.expect(!pacer.reply_edge_this_tick);
+        try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+    }
+}
+
+test "tail FIFO drains all queued slots in one tick and reports only the newest slot due" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
     var cap = TestCapture{};
     defer cap.deinit();
 
-    const k1 = revealSteps(7, 0.0, reveal_frame_ns, null);
     for (1..8) |step| {
         try pacer.enqueue(alloc, "w ");
         try pacer.setTail(alloc, step);
     }
 
     try pacer.tick(alloc, 0, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, k1 * 2), cap.emitted.items.len);
+    try std.testing.expectEqual(@as(usize, 7 * 2), cap.emitted.items.len);
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, k1), cap.tail_ids[0]);
-    try std.testing.expectEqual(7 - k1, pacer.tail_slots.items.len);
-
-    // Below frame threshold: releases nothing.
-    try pacer.tick(alloc, reveal_frame_ns - 1, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, k1 * 2), cap.emitted.items.len);
-    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-
-    // At frame threshold: releases k2 steps according to revealSteps(remaining, windowRate, frame).
-    const k2 = revealSteps(pacer.tail_slots.items.len, pacer.currentWindowRate(reveal_frame_ns), reveal_frame_ns, null);
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
-    try std.testing.expectEqual(@as(usize, (k1 + k2) * 2), cap.emitted.items.len);
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, k1 + k2), cap.tail_ids[1]);
+    try std.testing.expectEqual(@as(u64, 7), cap.tail_ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
+    try std.testing.expect(!pacer.hasPending());
 }
 
 test "tail FIFO overflow drops the oldest slot" {
@@ -5682,7 +5015,7 @@ test "tail FIFO overflow drops the oldest slot" {
     try std.testing.expectEqual(@as(u64, max_tail_slots + 2), pacer.tailAt(max_tail_slots - 1).id);
 }
 
-test "without tail slots, tick releases whole words at revealSteps pace" {
+test "without tail slots, tick releases all queued words in one tick" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -5690,236 +5023,16 @@ test "without tail slots, tick releases whole words at revealSteps pace" {
     defer cap.deinit();
 
     const words = [_][]const u8{ "one ", "two ", "three ", "four ", "five ", "six ", "seven " };
-    for (words) |w| try pacer.enqueue(alloc, w);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    for (words) |w| {
+        try pacer.enqueue(alloc, w);
+        try expected.appendSlice(alloc, w);
+    }
 
-    const k1 = revealSteps(words.len, 0.0, reveal_frame_ns, null);
     try pacer.tick(alloc, 0, cap.callbacks());
-    var expected_len: usize = 0;
-    for (words[0..k1]) |w| expected_len += w.len;
-    try std.testing.expectEqual(expected_len, cap.emitted.items.len);
-    try std.testing.expect(pacer.hasPending());
-
-    const k2 = revealSteps(words.len - k1, pacer.currentWindowRate(reveal_frame_ns), reveal_frame_ns, null);
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
-    for (words[k1 .. k1 + k2]) |w| expected_len += w.len;
-    try std.testing.expectEqual(expected_len, cap.emitted.items.len);
-}
-
-/// Each queued step's age in reveals, oldest first, as the trace check of
-/// `tests/tla/assistant_stream/StreamTailTrace.tla` reads a run. Test helper.
-const RevealAges = struct {
-    ages: [64]usize = undefined,
-    len: usize = 0,
-
-    fn queue(self: *RevealAges, count: usize) void {
-        for (0..count) |_| {
-            self.ages[self.len] = 0;
-            self.len += 1;
-        }
-    }
-
-    /// Fails unless a reveal of `k` queued steps keeps `RevealInBounds`: at
-    /// least ceil(backlog / W), at least the steps that waited W - 1
-    /// reveals, and at most the backlog. Then the rest wait one reveal more.
-    fn reveal(self: *RevealAges, k: usize) !void {
-        // The spec's W, as the paced-trace driver's `StreamTailTrace.cfg`
-        // sets it, not the constant, so the check does not move with the
-        // pacer (FXC-4020).
-        const w: usize = 7;
-        var expired: usize = 0;
-        for (self.ages[0..self.len]) |age| {
-            if (age < w - 1) break;
-            expired += 1;
-        }
-        try std.testing.expect(k <= self.len);
-        try std.testing.expect(k >= @divCeil(self.len, w));
-        try std.testing.expect(k >= expired);
-        @memmove(self.ages[0 .. self.len - k], self.ages[k..self.len]);
-        self.len -= k;
-        for (self.ages[0..self.len]) |*age| age.* += 1;
-    }
-};
-
-test "words with no tail slot show by their seventh reveal, as StreamTail.tla's age cap says, also when the frame timer fires just short of a frame" {
-    // FXC-3823: paced-trace fixture (b) broke `RevealInBounds` under load. A
-    // frame tick that came 15.9 ms after a reveal waited for the next wake,
-    // the burst's rate left its 100 ms window, and words with no tail slot
-    // had no age cap, so the last two waited eight reveals.
-    const alloc = std.testing.allocator;
-    const burst = "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n";
-    const Reveal = struct { at_us: i128, k: usize };
-    var regular: [14]i128 = undefined;
-    for (&regular, 0..) |*at, index| at.* = @as(i128, @intCast(index)) * 16_000;
-    var short_frames: [24]i128 = undefined;
-    for (0..12) |index| {
-        const reveal_us = @as(i128, @intCast(index)) * (15_900 + 13_000);
-        short_frames[2 * index] = reveal_us;
-        short_frames[2 * index + 1] = reveal_us + 15_900;
-    }
-    const Schedule = struct { name: []const u8, ticks_us: []const i128, reveals: []const Reveal };
-    for ([_]Schedule{
-        // One tick a frame: the same reveals as before the age cap.
-        .{ .name = "one tick a frame", .ticks_us = &regular, .reveals = &.{
-            .{ .at_us = 0, .k = 2 },      .{ .at_us = 16_000, .k = 2 }, .{ .at_us = 32_000, .k = 2 },
-            .{ .at_us = 48_000, .k = 2 }, .{ .at_us = 64_000, .k = 2 }, .{ .at_us = 80_000, .k = 2 },
-        } },
-        // The frame timer fires 15.9 ms after each reveal, and the next wake
-        // comes 13 ms later: the words that waited 96 ms show at once.
-        .{ .name = "timer short of a frame", .ticks_us = &short_frames, .reveals = &.{
-            .{ .at_us = 0, .k = 2 },      .{ .at_us = 28_900, .k = 2 },  .{ .at_us = 57_800, .k = 2 },
-            .{ .at_us = 86_700, .k = 2 }, .{ .at_us = 115_600, .k = 4 },
-        } },
-    }) |schedule| {
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = TestCapture{};
-        defer cap.deinit();
-        try pacer.enqueue(alloc, burst);
-        var ages = RevealAges{};
-        ages.queue(12);
-        var reveals: [12]Reveal = undefined;
-        var reveal_count: usize = 0;
-        var shown: usize = 0;
-        errdefer std.debug.print("{s}: reveal {d}\n", .{ schedule.name, reveal_count + 1 });
-        for (schedule.ticks_us) |at_us| {
-            try pacer.tick(alloc, at_us * std.time.ns_per_us, cap.callbacks());
-            const now_shown = std.mem.count(u8, cap.emitted.items, "pb");
-            if (now_shown == shown) continue;
-            try ages.reveal(now_shown - shown);
-            reveals[reveal_count] = .{ .at_us = at_us, .k = now_shown - shown };
-            reveal_count += 1;
-            shown = now_shown;
-        }
-        try std.testing.expectEqual(@as(usize, 12), shown);
-        try std.testing.expectEqualSlices(Reveal, schedule.reveals, reveals[0..reveal_count]);
-    }
-}
-
-test "a tail slot that waited six frames shows on this reveal, as StreamTail.tla's age cap says" {
-    // FXC-3823: the cap was the 100 ms drain window, a frame past W - 1
-    // reveals, so at one reveal a frame a slot that waited six reveals,
-    // 96 ms, could stay hidden on its seventh.
-    const alloc = std.testing.allocator;
-    const now_ns: i128 = 10 * std.time.ns_per_s;
-    // The spec's numbers, not the constants, so a change to the cap fails
-    // here (FXC-3861).
-    for ([_]struct { waited_ns: i128, shown: u64 }{
-        .{ .waited_ns = 96 * std.time.ns_per_ms, .shown = 3 },
-        .{ .waited_ns = 80 * std.time.ns_per_ms, .shown = 1 },
-    }) |case| {
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = StepJumpCapture{};
-        // A tail that grows by a word each time, so each is a step of its own.
-        for (1..4) |id| try pacer.setTailAt(alloc, id, now_ns - case.waited_ns, .{ .words = id });
-        try pacer.tick(alloc, now_ns, cap.callbacks());
-        try std.testing.expectEqual(case.shown, cap.last_tail_id);
-    }
-}
-
-test "every reveal of words with no tail slot stays inside the window, rate, and cap terms" {
-    // FXC-3861, from #5553's gate: words left in the arrival list after a
-    // reveal, or every word stamped with the first arrival, passed every
-    // other test and showed more words than any term allows.
-    const alloc = std.testing.allocator;
-    var reply: [100 * 5]u8 = undefined;
-    for (0..100) |index| _ = try std.mem.print(reply[index * 5 ..][0..5], "w{d:0>3} ", .{index});
-    for ([_]RevealClock{ .frame, .short, .random }) |clock| {
-        const seeds: u64 = if (clock == .random) 20 else 1;
-        for (1..seeds + 1) |seed| {
-            var prng = std.Random.DefaultPrng.init(seed);
-            for ([_]usize{ 6, 12, 24, 48, 64, 100 }) |words| {
-                for (1..6) |parts| {
-                    if (words == 6 and parts > 1) continue;
-                    try expectRevealsInTerms(alloc, &reply, words, parts, clock, prng.random());
-                }
-            }
-        }
-    }
-}
-
-/// When a test ticks the pacer: once a frame; 15.9 ms after a reveal and
-/// 13 ms after any other tick, as a frame timer that fires just short of a
-/// frame; or 5 to 60 ms apart. Test helper.
-const RevealClock = enum { frame, short, random };
-
-/// Sends `words` of `reply`, five-byte words, in `parts` parts, ticks the
-/// pacer by `clock`, and fails on a reveal outside StreamTail.tla's terms,
-/// with its numbers: 16 ms frames, a 100 ms window, and a 96 ms cap,
-/// counted from the tick that first saw a word. A reveal shows at least the
-/// window term and the words that waited the cap, and at most the largest
-/// of the window, rate, and cap terms. Test helper.
-fn expectRevealsInTerms(alloc: Allocator, reply: []const u8, words: usize, parts: usize, clock: RevealClock, random: std.Random) !void {
-    const ms = std.time.ns_per_ms;
-    const frame_ns: i128 = 16 * ms;
-    const window_ns: i128 = 100 * ms;
-    const cap_ns: i128 = 96 * ms;
-    var part_at: [5]i128 = undefined;
-    for (part_at[0..parts], 0..) |*at, index| at.* = if (parts == 1)
-        0
-    else if (clock == .random)
-        @as(i128, random.intRangeAtMost(u8, 0, 150)) * ms
-    else
-        @as(i128, @intCast(index)) * 25 * ms;
-    sort_utils.sort(i128, part_at[0..parts], {}, std.sort.asc(i128));
-
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-    var seen_ns: [100]i128 = undefined;
-    var sent: usize = 0;
-    var next_part: usize = 0;
-    var shown: usize = 0;
-    var now_ns: i128 = 0;
-    var last_tick_ns: ?i128 = null;
-    var last_reveal_ns: ?i128 = null;
-    while (shown < words) {
-        try std.testing.expect(now_ns < 10 * std.time.ns_per_s);
-        while (next_part < parts and part_at[next_part] <= now_ns) : (next_part += 1) {
-            const end = if (next_part + 1 == parts) words else (next_part + 1) * (words / parts);
-            try pacer.enqueue(alloc, reply[sent * 5 .. end * 5]);
-            for (seen_ns[sent..end]) |*at| at.* = now_ns;
-            sent = end;
-        }
-
-        const backlog = sent - shown;
-        const elapsed_ns = std.math.clamp(if (last_tick_ns) |at| now_ns - at else frame_ns, frame_ns, std.time.ns_per_s);
-        var recent: usize = 0;
-        var waited: usize = 0;
-        for (seen_ns[0..sent], 0..) |at, index| {
-            if (at < now_ns and at > now_ns - window_ns) recent += 1;
-            if (index >= shown and now_ns - at >= cap_ns) waited += 1;
-        }
-        const window_term: usize = @intCast(@min(@as(i128, @intCast(backlog)), @divCeil(@as(i128, @intCast(backlog)) * elapsed_ns, window_ns)));
-        const ns_per_s: f64 = @floatFromInt(std.time.ns_per_s);
-        const rate_per_s = @as(f64, @floatFromInt(recent)) / (@as(f64, @floatFromInt(window_ns)) / ns_per_s);
-        const rate_term: usize = @intFromFloat(@min(@as(f64, @floatFromInt(backlog)), @ceil(rate_per_s * (@as(f64, @floatFromInt(elapsed_ns)) / ns_per_s))));
-        const cap_term = @min(backlog, waited);
-        const may_reveal = if (last_reveal_ns) |at| now_ns - at >= frame_ns else true;
-
-        try pacer.tick(alloc, now_ns, cap.callbacks());
-        const k = std.mem.count(u8, cap.emitted.items, "w") - shown;
-        errdefer std.debug.print(
-            "{t} {d} words in {d} parts, tick at {d} us: showed {d} of {d}; window {d}, rate {d}, cap {d}\n",
-            .{ clock, words, parts, @divFloor(now_ns, std.time.ns_per_us), k, backlog, window_term, rate_term, cap_term },
-        );
-        if (backlog == 0 or !may_reveal) {
-            try std.testing.expectEqual(@as(usize, 0), k);
-        } else {
-            try std.testing.expect(k >= @max(window_term, cap_term));
-            try std.testing.expect(k <= @max(@max(window_term, rate_term), cap_term));
-        }
-
-        shown += k;
-        if (k > 0) last_reveal_ns = now_ns;
-        last_tick_ns = now_ns;
-        now_ns += switch (clock) {
-            .frame => frame_ns,
-            .short => if (k > 0) 15_900 * std.time.ns_per_us else 13 * ms,
-            .random => @as(i128, random.intRangeAtMost(u32, 5_000, 60_000)) * std.time.ns_per_us,
-        };
-    }
+    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+    try std.testing.expect(!pacer.hasPending());
 }
 
 fn appendReplyLines(alloc: Allocator, pacer: *AssistantPacer, out: *std.ArrayList(u8), count: usize) !void {
@@ -5931,25 +5044,27 @@ fn appendReplyLines(alloc: Allocator, pacer: *AssistantPacer, out: *std.ArrayLis
     }
 }
 
-test "a backlog with more lines than the screen shows is revealed in one tick" {
+test "a backlog of any size, short or multi-screen, is revealed in one tick" {
     const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-    var expected: std.ArrayList(u8) = .empty;
-    defer expected.deinit(alloc);
-    try appendReplyLines(alloc, &pacer, &expected, 50);
+    for ([_]usize{ 10, 50 }) |line_count| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
+        try appendReplyLines(alloc, &pacer, &expected, line_count);
+        try pacer.setTail(alloc, 1);
 
-    var cb = cap.callbacks();
-    cb.screen_rows = 40;
-    cb.screen_cols = 80;
-    try pacer.tick(alloc, 0, cb);
-    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
-    try std.testing.expect(!pacer.hasPendingText());
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
+        try std.testing.expect(!pacer.hasPending());
+        try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+        try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
+    }
 }
 
-test "a chunk whose text holds more lines than the screen shows is due in one tick" {
+test "a long wrapped paragraph is revealed in one tick" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
     defer pacer.deinit(alloc);
@@ -5957,336 +5072,13 @@ test "a chunk whose text holds more lines than the screen shows is due in one ti
     defer cap.deinit();
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(alloc);
-    try appendReplyLines(alloc, &pacer, &expected, 50);
-    try pacer.setTailAt(alloc, 1, 0, .{ .words = AssistantPacer.countPendingWords(expected.items) });
-
-    var cb = cap.callbacks();
-    cb.screen_rows = 40;
-    cb.screen_cols = 80;
-    try pacer.tick(alloc, reveal_frame_ns, cb);
-    try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
-    try std.testing.expect(!pacer.hasTail());
-    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
-}
-
-test "a paragraph that wraps past the screen's rows is revealed in one tick" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-    var expected: std.ArrayList(u8) = .empty;
-    defer expected.deinit(alloc);
-    // 500 words of 6 cells wrap to 38 rows of 80 columns, with no line break.
     for (0..500) |_| try expected.appendSlice(alloc, "words ");
     try expected.appendSlice(alloc, "end\n");
     try pacer.enqueue(alloc, expected.items);
 
-    var cb = cap.callbacks();
-    cb.screen_rows = 30;
-    cb.screen_cols = 80;
-    try pacer.tick(alloc, 0, cb);
+    try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expectEqualStrings(expected.items, cap.emitted.items);
-    try std.testing.expect(!pacer.hasPendingText());
-}
-
-test "a backlog that fits on the screen keeps its word-by-word reveal" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = TestCapture{};
-    defer cap.deinit();
-    var lines: std.ArrayList(u8) = .empty;
-    defer lines.deinit(alloc);
-    try appendReplyLines(alloc, &pacer, &lines, 10);
-
-    var cb = cap.callbacks();
-    cb.screen_rows = 40;
-    cb.screen_cols = 80;
-    try pacer.tick(alloc, 0, cb);
-    try std.testing.expect(cap.emitted.items.len > 0);
-    try std.testing.expect(pacer.hasPendingText());
-}
-
-const StepJumpCapture = struct {
-    reveals: usize = 0,
-    last_tail_id: u64 = 0,
-    max_jump: u64 = 0,
-
-    fn emit(_: *anyopaque, _: []const u8) anyerror!void {}
-
-    fn finish(_: *anyopaque, _: DeferredPresentation) anyerror!FinishResult {
-        return .committed;
-    }
-
-    fn tailDue(ctx: *anyopaque, tail_id: u64) anyerror!void {
-        const self: *StepJumpCapture = @ptrCast(@alignCast(ctx));
-        const jump = tail_id - self.last_tail_id;
-        if (jump > self.max_jump) self.max_jump = jump;
-        self.last_tail_id = tail_id;
-        self.reveals += 1;
-    }
-
-    fn callbacks(self: *StepJumpCapture) TickCallbacks {
-        return .{
-            .emit_ctx = self,
-            .emit_fn = StepJumpCapture.emit,
-            .finish_ctx = self,
-            .finish_fn = StepJumpCapture.finish,
-            .tail_due_fn = StepJumpCapture.tailDue,
-        };
-    }
-};
-
-test "after 300ms idle gap, burst of 44 steps caps first reveal at 8 when rate has decayed" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = StepJumpCapture{};
-
-    var next_id: u64 = 1;
-    try pacer.setTail(alloc, next_id);
-    next_id += 1;
-    try pacer.tick(alloc, 0, cap.callbacks());
-    try std.testing.expectEqual(@as(u64, 1), cap.last_tail_id);
-
-    // Seed an active rate (> 30/s) so the 300ms idle gap exercises window expiry.
-    var t_ms: i128 = 16;
-    while (t_ms <= 64) : (t_ms += 16) {
-        for (0..2) |_| {
-            try pacer.setTail(alloc, next_id);
-            next_id += 1;
-        }
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expect(pacer.currentWindowRate(t_ms * std.time.ns_per_ms) > 30.0);
-
-    // 300ms of idle 8ms ticks expire all samples from the 100ms window.
-    const idle_end_ms = t_ms + 300;
-    while (t_ms <= idle_end_ms) : (t_ms += 8) {
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expect(pacer.currentWindowRate((idle_end_ms + 8) * std.time.ns_per_ms) < 30.0);
-
-    cap.max_jump = 0;
-    const prev_reveals = cap.reveals;
-    const base_id = cap.last_tail_id;
-    for (0..44) |_| {
-        try pacer.setTail(alloc, next_id);
-        next_id += 1;
-    }
-    try pacer.tick(alloc, (idle_end_ms + 8) * std.time.ns_per_ms, cap.callbacks());
-    const first_jump = cap.last_tail_id - base_id;
-    try std.testing.expect(first_jump >= 1 and first_jump <= 8);
-    try std.testing.expect(pacer.tail_slots.items.len > 0);
-
-    var drain_ms = idle_end_ms + 8;
-    while (pacer.tail_slots.items.len > 0) {
-        drain_ms += 16;
-        try pacer.tick(alloc, drain_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expectEqual(next_id - 1, cap.last_tail_id);
-    try std.testing.expect(cap.reveals - prev_reveals > 1);
-}
-
-test "steady 85 steps/s keeps backlog bounded across 8ms, 16ms, and 32ms ticks" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct {
-        tick_ms: i128,
-        total_ticks: usize,
-        settle_after: usize,
-        max_backlog: usize,
-    }{
-        .{ .tick_ms = 8, .total_ticks = 120, .settle_after = 25, .max_backlog = 2 },
-        .{ .tick_ms = 16, .total_ticks = 80, .settle_after = 10, .max_backlog = 2 },
-        .{ .tick_ms = 32, .total_ticks = 100, .settle_after = 10, .max_backlog = 4 },
-    };
-    for (cases) |case| {
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = StepJumpCapture{};
-
-        var next_id: u64 = 1;
-        var accum: f64 = 0.0;
-        const per_tick: f64 = 85.0 * (@as(f64, @floatFromInt(case.tick_ms)) / 1000.0);
-        for (0..case.total_ticks) |idx| {
-            accum += per_tick;
-            const arrived: usize = @intFromFloat(@floor(accum));
-            accum -= @floatFromInt(arrived);
-            for (0..arrived) |_| {
-                try pacer.setTail(alloc, next_id);
-                next_id += 1;
-            }
-            try pacer.tick(alloc, @as(i128, @intCast(idx)) * case.tick_ms * std.time.ns_per_ms, cap.callbacks());
-            if (idx >= case.settle_after) {
-                try std.testing.expect(pacer.tail_slots.items.len <= case.max_backlog);
-            }
-        }
-    }
-}
-
-test "steady 700 steps/s from nothing with 32ms ticks keeps backlog <= 60 and finishes within 130ms" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = StepJumpCapture{};
-
-    var next_id: u64 = 1;
-    var accum: f64 = 0.0;
-    var t_ms: i128 = 0;
-    for (0..20) |idx| {
-        t_ms = @as(i128, @intCast(idx)) * 32;
-        accum += 700.0 * 0.032;
-        const arrived: usize = @intFromFloat(@floor(accum));
-        accum -= @floatFromInt(arrived);
-        for (0..arrived) |_| {
-            try pacer.setTail(alloc, next_id);
-            next_id += 1;
-        }
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-        try std.testing.expect(pacer.tail_slots.items.len <= 60);
-    }
-
-    const last_arrival_ms = t_ms;
-    const turn = try makeAssistantTurn(alloc);
-    defer types.freeHistoryTurn(alloc, turn);
-    if (pacer.tail_slots.items.len > 0) {
-        try std.testing.expect(pacer.deferFinish(DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
-    }
-    while (pacer.tail_slots.items.len > 0) {
-        t_ms += 32;
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expect(t_ms - last_arrival_ms <= 130);
-    try std.testing.expectEqual(next_id - 1, cap.last_tail_id);
-}
-
-test "finish deferred with backlog 100 and 32ms ticks reveals all within 130ms" {
-    const alloc = std.testing.allocator;
-    for ([_]bool{ false, true }) |after_quiet| {
-        var pacer = AssistantPacer{};
-        defer pacer.deinit(alloc);
-        var cap = StepJumpCapture{};
-
-        var t_ms: i128 = 0;
-        if (after_quiet) {
-            while (t_ms <= 1000) : (t_ms += 32) {
-                try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-            }
-            try std.testing.expectApproxEqAbs(@as(f64, 0.0), pacer.currentWindowRate(t_ms * std.time.ns_per_ms), 0.001);
-        }
-
-        for (1..101) |id| {
-            try pacer.setTail(alloc, id);
-        }
-        const turn = try makeAssistantTurn(alloc);
-        defer types.freeHistoryTurn(alloc, turn);
-        try std.testing.expect(pacer.deferFinish(DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
-
-        const start_ms = t_ms;
-        while (pacer.hasPending()) {
-            try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-            if (!pacer.hasPending()) break;
-            t_ms += 32;
-        }
-        try std.testing.expect(t_ms - start_ms <= 130);
-        try std.testing.expectEqual(@as(u64, 100), cap.last_tail_id);
-    }
-}
-
-test "Gemini-like bursts (24 steps every 110ms, 8ms ticks) release <= 8 steps per reveal" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = StepJumpCapture{};
-
-    var next_id: u64 = 1;
-    var next_burst_ms: i128 = 0;
-    var t_ms: i128 = 0;
-    while (t_ms <= 2000) : (t_ms += 8) {
-        while (next_burst_ms <= t_ms) : (next_burst_ms += 110) {
-            for (0..24) |_| {
-                try pacer.setTail(alloc, next_id);
-                next_id += 1;
-            }
-        }
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expect(cap.reveals > 0);
-    try std.testing.expect(cap.max_jump <= 8);
-}
-
-test "a 32ms tick interval releases twice the burst term of a 16ms tick at the same backlog and rate 0" {
-    const alloc = std.testing.allocator;
-
-    var pacer_16 = AssistantPacer{};
-    defer pacer_16.deinit(alloc);
-    var cap_16 = StepJumpCapture{};
-
-    var pacer_32 = AssistantPacer{};
-    defer pacer_32.deinit(alloc);
-    var cap_32 = StepJumpCapture{};
-
-    try pacer_16.setTail(alloc, 1);
-    try pacer_32.setTail(alloc, 1);
-    try pacer_16.tick(alloc, 0, cap_16.callbacks());
-    try pacer_32.tick(alloc, 0, cap_32.callbacks());
-
-    var next_id: u64 = 2;
-    for (0..50) |_| {
-        try pacer_16.setTail(alloc, next_id);
-        try pacer_32.setTail(alloc, next_id);
-        next_id += 1;
-    }
-
-    try pacer_16.tick(alloc, 16 * std.time.ns_per_ms, cap_16.callbacks());
-    try pacer_32.tick(alloc, 32 * std.time.ns_per_ms, cap_32.callbacks());
-
-    try std.testing.expectEqual(@as(u64, 8), cap_16.last_tail_id - 1);
-    try std.testing.expectEqual(@as(u64, 16), cap_32.last_tail_id - 1);
-    try std.testing.expectEqual((cap_16.last_tail_id - 1) * 2, cap_32.last_tail_id - 1);
-}
-
-test "1s ticks with a 65-step backlog drain within 2 ticks" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = StepJumpCapture{};
-
-    for (1..66) |id| {
-        try pacer.setTail(alloc, id);
-    }
-
-    // Tick 1 uses default 1-frame elapsed (last_tick_ns is null); tick 2 sees 1s elapsed and drains the rest.
-    try pacer.tick(alloc, 0, cap.callbacks());
-    try std.testing.expect(pacer.hasPending());
-
-    try pacer.tick(alloc, 1 * std.time.ns_per_s, cap.callbacks());
     try std.testing.expect(!pacer.hasPending());
-    try std.testing.expectEqual(@as(u64, 65), cap.last_tail_id);
-}
-
-test "a 24-step burst with 16ms frame gate reveals every slot within the 100 ms window plus one frame" {
-    const alloc = std.testing.allocator;
-    var pacer = AssistantPacer{};
-    defer pacer.deinit(alloc);
-    var cap = StepJumpCapture{};
-
-    for (1..25) |id| {
-        try pacer.setTail(alloc, id);
-    }
-
-    var t_ms: i128 = 0;
-    while (pacer.hasPending()) : (t_ms += 10) {
-        try std.testing.expect(t_ms <= 500);
-        try pacer.tick(alloc, t_ms * std.time.ns_per_ms, cap.callbacks());
-    }
-    try std.testing.expectEqual(@as(u64, 24), cap.last_tail_id);
-    // The final reveal, at `t_ms - 10`, comes within the spec's 100 ms window
-    // and one 16 ms frame, not the constants, so a longer window fails here
-    // (FXC-4020).
-    try std.testing.expect(t_ms - 10 <= 116);
 }
 
 test "multi-byte UTF-8 sequence straddling a tail slot released_target drains cleanly without splitting" {
@@ -6305,13 +5097,12 @@ test "multi-byte UTF-8 sequence straddling a tail slot released_target drains cl
 
     try pacer.enqueue(alloc, "\xadxyz");
     try pacer.setTail(alloc, 2);
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 1, cap.callbacks());
 
     try std.testing.expect(!pacer.hasPending());
     try std.testing.expectEqualStrings("ab\xe4\xb8\xadxyz", cap.emitted.items);
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
-    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[0]);
     try expectNoSplitEscapeInEmits(&cap);
 }
 
@@ -6331,13 +5122,12 @@ test "ANSI SGR sequence straddling a tail slot released_target drains cleanly wi
 
     try pacer.enqueue(alloc, "mhi");
     try pacer.setTail(alloc, 2);
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 1, cap.callbacks());
 
     try std.testing.expect(!pacer.hasPending());
     try std.testing.expectEqualStrings("ab\x1b[0mhi", cap.emitted.items);
-    try std.testing.expectEqual(@as(usize, 2), cap.tail_count);
-    try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
-    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
+    try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[0]);
     try expectNoSplitEscapeInEmits(&cap);
 }
 

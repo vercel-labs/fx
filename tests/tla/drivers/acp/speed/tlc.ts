@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { TLA_ROOT, runTlc as runShared } from "../../lib/tlc";
 
 export { sha256File, sha256Text, tlcToolchain, utcStamp, writeJson } from "../../lib/tlc";
-export type { TlcRun } from "../../lib/tlc";
 
 export const SPEC_DIR = join(TLA_ROOT, "acp");
 

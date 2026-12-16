@@ -8,6 +8,7 @@
     "preloaded-libraries.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
     "process-alive.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "pty-hangup.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
+    "real-path-corpus.test.ts": "The suite validates the real-path corpus runner rather than fx runtime behavior.",
     "tmux-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "trace-report.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "tui-agent.test.ts": "The suite requires a real model credential and is not deterministic.",

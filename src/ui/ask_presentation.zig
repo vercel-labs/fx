@@ -513,6 +513,9 @@ pub const Runtime = struct {
     metrics: Metrics = .{},
     no_color: bool,
     activity_row: ActivityRow = .working,
+    /// The turn's phase as the activity row shows it, which keeps Running
+    /// through the steps of a burst of calls (`activity_status.shownTurnPhase`).
+    shown_phase: types.TurnPhase = .working,
     terminal_prepared: bool = false,
     finished: bool = false,
     /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
@@ -661,6 +664,7 @@ pub const Runtime = struct {
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+                .tail_last_line = .open,
                 .keeps_held_screen = true,
             },
             .no_color = no_color,
@@ -732,34 +736,38 @@ pub const Runtime = struct {
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
             .assistant_tail = pushAssistantTail,
+            .open_line_preview = .decided,
         };
     }
 
     /// Shows the turn's word while its model works or thinks. Text and tool
-    /// rows show themselves, so the row hides for them.
-    pub fn showTurnPhase(self: *Runtime, phase: types.TurnPhase) !void {
-        const row: ActivityRow = switch (phase) {
-            .working => .working,
-            .thinking => .thinking,
-            .generating, .running, .waiting_for_subagent => .hidden,
-        };
+    /// rows show themselves, so the row hides for them, and stays hidden
+    /// while the next step after a call has done nothing yet, as the TUI's
+    /// does (R1.4).
+    pub fn showTurnPhase(self: *Runtime, next: types.TurnPhase) !void {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
+        self.shown_phase = activity_status.shownTurnPhase(self.shown_phase, next);
+        const row: ActivityRow = switch (self.shown_phase) {
+            .working => .working,
+            .thinking => .thinking,
+            .generating, .running, .waiting_for_subagent => .hidden,
+        };
         if (self.activity_row == row) return;
         self.activity_row = row;
         self.render() catch |err| return self.failWith(err);
     }
 
     /// The open tail is applied at once: `fx ask` writes committed text without a pacer.
-    fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+    fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        // On an error `update` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
         try self.checkPendingError();
-        const id = self.shell.stageAssistantTail(alloc, events);
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
     }
@@ -2173,7 +2181,7 @@ test "ask presentation draws a provisional tail and drops it when committed text
     // The last two words of the open line wait, since a later word could still move them.
     events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold words here") };
     const sink = runtime.semanticSink();
-    try sink.assistant_tail.?(sink.ctx, alloc, events);
+    try sink.assistant_tail.?(sink.ctx, alloc, .{ .events = events });
     try std.testing.expectEqual(@as(usize, 1), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
     try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "words"));
@@ -2458,7 +2466,7 @@ test "ask presentation leaves a refused tail's events to the caller after a writ
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
     const sink = runtime.semanticSink();
-    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, .{ .events = events }));
     assistant_presentation.freeEventSlice(alloc, events);
     try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
 }
@@ -2521,6 +2529,71 @@ test "ask presentation shows the Working row on init and clears it on text" {
 
     try runtime.finish();
     try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+}
+
+test "ask presentation shows no Working between the steps of a tool burst, as the TUI's activity row" {
+    const working_row = "• Working";
+    const thinking_row = "• Thinking";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-tool-burst.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 64,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    // Before any call the turn works, as it says.
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+
+    // The model calls a tool, and the step after it begins as working
+    // before its model does anything: the tool's row stays the news.
+    try runtime.showTurnPhase(.running);
+    const call_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_1" };
+    try runtime.pushToolLifecycle(.{ .authoritative_started = .{
+        .id = call_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try runtime.pushToolLifecycle(.{ .terminal = .{
+        .id = call_id,
+        .outcome = .{ .kind = .completed, .summary = "Reading README.md" },
+    } });
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+
+    // So does a wait for a subagent.
+    try runtime.showTurnPhase(.waiting_for_subagent);
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+
+    // The model thinks: the row says so.
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
+
+    // After it wrote, the next step works again, as it says.
+    try runtime.showTurnPhase(.generating);
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+    try runtime.finish();
 }
 
 test "ask presentation says Working after a tool, Thinking when the model thinks, and clears for text and on finish without screen clears" {
@@ -3498,6 +3571,7 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
                 .hint_row = 12,
             }),
             .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+            .tail_last_line = .open,
         },
         .no_color = true,
     };

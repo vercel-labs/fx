@@ -1061,6 +1061,17 @@ tmuxTest(
 
     await active.sendHexBytes(["16"]);
     await active.waitForText("CLIPBOARD_SHORT_TEXT", TIMEOUT);
+    // The read lands in a tick, and the box's draft file still keeps it
+    // (`draft_saver.zig`).
+    const draftsRoot = join(root!, "home", ".fx", "drafts");
+    const draftText = () =>
+      (existsSync(draftsRoot) ? readdirSync(draftsRoot) : [])
+        .map((name) => join(draftsRoot, name, "draft.json"))
+        .filter((path) => existsSync(path))
+        .map((path) => JSON.parse(readFileSync(path, "utf8")).text)[0];
+    const deadline = Date.now() + TIMEOUT;
+    while (draftText() !== "CLIPBOARD_SHORT_TEXT" && Date.now() < deadline) await Bun.sleep(25);
+    expect(draftText()).toBe("CLIPBOARD_SHORT_TEXT");
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
@@ -2668,6 +2679,46 @@ test(
   TIMEOUT,
 );
 
+// The deep review of #6851 (5a): pasting a paste event's text reset the
+// escape decoder, so the start of a bracketed paste's marker read with the
+// text was lost, and the rest of the paste arrived as keys.
+test(
+  "a paste event's text that comes with the start of a bracketed paste's start marker keeps the marker, so the paste is neither typed nor sent",
+  async () => {
+    await startFxOnPty(undefined, { env: inputTraceEnv() });
+    const before = ptyOutput.length;
+    writeToFx(
+      "\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\",
+    );
+    await waitForOutput(() => ptyOutput.slice(before).includes("\x1b]5522;type=read:pw=c2VjcmV0MTIz"), "the read request");
+    const traceFrom = keySaveTrace().length;
+    // The text and the first bytes of the start marker come in one read.
+    writeToFx(
+      "\x1b]5522;type=read:status=OK\x1b\\" +
+        `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("cliptext").toString("base64")}\x1b\\` +
+        "\x1b]5522;type=read:status=DONE\x1b\\" +
+        "\x1b[20",
+    );
+    await keySaveTraceHolds("paste end owner=composer", traceFrom);
+    // Read as keys, this carriage return would send "cliptext0~body".
+    writeToFx("0~body\r\x1b[201~");
+    await waitForOutput(
+      () => (gateway?.requestCount() ?? 0) > 0 || visibleText(ptyOutput.slice(before)).includes("cliptextbody"),
+      "the whole paste in the composer, or a request",
+    );
+    expect(gateway!.requestCount()).toBe(0);
+
+    writeToFx("\r");
+    await waitForGatewayRequest();
+    // The carriage return inside the paste is a newline in it.
+    expect(finalUserText()).toBe("cliptextbody\n");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
 test(
   "Ctrl+V over SSH: an image the terminal sends while a bracketed paste is still arriving stays out of the composer, and the paste arrives whole",
   async () => {
@@ -3043,11 +3094,17 @@ function startHeldKeyCheck(key: string) {
 // fx's trace goes to its own folder, made before fx starts, so a test can
 // wait on it from fx's first line.
 function heldKeySaveEnv(): Record<string, string> {
-  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
-  writeFileSync(keySaveTracePath(), "");
   return {
     FX_TEST_GATEWAY_CREDITS_URL: keyCheck!.url,
     FX_DISABLE_KEYCHAIN: "1",
+    ...inputTraceEnv(),
+  };
+}
+
+function inputTraceEnv(): Record<string, string> {
+  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
+  writeFileSync(keySaveTracePath(), "");
+  return {
     FX_TRACE_LOG: keySaveTracePath(),
     FX_TRACE_SCOPES: "input,clipboard",
   };

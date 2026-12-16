@@ -131,6 +131,7 @@ pub const CatalogAccess = union(enum) {
     }
 
     pub fn publicFallbackAfterRejection(self: CatalogAccess) ?CatalogAccess {
+        if (gateway_endpoint.requestFile() != null) return null;
         return switch (self) {
             .public_only => null,
             .authenticated => |access| if (access.authority == .explicit or
@@ -481,6 +482,7 @@ pub fn resolveForProvider(
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
+            .bearer_file => |name| .{ .credential = .{ .token = try gateway_endpoint.loadKeyFile(alloc, name), .source = .configured } },
             // Startup never runs the helper (RULES.md R2.2); the transport asks
             // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
@@ -1479,7 +1481,7 @@ pub fn gatewayEndpointRefuses(source: ?Source) bool {
 /// source it can refresh, and the gateway endpoint's key, which the gateway's
 /// owner can replace in the key file at any time.
 pub fn sourceRenewsAfterRejection(source: Source) bool {
-    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet());
+    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet() and gateway_endpoint.requestFile() == null);
 }
 
 test "stored key label discloses the backend that answered" {

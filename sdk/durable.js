@@ -171,32 +171,50 @@ const byteView = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value
 // The input is read once, by this call, and only the copy it returns is read
 // after: an accessor can return something else the next time it is read, and
 // a caller can change its blocks once the call returns, but the log must hold
-// what was checked and what the caller sent. Each block is read once, as
-// JSON.stringify reads it: its toJSON() result when it has one, copied. The
-// blocks are walked by index for the same reason: an Array subclass can make
-// map() return anything. Image data is checked on the copy, since JSON would
-// drop a function and turn bytes into an object, and again on the JSON the
-// log holds, since a value inside the copy can have a toJSON() too. Pure.
+// what was checked and what the caller sent. Each block is read once, by
+// `jsonCopy`, and the blocks are walked by index for the same reason: an
+// Array subclass can make map() return anything. A block is an image when the
+// log holds it as one, and its data, when it has any, must be base64 text
+// before JSON writes it: JSON would drop a function and turn bytes into an
+// object. Pure.
 function inputForLog(input, { named = false, kind = "prompt" } = {}) {
-  const refuseImageData = (block) => {
-    if (block?.type === "image" && block.data !== undefined && typeof block.data !== "string") {
-      throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
-    }
-  };
   const copies = [];
   const length = input.length;
-  for (let index = 0; index < length; index += 1) {
-    const block = input[index];
-    const toJSON = block !== null && typeof block === "object" ? block.toJSON : undefined;
-    const value = typeof toJSON === "function" ? toJSON.call(block, String(index)) : block;
-    const copy = value !== null && typeof value === "object" && !Array.isArray(value) ? { ...value } : value;
-    refuseImageData(copy);
-    copies.push(copy);
-  }
+  for (let index = 0; index < length; index += 1) copies.push(jsonCopy(input[index], String(index)));
   const blocks = jsonSnapshot(copies);
-  blocks.forEach(refuseImageData);
+  blocks.forEach((block, index) => {
+    const data = copies[index]?.data;
+    if (block?.type === "image" && data !== undefined && typeof data !== "string") {
+      throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
+    }
+  });
   const images = named && blocks.some((block) => block?.type === "image" && typeof block.data === "string");
   return { input: blocks, images };
+}
+
+// `value`, the property `key` of an array, read once as JSON.stringify reads
+// it (ECMA-262 SerializeJSONProperty): its toJSON(), when it has one, called
+// once, and the result copied one level deep. Writing the copy as JSON reads
+// nothing of the caller's at its top and calls no toJSON() a second time, so
+// a function the copy would hold there is left out, as JSON leaves it out.
+function jsonCopy(value, key) {
+  const toJSON = value !== null && (typeof value === "object" || typeof value === "function") ? value.toJSON : undefined;
+  const result = typeof toJSON === "function" ? toJSON.call(value, key) : value;
+  if (typeof result === "function") return undefined;
+  if (result === null || typeof result !== "object") return result;
+  if (Array.isArray(result)) return Array.from({ length: result.length }, (_, index) => result[index]);
+  if (result !== value || !Object.hasOwn(value, "toJSON")) {
+    const copy = { ...result };
+    if (typeof copy.toJSON === "function") delete copy.toJSON;
+    return copy;
+  }
+  // The block's own toJSON was read above, so it is copied from that read.
+  const fields = [];
+  for (const name of Object.keys(value)) {
+    const field = name === "toJSON" ? toJSON : value[name];
+    if (name !== "toJSON" || typeof field !== "function") fields.push([name, field]);
+  }
+  return Object.fromEntries(fields);
 }
 
 // Stores each image a prompt's input holds in the session's image store,
@@ -368,12 +386,18 @@ function turnEnded(backend, sessionId, messageId) {
   deleteStoreEntry(turnEndWatchers, backend, watchers, key);
   for (const ref of refs) {
     collectedWatchers.unregister(ref);
-    try {
-      ref.deref()?.();
-    } catch {
-      // The prompt's own signal threw as its listener was removed. The
-      // worker that calls this goes on, and so do the turn's other prompts.
-    }
+    ref.deref()?.();
+  }
+}
+
+// Takes `listener` off a prompt's abort `signal`, which the caller supplied.
+function stopListening(signal, listener) {
+  try {
+    signal.removeEventListener("abort", listener);
+  } catch {
+    // The signal keeps the listener, so each listener does nothing once its
+    // prompt is done, and the prompt, its worker, and the turn's other
+    // prompts go on.
   }
 }
 
@@ -772,6 +796,9 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
     return session;
   };
   const later = (fn, ms) => {
+    // Nobody is left to deliver to: what would run later is a delivery, which
+    // drops the message then anyway, so no timer keeps the process alive.
+    if (handlers.size === 0) return;
     const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms);
     timers.add(timer);
   };
@@ -2874,12 +2901,11 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
-// `turnEnds` says, without reading the stream, when a view's turn is over: it
-// settles once the start found the turn already ended, or failed, or a
-// reader of the view saw the turn end, and never while the turn may still
-// run and nobody reads.
-const turnEnds = new WeakMap();
-function turnView({ messageId, resumeRequest = null, start }) {
+// `over` is called, without reading the stream, once the view's turn is
+// over: when the start found the turn already ended, or a reader of the view
+// saw the turn end, before `result` settles, and never while the turn may
+// still run and nobody reads.
+function turnView({ messageId, resumeRequest = null, start, over = () => {} }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
   const events = [];
@@ -2896,6 +2922,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
   const finish = (value, error) => {
     if (done) return;
     done = true;
+    over();
     if (error) {
       failure = error;
       settle.reject(error);
@@ -3024,9 +3051,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
   };
   // A start that found its turn's end in the log, shown or not, needs no
   // read to know the turn is over.
-  const over = started.then((start) => (start.settled || start.endWithinMs !== undefined ? null : result));
-  void over.catch(() => {});
-  turnEnds.set(view, over);
+  void started.then((start) => { if (start.settled || start.endWithinMs !== undefined) over(); }, () => {});
   return view;
 }
 
@@ -3359,13 +3384,17 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       // `aborted()` says whether the prompt's signal has aborted. One that
       // aborted before the prompt's send began never stores it; `progress.sent`
       // is set as the send begins, after which an abort cancels the prompt.
+      // `progress.over` is called once the turn is over, before the caller can
+      // see it: before `accepted` rejects and before `result` settles.
       const startTurn = (type, messageId, input, retried = false, aborted = () => false, ready = null, progress = null) => {
         let accept;
         const accepted = new Promise((resolve, reject) => { accept = { resolve, reject }; });
         void accepted.catch(() => {});
+        const over = () => progress?.over?.();
         const view = turnView({
           messageId,
           resumeRequest: type === "resume" ? messageId : null,
+          over,
           start: async () => {
             try {
               const read = input === undefined || ready === null || aborted() ? input : await ready();
@@ -3448,6 +3477,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               accept.resolve({ messageId, sessionId });
               return { log, from, attaching };
             } catch (error) {
+              over();
               accept.reject(error);
               throw error;
             }
@@ -3464,18 +3494,20 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          * again. Each image is stored once in the session's image store and
          * the log names it. A later prompt from this session object waits for
          * an earlier one's images. An input the harness would refuse throws
-         * here and is never stored. A prompt whose signal aborts before it is
-         * stored is never stored either: it ends cancelled.
+         * here and is never stored. A prompt whose signal aborts before its
+         * send begins is never stored either: it ends cancelled.
          */
         prompt(input, promptOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
-          const messageId = promptOptions.messageId ?? newId("msg");
+          // Read once, so the id the turn runs under is the one that says
+          // whether this call retries an earlier one.
+          const { messageId: givenMessageId, signal } = promptOptions;
+          const retried = givenMessageId !== undefined;
+          const messageId = givenMessageId ?? newId("msg");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           if (typeof input !== "string" && !Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of content blocks");
-          const signal = promptOptions.signal;
           if (signal !== undefined && (typeof signal?.addEventListener !== "function" || typeof signal?.removeEventListener !== "function")) throw new TypeError("prompt signal must be an AbortSignal");
           const aborted = signal?.aborted === true;
-          const retried = promptOptions.messageId !== undefined;
           // The input travels through the queue and the log as JSON. Its
           // images go to the session's image store first and the log names
           // them; a prompt aborted before the call stores nothing, so it
@@ -3494,7 +3526,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             let release = () => {};
             const abortion = signal === undefined ? null : new Promise((resolve) => {
               signal.addEventListener("abort", resolve, { once: true });
-              release = () => signal.removeEventListener("abort", resolve);
+              release = () => stopListening(signal, resolve);
             });
             const unlessAborted = (promise) => {
               if (abortion === null) return promise;
@@ -3545,10 +3577,14 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             let unwatch = null;
             const forget = () => {
               forgotten = true;
-              signal.removeEventListener("abort", stop);
               unwatch?.();
+              unwatch = null;
+              stopListening(signal, stop);
             };
             const stop = () => {
+              // A signal that cannot remove this listener still calls it after
+              // the prompt is done; a cancel then would stop a retry of it.
+              if (forgotten) return;
               forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
@@ -3556,8 +3592,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             progress.watch = (backend, sessionId) => {
               if (!forgotten) unwatch = watchTurnEnd(backend, sessionId, messageId, forget);
             };
+            progress.over = forget;
             signal.addEventListener("abort", stop, { once: true });
-            void turnEnds.get(turn).finally(forget).catch(() => {});
           }
           return turn;
         },
@@ -3676,10 +3712,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          */
         async steer(input, steerOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
-          if (typeof input === "string" ? input.length === 0 : !Array.isArray(input) || input.length === 0) {
+          // Checked on the copy the log will hold, as the input is read once.
+          const sent = typeof input === "string" ? { input, images: false }
+            : Array.isArray(input) ? inputForLog(input, { named: true, kind: "steer" }) : null;
+          if (sent === null || sent.input.length === 0) {
             throw new TypeError("steer input must be a non-empty string or array of content blocks");
           }
-          const sent = Array.isArray(input) ? inputForLog(input, { named: true, kind: "steer" }) : { input, images: false };
           if (steerOptions === null || typeof steerOptions !== "object") throw new TypeError("steer options must be an object");
           const messageId = steerOptions.messageId ?? newId("str");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);

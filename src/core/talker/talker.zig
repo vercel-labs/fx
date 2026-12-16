@@ -55,6 +55,32 @@
 //! `unavailable`; it writes no output cap, as for the main requests
 //! (`tests/tla/talker/TalkerGoogle.tla`).
 //!
+//! On a custom connection (`src/gateway/chat_completions.zig`, for each of
+//! the Chat Completions, Responses, and Messages protocols) the request goes
+//! through the connection's own adapter and transport, so it keeps the
+//! connection's base_url, protocol, key or auth helper, extra headers, and
+//! timeouts, and it never asks the server for its model list. Its
+//! `fast_talker` entry has the connection's name, such as `local` here:
+//!
+//!     "providers": {"local": {"protocol": "openai-chat-completions",
+//!       "base_url": "http://localhost:11434/v1", "auth": {"type": "none"},
+//!       "model_metadata": {"small/chat": {"reasoning_efforts": {
+//!         "fast": {"think": false}, "deep": {"think": true}}}}}},
+//!     "fast_talker": {"local": {"model": "small/chat", "effort": "fast"}}
+//!
+//! The levels are the ones the connection's settings declare for the Talker
+//! model, its own or `model_defaults`, known at once: with no `effort`, the
+//! lowest one on the effort ladder, and none when no declared level is on
+//! it, such as `fast` and `deep`, since the order the settings name them in
+//! says nothing of their cost; a named level the model declares sends its
+//! declared fields, and one it does not declare gives way to that default
+//! with a warning, since the connection has no fields to send for it. Before
+//! it sends, the attempt checks the connection's binding in the settings file
+//! again, as the main agent's credential preparation does: when its protocol,
+//! base_url, or auth changed after fx started, or the connection was removed,
+//! nothing is sent and the attempt fails as `unavailable`
+//! (`tests/tla/talker/TalkerCustom.tla`).
+//!
 //! What a reply may be (`reply.zig`): a status or redirect object, or one
 //! `ask_user_question` call, which asks the person (`clarify`).
 //!
@@ -79,6 +105,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 const talker_settings = @import("../config/fast_talker.zig");
 const task_snapshot = @import("../task_snapshot/task_snapshot.zig");
 const live_steering = @import("../live_steering/live_steering.zig");
@@ -201,6 +228,10 @@ pub fn run(alloc: Allocator, ask: Ask, cancel_flag: *std.atomic.Value(bool), tim
         report.outcome = .cancelled;
         return report;
     }
+    if (!try stillBound(alloc, connection.provider_id)) {
+        trace(report, "binding_changed");
+        return report;
+    }
     const message = try request.userMessage(alloc, ask.input, ask.text, ask.revision, ask.snapshot);
     defer alloc.free(message);
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = request.instructions }};
@@ -239,7 +270,7 @@ pub fn run(alloc: Allocator, ask: Ask, cancel_flag: *std.atomic.Value(bool), tim
         report.outcome = if (cancel_flag.load(.seq_cst) or err == error.Cancelled or err == error.Canceled)
             .cancelled
         else
-            .{ .failed = if (err == error.Timeout) .timeout else .unavailable };
+            .{ .failed = if (err == error.Timeout or err == error.TimedOut) .timeout else .unavailable };
         trace(report, @errorName(err));
         return report;
     };
@@ -264,6 +295,29 @@ pub fn run(alloc: Allocator, ask: Ask, cancel_flag: *std.atomic.Value(bool), tim
 }
 
 fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
+
+/// Whether the settings, read now, still bind a custom connection's name to
+/// the endpoint, protocol, and auth its session is bound to, as credential
+/// preparation checks for the main agent (`credentials.resolveForProvider`).
+/// fx keeps sending to the connections it launched with, so an edit of the
+/// settings file or a mod update since then, or the connection's removal,
+/// sends nothing, and an id with no binding has none to keep
+/// (`tests/tla/talker/TalkerCustom.tla` BindingAtSend). fx's own providers
+/// have no binding to change.
+fn stillBound(alloc: Allocator, provider: model_provider.ProviderId) Allocator.Error!bool {
+    switch (provider) {
+        .configured => |configured| if (configured.binding == null) return false,
+        .gateway, .codex, .grok, .google => return true,
+    }
+    var registry = config_runtime.loadConfiguredProviders(alloc) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("talker", "event=settings_unreadable err={s}", .{@errorName(err)});
+        return false;
+    };
+    defer registry.deinit(alloc);
+    _ = provider.bind(registry) catch return false;
+    return true;
+}
 
 /// Traces how an attempt ended: its ids, outcome, and cause, never its text.
 fn trace(report: Report, cause: []const u8) void {
@@ -746,6 +800,7 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
         .{ .answer = fixtures.answers.other_tool, .outcome = .malformed, .usage = true },
         .{ .answer = fixtures.answers.unavailable, .outcome = .unavailable, .usage = false },
         .{ .answer = .{ .send_error = error.ConnectionResetByPeer }, .outcome = .unavailable, .usage = false },
+        .{ .answer = .{ .send_error = error.TimedOut }, .outcome = .timeout, .usage = false },
     };
     for (cases, 1..) |case, input| {
         transport.answer(input, case.answer);
@@ -761,6 +816,26 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
     const immediate = (try attempts.start(fallback)).?;
     try testing.expectEqual(Outcome{ .failed = .unavailable }, immediate.outcome);
     try testing.expectEqual(@as(usize, cases.len), transport.requests().len);
+}
+
+test "a deadline that passes while the provider writes the request reports a timeout" {
+    const alloc = testing.allocator;
+    var transport = fixtures.FakeTransport.init(alloc, testing.io);
+    defer transport.deinit();
+    // The AI Gateway's own serializer checks the deadline as it writes.
+    transport.build_fn = @import("../../builtins/gateway.zig").agent_stream_provider.build_request_fn.?;
+    var collector: Collector = .{ .io = testing.io };
+    defer collector.deinit(alloc);
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
+    defer attempts.destroy();
+    attempts.timeout_ms = 0;
+
+    try expectStarted(try attempts.start(testAsk(connection, 1, "talker/model", null)));
+    const reports = collector.waitFor(1);
+    try testing.expectEqual(Outcome{ .failed = .timeout }, reports[0].outcome);
+    try testing.expectEqual(live_steering.Reason.timeout, reports[0].event(0).?.payload.failed.reason);
+    try testing.expectEqual(@as(usize, 0), transport.requests().len);
 }
 
 test "a cancelled attempt holds its slot until its transport returns, then reports only that it was cancelled" {

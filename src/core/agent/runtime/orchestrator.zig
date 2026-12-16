@@ -1,6 +1,7 @@
 const std = @import("std");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
+const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_runtime = @import("../../skills/skill_runtime.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
@@ -1116,6 +1117,9 @@ const StepCancel = struct {
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
         if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
+        // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
+        // reads the request as replaced, not failed.
+        if (self.deps.note_steering_replaced_request) |note| note(self.deps.ctx, self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
         return true;
     }
 
@@ -4441,6 +4445,7 @@ fn toolboxSubject(
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
+    marked.mcp_server_hint = mcp_tool_words.serverHint(lookup.target, servers);
     debug_trace.logf("toolbox", "lookup admitted as call={s} permission={s}", .{ call.id, lookup.permission });
     return marked;
 }
@@ -4775,6 +4780,8 @@ fn lateTargetResolution(
     deps: *const AgentRuntimeDeps,
     config: Config,
     context_delivery_state: *const context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
+    replaced_sources: []const []const u8,
     step_ctx: TraceContext,
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
@@ -4808,6 +4815,8 @@ fn lateTargetResolution(
         context_registry,
         config,
         context_delivery_state,
+        active_root,
+        replaced_sources,
         resolved_candidate,
         instructions,
         read_check,
@@ -4914,7 +4923,7 @@ fn commitContextNote(
     }
     // What the note sends becomes the model's copy of each file, which a
     // later turn checks for changes (`queueRuleUpdates`).
-    for (selected.delivered_rules) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
+    for (selected.delivered_rules) |copy| try rules.putCopy(owner, copy);
     if (selected.content != null) {
         try commitRulesNote(arena, pending_notes, context_delivery_state, instruction_files, selected, replaced_sources);
     } else {
@@ -4987,6 +4996,7 @@ fn queueAttachedFolderRules(
     images: []const types.ImageAttachment,
     attached: context_contract.AttachedFiles,
     context_delivery_state: *context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
     replaced_sources: []const []const u8,
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
@@ -5010,6 +5020,8 @@ fn queueAttachedFolderRules(
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
+        .active_root = active_root,
+        .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -5040,20 +5052,66 @@ fn queueRuleUpdates(
     agent: *runtime_agent.Agent,
     session_start_stamps: []const context_contract.RuleStamp,
     note_stamps: []const types.ContextNoteSource,
+    reused_note_sources: []const []const u8,
     context_delivery_state: *context_contract.DeliveryState,
     replaced_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
     read_check: *InstructionReadCheck,
-) !void {
-    const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
+) !?[]const u8 {
+    const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, reused_note_sources, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
     debug_trace.logf("context", "rule updates checked files={d} notes={d}", .{ check.files, check.notes });
+    return check.covered_update;
 }
 
 const RuleCheck = struct {
     files: usize = 0,
     notes: usize = 0,
+    covered_update: ?[]const u8 = null,
 };
+
+// A note may combine project and folder rules. Only the entire note can
+// be redundant. Host snapshots carry text instead of filesystem stamps.
+fn snapshotCoversUpdate(snapshot: []const context_contract.RuleStamp, updates: context_contract.RuleUpdates) bool {
+    if (updates.note_sources.len == 0) return false;
+    for (updates.note_sources) |source| {
+        if (source.stamp == 0) return false;
+        const entry = for (snapshot) |rule| {
+            if (std.mem.eql(u8, rule.path, source.path)) break rule;
+        } else return false;
+        if (entry.text) |text| {
+            const current = for (updates.copies) |copy| {
+                if (std.mem.eql(u8, copy.path, entry.path)) break copy.text;
+            } else return false;
+            if (!std.mem.eql(u8, text, current orelse return false)) return false;
+        } else if (entry.stamp != source.stamp) return false;
+    }
+    return true;
+}
+
+test "a host snapshot covers an update only when it has the same rule text (D93)" {
+    const path = @constCast("/w/AGENTS.md");
+    const text = @constCast("current rules");
+    const snapshot = [_]context_contract.RuleStamp{.{ .path = path, .stamp = 0, .text = text }};
+    var sources = [_]context_contract.RuleStamp{.{ .path = path, .stamp = 1 }};
+    var copies = [_]context_contract.RuleCopy{.{ .path = path, .stamp = 1, .root_ref = .unverified }};
+    const updates: context_contract.RuleUpdates = .{ .note_sources = &sources, .copies = &copies };
+    try std.testing.expect(!snapshotCoversUpdate(&snapshot, updates));
+    copies[0].root_ref = .none;
+    copies[0].text = text;
+    try std.testing.expect(snapshotCoversUpdate(&snapshot, updates));
+}
+
+// Only the note queued for this turn can be redundant at preflight. Match
+// its allocation, not the text of an earlier note or a tool result.
+fn removeCoveredUpdate(messages: *std.ArrayList(ChatMessage), cut: usize, update: []const u8) void {
+    for (messages.items[cut..], cut..) |message, index| {
+        if (!message.context_note or message.content == null or message.content.?.ptr != update.ptr) continue;
+        _ = messages.orderedRemove(index);
+        debug_trace.logf("context", "rule update omitted: fresh instructions cover all sources bytes={d}", .{update.len});
+        return;
+    }
+}
 
 fn checkRuleFiles(
     owner: Allocator,
@@ -5064,6 +5122,7 @@ fn checkRuleFiles(
     agent: *runtime_agent.Agent,
     session_start_stamps: []const context_contract.RuleStamp,
     note_stamps: []const types.ContextNoteSource,
+    reused_note_sources: []const []const u8,
     context_delivery_state: *context_contract.DeliveryState,
     replaced_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
@@ -5072,29 +5131,42 @@ fn checkRuleFiles(
 ) !RuleCheck {
     const rules = &agent.sent_rules;
     if (rules.instructions == null) return .{};
+    const active_root_digest: ?context_contract.ContentSha256 = if (rules.activeRoot()) |root| root.content_sha256 else null;
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
         const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
-        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
+        var entry = heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp);
+        // A restored note has a path and stamp but no in-memory root reference.
+        if (entry.root_ref == .none and entry.text == null and containsString(reused_note_sources, entry.path)) {
+            entry.root_ref = if (stale_note_stamp != null) .stale else .unverified;
+        }
+        try held.append(arena, entry);
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
     }
     for (note_stamps) |entry| {
-        if (!rules.holds(entry.path) and !heldContains(held.items, entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = entry.stamp, .text = null });
+        if (!rules.holds(entry.path) and !heldContains(held.items, entry.path)) {
+            const root_ref: context_contract.RootReference = if (containsString(reused_note_sources, entry.path))
+                (if (active_root_digest == null or containsString(replaced_sources.items, entry.path)) .stale else .unverified)
+            else
+                .none;
+            try held.append(arena, .{ .path = entry.path, .stamp = entry.stamp, .text = null, .root_ref = root_ref });
+        }
     }
     if (held.items.len == 0) return .{};
 
     var updates = try registry.selectDefaultRuleUpdates(arena, .{
         .workspace_root = config.workspace_root,
         .held = held.items,
+        .active_root_digest = active_root_digest,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
     });
     defer updates.deinit(arena);
     for (updates.notices) |notice| try deps.pushContextNotice(notice);
-    for (updates.copies) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
+    for (updates.copies) |copy| try rules.putCopy(owner, copy);
     for (updates.removed) |path| rules.remove(owner, path);
     const content = updates.content orelse return .{ .files = held.items.len };
 
@@ -5114,7 +5186,11 @@ fn checkRuleFiles(
         .context_note_sources = sources,
     });
     debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
-    return .{ .files = held.items.len, .notes = sources.len };
+    return .{
+        .files = held.items.len,
+        .notes = sources.len,
+        .covered_update = if (snapshotCoversUpdate(session_start_stamps, updates)) pending_notes.items[pending_notes.items.len - 1].content else null,
+    };
 }
 
 /// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
@@ -5184,8 +5260,9 @@ test "a saved note's file that the read policy refuses is not read, and one that
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
     var state: context_contract.DeliveryState = .{};
     var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, null, &note_stamps, SeedHost.files, guard, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .recovered, &note_stamps, null, SeedHost.files, guard, &notes);
 
     // Only the file inside the workspace was read, and its failed read did
     // not make it look gone.
@@ -5217,12 +5294,155 @@ test "a saved deletion note ends what an older note delivered, also when the fil
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, null, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
 
     // The model last read that both files are gone, so neither counts as
     // delivered and no reminder says their rules still apply.
     try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
     try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
+test "saved root-reuse note marks missing root stale without re-reading child file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "work/tmp/wt-1");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work/AGENTS.md", .data = "ROOT_RULES_V1\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work/tmp/wt-1/AGENTS.md", .data = "ROOT_RULES_V1\n" });
+
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ workspace, "AGENTS.md" });
+    const wt_path = try std.Io.Dir.path.join(arena, &.{ workspace, "tmp", "wt-1", "AGENTS.md" });
+    const fs_files = context_contract.InstructionFiles{ .filesystem = {} };
+    const wt_stamp = fs_files.sourceStamp(arena, wt_path);
+    var root_digest: context_contract.ContentSha256 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("ROOT_RULES_V1\n", &root_digest, .{});
+
+    var note_buf: std.Io.Writer.Allocating = .init(arena);
+    try context_contract.writeReusedRootHeader(&note_buf.writer, workspace, wt_path, std.Io.Dir.path.dirname(wt_path).?);
+    try note_buf.writer.writeAll("\nSame rules.\n</scoped-rules>");
+    var sources = [_]types.ContextNoteSource{.{ .path = wt_path, .stamp = wt_stamp }};
+    var notes = [_]types.PersistedContextNote{.{ .text = note_buf.written(), .after_tool_step_count = 0, .sources = &sources }};
+
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+        var reused: std.ArrayList([]const u8) = .empty;
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
+            .workspace_root = workspace,
+            .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
+        }, &notes);
+        try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+        try std.testing.expectEqualStrings(wt_path, state.delivered_sources.items[0]);
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+        try std.testing.expectEqual(@as(usize, 1), reused.items.len);
+    }
+
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+        var reused: std.ArrayList([]const u8) = .empty;
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
+            .workspace_root = workspace,
+            .active_root = null,
+        }, &notes);
+        try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+        try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
+        try std.testing.expectEqual(@as(usize, 1), reused.items.len);
+    }
+
+    // After a summary, a surviving reference alone cannot stand in for the rules.
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var suffix = [_]ChatMessage{.{ .role = .system, .context_note = true, .content = notes[0].text, .context_note_sources = &sources }};
+        const guard: NoteSourceGuard = .{ .workspace_root = workspace };
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
+        try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+        try std.testing.expect(containsString(replaced.items, wt_path));
+
+        suffix[0].content = "ROOT_RULES_V1\n";
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
+        try std.testing.expect(containsString(state.delivered_sources.items, wt_path));
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+    }
+}
+
+test "activeRootForSelection falls back to null on compaction, checkpoint, or conflicting root notes" {
+    const alloc = std.testing.allocator;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var path = "/w/AGENTS.md".*;
+    const digest: context_contract.ContentSha256 = @splat(0x42);
+    try agent.sent_rules.take(
+        alloc,
+        "<project-rules from=\"AGENTS.md\">rules</project-rules>",
+        &.{.{ .path = &path, .stamp = 11 }},
+        .{ .path = &path, .content_sha256 = digest, .stamp = 11 },
+    );
+    const noopStatic = struct {
+        fn append(_: *anyopaque, _: Allocator, _: *std.ArrayList(ChatMessage)) anyerror!void {}
+    }.append;
+    var deps: AgentRuntimeDeps = undefined;
+    deps.context_enabled = true;
+    deps.append_static_context = noopStatic;
+
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{}) != null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, true, false, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, true, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{"/w/AGENTS.md"}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
+    const compacted = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }};
+    try std.testing.expect(historyHasCompaction(&compacted));
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
+}
+
+test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deleted_path = "/workspace/sub/AGENTS.md";
+    const sent_again = "/workspace/again/AGENTS.md";
+    const current_stamp = SeedHost.files.sourceStamp(arena, deleted_path);
+    var earlier_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = current_stamp },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 9 },
+    };
+    var recovered_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = 0 },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 0 },
+    };
+    var earlier_notes = [_]types.PersistedContextNote{.{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &earlier_sources }};
+    var recovered_notes = [_]types.PersistedContextNote{.{ .text = @constCast("update"), .after_tool_step_count = 1, .sources = &recovered_sources }};
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .context_notes = &earlier_notes },
+    } }};
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    var reused: std.ArrayList([]const u8) = .empty;
+    try seedNoteDeliveredSources(arena, &state, &replaced, &remindable, &note_stamps, &reused, SeedHost.files, .{ .workspace_root = "/workspace" }, &history, .{ .context_notes = &recovered_notes });
+
+    // The recovered turn last said two files are gone and sent the third in
+    // this very turn, so no reminder may say the earlier rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings(sent_again, state.delivered_sources.items[0]);
     try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
 }
 
@@ -5247,13 +5467,15 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 /// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
-/// the recovered turn's own notes do not.
+/// the recovered turn's own notes take files out of it, as this turn's
+/// notes do.
 fn seedNoteDeliveredSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: *std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
     history: []const types.HistoryTurn,
@@ -5265,10 +5487,14 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, guard, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, .earlier, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, guard, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, remindable, .recovered, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
 }
+
+/// Which turn saved the notes being seeded. A reminder repeats rules an
+/// earlier turn sent; a file the recovered turn sent is already in it.
+const NoteTurn = enum { earlier, recovered };
 
 /// What a turn may learn about a file that a saved note names (D93).
 const NoteSourceGuard = struct {
@@ -5277,6 +5503,11 @@ const NoteSourceGuard = struct {
     /// The files the instructions carry; a note on one is checked like the
     /// instructions are, whatever the read policy says.
     session_start: []const context_contract.RuleStamp = &.{},
+    /// Active root `<project-rules>` file in context, used to verify saved
+    /// root-reference notes after a restart.
+    active_root: ?context_contract.ActiveRootRule = null,
+    /// Live in-memory sent rules for this process, when available.
+    in_memory_rules: ?*const sent_rules.SentRules = null,
 
     /// Whether fx may stamp `path`, as a rule update would: not when a
     /// symlink replaced a folder on its path, nor outside the workspace
@@ -5296,14 +5527,42 @@ fn seedNoteSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
-    remindable: ?*std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
     note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
-    for (notes) |note| for (note.sources) |source| {
+    for (notes) |note| try seedRuleSources(arena, state, replaced, remindable, turn, note_stamps, reused_note_sources, instruction_files, guard, note.text, note.sources);
+}
+
+fn seedRuleSources(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
+    note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
+    instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    note_text: []const u8,
+    sources: []const types.ContextNoteSource,
+) Allocator.Error!void {
+    for (sources) |source| {
         try putNoteStamp(arena, note_stamps, source);
+        const reused_root = try context_contract.noteReusedRootForSource(arena, guard.workspace_root, note_text, source.path);
+        if (reused_note_sources) |reused_list| {
+            if (reused_root) {
+                if (!containsString(reused_list.items, source.path)) {
+                    try reused_list.append(arena, try arena.dupe(u8, source.path));
+                }
+            } else {
+                removeString(reused_list, source.path);
+            }
+        }
         if (!try guard.mayStamp(arena, instruction_files, source.path)) {
             debug_trace.logf("context", "context note source not checked: fx may not read it path={s}", .{source.path});
             continue;
@@ -5316,14 +5575,19 @@ fn seedNoteSources(
         // Notes come oldest first, so the newest note on a file decides: one
         // that said the file is gone, or that a change made stale, ends what
         // an older note delivered.
-        if (source.stamp == 0 or source.stamp != current) {
+        var root_ref_stale = false;
+        if (reused_root and source.stamp != 0 and source.stamp == current) {
+            const held_in_memory = if (guard.in_memory_rules) |rules| rules.holds(source.path) else false;
+            if (!held_in_memory and guard.active_root == null) root_ref_stale = true;
+        }
+        if (source.stamp == 0 or source.stamp != current or root_ref_stale) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
-                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else "changed",
+                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else if (root_ref_stale) "root_missing" else "changed",
                 source.path,
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
             removeString(&state.delivered_sources, source.path);
-            if (remindable) |list| removeString(list, source.path);
+            removeString(remindable, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
@@ -5331,9 +5595,37 @@ fn seedNoteSources(
         if (!containsString(state.delivered_sources.items, source.path)) {
             try state.delivered_sources.append(arena, try arena.dupe(u8, source.path));
         }
-        const list = remindable orelse continue;
-        if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
-    };
+        switch (turn) {
+            .earlier => if (!containsString(remindable.items, source.path)) try remindable.append(arena, try arena.dupe(u8, source.path)),
+            .recovered => removeString(remindable, source.path),
+        }
+    }
+}
+
+/// After a cut only the notes still in the request count as delivered (D93).
+/// In particular a reminder cannot take the place of a rule that was cut.
+fn rebuildRuleDelivery(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    snapshot: context_contract.GatheredContextSnapshot,
+    history: []const types.HistoryTurn,
+    suffix: []const ChatMessage,
+) Allocator.Error!void {
+    state.deinit(arena);
+    state.* = try context_contract.DeliveryState.initFromSnapshot(arena, snapshot);
+    replaced.clearRetainingCapacity();
+    remindable.clearRetainingCapacity();
+    var stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteDeliveredSources(arena, state, replaced, remindable, &stamps, null, files, guard, history, null);
+    for (suffix) |message| {
+        if (message.role != .system or !message.context_note) continue;
+        try seedRuleSources(arena, state, replaced, remindable, .recovered, &stamps, null, files, guard, message.content orelse "", message.context_note_sources);
+    }
+    debug_trace.logf("context", "rebuilt rule delivery after compaction delivered={d} reminders={d}", .{ state.delivered_sources.items.len, remindable.items.len });
 }
 
 /// Keeps the newest saved note's stamp for each file; notes come oldest first.
@@ -5346,11 +5638,41 @@ fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteS
     try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
+fn historyHasCompaction(history: []const types.HistoryTurn) bool {
+    for (history) |turn| {
+        if (turn == .compacted_summary) return true;
+    }
+    return false;
+}
+
+fn activeRootForSelection(
+    deps: *const AgentRuntimeDeps,
+    agent: *const runtime_agent.Agent,
+    has_resumed_checkpoint: bool,
+    has_compaction: bool,
+    replaced_sources: []const []const u8,
+    note_stamps: []const types.ContextNoteSource,
+) ?context_contract.ActiveRootRule {
+    if (!deps.context_enabled or deps.append_static_context == null) return null;
+    if (has_resumed_checkpoint or has_compaction) return null;
+    if (agent.sent_rules.instructions == null) return null;
+    const root = agent.sent_rules.activeRoot() orelse return null;
+    if (containsString(replaced_sources, root.path)) return null;
+    for (note_stamps) |entry| {
+        if (std.mem.eql(u8, entry.path, root.path)) {
+            if (entry.stamp == 0 or (root.stamp != 0 and entry.stamp != root.stamp)) return null;
+        }
+    }
+    return root;
+}
+
 fn candidateHasApplicableContextDelta(
     arena: Allocator,
     context_registry: context_contract.Registry,
     config: Config,
     context_delivery_state: *const context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
+    replaced_sources: []const []const u8,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
     read_check: *InstructionReadCheck,
@@ -5369,6 +5691,8 @@ fn candidateHasApplicableContextDelta(
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
+        .active_root = active_root,
+        .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -6437,17 +6761,20 @@ fn appendTurnPiece(
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
-/// Every line the turn wrote, its prompt first, reaches the disk before its
-/// request leaves fx: a hard stop after the model has the prompt never loses
-/// it (`RULES.md` R3.4). Called after the last write before each send.
-fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
+/// Every line the turn wrote reaches the disk before the next thing fx
+/// cannot take back: its request leaving fx (`send`), so a hard stop after
+/// the model has the prompt never loses it (`RULES.md` R3.4), or its step's
+/// tools running (`tools`), so a machine crash after a tool's effect still
+/// finds the call saved as running and the model reads that it may have
+/// partly run (D28, D124). Called after the last write before each.
+fn syncBefore(deps: *const AgentRuntimeDeps, step_ctx: TraceContext, comptime what: enum { send, tools }) !void {
     const sync = deps.sync_session_log orelse return;
     const sync_started_ns = io_mod.nanoTimestamp();
     sync(deps.ctx) catch |err| {
-        debug_trace.eventf("session", "sync_before_send_failed", step_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("session", "sync_before_" ++ @tagName(what) ++ "_failed", step_ctx, "err={s}", .{@errorName(err)});
         return err;
     };
-    debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+    debug_trace.eventf("session", "synced_before_" ++ @tagName(what), step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
 /// Saves the turn's user message through `append_turn_piece` as the turn
@@ -6499,22 +6826,32 @@ fn appendRunningToolCalls(
     current_turn_messages: []const ChatMessage,
     calls: []const types.ToolCall,
 ) !void {
-    if (deps.append_turn_piece == null) return;
-    if (calls.len == 0) return;
+    if (deps.append_turn_piece == null or calls.len == 0) return;
+    const issuing = current_turn_messages[current_turn_messages.len - 1];
+    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == calls.len);
+    try saveRunningCalls(deps, finalization, job, current_turn_messages, calls, issuing.content);
+}
+
+fn saveRunningCalls(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    calls: []const types.ToolCall,
+    assistant: ?[]const u8,
+) !void {
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
     const running = try arena.alloc(types.ToolCall, calls.len);
     for (calls, running) |call, *saved| saved.* = try execution_memory_helpers.dupePersistedToolCall(arena, call);
-    const issuing = current_turn_messages[current_turn_messages.len - 1];
-    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == calls.len);
     try appendTurnPiece(deps, finalization, .{
         .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
         .execution = try finalization.persistedExecution(arena, execution),
         .saved_execution = finalization.savedExecution(execution),
         .running_calls = running,
-        .running_assistant = issuing.content,
+        .running_assistant = assistant,
     });
 }
 
@@ -6548,6 +6885,7 @@ const CacheWarmingRequest = struct {
     body: ?[]const u8,
     session_id: ?[]const u8,
     agent_trace: agent_stream_provider.AgentTrace,
+    trace_chat: u64,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -6571,6 +6909,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .model = request.candidate.model,
         .session_id = request.session_id,
         .agent_trace = request.agent_trace,
+        .trace_chat = request.trace_chat,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -7867,6 +8206,24 @@ test "an HTTP error detail clipped inside a key leaves out the key's start, for 
             try std.testing.expect(detail.len <= http_error_detail_max_bytes);
         }
     }
+    // A key the provider cut short with `…`, three bytes, whose marker the
+    // clip splits or drops: it starts 2, 1, or 0 bytes before the clip.
+    const key = "vck_LeakEllip";
+    for ([_]usize{ 2, 1, 0 }) |marker_before_clip| {
+        const marker_start = http_error_detail_max_bytes - marker_before_clip;
+        const lead = try arena.alloc(u8, marker_start - key.len - 1);
+        @memset(lead, 'a');
+        const body = try std.mem.concat(arena, u8, &.{ lead, " ", key, "\u{2026} and more of the provider's text" });
+        const failure = agent_stream_provider.Failure{
+            .kind = agent_stream_provider.FailureKind.fromHttpStatus(.forbidden),
+            .http_status = .forbidden,
+            .detail = body,
+        };
+        const detail = try httpFailureDetail(arena, failure, job, .{}, false);
+        const masked = try text_utils.maskSecretsCutShort(arena, detail);
+        try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        try std.testing.expect(std.mem.startsWith(u8, detail, lead));
+    }
 }
 
 /// Shows the provider's reason in the transcript while a request waits for
@@ -8022,6 +8379,9 @@ const ContextOverflowRecovery = struct {
     /// The step has not compacted for an overflow yet.
     recovery_available: bool = true,
     cancelled: bool = false,
+    /// A refusal that names no cause most likely refused the request's
+    /// length (`agent_stream_provider.refusedForLength`).
+    refused_for_length: bool = false,
 };
 
 fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery: ContextOverflowRecovery) bool {
@@ -8029,7 +8389,22 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         recovery.recovery_available and
         recovery.has_compactable_context and
         recovery.replay_safe and
-        agent_stream_provider.isContextOverflow(failure);
+        (agent_stream_provider.isContextOverflow(failure) or recovery.refused_for_length);
+}
+
+/// A request a step compacted for after its provider refused it as too long,
+/// on a model whose context window fx does not know.
+const UnknownWindowRefusal = struct {
+    /// `model_provider.routeKey`, in the turn's arena.
+    route: []const u8,
+    estimated_tokens: usize,
+};
+
+test "a bare refusal judged too long compacts on the same terms as a named overflow" {
+    const bare: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    try std.testing.expect(shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true, .recovery_available = false }));
 }
 
 fn containsRoute(routes: []const []const u8, route: []const u8) bool {
@@ -8732,6 +9107,10 @@ fn onRequiredVisionStreamToolStart(
 }
 
 const ProviderEventContext = struct {
+    saved_search_text_len: usize = 0,
+    finalization: *TurnFinalizationGuard,
+    job: *const QueuedPrompt,
+    messages: []const ChatMessage,
     stream: *runtime_assistant_stream.StreamChunkContext,
     recovery: *runtime_request_recovery.RequestRecovery,
     required_vision: bool,
@@ -8746,7 +9125,9 @@ const ProviderEventContext = struct {
 /// after its searches (FXC-3544). The step's end skips a row ended here.
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
-    if (stream.provisional_statuses.visibleId(call) == null) return;
+    const visible = stream.provisional_statuses.visibleId(call) != null;
+    const search = runtime_tool_presentation.isProviderSearchAlias(call.name);
+    if (!visible and !search) return;
     // A call the reply's admission refuses keeps its row for the reply's
     // end, which fails it, and stores nothing.
     const alone = [_]ToolCall{call};
@@ -8759,6 +9140,21 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
         debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
         return;
     };
+    // A crash can precede the reply's finish. The running record is only
+    // a fallback: the finished step supersedes it by call ID (D28).
+    if (search and stream.hooks.session_log_turns and stream.hooks.append_turn_piece != null) {
+        var saved = call;
+        saved.provider_result = prepared.model_output;
+        const text = stream.raw_text.items;
+        const prefix = if (text.len > ctx.saved_search_text_len) text else null;
+        if (saveRunningCalls(stream.hooks, ctx.finalization, ctx.job.*, ctx.messages, &.{saved}, prefix)) |_| {
+            ctx.saved_search_text_len = text.len;
+        } else |err| {
+            debug_trace.logf("session", "event=streamed_search_unsaved call_id={s} reason={s}", .{ call.id, @errorName(err) });
+        }
+    }
+    // With no input-start event, finishExecutedCall opens the row itself.
+    if (!visible) runtime_assistant_stream.beforeToolRow(stream, !stream.saw_tool_start);
     _ = stream.provisional_statuses.finishExecutedCall(
         stream.hooks,
         stream.alloc,
@@ -8787,10 +9183,13 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .reasoning_delta => |chunk| runtime_assistant_stream.onStreamReasoningChunk(ctx.stream, chunk),
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
-        .tool_started => |tool| if (ctx.required_vision)
-            onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
-        else
-            runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
+        .tool_started => |tool| {
+            if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
+            if (ctx.required_vision)
+                onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
+            else
+                runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
+        },
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
@@ -9428,6 +9827,7 @@ pub fn processAgentPrompt(
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
     if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
+        .chat = effective_config.trace_chat,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
         .effort = effective_job.agent_settings.effort.label(),
@@ -9811,6 +10211,12 @@ fn keepExplicitSkillNote(
     return cut;
 }
 
+fn pushSkillNotice(deps: *const AgentRuntimeDeps, notice: []const u8, description_bytes: usize) !void {
+    if (deps.skill_description_notices == .show or description_bytes == 0) return deps.pushContextNotice(notice);
+    debug_trace.logf("skills", "{s}", .{std.mem.trimEnd(u8, notice[0..description_bytes], "\n")});
+    if (description_bytes < notice.len) try deps.pushContextNotice(notice[description_bytes..]);
+}
+
 fn prepareSkillCatalog(
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
@@ -9830,10 +10236,34 @@ fn prepareSkillCatalog(
     // With toolbox the catalog's text isn't sent, so its shortening isn't
     // news; the menu counts what it leaves out.
     if (!toolbox.isAdvertised(config.advertised_tool_names)) {
-        if (section.notice) |notice| try deps.pushContextNotice(notice);
+        if (section.notice) |notice| try pushSkillNotice(deps, notice, section.description_notice_bytes);
     }
     if (section.diagnostic_notice) |notice| try deps.pushContextNotice(notice);
     return section;
+}
+
+test "tracing shortened skill descriptions keeps a warning from the same catalog" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fixture = support.PromptFixture{};
+    var config = fixture.config();
+    config.skill_catalog = .{ .skills = &.{
+        .{ .name = "long", .description = "A long description", .path = "/skills/long", .source = .global_fx },
+        .{ .name = "hidden", .description = "Short", .path = "/skills/\xffhidden", .source = .global_fx },
+    } };
+    config.context_limits.skill_description_bytes = .{ .value = .{ .bytes = 5 }, .source = .command_line };
+    for ([_]bool{ false, true }) |trace| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var deps = fake.deps();
+        if (trace) deps.skill_description_notices = .trace;
+        var section = (try prepareSkillCatalog(alloc, &deps, config, null)).?;
+        defer section.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.context_notices.items.len);
+        const shown = fake.context_notices.items[0];
+        try std.testing.expect(std.mem.find(u8, shown, "1 skill was left out") != null);
+        try std.testing.expectEqual(!trace, std.mem.find(u8, shown, "skill_description_bytes") != null);
+    }
 }
 
 /// The toolbox menu for this request: the one this conversation sent first,
@@ -9871,7 +10301,7 @@ fn toolboxMenu(
     if (descriptions_limited > 0) {
         var notice: std.Io.Writer.Allocating = .init(arena);
         skill_runtime.writeDescriptionsShortened(&notice.writer, descriptions_limited, config.context_limits) catch return error.OutOfMemory;
-        try deps.pushContextNotice(notice.written());
+        try pushSkillNotice(deps, notice.written(), notice.written().len);
     }
     try appendMcpServerEntries(arena, &entries, config.toolbox_mcp_servers, config.toolbox_mcp_tools, kept);
     for (config.toolbox_behind) |name| {
@@ -10210,7 +10640,7 @@ fn processQueuedPromptInner(
         if (config.origin == .root) job.prompt else "",
     );
     const turn_id = job.turn_id;
-    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id } };
+    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id, .chat = config.trace_chat } };
     inner_scope.finish_trace = &finish_trace;
     inner_scope.trace_error_armed = true;
 
@@ -10420,16 +10850,24 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
+    const job_route = try model_provider.routeKey(arena, job.provider, job.model);
+    agent.restoreRequestTokenCalibration(job.history, job_route);
+    agent.restoreLearnedContextWindow(job.history, job_route);
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
-    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
-    // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
-    // session, so each turn of the session puts it in its stable instructions.
-    if (turn_hooks.sessionContext(arena)) |session_context| {
-        const start = stable_prefix.items.len;
-        try stable_prefix.append(arena, .{ .role = .system, .content = session_context });
-        markCacheBreakpoint(stable_prefix.items[start..]);
+    // A resumed conversation sends the rules its instructions held (D93).
+    const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
+    const restoring_rules = agent.sent_rules.instructions == null;
+    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
+    if (restoring_rules and agent.sent_rules.instructions != null) {
+        if (job.context_snapshot.active_root) |root| try agent.sent_rules.matchRestoredRoot(lifecycle.outcome_allocator, root.view());
     }
+    const stable_inputs: StableInputs = .{
+        .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
+        .session_context = turn_hooks.sessionContext(arena),
+        .active_root = if (job.context_snapshot.active_root) |root| root.view() else null,
+    };
+    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
+    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
     const active_history = job.history;
     const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
@@ -10551,6 +10989,7 @@ fn processQueuedPromptInner(
         arena,
         turn_id,
         stable_prefix.items,
+        stable_inputs,
         &history_messages,
         &within_turn_suffix,
         &overlay_arena_state,
@@ -11104,6 +11543,13 @@ fn commitContextCompaction(
     return deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = summary });
 }
 
+// Keep the original menu and hook result when a summary starts a new prefix.
+const StableInputs = struct {
+    active_root: ?context_contract.ActiveRootRule,
+    catalog: ?[]const u8,
+    session_context: ?[]const u8,
+};
+
 fn appendStablePromptContext(
     owner: Allocator,
     alloc: Allocator,
@@ -11111,7 +11557,7 @@ fn appendStablePromptContext(
     config: Config,
     agent: *runtime_agent.Agent,
     rule_stamps: []const context_contract.RuleStamp,
-    skill_catalog_text: ?[]const u8,
+    inputs: StableInputs,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const start = messages.items.len;
@@ -11122,7 +11568,7 @@ fn appendStablePromptContext(
     // a session in another worktree or repository can read them from the
     // cache (tests/tla/prompt_context/PromptCache.tla CrossRepoReuse).
     markCacheBreakpoint(messages.items[start..]);
-    for ([_][]const u8{ skill_catalog_text orelse "", config.host_instructions }) |content| {
+    for ([_][]const u8{ inputs.catalog orelse "", config.host_instructions }) |content| {
         if (content.len > 0) try messages.append(alloc, .{ .role = .system, .content = content });
     }
     if (config.model_prompt_overlay) |overlay| {
@@ -11130,16 +11576,42 @@ fn appendStablePromptContext(
     }
     // The session-start project rules; rules a tool call reaches later ride
     // on its tool result instead (D93).
-    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, messages);
+    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, inputs.active_root, messages);
     // The skill catalog and project rules name workspace paths. A breakpoint
     // at the end of the stable instructions keeps them cached when only the
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+    if (inputs.session_context) |text| {
+        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+    }
 }
 
-/// The instructions' project rules as this conversation first sent them in
-/// this process, so an edited rule file does not rewrite the cached prefix;
+/// The rules every save of the turn carries (D93): what its first attempt
+/// saved, when it is being recovered, or the rules this turn gathered. A
+/// turn saves rules once, so an item near its start never changes; rules
+/// gathered again after a compaction inside it wait for the next turn.
+fn keepSentRules(
+    arena: Allocator,
+    agent: *runtime_agent.Agent,
+    attempt: ?types.ExecutionMemory,
+    workspace_root: []const u8,
+    compaction_count: usize,
+    finalization: *TurnFinalizationGuard,
+) Allocator.Error!void {
+    if (finalization.saved_sent_rules != null) return;
+    if (attempt) |execution| if (execution.sent_rules) |saved| {
+        finalization.saved_sent_rules = try types.dupeSavedSentRules(arena, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count);
+        return;
+    };
+    if (!agent.sent_rules.unsaved) return;
+    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    agent.sent_rules.unsaved = false;
+}
+
+/// The instructions' project rules as this conversation first sent them,
+/// in this process or, after a resume, as the turn that gathered them saved
+/// them, so an edited rule file does not rewrite the cached prefix;
 /// the edit reaches the model as a note on a later turn's message
 /// (`queueRuleUpdates`, `tests/tla/prompt_context/PromptCache.tla`
 /// MidSessionKeepsHistory). `owner` holds the agent's copy.
@@ -11149,6 +11621,7 @@ fn appendProjectRules(
     deps: *const AgentRuntimeDeps,
     agent: *runtime_agent.Agent,
     rule_stamps: []const context_contract.RuleStamp,
+    active_root: ?context_contract.ActiveRootRule,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const append = deps.append_static_context orelse return;
@@ -11161,7 +11634,7 @@ fn appendProjectRules(
             return messages.appendSlice(arena, fresh.items);
         }
         const text = if (fresh.items.len == 1) fresh.items[0].content orelse "" else "";
-        try agent.sent_rules.take(owner, text, rule_stamps);
+        try agent.sent_rules.take(owner, text, rule_stamps, active_root);
         debug_trace.logf("context", "project rules kept bytes={d} files={d}", .{ text.len, rule_stamps.len });
     }
     const text = agent.sent_rules.instructions.?;
@@ -11239,11 +11712,13 @@ test "a /compact resolves capabilities that name no context window, and keeps th
 }
 
 /// The sizes a `/compact` works with. It runs outside a turn, so first it
-/// takes the calibration `history` saved for `provider`'s `model`, as a
-/// turn's first request does: after a resume, or once the conversation came
-/// back to them from another provider or model.
+/// takes the calibration and the learned context window `history` saved for
+/// `provider`'s `model`, as a turn's first request does: after a resume, or
+/// once the conversation came back to them from another provider or model.
 pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
-    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    const route = try model_provider.routeKey(arena, provider, model);
+    agent.restoreRequestTokenCalibration(history, route);
+    agent.restoreLearnedContextWindow(history, route);
     return compactionSize(agent, capabilities, percent, provider, model);
 }
 
@@ -11275,11 +11750,35 @@ test "a /compact takes the calibration its history saved for its own provider an
     try std.testing.expect(elsewhere.correction == null);
 }
 
+test "compaction stays below a learned context window only where the catalog gives none" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "private/model").compact_at_tokens);
+
+    agent.learnContextWindow("gateway\x00private/model", 100_000);
+    const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
+    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // It sets when to compact, never a size that stops a send.
+    try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
+    // The catalog's window wins, and another model learned nothing.
+    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
-/// `agent` measured of its recent requests to them: their fixed part, and how
-/// far fx's token estimate ran from the provider's count.
+/// `agent` measured of its recent requests to them: their fixed part, how
+/// far fx's token estimate ran from the provider's count, and the context
+/// window it learned when the catalog gives none.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
+    // A learned window only says when to compact. It never stops a send:
+    // only a request the model takes can show it was wrong
+    // (`runtime_agent.Agent.noteTakenRequest`).
+    if (capabilities.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
+        var learned = capabilities;
+        learned.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+        size.compact_at_tokens = compactor.Size.of(learned, percent).compact_at_tokens;
+    };
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
@@ -12153,7 +12652,8 @@ fn processQueuedPromptLoop(
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
     turn_id: u64,
-    stable_prefix: []const ChatMessage,
+    initial_prefix: []const ChatMessage,
+    stable_inputs: StableInputs,
     history_messages_ptr: *std.ArrayList(ChatMessage),
     within_turn_suffix_ptr: *std.ArrayList(ChatMessage),
     overlay_arena_state: *std.heap.ArenaAllocator,
@@ -12192,6 +12692,8 @@ fn processQueuedPromptLoop(
     // The provider's count of the first request after a compaction is traced,
     // so its size can be checked against the room compaction had.
     var trace_count_after_compaction = false;
+    var stable_prefix = initial_prefix;
+    var refresh_rules = deps.context_enabled and deps.context_registry != null and agent.sent_rules.instructions != null;
     var compaction_history = job.history;
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
@@ -12233,6 +12735,8 @@ fn processQueuedPromptLoop(
     var remind_sources: std.ArrayList([]const u8) = .empty;
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    var reused_note_sources: std.ArrayList([]const u8) = .empty;
+    const history_has_compaction = historyHasCompaction(job.history);
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -12248,11 +12752,14 @@ fn processQueuedPromptLoop(
         &replaced_note_sources,
         &remind_sources,
         &note_stamps,
+        &reused_note_sources,
         registry.instruction_files,
         .{
             .workspace_root = config.workspace_root,
             .read_policy = instruction_read_check.policy(),
             .session_start = job.context_snapshot.rule_stamps,
+            .active_root = agent.sent_rules.activeRoot(),
+            .in_memory_rules = &agent.sent_rules,
         },
         job.history,
         if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
@@ -12274,6 +12781,7 @@ fn processQueuedPromptLoop(
         if (deps.image_folder_rules) job.images else &.{},
         job.attached_files,
         &context_delivery_state,
+        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
         replaced_note_sources.items,
         &remind_sources,
         &pending_context_notes,
@@ -12282,21 +12790,25 @@ fn processQueuedPromptLoop(
     );
     // Rule files edited since the model got its copy join the turn's own
     // message after the attachments' rules.
-    if (deps.context_enabled) if (deps.context_registry) |registry| try queueRuleUpdates(
-        lifecycle.outcome_allocator,
-        arena,
-        deps,
-        registry,
-        config,
-        agent,
-        job.context_snapshot.rule_stamps,
-        note_stamps.items,
-        &context_delivery_state,
-        &replaced_note_sources,
-        &pending_context_notes,
-        &instruction_filter_state,
-        &instruction_read_check,
-    );
+    var covered_update: ?[]const u8 = null;
+    if (deps.context_enabled) if (deps.context_registry) |registry| {
+        covered_update = try queueRuleUpdates(
+            lifecycle.outcome_allocator,
+            arena,
+            deps,
+            registry,
+            config,
+            agent,
+            job.context_snapshot.rule_stamps,
+            note_stamps.items,
+            reused_note_sources.items,
+            &context_delivery_state,
+            &replaced_note_sources,
+            &pending_context_notes,
+            &instruction_filter_state,
+            &instruction_read_check,
+        );
+    };
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
     var owned_refreshed_api_key: ?[]u8 = null;
@@ -12466,7 +12978,7 @@ fn processQueuedPromptLoop(
         };
         defer step_scope.release();
         errdefer step_scope.on_error = true;
-        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
+        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id, .chat = config.trace_chat };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
             turn_id,
@@ -12670,6 +13182,9 @@ fn processQueuedPromptLoop(
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
+        // Its size becomes the model's learned context window once a request
+        // after the compaction is accepted, which proves the length was the cause.
+        var unknown_window_refusal: ?UnknownWindowRefusal = null;
         var request_size_retries: usize = 0;
         // The route and images of the last request refused for its size.
         var request_images_last_refused: ?SizeRefusal = null;
@@ -13246,6 +13761,7 @@ fn processQueuedPromptLoop(
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
+                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -13407,6 +13923,28 @@ fn processQueuedPromptLoop(
                             }
                             debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
                         }
+                        // A provider block keeps its original prefix. After fx's own
+                        // summary the update may be gone, so use the rules already
+                        // gathered for this turn. They stay fixed through later cuts.
+                        if (refresh_rules and try compactor.providerBlock(overlay_arena, outcome.checkpoint.summary) == null) {
+                            var fresh: std.ArrayList(ChatMessage) = .empty;
+                            agent.sent_rules.clear(lifecycle.outcome_allocator);
+                            try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
+                            stable_prefix = fresh.items;
+                            agent.request_fixed_tokens = null;
+                            refresh_rules = false;
+                            const instructions: []const u8 = agent.sent_rules.instructions orelse "";
+                            if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
+                                if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
+                            }
+                        }
+                        if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
+                                .workspace_root = config.workspace_root,
+                                .read_policy = instruction_read_check.policy(),
+                                .session_start = job.context_snapshot.rule_stamps,
+                            }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
+                        };
                         finalization.compacted_execution = .{
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
@@ -13498,7 +14036,7 @@ fn processQueuedPromptLoop(
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
-            try syncBeforeSend(deps, step_ctx);
+            try syncBefore(deps, step_ctx, .send);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13526,7 +14064,7 @@ fn processQueuedPromptLoop(
                     // all, once its send's record is saved again and synced.
                     .go_on => {
                         try request_recovery.reopenAfterYield();
-                        try syncBeforeSend(deps, step_ctx);
+                        try syncBefore(deps, step_ctx, .send);
                     },
                     .cancelled => {
                         // The request never went out, so its token count
@@ -13586,6 +14124,9 @@ fn processQueuedPromptLoop(
             var gateway_delivery = runtime_gateway_step.DeliveryCertainty.init();
             var gateway_attempt_evidence: runtime_gateway_step.AttemptEvidence = .{};
             var provider_events = ProviderEventContext{
+                .finalization = finalization,
+                .job = &job,
+                .messages = within_turn_suffix.items,
                 .stream = &stream_ctx,
                 .recovery = &request_recovery,
                 .required_vision = vision_mode == .required,
@@ -13637,6 +14178,9 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
+            // Each send's trace record names its try, so a trace links a
+            // failed try to the one that answered.
+            model_request.trace_ctx.try_number = request_recovery.tryNumber();
             const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
@@ -13784,8 +14328,12 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
-                    if (!request_recovery.budgetExhausted()) {
+                    // A model picked during a sign-in wait's resend answers a
+                    // send fx could not make with a send at once on the
+                    // picked model, which no wait would give
+                    // (`tests/tla/recovery/Recovery.tla` PickAnswersPoll).
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text }) != null;
+                    if (!resend_now and !request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
                             .route_model = gateway_model,
@@ -13954,7 +14502,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
+                recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -13968,6 +14516,7 @@ fn processQueuedPromptLoop(
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
                     .agent_trace = lifecycle.agentTrace(),
+                    .trace_chat = config.trace_chat,
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -14085,22 +14634,36 @@ fn processQueuedPromptLoop(
                     reset_stream_for_next_attempt = true;
                     continue;
                 };
+                const window_unknown = request_capabilities.context_window == null;
+                const refused_for_length = if (request_cost_for_attempt) |cost| agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(overlay_arena, failure.detail orelse ""),
+                    .window_unknown = window_unknown,
+                    .request_bytes = cost.serialized_bytes,
+                    .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
+                    .untried_images = (try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages))).len,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                }) else false;
                 if (shouldRecoverContextOverflow(failure, .{
                     .has_compactable_context = has_compactable_context,
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .recovery_available = context_overflow_recovery == .ready,
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .refused_for_length = refused_for_length,
                 })) {
                     compactor.traceEvent(
                         step_ctx,
                         .provider_overflow_recovery,
-                        "model={s} request_bytes={d} estimated_tokens={d}",
+                        "model={s} request_bytes={d} estimated_tokens={d} cause={s}",
                         .{
                             gateway_model,
                             if (request_cost_for_attempt) |cost| cost.serialized_bytes else 0,
                             if (request_cost_for_attempt) |cost| cost.estimated_input_tokens else 0,
+                            if (agent_stream_provider.isContextOverflow(failure)) "named" else "outgrew_last_taken",
                         },
                     );
+                    if (window_unknown) if (request_cost_for_attempt) |cost| {
+                        unknown_window_refusal = .{ .route = attempt_route, .estimated_tokens = cost.estimated_input_tokens };
+                    };
                     _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -14896,6 +15459,24 @@ fn processQueuedPromptLoop(
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
                 agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                if (request_cost_for_attempt) |taken| {
+                    const refused_here: ?usize = if (unknown_window_refusal) |refusal|
+                        (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)
+                    else
+                        null;
+                    if (refused_here) |refused_tokens| {
+                        agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
+                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                            gateway_model,
+                            refused_tokens,
+                            taken.estimated_input_tokens,
+                            agent.learnedContextWindow(job.provider.label(), gateway_model),
+                        });
+                    } else {
+                        agent.noteTakenRequest(attempt_route, taken.estimated_input_tokens);
+                    }
+                }
+                unknown_window_refusal = null;
             }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;
@@ -15363,6 +15944,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -15441,7 +16023,16 @@ fn processQueuedPromptLoop(
         // ends here, and its text stays a reply of its own.
         if (completion.tool_calls.len > 0) continued_answer.endAtToolActivity("tool calls");
         const terminal_provider_completion = isTerminalProviderExecutedCompletion(completion);
-        const final_provider_replay = if (terminal_provider_completion or filtered_provider_calls.removed > 0)
+        const terminal_split = split: {
+            if (!terminal_provider_completion or filtered_provider_calls.removed != 0) break :split null;
+            const split_replay = deps.agent_stream_provider.split_terminal_replay_fn orelse break :split null;
+            const replay = provider_replay orelse break :split null;
+            if (!std.mem.eql(u8, partial_assistant, completion.content.?)) break :split null;
+            break :split try split_replay(arena, replay, completion.content.?);
+        };
+        const final_provider_replay = if (terminal_split) |split|
+            split.reply
+        else if (terminal_provider_completion or filtered_provider_calls.removed > 0)
             try deps.agent_stream_provider.projectReplay(arena, provider_replay, &.{}, true, !terminal_provider_completion)
         else
             provider_replay;
@@ -15451,6 +16042,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -16037,6 +16629,7 @@ fn processQueuedPromptLoop(
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
+            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items);
             var selected = context_registry.selectDefaultApplicableContext(arena, .{
                 .workspace_root = config.workspace_root,
                 .access_scope = config.access_scope,
@@ -16047,6 +16640,8 @@ fn processQueuedPromptLoop(
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
                 .outside_read_policy = instruction_read_check.policy(),
+                .active_root = active_root,
+                .replaced_sources = replaced_note_sources.items,
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -16088,6 +16683,8 @@ fn processQueuedPromptLoop(
                             context_registry,
                             config,
                             &context_delivery_state,
+                            active_root,
+                            replaced_note_sources.items,
                             candidate,
                             &instruction_filter_state,
                             &instruction_read_check,
@@ -16167,19 +16764,36 @@ fn processQueuedPromptLoop(
         try runtime_tool_batch.appendAssistantToolCallStep(
             arena,
             &within_turn_suffix,
-            if (terminal_provider_completion) null else completion.content,
+            if (terminal_split) |split|
+                if (split.step_end == 0) null else completion.content.?[0..split.step_end]
+            else if (terminal_provider_completion) null else completion.content,
             effective_tool_calls,
-            if (terminal_provider_completion or filtered_provider_calls.removed > 0)
+            if (terminal_split) |split|
+                split.step
+            else if (terminal_provider_completion or filtered_provider_calls.removed > 0)
                 try deps.agent_stream_provider.projectReplay(arena, provider_replay, effective_tool_calls, !terminal_provider_completion, true)
             else
                 provider_replay,
         );
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
+        if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try endReply(deps);
+            // `onStreamToolStart` already closed pre-tool prose with "\n" and
+            // `.answer_break` before showing the early pending tool row. Do not
+            // emit another "\n" after that tool row when no text followed it,
+            // or the transcript opens an empty reply before command output.
+            if (deps.pending_tool_headers and
+                stream_ctx.provisional_statuses.hasAnyShown() and
+                stream_ctx.saw_visible_text and
+                !stream_ctx.saw_visible_text_after_tool_start)
+            {
+                try deps.push_text(deps.ctx, .answer_break);
+            } else {
+                try endReply(deps);
+            }
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16199,6 +16813,11 @@ fn processQueuedPromptLoop(
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
         }
+        for (effective_tool_calls, 0..) |*call, call_index| {
+            const order: types.ToolStepOrder = .{ .step_id = step_ctx.step_id, .ordinal = @intCast(call_index) };
+            call.step_order = order;
+            if (toolbox_subjects[call_index]) |*subject| subject.step_order = order;
+        }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
@@ -16209,6 +16828,7 @@ fn processQueuedPromptLoop(
             const identity_call = prepared_tool_call.call();
             var tool_call = toolbox_subjects[tool_call_index] orelse identity_call;
             tool_call.resolved_display_target = effective_tool_calls[tool_call_index].resolved_display_target;
+            tool_call.step_order = effective_tool_calls[tool_call_index].step_order;
             const root_live_permission_mode = snapshotRootPermissionMode(deps);
             const root_action_permission_mode = permissionModeForAction(
                 job.permission_mode,
@@ -16398,7 +17018,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -16588,6 +17208,7 @@ fn processQueuedPromptLoop(
                         .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                         .hooks = deps,
                         .turn_id = turn_id,
+                        .step_id = step_ctx.step_id,
                         .root_user_intent_context = parallel_execution_root_user_context,
                         .current_turn_messages = within_turn_suffix.items,
                         .session_grants = local_grants.items,
@@ -16659,6 +17280,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
                             deps,
@@ -16667,6 +17289,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                     }
                 }
@@ -16700,7 +17323,11 @@ fn processQueuedPromptLoop(
                         if (parallel_run.*) |run| run.attempts.len else 0,
                     },
                 );
-                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+                // A group that ran to its end as the step's last calls ends the
+                // step as a last single call does: the step's end reads the
+                // cancel, so steering can join there (RULES.md R3.8).
+                const group_ends_step = cancelled_call == null and later_calls.len == 0;
+                if (!group_ends_step and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
                     try finishPendingCancelledCalls(
                         deps,
@@ -16816,6 +17443,7 @@ fn processQueuedPromptLoop(
                         prepared.model_output,
                         null,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf(
                         "tool",
@@ -16978,6 +17606,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17036,6 +17665,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                             },
                             .unsupported => {
@@ -17065,6 +17695,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17152,6 +17783,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=validation_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17190,6 +17822,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=availability_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17275,6 +17908,8 @@ fn processQueuedPromptLoop(
                     deps,
                     config,
                     &context_delivery_state,
+                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+                    replaced_note_sources.items,
                     step_ctx,
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
@@ -17474,7 +18109,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
+                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
                 null
@@ -17517,7 +18152,82 @@ fn processQueuedPromptLoop(
                     if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                     break :blk null;
                 };
-            if (maybe_permission == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+            // A cancel at any wait of the call's check, its permission or a
+            // subagent's live check again after it, ends the call and each
+            // call after it as cancelled (RULES.md R2.4).
+            const checked_permission: ?command_admission.PermissionOutcome = checked: {
+                var permission_result = maybe_permission orelse break :checked null;
+                if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
+                var validated_permission_generation = permission_authority_generation;
+                var exact_human_approval = permission_result.human_approval;
+                while (permission_result.tool_failure == null and
+                    !permission_result.decision.isDenied() and
+                    deps.live_tool_authority != null)
+                {
+                    const refreshed = switch (resolveLiveToolAuthority(
+                        deps,
+                        arena,
+                        tool_call,
+                        config.workspace_root,
+                        advertised_dynamic_tool_names,
+                        live_authority_target,
+                    ) catch |err| {
+                        if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
+                        break :checked null;
+                    }) {
+                        .resolved => |value| value,
+                        .tool_failure => |failure| {
+                            permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
+                            break;
+                        },
+                    };
+                    live_authority = refreshed;
+                    if (refreshed.authority.generation == validated_permission_generation) {
+                        if (liveAuthorityUnavailable(refreshed)) {
+                            debug_trace.eventf(
+                                "subagent",
+                                "live_authority_rejected",
+                                step_ctx,
+                                "call_id={s} tool_name={s} generation={d} outcome=unavailable",
+                                .{ tool_call.id, tool_call.name, refreshed.authority.generation },
+                            );
+                            rejectPermissionForLiveAuthority(&permission_result);
+                        }
+                        break;
+                    }
+
+                    validated_permission_generation = refreshed.authority.generation;
+                    const prepared_authority = permission_result.execution_authority orelse
+                        return error.MissingToolExecutionAuthority;
+                    const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
+                        deps,
+                        call_allocator,
+                        execution_call,
+                        review_context,
+                        refreshed.authority.permission_mode,
+                        refreshed.authority.grants,
+                        refreshed.authority,
+                        .{ .action = .{
+                            .authority = prepared_authority,
+                            .human_approval = exact_human_approval,
+                        } },
+                        advertised_dynamic_tool_names,
+                        advertised_dynamic_tools,
+                        config.workspace_root,
+                        step_ctx,
+                    ) catch |err| blk: {
+                        if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
+                        break :blk null;
+                    };
+                    if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
+                    permission_result = maybe_revalidated.?;
+                    if (permission_result.human_approval.kind != .none) {
+                        exact_human_approval = permission_result.human_approval;
+                    }
+                }
+                break :checked permission_result;
+            };
+            const permission_result = checked_permission orelse {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
                     status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
@@ -17556,129 +18266,7 @@ fn processQueuedPromptLoop(
                 try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                 finish_trace.finish("interrupted");
                 return;
-            }
-            var permission_result = maybe_permission.?;
-            var validated_permission_generation = permission_authority_generation;
-            var exact_human_approval = permission_result.human_approval;
-            while (permission_result.tool_failure == null and
-                !permission_result.decision.isDenied() and
-                deps.live_tool_authority != null)
-            {
-                const refreshed = switch (resolveLiveToolAuthority(
-                    deps,
-                    arena,
-                    tool_call,
-                    config.workspace_root,
-                    advertised_dynamic_tool_names,
-                    live_authority_target,
-                ) catch |err| {
-                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
-                    // Cancelled while the check read the tool's names again:
-                    // the same end as a cancelled check of the call below.
-                    runtime_telemetry.traceCancelObserved(step_ctx, true);
-                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
-                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
-                            deps,
-                            call_allocator,
-                            turn_id,
-                            null,
-                            execution_call,
-                            tool_display_target,
-                            advertised_dynamic_tool_names,
-                        );
-                    }
-                    try runtime_tool_presentation.finishDeniedToolStatus(
-                        deps,
-                        call_allocator,
-                        turn_id,
-                        execution_call,
-                        status_started,
-                        tool_display_target,
-                        "Cancelled",
-                        advertised_dynamic_tool_names,
-                    );
-                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
-                }) {
-                    .resolved => |value| value,
-                    .tool_failure => |failure| {
-                        permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
-                        break;
-                    },
-                };
-                live_authority = refreshed;
-                if (refreshed.authority.generation == validated_permission_generation) {
-                    if (liveAuthorityUnavailable(refreshed)) {
-                        debug_trace.eventf(
-                            "subagent",
-                            "live_authority_rejected",
-                            step_ctx,
-                            "call_id={s} tool_name={s} generation={d} outcome=unavailable",
-                            .{ tool_call.id, tool_call.name, refreshed.authority.generation },
-                        );
-                        rejectPermissionForLiveAuthority(&permission_result);
-                    }
-                    break;
-                }
-
-                validated_permission_generation = refreshed.authority.generation;
-                const prepared_authority = permission_result.execution_authority orelse
-                    return error.MissingToolExecutionAuthority;
-                const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
-                    deps,
-                    call_allocator,
-                    execution_call,
-                    review_context,
-                    refreshed.authority.permission_mode,
-                    refreshed.authority.grants,
-                    refreshed.authority,
-                    .{ .action = .{
-                        .authority = prepared_authority,
-                        .human_approval = exact_human_approval,
-                    } },
-                    advertised_dynamic_tool_names,
-                    advertised_dynamic_tools,
-                    config.workspace_root,
-                    step_ctx,
-                ) catch |err| blk: {
-                    if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
-                    break :blk null;
-                };
-                if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-                    runtime_telemetry.traceCancelObserved(step_ctx, true);
-                    if (!status_started and (is_file_mutation or defer_auto_command_lifecycle)) {
-                        status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
-                            deps,
-                            call_allocator,
-                            turn_id,
-                            null,
-                            execution_call,
-                            tool_display_target,
-                            advertised_dynamic_tool_names,
-                        );
-                    }
-                    try runtime_tool_presentation.finishDeniedToolStatus(
-                        deps,
-                        call_allocator,
-                        turn_id,
-                        execution_call,
-                        status_started,
-                        tool_display_target,
-                        "Cancelled",
-                        advertised_dynamic_tool_names,
-                    );
-                    try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                    finish_trace.finish("interrupted");
-                    return;
-                }
-                permission_result = maybe_revalidated.?;
-                if (permission_result.human_approval.kind != .none) {
-                    exact_human_approval = permission_result.human_approval;
-                }
-            }
+            };
             if (external_file_action_identity) |identity| {
                 try turn_file_mutation_denials.rememberHumanDenial(
                     arena,
@@ -17747,6 +18335,7 @@ fn processQueuedPromptLoop(
                     prepared_failure.model_output,
                     prepared_failure.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 debug_trace.eventf(
                     "tool",
@@ -17847,6 +18436,7 @@ fn processQueuedPromptLoop(
                     prepared_denial.model_output,
                     prepared_denial.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 if (deps.tool_activity_recorder) |recorder| {
                     recorder.record(tool_call.id, tool_call.name, .denied) catch |err| {
@@ -18062,6 +18652,8 @@ fn processQueuedPromptLoop(
                     false,
                 .lifecycle_id = execution_lifecycle_id,
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
+                .trace_turn_id = step_ctx.turn_id,
+                .trace_step_id = step_ctx.step_id,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
@@ -18313,19 +18905,36 @@ fn processQueuedPromptLoop(
                 tool_call,
                 execution,
             );
-            try runtime_tool_presentation.finishExecutedToolStatus(
-                deps,
-                call_allocator,
-                turn_id,
-                execution_call,
-                status_started,
-                tool_display_target,
-                execution,
-                safe_tool_output,
-                prepared.memory,
-                execution.diff_entry,
-                advertised_dynamic_tool_names,
-            );
+            if (status_started) {
+                try runtime_tool_presentation.finishExecutedToolStatus(
+                    deps,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            } else if (stream_ctx.provisional_statuses.visibleId(execution_call) != null) {
+                _ = try stream_ctx.provisional_statuses.finishExecutedCall(
+                    deps,
+                    stream_ctx.alloc,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            }
             if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
@@ -18489,7 +19098,10 @@ fn processQueuedPromptLoop(
             null
         else
             try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
-        const terminal_replay = if (terminal_reply) |reply|
+        const terminal_history = if (terminal_split) |split| terminal_reply.?[split.reply_start..] else terminal_reply;
+        const terminal_replay = if (terminal_split != null)
+            final_provider_replay
+        else if (terminal_reply) |reply|
             try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content.?)
         else
             null;
@@ -18517,7 +19129,7 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     finalization,
                     turn_id,
-                    terminal_reply orelse "",
+                    terminal_history orelse "",
                     terminal_replay,
                     .cancelled,
                 ))
@@ -18612,7 +19224,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, raw_final, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, terminal_history.?, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -18629,7 +19241,7 @@ fn processQueuedPromptLoop(
             }
 
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -18638,12 +19250,9 @@ fn processQueuedPromptLoop(
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 try endReply(deps);
 
-                const history_text = try arena.dupe(u8, raw_final);
-                const persisted_text = try runtime_finalization.stopTerminalText(
-                    arena,
-                    stop_state.retained_candidate,
-                    history_text,
-                );
+                const history_text = terminal_history.?;
+                var persisted_text = try runtime_finalization.stopTerminalText(arena, stop_state.retained_candidate, raw_final);
+                persisted_text.history = history_text;
                 stop_state.terminal_materializing =
                     stop_state.retained_candidate != null;
                 try persistFinalReplyCheckpoint(
@@ -18679,7 +19288,7 @@ fn processQueuedPromptLoop(
             const retained_final = try arena.dupe(u8, raw_final);
             try within_turn_suffix.append(arena, .{
                 .role = .assistant,
-                .content = retained_final,
+                .content = terminal_history.?,
                 .provider_replay = terminal_replay,
                 .standalone_response = true,
             });

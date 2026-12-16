@@ -67,8 +67,9 @@ pub const Settings = struct {
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
-    /// Share of usable input, 10 to 80 percent, at which automatic
-    /// compaction starts. Profile-only.
+    /// Share of the usable input that the instructions and tools leave, 10
+    /// to 80 percent, that the conversation fills when automatic compaction
+    /// starts. Profile-only.
     auto_compact_percent: ?u8 = null,
     context_limits: context_limits.Overrides = .{},
     /// Where built-in tools are offered, by tool. Profile-only.
@@ -135,7 +136,7 @@ pub const Settings = struct {
     /// `experimental.intercom` held a value that isn't true or false. fx
     /// ignores it alone and loads the rest; the detailed loader reports it.
     intercom_ignored: ?IgnoredValue = null,
-    /// `experimental.respond_style_short`, profile-only: add "respond simply" to each request.
+    /// `experimental.respond_style_short`, profile-only: add "simple" to each request.
     experimental_respond_style_short: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,

@@ -153,6 +153,7 @@ EXCLUDED_E2E_TESTS = (
     "preloaded-libraries.test.ts",
     "process-alive.test.ts",
     "pty-hangup.test.ts",
+    "real-path-corpus.test.ts",
     "tmux-helpers.test.ts",
     "trace-report.test.ts",
     "tui-agent.test.ts",

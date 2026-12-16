@@ -47,11 +47,11 @@ def job_names(workflow: str) -> set[str]:
 def job_condition(workflow: str, check: str) -> str:
     """Returns the `if:` of the job that reports `check`, or "" when it has
     none. Jobs are read with workflow_jobs, so a job header with a comment
-    after it starts a job of its own."""
+    after it starts a job of its own, and the `if:` with key_value, so a
+    comment is never part of it."""
     for job in workflow_jobs(workflow).values():
         if check in reported_names(job):
-            condition = re.search(r"^    if: (.+)$", job, re.MULTILINE)
-            return condition.group(1) if condition else ""
+            return key_value(job, "    ", "if") or ""
     raise AssertionError(f"no job reports {check}")
 
 
@@ -199,6 +199,16 @@ class MergeGroupTests(unittest.TestCase):
             with self.subTest(header=header):
                 self.assertIn("event_name", job_condition(f"on:\n  merge_group:\n{header}{jobs}", "Shellcheck"))
 
+    def test_the_condition_reader_reads_the_value_without_its_comment(self) -> None:
+        # The deep review of #6760: `^    if: (.+)$` read a comment as part
+        # of the condition and missed a condition after a tab.
+        def workflow(line: str) -> str:
+            return f"on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n{line}\n    runs-on: x\n"
+
+        self.assertEqual("always()", job_condition(workflow("    if: always() # not github.event_name"), "Shellcheck"))
+        self.assertEqual("github.event_name != 'merge_group'", job_condition(workflow("    if:\tgithub.event_name != 'merge_group'"), "Shellcheck"))
+        self.assertEqual("", job_condition(workflow("    if: # github.event_name"), "Shellcheck"))
+
     def test_the_trigger_reader_sees_a_missing_merge_group(self) -> None:
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
 
@@ -288,8 +298,11 @@ class MergeGroupTests(unittest.TestCase):
             "  lint:\n    name: Shellcheck # required\n    runs-on: x\n"
             "  docs:\n    name: # 'Docs'\n    runs-on: x\n"
             "  build:\n    name: ${{ inputs.fast && 'Fast' || 'Build & Test' }}\n    runs-on: x\n"
+            '  check:\n    name: "Check #1" # quoted\n    runs-on: x\n'
         )
-        self.assertEqual({"Shellcheck", "${{ inputs.fast && 'Fast' || 'Build & Test' }}", "Fast", "Build & Test"}, job_names(workflow))
+        self.assertEqual(
+            {"Shellcheck", "${{ inputs.fast && 'Fast' || 'Build & Test' }}", "Fast", "Build & Test", "Check #1"}, job_names(workflow)
+        )
         with self.assertRaisesRegex(AssertionError, "no job reports Docs"):
             job_condition(workflow, "Docs")
 

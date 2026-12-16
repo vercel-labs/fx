@@ -259,7 +259,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// Puts a new session that nothing chose a model for on the start
         /// model for its team: the Token Pass default with Token Pass, the
-        /// built-in default otherwise. Saves nothing.
+        /// built-in default otherwise. The session saves it, and no setting
+        /// changes (`session_commands.adoptStartModel`).
         fn applyStartModel(app: *App) !void {
             const state = &app.token_pass_check;
             if (state.start_settled) return;

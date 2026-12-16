@@ -54,7 +54,25 @@ pub const Request = struct {
     usage_out: ?*types.Usage = null,
     /// Takes the request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
+    /// The catalog gives `model` no context window.
+    window_unknown: bool = false,
+    /// The size of the last turn request `model` took, if known. With
+    /// `window_unknown`, a refusal that names no cause of a larger request
+    /// counts as too long (`agent_stream_provider.refusedForLength`).
+    last_taken_bytes: ?usize = null,
 };
+
+/// The bytes of text `request` sends. Its serialized body is larger, so a
+/// body this measures as larger than another is larger still.
+fn requestTextBytes(request: Request) usize {
+    var bytes = request.system.len + request.user.len;
+    if (request.conversation) |sent| {
+        for (sent.messages) |message| {
+            if (message.content) |content| bytes += content.len;
+        }
+    }
+    return bytes;
+}
 
 pub const Reason = enum {
     /// The request did not complete.
@@ -192,7 +210,14 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
             outcome.failed.unauthorized = failure.kind == .unauthorized;
             outcome.failed.renews_credential_on_replay = failure.renews_credential_on_replay;
-            outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure);
+            outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure) or
+                agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(mask_arena.allocator(), detail),
+                    .window_unknown = request.window_unknown,
+                    .request_bytes = requestTextBytes(request),
+                    .last_taken_bytes = request.last_taken_bytes,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(mask_arena.allocator(), detail),
+                });
             return outcome;
         },
         .completed => |completed| completed.completion,
@@ -383,6 +408,9 @@ pub const CompactorCaller = struct {
     conversation_source: []const types.ChatMessage = &.{},
     /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
+    /// The size of the last turn request the conversation's model took
+    /// (`runtime_agent.Agent.lastTakenRequestBytes`), if known.
+    last_taken_bytes: ?usize = null,
     /// Accumulates reported token usage across compaction model calls when set.
     usage_total: ?*types.Usage = null,
     /// Renews the credential once after the provider rejects it with 401, as
@@ -656,6 +684,8 @@ pub const CompactorCaller = struct {
             .conversation = conversation,
             .usage_out = usage,
             .model_calls = self.model_calls,
+            .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
+            .last_taken_bytes = if (own) self.last_taken_bytes else null,
         });
     }
 
@@ -1393,6 +1423,68 @@ test "a provider compaction refused as too long reads as overflow, and any other
                 testing.allocator.free(block.provider);
                 testing.allocator.free(block.text);
                 testing.allocator.free(block.parts_json);
+                return error.TestUnexpectedResult;
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expectEqual(case.reason, failure.reason);
+            },
+        }
+    }
+}
+
+test "a summary refused with no cause reads as overflow only when it outgrew what the model took and its window is unknown" {
+    const testing = std.testing;
+    const Fake = struct {
+        window: ?u32,
+
+        fn stream(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = .invalid_request, .detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"Bad Request\"}}"), .ownership = .owned } };
+        }
+
+        fn capabilities(raw: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .context_window = self.window };
+        }
+    };
+    const summary_text = text_utils.repeat("turn ", 2_000);
+    const Case = struct { name: []const u8, window: ?u32 = null, last_taken_bytes: ?usize = 1_000, model: []const u8 = "private/model", reason: compactor.FailureReason };
+    const cases = [_]Case{
+        .{ .name = "outgrew what the model took", .reason = .overflow },
+        .{ .name = "no larger than what the model took", .last_taken_bytes = 1_000_000, .reason = .provider },
+        .{ .name = "nothing known to have worked", .last_taken_bytes = null, .reason = .provider },
+        .{ .name = "known context window", .window = 1_000_000, .reason = .provider },
+        .{ .name = "another model's summary", .model = "other/model", .reason = .provider },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var fake: Fake = .{ .window = case.window };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = null, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "private/model",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .last_taken_bytes = case.last_taken_bytes,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, .{
+            .model = case.model,
+            .reasoning = null,
+            .system = "Summarize.",
+            .user = summary_text,
+            .max_bytes = 1024,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        switch (reply) {
+            .text => |text| {
+                testing.allocator.free(text);
                 return error.TestUnexpectedResult;
             },
             .failed => |failure| {

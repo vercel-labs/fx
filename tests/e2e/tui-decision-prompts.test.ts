@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import {
   findFooterBlocks,
   isDividerRow,
@@ -160,35 +161,52 @@ function sse(events: object[], done = true) {
   );
 }
 
-function outerToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse(
-    [
-      ...calls.map((call) => ({
-        type: "tool-call",
-        toolCallId: call.id,
-        toolName: call.name,
-        input: call.input,
-      })),
-      {
-        type: "finish",
-        finishReason: { unified: "tool-calls", raw: "tool-calls" },
-      },
-    ],
-  );
-}
+type ToolCallSpec = { id: string; name: string; input: object };
+const TOOL_CALLS_FINISH = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
 
-// Each call arrives as a provider streams it: its start, its arguments, and
-// then the whole call.
-function streamedToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse([
-    ...calls.flatMap((call) => [
+function toolCallEvents(calls: ToolCallSpec[], streamed = false): object[] {
+  return streamed
+    ? calls.flatMap((call) => [
       { type: "tool-input-start", id: call.id, toolName: call.name },
       { type: "tool-input-delta", id: call.id, delta: JSON.stringify(call.input) },
       { type: "tool-input-end", id: call.id },
       { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
-    ]),
-    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-  ]);
+    ])
+    : calls.map((call) => ({
+      type: "tool-call",
+      toolCallId: call.id,
+      toolName: call.name,
+      input: call.input,
+    }));
+}
+
+function outerToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls), TOOL_CALLS_FINISH]);
+}
+
+// Each call arrives as a provider streams it: its start, its arguments, and
+// then the whole call.
+function streamedToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls, true), TOOL_CALLS_FINISH]);
+}
+
+// Holds a tool-call step open after its call events until the caller sees
+// `waitFor` painted, then releases `finish` (`commitCompactToolRows`).
+function heldToolCalls(calls: ToolCallSpec[], waitFor: string, streamed = false, beforeQuestions = false) {
+  const held = createHeldSseStream();
+  held.sendRaw(toolCallEvents(calls, streamed).map(sseData).join(""));
+  return {
+    response: held.response,
+    waitFor,
+    beforeQuestions,
+    release() {
+      held.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+      held.close();
+    },
+    close() {
+      held.close();
+    },
+  };
 }
 
 function outerCommandCall() {
@@ -1211,25 +1229,49 @@ async function compactedRulesAfterAnswer(
   return payload.entries.map((entry: { text: string }) => entry.text);
 }
 
+type ExpectedOrderRow = string | { live: string[]; resumed: string[] };
+
+function groupedReadRows(first: string, second: string): ExpectedOrderRow {
+  return {
+    live: ["● Read files", `├ Read ${first}`, `└ Read ${second}`],
+    resumed: [`● Read ${first}, ${second}`],
+  };
+}
+
 /// Reads three files around answered questions, then checks the rows the turn
 /// leaves, live and again after `--resume last`.
 async function expectAnsweredQuestionOrder(
   responses: GatewayResponse[],
-  expected: string[],
+  expected: ExpectedOrderRow[],
   questions = 1,
   settings: Record<string, unknown> = {},
+  heldGate?: ReturnType<typeof heldToolCalls>,
 ) {
+  const expectedLive = expected.flatMap((row) => (typeof row === "string" ? [row] : row.live));
+  const expectedResumed = expected.flatMap((row) => (typeof row === "string" ? [row] : row.resumed));
   const ctx = await launchScenario(responses, "input", {}, "auto", undefined, {}, settings);
-  for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
-  await ctx.session.sendText(ORDER_PROMPT);
-  await answerQuestions(ctx.session, questions);
+  try {
+    for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
+    await ctx.session.sendText(ORDER_PROMPT);
+    if (heldGate?.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+    await answerQuestions(ctx.session, questions);
+    if (heldGate && !heldGate.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+  } finally {
+    heldGate?.close();
+  }
   const live = await waitForGridState(ctx.session, "live answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(live)).toEqual(expected);
+  expect(answeredQuestionRows(live)).toEqual(expectedLive);
   await assertProcessAliveAndClean(ctx);
 
   session = await resumeLastSession(ctx);
   const resumed = await waitForGridState(session, "resumed answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(resumed)).toEqual(answeredQuestionRows(live));
+  expect(answeredQuestionRows(resumed)).toEqual(expectedResumed);
   expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
 }
 
@@ -5079,6 +5121,42 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a full Herdr connection queue cannot hold startup, input or exit",
+    async () => {
+      const root = createIsolatedRoot();
+      const socketPath = join(root.root, "herdr.sock");
+      const listener = Bun.spawn(["python3", "-c", `
+import socket, sys
+server = socket.socket(socket.AF_UNIX)
+server.bind(sys.argv[1])
+server.listen(0)
+filler = socket.socket(socket.AF_UNIX)
+filler.connect(sys.argv[1])
+print('ready', flush=True)
+sys.stdin.read()
+`, socketPath], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+      try {
+        const { value } = await listener.stdout.getReader().read();
+        expect(new TextDecoder().decode(value).trim()).toBe("ready");
+        const ctx = await launchScenario([outerText("queue still full")], "herdr", {
+          FX_HERDR: "1", HERDR_SOCKET_PATH: socketPath, HERDR_PANE_ID: "w1:p1",
+        });
+        expect(readFileSync(ctx.tracePath, "utf8")).toContain("[herdr] enabled");
+        await ctx.session.sendText("Answer before Herdr accepts a connection.");
+        await ctx.session.waitForReplyAndTurnEnd("queue still full", TIMEOUT);
+        await assertProcessAliveAndClean(ctx);
+        await ctx.session.sendText("/quit");
+        expect(await ctx.session.waitForSessionEnd(5_000)).toBe(true);
+        expect(listener.exitCode).toBeNull();
+      } finally {
+        listener.stdin.end();
+        await listener.exited;
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a herdr socket that never answers leaves fx running",
     async () => {
       const socketRoot = createIsolatedRoot();
@@ -5120,20 +5198,21 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        "● Read second.txt, third.txt",
+        groupedReadRows("second.txt", "third.txt"),
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5141,20 +5220,21 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "a question asked through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerToolCalls([TOOLBOX_QUESTION_CALL]),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        "● Read second.txt, third.txt",
+        groupedReadRows("second.txt", "third.txt"),
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5163,20 +5243,21 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "a question streamed through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([TOOLBOX_QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        "● Read second.txt, third.txt",
+        groupedReadRows("second.txt", "third.txt"),
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5446,6 +5527,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "prose before the calls after an answered question keeps them below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5454,7 +5536,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
           { type: "tool-call", toolCallId: "read_2", toolName: "read_file", input: { path: "second.txt" } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5462,9 +5544,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
         "  Reading the second file.",
-        "● Read second.txt, third.txt",
+        groupedReadRows("second.txt", "third.txt"),
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5497,20 +5579,21 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "streamed calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        "● Read second.txt, third.txt",
+        groupedReadRows("second.txt", "third.txt"),
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5518,19 +5601,25 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   test(
     "a call before the question in the same step stays above the answered question, live and after resume",
     async () => {
+      const heldSecond = heldToolCalls(
+        [readCall("read_2", "second.txt"), QUESTION_CALL],
+        "└ Pending read second.txt",
+        false,
+        true,
+      );
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
-        outerToolCalls([readCall("read_2", "second.txt"), QUESTION_CALL]),
+        heldSecond.response,
         outerToolCalls([readCall("read_3", "third.txt")]),
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
-        "● Read first.txt, second.txt",
+        groupedReadRows("first.txt", "second.txt"),
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
         "● Read third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldSecond);
     },
     TIMEOUT * 2,
   );
