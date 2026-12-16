@@ -10,7 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const Allocator = std.mem.Allocator;
 
 /// The index is never read beyond this size.
-const max_index_bytes: usize = 128 * 1024 * 1024;
+pub const max_index_bytes: usize = 128 * 1024 * 1024;
 
 const mode_type_mask: u32 = 0o170000;
 const mode_gitlink: u32 = 0o160000;
@@ -43,7 +43,14 @@ pub const HashFormat = enum { sha1, sha256 };
 /// borrow; the caller frees it once it is done with the entries. Everything
 /// else belongs to `arena`.
 pub fn read(arena: Allocator, data_alloc: Allocator, path: []const u8, hash: HashFormat) Allocator.Error!Outcome {
-    const data = switch (try bounded_read.readAbsolute(data_alloc, path, max_index_bytes)) {
+    return readBounded(arena, data_alloc, path, hash, max_index_bytes);
+}
+
+/// Reads the index at the absolute `path` up to `max_bytes` (capped at
+/// `max_index_bytes`). Reports `.unavailable` when the file is larger.
+pub fn readBounded(arena: Allocator, data_alloc: Allocator, path: []const u8, hash: HashFormat, max_bytes: usize) Allocator.Error!Outcome {
+    const limit = @min(max_bytes, max_index_bytes);
+    const data = switch (try bounded_read.readAbsolute(data_alloc, path, limit)) {
         .content => |bytes| bytes,
         .missing => return .missing,
         .unavailable => |reason| return .{ .unavailable = reason },

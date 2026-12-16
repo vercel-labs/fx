@@ -709,6 +709,7 @@ test {
     _ = @import("core/tooling/host_tool_runtime.zig");
     _ = @import("core/tooling/model_request_budget.zig");
     _ = @import("core/tooling/model_tool_schema.zig");
+    _ = @import("core/tooling/read_file_suggestions.zig");
     _ = @import("core/tooling/read_tool_result_presentation.zig");
     _ = @import("core/tooling/shell_result_notice.zig");
     _ = @import("core/tooling/tool_admission.zig");
