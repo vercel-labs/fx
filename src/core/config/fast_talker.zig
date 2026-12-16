@@ -13,6 +13,11 @@
 //! no ranked level. The main effort is never an input, so the Talker never
 //! inherits it, and nothing here waits for the model catalog
 //! (`tests/tla/fast_talker/FastTalkerRoute.tla`). No I/O, clock, or global state.
+//!
+//! `auto` and an omitted `effort` differ: an omitted one asks for that lowest
+//! level, such as low on Gemini 4 Hydrogen, while `auto` sends no effort at
+//! all, so the provider uses the model's own default, which can be a higher
+//! and slower level.
 
 const std = @import("std");
 const types = @import("../shared/types.zig");
