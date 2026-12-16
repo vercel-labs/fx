@@ -196,9 +196,9 @@ pub const RequestRecovery = struct {
     /// fx's own inside it, such as after a compaction, is none, and the
     /// send's failure, answer or cancel drops one no send took.
     own_resend: ?types.OwnResend = null,
-    /// The wait that fx's own resend on the wire heals, at its reset or on
-    /// its poll: set when a tick sends it, and cleared by the next step that
-    /// is not a tick or the first byte. Its refusal the same way shows as
+    /// The wait that fx's own resend on the wire heals, at its reset, on its
+    /// poll, or on a billing signal: set when a tick or the signal sends it,
+    /// and cleared by the next step that is not a tick or the first byte. Its refusal the same way shows as
     /// the same wait again (`RouteRecoveryStatus.repeat`).
     heal_send: ?recovery.Status.Need = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
@@ -614,6 +614,16 @@ pub const RequestRecovery = struct {
     /// module's send.
     pub fn userContinue(self: *RequestRecovery) !?Send {
         return self.deliverAnswer(.user_continue, "host");
+    }
+
+    /// A request on the same billing key worked, in this fx window or
+    /// another: a wait for credits or a budget sends now (`recovery`
+    /// `billing_signal`). Returns the module's send.
+    pub fn billingSignal(self: *RequestRecovery) !?Send {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.stepLocked(.billing_signal);
     }
 
     /// Whether the request waits for the user rather than for time
@@ -1051,9 +1061,11 @@ pub const RequestRecovery = struct {
         // fx is exiting with the clean record saved; nothing replaces it.
         if (self.closed) return null;
         const now_ms = self.nowMs();
-        // A tick that sends a wait that heals by itself is fx's own resend
-        // of that wait. Its refusal the same way is the same wait again.
-        const heals: ?recovery.Status.Need = if (value == .tick and recovery.healsInMs(&self.state, now_ms) != null) self.state.need else null;
+        // A tick or a billing signal that sends a wait that heals by itself
+        // is fx's own resend of that wait. Its refusal the same way is the
+        // same wait again.
+        const own_heal = value == .tick or value == .billing_signal;
+        const heals: ?recovery.Status.Need = if (own_heal and recovery.healsInMs(&self.state, now_ms) != null) self.state.need else null;
         const repeat_of: ?recovery.Status.Need = if (value == .failed) self.heal_send else null;
         switch (value) {
             .tick, .responding => {},

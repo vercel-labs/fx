@@ -39,6 +39,7 @@ const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const login_flow = @import("../auth/login_flow.zig");
+const billing_signal = @import("../billing_signal/billing_signal.zig");
 const model_provider = @import("../config/model_provider.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
@@ -319,10 +320,60 @@ test "the daily-limit picker offers another provider to the main conversation on
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, ""));
 }
 
+/// The start of the "Retry all affected (N)" row's label.
+const retry_all_prefix = "Retry all affected";
+
+/// The words of "Retry all affected (N)" and its description.
+const RetryAllText = struct {
+    label: [48]u8 = undefined,
+    description: [128]u8 = undefined,
+};
+
+/// The out-of-credits rows. When two or more requests wait on the billing
+/// key, in every fx window, "Retry all affected (N)" follows the retry,
+/// and the retry names this request.
+fn outOfCreditsRows(
+    buf: *[out_of_credits_options.len + 1]types.QuestionOption,
+    text: *RetryAllText,
+    subagent: bool,
+    affected: usize,
+) []const types.QuestionOption {
+    const base = outOfCreditsOptions(subagent);
+    if (affected < 2) return base;
+    const label = std.mem.print(&text.label, "{s} ({d})", .{ retry_all_prefix, affected }) catch return base;
+    const description = std.mem.print(&text.description, "I added credits. Send the {d} requests that wait on this login and team again, one time each.", .{affected}) catch return base;
+    buf[0] = .{ .label = credits_retry.label, .description = "Send this request again." };
+    buf[1] = .{ .label = label, .description = description };
+    @memcpy(buf[2 .. base.len + 1], base[1..]);
+    return buf[0 .. base.len + 1];
+}
+
+test "Retry all affected shows after the retry only when two or more requests wait" {
+    var buf: [out_of_credits_options.len + 1]types.QuestionOption = undefined;
+    var text: RetryAllText = .{};
+    try std.testing.expectEqual(@as(usize, 4), outOfCreditsRows(&buf, &text, false, 1).len);
+    const rows = outOfCreditsRows(&buf, &text, false, 3);
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    try std.testing.expectEqualStrings("I added credits, retry", rows[0].label);
+    try std.testing.expectEqualStrings("Send this request again.", rows[0].description.?);
+    try std.testing.expectEqualStrings("Retry all affected (3)", rows[1].label);
+    try std.testing.expectEqualStrings("I added credits. Send the 3 requests that wait on this login and team again, one time each.", rows[1].description.?);
+    try std.testing.expectEqualStrings("Switch to another model", rows[2].label);
+    try std.testing.expectEqualStrings("Cancel this turn", rows[4].label);
+    const subagent_rows = outOfCreditsRows(&buf, &text, true, 2);
+    try std.testing.expectEqual(@as(usize, 4), subagent_rows.len);
+    try std.testing.expectEqualStrings("Retry all affected (2)", subagent_rows[1].label);
+}
+
 /// The out-of-credits picker's choice for `label`, the option picked; a
-/// label the picker did not offer, or Esc, cancels. Only a retry goes on
-/// with the turn, so only it marks `worker`'s work for Herdr.
+/// label the picker did not offer, or Esc, cancels. Only a retry, or a
+/// retry of all, goes on with the turn, so only it marks `worker`'s work
+/// for Herdr.
 fn outOfCreditsChoice(worker: anytype, subagent: bool, label: []const u8) agent_runtime.OutOfCreditsChoice {
+    if (std.mem.startsWith(u8, label, retry_all_prefix)) {
+        worker.markBeganWork();
+        return .retry_all;
+    }
     for (outOfCreditsOptions(subagent)) |option| {
         if (!std.mem.eql(u8, option.label, label)) continue;
         if (std.mem.eql(u8, label, credits_retry.label)) {
@@ -705,8 +756,12 @@ pub fn Bindings(comptime App: type) type {
                     refreshGatewayCredential
                 else
                     null,
-                .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
+                .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerUntil"))
                     agentAskOutOfCredits
+                else
+                    null,
+                .billing_request_worked = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerUntil"))
+                    agentBillingRequestWorked
                 else
                     null,
                 .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerUntil"))
@@ -1958,20 +2013,71 @@ pub fn Bindings(comptime App: type) type {
 
         /// Asks what to do when the account is out of credits. Esc on the
         /// picker cancels.
-        fn agentAskOutOfCredits(ctx: *anyopaque) !agent_runtime.OutOfCreditsChoice {
+        /// Runs on `agent`'s worker while its request waits. The wait
+        /// registers under its billing key, so every fx window counts it for
+        /// "Retry all affected (N)", and it wakes at its poll or when a
+        /// request on the key works (`tests/tla/billing_wait/BillingWait.tla`
+        /// TimerFires, SignalSeen, PersonRetryAll).
+        fn agentAskOutOfCredits(ctx: *anyopaque, ask: agent_runtime.OutOfCreditsAsk) !agent_runtime.OutOfCreditsChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            var watch = beginBillingWatch(ask.billing);
+            defer watch.deinit();
+            var rows: [out_of_credits_options.len + 1]types.QuestionOption = undefined;
+            var retry_all_text: RetryAllText = .{};
             const entry = types.QuestionBatchEntry{
                 .question = "Out of credits. What should fx do?",
-                .options = outOfCreditsOptions(subagent),
+                .options = outOfCreditsRows(&rows, &retry_all_text, subagent, watch.waiting()),
             };
-            const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
-            defer if (answers) |owned| {
+            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms, billingWakeCheck(&watch));
+            const labels: ?[][]u8 = switch (answer) {
+                .answered => |owned| owned,
+                .cancelled => null,
+                .woke => return if (watch.signalled()) .signal else .woke,
+            };
+            defer if (labels) |owned| {
                 for (owned) |label| std.heap.c_allocator.free(label);
                 std.heap.c_allocator.free(owned);
             };
-            const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            return outOfCreditsChoice(&agent.worker, subagent, label);
+            const label = if (labels) |owned| (if (owned.len > 0) owned[0] else "") else "";
+            const choice = outOfCreditsChoice(&agent.worker, subagent, label);
+            if (choice == .retry_all) watch.raise();
+            return choice;
+        }
+
+        fn beginBillingWatch(billing: ?agent_runtime.BillingFacts) billing_signal.Watch {
+            const facts = billing orelse return .{};
+            return billing_signal.Watch.begin(std.heap.c_allocator, .{
+                .provider = facts.provider,
+                .credential_source = facts.credential_source,
+                .account = facts.accountText(),
+                .team = facts.team,
+            });
+        }
+
+        fn billingWakeCheck(watch: *billing_signal.Watch) ?worker_runtime.WorkerRuntime.WakeCheck {
+            if (watch.store == null) return null;
+            const Check = struct {
+                fn fired(raw: *anyopaque) bool {
+                    const held: *billing_signal.Watch = @ptrCast(@alignCast(raw));
+                    return held.signalled();
+                }
+
+                fn ended(raw: *anyopaque) void {
+                    const held: *billing_signal.Watch = @ptrCast(@alignCast(raw));
+                    held.end();
+                }
+            };
+            return .{ .ctx = @ptrCast(watch), .fired = Check.fired, .ended = Check.ended };
+        }
+
+        fn agentBillingRequestWorked(_: *anyopaque, billing: agent_runtime.BillingFacts) void {
+            billing_signal.requestWorked(std.heap.c_allocator, .{
+                .provider = billing.provider,
+                .credential_source = billing.credential_source,
+                .account = billing.accountText(),
+                .team = billing.team,
+            });
         }
 
         fn agentStoredSignInResumed(ctx: *anyopaque) void {
@@ -1979,10 +2085,6 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.markBeganWork();
         }
 
-        /// Asks what to do when a provider's daily limit is reached. On the
-        /// Google AI Ultra plan every Gemini model shares one monthly
-        /// allowance, so it offers a Gemini API key instead of another model.
-        /// Esc on the picker cancels.
         /// Runs on `agent`'s worker while its request waits, as the other
         /// pickers' asks do. It reads only what the worker may read: the
         /// saved logins through the secret store, and the Vercel sign-in's
@@ -1997,12 +2099,16 @@ pub fn Bindings(comptime App: type) type {
             defer std.heap.c_allocator.free(question);
             var options: [budget_kinds.len + 2]types.QuestionOption = undefined;
             const entry = types.QuestionBatchEntry{ .question = question, .options = budgetOptions(&options, switches) };
-            // The wait's poll wakes the picker (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
-            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms);
+            var watch = beginBillingWatch(ask.billing);
+            defer watch.deinit();
+            // The wait's poll, or a request on its billing key that works,
+            // wakes the picker (`tests/tla/billing_wait/BillingWait.tla`
+            // TimerFires, SignalSeen).
+            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms, billingWakeCheck(&watch));
             const labels: ?[][]u8 = switch (answer) {
                 .answered => |owned| owned,
                 .cancelled => null,
-                .woke => return .woke,
+                .woke => return if (watch.signalled()) .signal else .woke,
             };
             defer if (labels) |owned| {
                 for (owned) |label| std.heap.c_allocator.free(label);
@@ -2043,6 +2149,10 @@ pub fn Bindings(comptime App: type) type {
             return switches;
         }
 
+        /// Asks what to do when a provider's daily limit is reached. On the
+        /// Google AI Ultra plan every Gemini model shares one monthly
+        /// allowance, so it offers a Gemini API key instead of another model.
+        /// Esc on the picker cancels.
         fn agentAskDailyLimit(ctx: *anyopaque, ask: agent_runtime.DailyLimitAsk) !agent_runtime.DailyLimitChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
@@ -2054,7 +2164,7 @@ pub fn Bindings(comptime App: type) type {
             };
             // A limit that resets by itself wakes the picker at its reset
             // (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
-            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms);
+            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms, null);
             const labels: ?[][]u8 = switch (answer) {
                 .answered => |owned| owned,
                 .cancelled => null,
@@ -2482,6 +2592,7 @@ const FakeWorker = struct {
         a: std.mem.Allocator,
         entries: []const types.QuestionBatchEntry,
         _: ?u64,
+        _: ?worker_runtime.WorkerRuntime.WakeCheck,
     ) !worker_runtime.WorkerRuntime.RouteRecoveryAnswer {
         const labels = (try self.requestRouteRecoveryAnswerBlocking(a, entries)) orelse return .cancelled;
         return .{ .answered = labels };

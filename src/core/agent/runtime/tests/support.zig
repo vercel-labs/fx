@@ -849,6 +849,9 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// Out-of-credits asks that carried a billing key, so their picker
+    /// would take a billing signal.
+    out_of_credits_signal_asks: usize = 0,
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
@@ -1253,6 +1256,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
+            .billing_request_worked = billingRequestWorked,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
@@ -1638,9 +1642,10 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
-    fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
+    fn askOutOfCredits(raw: *anyopaque, ask: runtime_deps.OutOfCreditsAsk) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
+        if (ask.billing != null) self.out_of_credits_signal_asks += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
@@ -1648,6 +1653,12 @@ pub const FakeAgentRuntimeDeps = struct {
             return choice;
         }
         return .cancel;
+    }
+
+    fn billingRequestWorked(raw: *anyopaque, billing: runtime_deps.BillingFacts) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        // A record that fails leaves the line out, and the test that looks for it fails.
+        self.record("billing_request_worked:{s}:{s}:{s}:{s}", .{ billing.provider, billing.credential_source, billing.accountText(), billing.team }) catch {};
     }
 
     fn askDailyLimit(raw: *anyopaque, ask: runtime_deps.DailyLimitAsk) !runtime_deps.DailyLimitChoice {

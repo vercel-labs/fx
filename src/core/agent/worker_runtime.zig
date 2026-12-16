@@ -5534,11 +5534,28 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, null)) {
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, null, null)) {
             .answered => |labels| labels,
             .cancelled, .woke => null,
         };
     }
+
+    /// Something a route-recovery picker's wait checks once a second, such
+    /// as another fx window's signal that the request's billing works again.
+    /// The check runs outside the worker's lock and may read files.
+    pub const WakeCheck = struct {
+        ctx: *anyopaque,
+        fired: *const fn (ctx: *anyopaque) bool,
+        /// Runs once when the wait ends, for any reason, before the question
+        /// goes back, outside the worker's lock. Work done here, such as a
+        /// file write, then never runs while the view holds no question for
+        /// the request, a moment in which it would lend the wait's card
+        /// (`tests/tla/subagent/ViewWaits.tla` CardYieldsToPicker).
+        ended: ?*const fn (ctx: *anyopaque) void = null,
+    };
+
+    /// How often a picker's wait runs its `WakeCheck`.
+    const wake_check_interval_ms: i64 = 1_000;
 
     /// What a route-recovery picker that may wake by itself got.
     pub const RouteRecoveryAnswer = union(enum) {
@@ -5553,14 +5570,16 @@ pub const WorkerRuntime = struct {
     };
 
     /// As `requestRouteRecoveryAnswerBlocking`, but a wait for a limit that
-    /// resets by itself wakes after `wake_after_ms`; null waits for an answer.
+    /// resets by itself wakes after `wake_after_ms`, or once `wake_check`
+    /// fires; with neither, it waits for an answer.
     pub fn requestRouteRecoveryAnswerUntil(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
         entries: []const types.QuestionBatchEntry,
         wake_after_ms: ?u64,
+        wake_check: ?WakeCheck,
     ) !RouteRecoveryAnswer {
-        return self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, wake_after_ms);
+        return self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, wake_after_ms, wake_check);
     }
 
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
@@ -5573,7 +5592,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
     ) !?[][]u8 {
-        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, source, null)) {
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, source, null, null)) {
             .answered => |labels| labels,
             .cancelled, .woke => null,
         };
@@ -5585,6 +5604,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
         wake_after_ms: ?u64,
+        wake_check: ?WakeCheck,
     ) !RouteRecoveryAnswer {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
@@ -5616,20 +5636,35 @@ pub const WorkerRuntime = struct {
             null;
         var woke = false;
         while (self.pending_question_response == .pending and !self.worker_stop_requested) {
-            const at = wake_at_ms orelse {
+            if (wake_check) |check| {
+                self.worker_mutex.unlock(io_mod.getIo());
+                const fired = check.fired(check.ctx);
+                self.worker_mutex.lockUncancelable(io_mod.getIo());
+                if (fired and self.pending_question_response == .pending) {
+                    woke = true;
+                    break;
+                }
+            }
+            const now = io_mod.milliTimestamp();
+            var at = wake_at_ms orelse if (wake_check != null) now +| wake_check_interval_ms else {
                 self.waitForChange() catch break;
                 continue;
             };
-            const now = io_mod.milliTimestamp();
             if (now >= at) {
                 woke = true;
                 break;
             }
+            if (wake_check != null) at = @min(at, now +| wake_check_interval_ms);
             self.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(at - now), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
                 else => break,
             };
         }
+        if (wake_check) |check| if (check.ended) |ended| {
+            self.worker_mutex.unlock(io_mod.getIo());
+            ended(check.ctx);
+            self.worker_mutex.lockUncancelable(io_mod.getIo());
+        };
         _ = self.question_waits.fetchSub(1, .release);
 
         // The question goes back in every case; the view discards its copy
@@ -11040,6 +11075,52 @@ test "a blocked wait for a post wakes when another thread nudges or posts" {
     try runtime.postMail(alloc, try makePrompt(alloc, "posted", "model"));
     posted.join();
     try std.testing.expectEqual(WorkerRuntime.PostWake.posted, woke);
+}
+
+test "a picker's wake check ends while the answered question is still the view's" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const Check = struct {
+        runtime: *WorkerRuntime,
+        held_at_end: ?bool = null,
+
+        fn fired(_: *anyopaque) bool {
+            return false;
+        }
+
+        fn ended(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.held_at_end = self.runtime.pendingQuestionBatchSource() == .route_recovery;
+        }
+    };
+    const Person = struct {
+        fn answer(worker: *WorkerRuntime) void {
+            while (worker.pendingQuestionBatchSource() != .route_recovery) std.Thread.yield() catch {};
+            worker.submitQuestionBatchAnswer(std.testing.allocator, &.{"Switch to another model"}, null) catch |err| {
+                std.debug.panic("answer failed: {s}", .{@errorName(err)});
+            };
+        }
+    };
+    var check = Check{ .runtime = &runtime };
+    var person = try std.Thread.spawn(.{}, Person.answer, .{&runtime});
+    const options = [_]types.QuestionOption{.{ .label = "Switch to another model" }};
+    const entry = types.QuestionBatchEntry{ .question = "Out of credits. What should fx do?", .options = &options };
+    const answer = try runtime.requestRouteRecoveryAnswerUntil(alloc, &.{entry}, null, .{ .ctx = &check, .fired = Check.fired, .ended = Check.ended });
+    person.join();
+    switch (answer) {
+        .answered => |labels| {
+            defer {
+                for (labels) |label| alloc.free(label);
+                alloc.free(labels);
+            }
+            try std.testing.expectEqualStrings("Switch to another model", labels[0]);
+        },
+        else => return error.TestExpectedAnswer,
+    }
+    // The wait's own work ran before the view could see no question.
+    try std.testing.expectEqual(@as(?bool, true), check.held_at_end);
+    try std.testing.expect(runtime.pendingQuestionBatchSource() != .route_recovery);
 }
 
 test "queue placement delivers each message once and in order on fuzzed sequences" {
