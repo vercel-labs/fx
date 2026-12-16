@@ -3131,6 +3131,9 @@ pub const Persistence = struct {
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
+        // Only the main conversation keeps a draft, and its exit already
+        // ended the draft's task (`flushDraftForExit`).
+        self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
         // or went to `handed_off`.
@@ -4566,6 +4569,21 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try cache.install(&whole, null);
     try std.testing.expect(cache.isFresh());
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
+}
+
+test "a session's close frees its draft saver, its folder, and its lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "session" });
+    defer std.testing.allocator.free(folder);
+
+    var persistence: Persistence = .{};
+    persistence.draft.alloc = std.testing.allocator;
+    try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
+    persistence.deinit(std.testing.allocator);
 }
 
 test "a person's choice in a session replaces the launch's for it, and leaves the others" {

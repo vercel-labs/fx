@@ -354,6 +354,7 @@ test {
     _ = @import("core/input/input_limit_rejection.zig");
     _ = @import("core/input/input_reset.zig");
     _ = @import("core/input/kill_ring.zig");
+    _ = @import("core/input/own_draft.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
     _ = @import("core/input/picker_columns.zig");
