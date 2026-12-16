@@ -319,7 +319,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
         defer ctx.allocator.free(page);
         return .{ .success = try fmt_rt.allocPrint(
             ctx.allocator,
-            "Tools of MCP server {s}, each with its arguments:\n{s}\n" ++
+            toolbox_core.server_result_prefix ++ "{s}, each with its arguments:\n{s}\n" ++
                 "Run one with toolbox run: its name and arguments matching its schema.",
             .{ input.target, page },
         ) };
@@ -333,7 +333,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     if (listed.status != .ok) return null;
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
-        "Tools of MCP server {s}, one per line with what it does:\n{s}\n" ++
+        toolbox_core.server_result_prefix ++ "{s}, one per line with what it does:\n{s}\n" ++
             "Search this server for the tools you need, with toolbox search and server \"{s}\", which gives their arguments. " ++
             "Then run one with toolbox run. Or open one tool by its name.",
         .{ input.target, std.mem.trimEnd(u8, listed.bytes, "\n"), input.target },
@@ -609,8 +609,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     };
     if (args.get("open")) |value| if (value == .string) return .{
         .activity_kind = .read,
-        .action_label = "Opening",
-        .completed_action_label = "Opened",
+        .action_label = "Loading",
+        .completed_action_label = "Loaded",
         .label_arg_kind = .open,
         .label_arg_default = toolbox_core.unnamed_opened,
     };
@@ -635,8 +635,8 @@ test "a toolbox open or search names what it does, live and done, and never the 
         .{ .args = "{\"search\":\"review\"}", .live = "Searching", .done = "Searched", .kind = .search },
         .{ .args = "{\"search\":\"echo\",\"server\":\"fixture\"}", .live = "Searching", .done = "Searched", .kind = .search },
         .{ .args = "{\"search\":\"\",\"server\":\"fixture\"}", .live = "Listing", .done = "Listed", .kind = .server },
-        .{ .args = "{\"open\":\"demo-review\"}", .live = "Opening", .done = "Opened", .kind = .open },
-        .{ .args = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .live = "Opening", .done = "Opened", .kind = .open },
+        .{ .args = "{\"open\":\"demo-review\"}", .live = "Loading", .done = "Loaded", .kind = .open },
+        .{ .args = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .live = "Loading", .done = "Loaded", .kind = .open },
     };
     for (cases) |case| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.args, .{});

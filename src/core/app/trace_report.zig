@@ -81,7 +81,8 @@
 //!   calls, with `call` holding the `network_call` fields; `os_error`, for
 //!   the newest 3, with the `os_error` fields; `tool_call`, for
 //!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause`, `call_id`}, from the kept
+//!   `outcome`, `duration_ms`, `source`, `turn_id`, `step_id`, `cause`,
+//!   `call_id`, `call_id_bytes`, `call_id_sha256`}, from the kept
 //!   failures that later successful calls do not remove; `compaction` {`event`,
 //!   `turn_id`, `detail`}, for the newest 3 failures; `mcp_server` {`issue`
 //!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`,
@@ -280,15 +281,22 @@
 //!   `result_omitted_bytes`. A `web_fetch` call, and a toolbox run that may
 //!   hold its URL, has no arguments or result.
 //!   A call has `call_id`, the provider's ID for it, which the call's records
-//!   in the session's `log.jsonl` also carry, when the provider gave one. A
-//!   call that did not succeed has `failure_kept` (true) when the trace also
-//!   has its `failed_tool_call` record.
+//!   in the session's `log.jsonl` also carry, when the provider gave one. An
+//!   ID longer than 128 bytes keeps its first bytes in `call_id` and adds
+//!   `call_id_bytes`, its whole length, and `call_id_sha256`, the first 20
+//!   bytes of the whole ID's SHA-256 in hex, which tells apart IDs that share
+//!   their first bytes and matches the ID in `log.jsonl`. A call has
+//!   `turn_id` and `step_id`, those of the `network_call` whose reply asked
+//!   for it, when fx knows them. A call that did not succeed has
+//!   `failure_kept` (true) when the trace also has its `failed_tool_call`
+//!   record.
 //!   Then a `web_search_call` per provider-run search: `status` (`ok`, `err`,
 //!   or `pending`).
 //!   Then a `failed_tool_call` per kept failure, oldest first: the newest 32
 //!   calls that did not succeed, which later successful calls do not remove.
-//!   Each has `at`, `name`, `outcome`, `duration_ms`, `source`, `cause`, and
-//!   `call_id` as a `tool_call` has them; `dir`, the folder the tool ran
+//!   Each has `at`, `name`, `outcome`, `duration_ms`, `source`, `turn_id`,
+//!   `step_id`, `cause`, `call_id`, `call_id_bytes`, and `call_id_sha256` as
+//!   a `tool_call` has them; `dir`, the folder the tool ran
 //!   against, where a shell call runs when its arguments name no `cwd`; for a
 //!   `shell` run whose command ran with the startup files the snapshot holds,
 //!   which means admission resolves it to the user environment of the login
@@ -2073,7 +2081,7 @@ noinline fn writeCompactionEventFields(r: *Records, event: *const diagnostics.Co
 fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHistoryTurn {
     if (items.len == 0) return null;
     return switch (items[items.len - 1]) {
-        .interrupted => |entry| entry,
+        .interrupted => |entry| if (entry.steering_handoff) null else entry,
         else => null,
     };
 }
@@ -2698,7 +2706,9 @@ const CallSummary = struct {
     outcome: diagnostics.ToolCallOutcome,
     duration_ms: u32,
     subagent_id: u64,
-    call_id: []const u8,
+    turn_id: u64,
+    step_id: u64,
+    call_id: *const diagnostics.KeptCallId,
     result: []const u8,
 };
 
@@ -2709,7 +2719,9 @@ fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !vo
         .outcome = call.outcome,
         .duration_ms = call.duration_ms,
         .subagent_id = call.subagent_id,
-        .call_id = call.callId(),
+        .turn_id = call.turn_id,
+        .step_id = call.step_id,
+        .call_id = &call.call_id,
         .result = call.result(),
     });
 }
@@ -2721,7 +2733,9 @@ fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCal
         .outcome = call.outcome,
         .duration_ms = call.duration_ms,
         .subagent_id = call.subagent_id,
-        .call_id = call.callId(),
+        .turn_id = call.turn_id,
+        .step_id = call.step_id,
+        .call_id = &call.call_id,
         .result = call.result.head(),
     });
 }
@@ -2735,15 +2749,22 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         try mcp_tool_result.invalidParamsCause(r.arena, call.result)
     else
         null;
-    // The provider's ID, the `call_id` of the call's session-log records.
+    // The provider's ID, the `call_id` of the call's session-log records. A cut
+    // one says how long it was and keeps a key of the whole ID.
+    const cut = call.call_id.isCut();
+    const key = std.fmt.bytesToHex(call.call_id.key, .lower);
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
         .name = traceToolDisplayName(call.name),
         .outcome = @tagName(call.outcome),
         .duration_ms = call.duration_ms,
         .source = sourceId(call.subagent_id),
+        .turn_id = nzU64(call.turn_id),
+        .step_id = nzU64(call.step_id),
         .cause = cause,
-        .call_id = optText(call.call_id),
+        .call_id = optText(call.call_id.prefix()),
+        .call_id_bytes = optU64(if (cut) call.call_id.total_bytes else null),
+        .call_id_sha256 = optText(if (cut) &key else ""),
     });
 }
 
@@ -2886,7 +2907,7 @@ noinline fn writeToolCalls(
 fn failureIsKept(failed: []const diagnostics.FailedToolCall, call: *const diagnostics.ToolCallMetric) bool {
     if (call.callId().len == 0) return false;
     for (failed) |*kept| {
-        if (kept.started_at_ms == call.started_at_ms and std.mem.eql(u8, kept.callId(), call.callId())) return true;
+        if (kept.started_at_ms == call.started_at_ms and kept.call_id.same(&call.call_id)) return true;
     }
     return false;
 }
@@ -3024,6 +3045,49 @@ test "trace tool arguments mask netrc and password fields in double and single s
     };
     for (args) |arg| {
         const masked = try maskToolText(arena, arg);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
+test "trace tool arguments mask a URL password that a shell-escaped apostrophe splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
+    // A shell joins the escaped apostrophe and the reopened part to the
+    // value, so the whole URL is masked, and the command after it stays.
+    try std.testing.expect(std.mem.endsWith(u8, masked, " ./deploy\"}"));
+}
+
+test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "TOKEN=\\\"abc API_KEY=\"N3trcPassw0rd\" done");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool results mask a Set-Cookie header that a password value runs into" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "password: \"abc Set-Cookie: \"sid=N3trcPassw0rd\"");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool text masks the part a shell joins to a quoted cookie value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
+        "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
+        "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
+        "MY_TOKEN='a\\token=\"b'\"N3trcPassw0rd\" done",
+    }) |text| {
+        const masked = try maskToolText(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
     }
 }
@@ -4088,22 +4152,23 @@ const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 /// `traces` folder when fx cannot write the temp folder (`writeTraceFallingBack`). The caller publishes it with
 /// `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const root = profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch null;
-    defer if (root) |path| alloc.free(path);
-    return writeTraceFallingBack(alloc, traceFolder(), root, contents);
+    return writeTraceFallingBack(alloc, traceFolder(), io_mod.homeDir(), contents);
 }
 
+const fallback_trace_dir_name = "traces";
+
 /// `writeTraceIn` in `folder`. A folder fx cannot write does not stop the trace: fx writes it in its own private
-/// `traces` folder in `fallback_root` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice names
-/// where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
-fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_root: ?[]const u8, contents: []const u8) !WrittenTrace {
+/// `traces` folder in fx's folder under `home` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice
+/// names where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
+fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, home: ?[]const u8, contents: []const u8) !WrittenTrace {
     return writeTraceIn(alloc, folder, contents) catch |err| {
         if (err == error.Canceled) return err;
-        const root = fallback_root orelse return err;
-        const fallback = try std.Io.Dir.path.join(alloc, &.{ root, "traces" });
+        const home_dir = home orelse return err;
+        const fallback = try profile_paths.rootPath(alloc, home_dir, &.{fallback_trace_dir_name});
         defer alloc.free(fallback);
         if (std.mem.eql(u8, fallback, folder)) return err;
-        openFallbackTraceFolder(root) catch |fallback_err| {
+        openFallbackTraceFolder(home_dir) catch |fallback_err| {
+            if (fallback_err == error.Canceled) return fallback_err;
             debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
             return err;
         };
@@ -4116,19 +4181,26 @@ fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_
     };
 }
 
-/// Makes `<root>/traces` a private folder, real and not a symlink, as fx keeps its own folders.
-fn openFallbackTraceFolder(root: []const u8) !void {
-    // Iterable, so the folder's creation can be synced through this handle (`io_mod.syncVerifiedDir`).
-    var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{ .iterate = true });
-    defer root_dir.close(io_mod.getIo());
-    var traces = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, "traces");
+/// Makes fx's folder under `home` and its `traces` folder private folders, each real and not a symlink, creating
+/// them when missing, as fx keeps its own folders (`writeCrashReportInner`).
+fn openFallbackTraceFolder(home: []const u8) !void {
+    // Iterable, so a folder's creation can be synced through its parent's handle (`io_mod.syncVerifiedDir`).
+    var parent = io_mod.VerifiedDir{
+        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
+    };
+    defer parent.close();
+    var root = try io_mod.openOrCreateVerifiedPrivateDir(&parent, profile_paths.rootName());
+    defer root.close();
+    var traces = try io_mod.openOrCreateVerifiedPrivateDir(&root, fallback_trace_dir_name);
     traces.close();
 }
 
-/// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
+/// The folder `writeTrace` writes in: `TMPDIR` without trailing slashes, or `/tmp` when `TMPDIR` is unset, empty,
+/// or not an absolute path. A `TMPDIR` of only slashes is the root folder, `/`.
 pub fn traceFolder() []const u8 {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    return std.mem.trimEnd(u8, tmp_dir, "/");
+    const tmp_dir = io_mod.getenvAbsolutePath("TMPDIR") orelse return "/tmp";
+    const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
+    return if (trimmed.len == 0) "/" else trimmed;
 }
 
 /// Why a trace could not be written, as `/trace` names it.
@@ -4150,9 +4222,10 @@ pub const WriteFailure = enum {
     }
 };
 
-/// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
-/// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
+/// `writeTrace` in folder `dir`, an absolute path. It first removes the `.partial` traces in `dir` that a closed fx
+/// left, which fails the write only when shutdown cancelled the job: then it writes nothing.
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
+    const separator: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
     const now_ms = io_mod.milliTimestamp();
     try removeStalePartialTraces(dir, now_ms);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
@@ -4165,8 +4238,9 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         var random_bytes: [6]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const final_path = try alloc.print("{s}/fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
+        const final_path = try alloc.print("{s}{s}fx-trace-{d}-{d:0>2}-{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}.jsonl", .{
             dir,
+            separator,
             year_day.year,
             month_day.month.numeric(),
             month_day.day_index + 1,
@@ -7280,6 +7354,62 @@ test "trace tool calls name why an MCP server refused the parameters" {
     try std.testing.expectEqual(@as(usize, 1), causes);
 }
 
+test "trace tool rows mark a cut call ID and keep a key of the whole ID" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, the most a row keeps, and a
+    // short one that is kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "read_file",
+            .arguments_json = "{}",
+            .model_output = "missing",
+            .outcome = .tool_failed,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    var keys: [2][40]u8 = undefined;
+    for (ids[0..2], &keys) |id, *key| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+        key.* = std.fmt.bytesToHex(digest[0..20].*, .lower);
+    }
+    for ([_][]const u8{ "tool_call", "failed_tool_call" }) |kind| {
+        for (0..2) |index| {
+            const row = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(row, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(row, "call_id_bytes"));
+            try std.testing.expectEqualStrings(&keys[index], try testString(row, "call_id_sha256"));
+        }
+        const short = try trace.nth(kind, 2);
+        try std.testing.expectEqualStrings("call_short", try testString(short, "call_id"));
+        try expectAbsent(short, "call_id_bytes");
+        try expectAbsent(short, "call_id_sha256");
+    }
+    // Each window row finds its own kept failure, not the other one with the same start and first bytes.
+    for (0..3) |index| try std.testing.expect(try testBool(try trace.nth("tool_call", index), "failure_kept"));
+    // Problems list the newest failure first: the short ID, then B, then A.
+    try std.testing.expectEqual(@as(usize, 3), trace.count("problem"));
+    try expectAbsent(try testObject(try trace.nth("problem", 0), "call"), "call_id_sha256");
+    for ([_]usize{ 1, 0 }, 1..) |key_index, problem_index| {
+        const call = try testObject(try trace.nth("problem", problem_index), "call");
+        try std.testing.expectEqual(@as(i64, 130), try testInt(call, "call_id_bytes"));
+        try std.testing.expectEqualStrings(&keys[key_index], try testString(call, "call_id_sha256"));
+    }
+}
+
 test "trace tool calls keep outcomes and mask obvious secrets" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8646,6 +8776,18 @@ test "trace failed calls and in-flight arguments mask a secret that a line break
     try expectNotIn(w.out.written(), "AAAA");
 }
 
+test "a steering handoff is not an interrupted turn problem in the trace" {
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .steering_handoff = true,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    try writeInterruptedTurnProblem(&w.records, &history);
+    try std.testing.expectEqual(@as(usize, 0), w.out.written().len);
+}
+
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     var args_buf: [tool_args_max_bytes + 40]u8 = @splat('x');
     const secret = "{\"command\":\"PASSWORD=abcdefghijklmnop make\",\"pad\":\"";
@@ -9555,25 +9697,163 @@ test "a trace that cannot use the temp folder goes to fx's traces folder, and na
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "blocked/.fx");
     (try tmp.dir.createFile(io_mod.getIo(), "blocked/.fx/traces", .{})).close(io_mod.getIo());
-    const root = try alloc.print("{s}/home/.fx", .{dir});
-    defer alloc.free(root);
-    const blocked_root = try alloc.print("{s}/blocked/.fx", .{dir});
-    defer alloc.free(blocked_root);
+    const home = try alloc.print("{s}/home", .{dir});
+    defer alloc.free(home);
+    const blocked_home = try alloc.print("{s}/blocked", .{dir});
+    defer alloc.free(blocked_home);
 
     // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
-    var written = try writeTraceFallingBack(alloc, missing, root, "{}\n");
+    var written = try writeTraceFallingBack(alloc, missing, home, "{}\n");
     defer written.deinit(alloc);
-    const traces = try alloc.print("{s}/traces/", .{root});
+    const traces = try alloc.print("{s}/.fx/traces/", .{home});
     defer alloc.free(traces);
     try expectStartsWith(written.final_path, traces);
     try publishTrace(&written);
-    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), traces, .{});
-    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
-    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    try expectPrivateFolder(traces);
 
     // With fx's traces folder blocked too, or no folder of fx's own, the error is the temp folder's.
-    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_root, "{}\n"));
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_home, "{}\n"));
     try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, null, "{}\n"));
+}
+
+fn expectPrivateFolder(path: []const u8) !void {
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+}
+
+test "the trace fallback creates a missing fx folder privately and never writes through a linked one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    try tmp.dir.createDirPath(io_mod.getIo(), "fresh");
+    try tmp.dir.createDirPath(io_mod.getIo(), "linked");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    try tmp.dir.symLink(io_mod.getIo(), "../outside", "linked/.fx", .{ .is_directory = true });
+    const fresh = try alloc.print("{s}/fresh", .{dir});
+    defer alloc.free(fresh);
+    const linked = try alloc.print("{s}/linked", .{dir});
+    defer alloc.free(linked);
+
+    // A profile with no fx folder yet gets one, private, with the traces folder in it.
+    var written = try writeTraceFallingBack(alloc, missing, fresh, "{}\n");
+    defer written.deinit(alloc);
+    discardTrace(&written);
+    const fx_folder = try alloc.print("{s}/.fx", .{fresh});
+    defer alloc.free(fx_folder);
+    const traces = try alloc.print("{s}/traces/", .{fx_folder});
+    defer alloc.free(traces);
+    try expectStartsWith(written.final_path, traces);
+    try expectPrivateFolder(fx_folder);
+    try expectPrivateFolder(traces);
+
+    // A link in place of the fx folder is refused: the error is the temp folder's, and the link's target is untouched.
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, linked, "{}\n"));
+    var outside = try tmp.dir.openDir(io_mod.getIo(), "outside", .{ .iterate = true });
+    defer outside.close(io_mod.getIo());
+    var entries = outside.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(io_mod.getIo()));
+}
+
+test "the trace folder is an absolute TMPDIR without trailing slashes, the root kept, and /tmp otherwise" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqualStrings("/tmp", traceFolder());
+
+    const cases = [_]struct { tmp_dir: []const u8, folder: []const u8 }{
+        .{ .tmp_dir = "", .folder = "/tmp" },
+        .{ .tmp_dir = "relative/tmp", .folder = "/tmp" },
+        .{ .tmp_dir = "./tmp", .folder = "/tmp" },
+        .{ .tmp_dir = "/", .folder = "/" },
+        .{ .tmp_dir = "///", .folder = "/" },
+        .{ .tmp_dir = "/var/tmp/", .folder = "/var/tmp" },
+        .{ .tmp_dir = "/var/tmp", .folder = "/var/tmp" },
+    };
+    for (cases) |case| {
+        try environ.put("TMPDIR", case.tmp_dir);
+        try std.testing.expectEqualStrings(case.folder, traceFolder());
+    }
+}
+
+test "a trace in a folder named with a trailing slash has one slash before its file name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const with_slash = try alloc.print("{s}/", .{dir});
+    defer alloc.free(with_slash);
+
+    var written = try writeTraceIn(alloc, with_slash, "{}\n");
+    defer written.deinit(alloc);
+    discardTrace(&written);
+    try expectStartsWith(written.final_path, with_slash);
+    try std.testing.expect(std.mem.find(u8, written.final_path, "//") == null);
+}
+
+test "a trace with an empty or relative HOME and no FX_HOME names the temp folder's error" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+
+    profile_paths.resetFxHomeForTest();
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try environ.put("TMPDIR", missing);
+    for ([_][]const u8{ "", "relative/home" }) |home| {
+        try environ.put("HOME", home);
+        try std.testing.expectError(error.FileNotFound, writeTrace(alloc, "{}\n"));
+    }
+}
+
+/// Waits for the test's cancel, then writes the trace with the cancel still pending, into a temp folder whose name
+/// is too long to open: that write fails before any wait, so the cancel meets the fallback folder's creation (R7.3).
+fn writeTraceFallingBackTask(io: std.Io, alloc: std.mem.Allocator, folder: []const u8, home: []const u8) anyerror!WrittenTrace {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            return writeTraceFallingBack(alloc, folder, home, "{}\n");
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a shutdown cancel while the trace fallback folder is made returns the cancel, not the temp folder's error" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // Longer than any platform's path limit, so the temp folder fails on the name, before the file system.
+    const too_long = try alloc.alloc(u8, 5000);
+    defer alloc.free(too_long);
+    @memset(too_long, 'a');
+    too_long[0] = '/';
+
+    var task = try io.concurrent(writeTraceFallingBackTask, .{ io, alloc, too_long, home });
+    if (task.cancel(io)) |written| {
+        var left = written;
+        discardTrace(&left);
+        left.deinit(alloc);
+        return error.TestExpectedCanceled;
+    } else |err| try std.testing.expectEqual(error.Canceled, err);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(std.testing.io));
 }
 
 test "trace log tail leaves out a line its read starts inside" {
@@ -10292,8 +10572,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
         .outcome = .succeeded,
     };
     tc.setName("read_file");
-    @memcpy(tc.call_id_buf[0.."call_1".len], "call_1");
-    tc.call_id_len = "call_1".len;
+    tc.call_id = .of("call_1");
     tc.setArgs("{\"path\":\"a.txt\"}");
     tc.setResult("hello world\nsecond line");
     try r.begin("tool_call");
