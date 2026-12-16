@@ -17,6 +17,7 @@ const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const debug_trace = @import("../../shared/debug_trace.zig");
 const turn_marks = @import("../../session/turn_marks.zig");
 
 const context_contract = @import("../../workspace/context_contract.zig");
@@ -376,6 +377,8 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// True only when steering ended this turn to run the next prompt.
+    turn_handed_off: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
     /// What the "Cancelled" line of turn `turn_id` asked, which its saved
     /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
     /// leave it unset, and the turn asks.
@@ -513,6 +516,7 @@ pub const AgentRuntimeDeps = struct {
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    skill_description_notices: enum { show, trace } = .show,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
@@ -574,12 +578,13 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    /// `trace` is the step whose model reply asked for the call, for its trace rows.
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.

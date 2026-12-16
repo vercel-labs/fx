@@ -986,6 +986,7 @@ pub const Grid = struct {
     /// record as it was.
     fn oscColor(spec: []const u8) ?u24 {
         if (spec.len != 7 or spec[0] != '#') return null;
+        for (spec[1..]) |digit| if (!std.ascii.isHex(digit)) return null;
         return std.fmt.parseInt(u24, spec[1..], 16) catch null;
     }
 
@@ -6699,6 +6700,9 @@ test "OSC 10 sets the default text color the grid records, OSC 110 clears it, an
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     // A query or a color form fx never writes keeps the record.
     try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
+    // `std.fmt.parseInt` reads a sign and underscores; a color holds six hex
+    // digits and nothing else (deep review of #6470: F1).
+    try grid.feed("\x1b]10;#+12345\x07\x1b]10;#12_345\x07");
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     var copy = try Grid.init(testing.allocator, 10, 2);
     defer copy.deinit();
