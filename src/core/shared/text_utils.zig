@@ -5839,10 +5839,8 @@ fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
 
 /// Checks the masker on fuzzed text with a token of a known shape planted in
 /// it. The input is read in this order: the shape, the token's extra length
-/// (a shape of one length reads none from its byte) and its bytes after the
-/// start, the place
-/// and value of one uppercase letter or digit among them, the byte on each
-/// side of it, the size of a
+/// and its bytes after the start, the place and value of one uppercase
+/// letter or digit among them, the byte on each side of it, the size of a
 /// `maskSecretsInto` buffer, the length of the text before the token, and the
 /// rest as the text around it. Every byte of the token is masked; the
 /// `maskSecretsInto` output is a prefix of the `maskSecrets` output, and the

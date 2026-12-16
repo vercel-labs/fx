@@ -1,0 +1,19 @@
+%% TuiRelaunch.tla. TuiClose.tla covers the clock and terminal modes.
+%% Omits repeated signals and the planted faults other than the lost relaunch.
+stateDiagram-v2
+    [*] --> Running
+    Running --> Requested: update ready at idle or Ctrl+G
+    Requested --> Running: cancel before shutdown
+    Running --> Quit: ordinary exit
+    Requested --> Closing: keep the restart arguments
+    Closing --> Quit: close signal wins
+    Closing --> Relaunch: main saves and restores the terminal
+    Closing --> Cut: deadline wins
+    Cut --> Lost: prior behavior (breaks RelaunchOnce)
+    Cut --> Relaunch: save, stop children and restore the terminal
+    Relaunch --> Updated: replace this process once
+    Relaunch --> Error: replacement fails, show error and resume command
+    Updated --> [*]
+    Error --> [*]
+    Quit --> [*]
+    Lost --> [*]

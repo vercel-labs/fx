@@ -1456,6 +1456,34 @@ describe("MCP login", () => {
     expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
 
+  // Before, a logout of a server that was up removed the names of its tools, and fx wrote them back at once from the
+  // list the server still held, so the next launch named the signed-out account's tools (Vercel Security Review
+  // vercel-labs/fx/234).
+  test.skipIf(!tmuxAvailable())("a shell's /mcp logout of a server that is up removes the names of its tools, and they stay removed", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    const savedDir = join(root.home, ".fx", "mcp-tools");
+    const savedFiles = () => (existsSync(savedDir) ? readdirSync(savedDir) : []);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText("ready · 1 tool", 15_000);
+    expect(await waitForCondition(() => savedFiles().length === 1, 10_000)).toBe(true);
+
+    await tui.sendText("/mcp logout fixture");
+    await tui.waitForText("Signed out of fixture.", 15_000);
+    expect(savedFiles()).toEqual([]);
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(15_000)).toBe(true);
+    expect(savedFiles()).toEqual([]);
+  }, 60_000);
+
   // RFC 7009 confirms a revocation with any 2xx. Before, the retry took only
   // a 200, so a server that answers 204 got the same kept sign-out again at
   // every later command.

@@ -30,6 +30,7 @@ const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const app_input_runtime = @import("app_input_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -1097,6 +1098,25 @@ pub fn Runtime(comptime App: type) type {
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Makes the Token Pass start model the model of `agent`'s open
+        /// session and saves it there, never in the settings: a resume runs
+        /// the saved model and never the start model, so it goes on with the
+        /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
+        pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            app.alloc.free(preferences.model);
+            preferences.model = owned;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.
@@ -2191,6 +2211,14 @@ pub fn Runtime(comptime App: type) type {
             app.shell.clearTranscript(app.alloc);
             clearDiffEntries(agent);
             agent.session.reset(app.alloc);
+            // A paste still open was for the composer that goes now: the rest
+            // of it is dropped up to its end marker, as a stalled paste's is,
+            // so none of it lands in the new session or arrives as keys.
+            if (comptime @hasField(@TypeOf(app.input_runtime), "late_paste")) {
+                if (app.input_runtime.paste.active()) {
+                    try app_input_runtime.Runtime(App).dropOpenPaste(app, io_mod.milliTimestamp(), .session_switch);
+                }
+            }
             app.input_runtime.inputResetState().resetForSession(app.alloc);
             // A draft a menu set aside, such as the session picker's, goes
             // with the composer and the images it named.
@@ -5958,6 +5986,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn recordShutdownFailure(agent: *AppAgent, err: anyerror) void {
+            app_lifecycle.noteExitSaveFailure();
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }
