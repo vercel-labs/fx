@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const loop_trace = @import("../../core/shared/loop_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
 const types = @import("../../core/shared/types.zig");
@@ -104,6 +105,11 @@ pub const OwedBytes = struct {
     frame_buf: ?[]u8 = null,
     frame_alloc: ?Allocator = null,
     frame_offset: usize = 0,
+    /// What the terminal holds while `frame_buf` is owed, for a sink that
+    /// keeps it (`terminal_diff.FrameSink.hold_screen`): fed each byte of the
+    /// tail that goes out, and dropped with the tail. Null while no tail is
+    /// owed, and while one is owed that fx could not follow.
+    held: ?terminal_diff.HeldScreen = null,
 
     pub fn deinit(self: *OwedBytes) void {
         const remaining = self.framePending().len;
@@ -159,7 +165,7 @@ pub const OwedBytes = struct {
         return frame[self.frame_offset..];
     }
 
-    fn hasOwedFrame(self: *const OwedBytes) bool {
+    pub fn hasOwedFrame(self: *const OwedBytes) bool {
         return self.framePending().len > 0;
     }
 
@@ -188,7 +194,39 @@ pub const OwedBytes = struct {
         return true;
     }
 
+    /// Keeps what the terminal holds while the owed frame tail goes out
+    /// (`held`). Takes `held`; with no tail owed it is dropped.
+    pub fn holdScreen(self: *OwedBytes, held: terminal_diff.HeldScreen) void {
+        self.dropHeld();
+        var screen = held;
+        if (!self.hasOwedFrame()) return screen.deinit();
+        self.held = screen;
+    }
+
+    /// What the terminal holds while a frame tail is owed, or null.
+    pub fn heldScreen(self: *const OwedBytes) ?*const terminal_diff.HeldScreen {
+        return if (self.held) |*held| held else null;
+    }
+
+    fn dropHeld(self: *OwedBytes) void {
+        if (self.held) |*held| held.deinit();
+        self.held = null;
+    }
+
+    /// Feeds the tail bytes that went out to the held screen, so it stays
+    /// what the terminal holds.
+    fn feedHeld(self: *OwedBytes, sent: []const u8) void {
+        const held = if (self.held) |*value| value else return;
+        var stats: vt_emulator.FeedStats = .{};
+        held.grid.feedWithStats(sent, &stats) catch |err| {
+            debug_trace.logf("terminal", "held screen dropped err={s}: fx cannot follow what the terminal holds", .{@errorName(err)});
+            return self.dropHeld();
+        };
+        held.rest_scrolls -|= stats.scroll_rows;
+    }
+
     fn consumeFrame(self: *OwedBytes, written: usize) void {
+        self.feedHeld(self.framePending()[0..written]);
         self.frame_offset += written;
         if (self.frame_buf) |frame| {
             if (self.frame_offset >= frame.len) self.clearFrame();
@@ -197,6 +235,7 @@ pub const OwedBytes = struct {
     }
 
     fn clearFrame(self: *OwedBytes) void {
+        self.dropHeld();
         if (self.frame_buf) |frame| {
             if (self.frame_alloc) |alloc| alloc.free(frame);
         }
@@ -301,6 +340,8 @@ pub const OwedBytes = struct {
 /// took only part of is the frame commit's to recover (`terminal_diff`
 /// recoverPartialFrame), which owes its cleanup here (`oweFrameBytes`).
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
+    const write = loop_trace.span(.write);
+    defer write.end();
     const Shell = @TypeOf(shell.*);
     // One write takes the owed frame tail, then owed control bytes, then
     // `bytes`, in that strict order, so none of `bytes` goes out while any
@@ -483,6 +524,21 @@ pub fn frameMayGoOut(shell: anytype, metrics: *Metrics) !bool {
     try drainOwedBytes(shell, metrics);
     if (hasOwedFrameBytes(shell)) return false;
     return terminalTakesBytes(shell);
+}
+
+/// Whether the terminal takes at least one byte now, by a poll that does not
+/// wait. A terminal that takes none is marked blocked, so whoever waits for
+/// it watches it for room (`owedOutputHandle`). fx ask asks before each
+/// frame: a frame the terminal takes in part owes its tail and stays in
+/// order, but one it refuses whole leaves the transcript to recover, which
+/// paints the live view before the rows above it.
+pub fn terminalHasRoom(shell: anytype) bool {
+    if (comptime builtin.target.os.tag == .wasi) return true;
+    var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return true;
+    if (ready > 0) return true;
+    shell.terminal_owed.setWouldBlock(true);
+    return false;
 }
 
 /// The terminal to watch for room while a busy one holds back owed bytes or a
@@ -1454,4 +1510,45 @@ test "the traced terminal state follows each partial and full drain of the queue
     owed.consumeFrame(4);
     try expectTracedState(&owed);
     try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
+}
+
+test "the held screen takes each byte of the owed frame tail that goes out, and goes with the tail" {
+    const alloc = std.testing.allocator;
+    var before = try vt_emulator.Grid.init(alloc, 10, 3);
+    defer before.deinit();
+    // A frame that writes three rows on a three-row screen from its last
+    // row, so each of its line feeds scrolls.
+    const wire = "\x1b[3;1Hone\r\ntwo\r\nsix\r\n";
+    const taken = "\x1b[3;1Hone\r\n".len;
+    var owed: OwedBytes = .{};
+    defer owed.deinit();
+    try std.testing.expect(owed.oweFrameTail(alloc, wire[taken..]));
+    owed.holdScreen(try terminal_diff.heldScreen(alloc, &before, 10, 3, wire, taken));
+    const held = owed.heldScreen() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 2), held.rest_scrolls);
+    try std.testing.expectEqual(@as(u21, 'o'), held.grid.cellAt(2, 1).?.codepoint);
+
+    // The terminal takes the next row: the held screen scrolls with it.
+    owed.consumeFrame("two\r\n".len);
+    const after = owed.heldScreen() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 1), after.rest_scrolls);
+    try std.testing.expectEqual(@as(u21, 't'), after.grid.cellAt(2, 1).?.codepoint);
+
+    // The rest goes out: the terminal holds the frame, and the shadow says so.
+    owed.consumeFrame("six\r\n".len);
+    try std.testing.expect(owed.heldScreen() == null);
+}
+
+test "a held screen with no owed frame tail is not kept" {
+    const alloc = std.testing.allocator;
+    var before = try vt_emulator.Grid.init(alloc, 10, 3);
+    defer before.deinit();
+    var owed: OwedBytes = .{};
+    defer owed.deinit();
+    owed.holdScreen(try terminal_diff.heldScreen(alloc, &before, 10, 3, "abc", 1));
+    try std.testing.expect(owed.heldScreen() == null);
+    try std.testing.expect(owed.oweFrameTail(alloc, "bc"));
+    owed.holdScreen(try terminal_diff.heldScreen(alloc, &before, 10, 3, "abc", 1));
+    try std.testing.expect(owed.dropAll("test"));
+    try std.testing.expect(owed.heldScreen() == null);
 }

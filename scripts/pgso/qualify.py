@@ -31,6 +31,7 @@ from scripts.pgso.pipeline import (
     link_candidate,
     merge_profile_batch,
     run_with_cold_pre_minsize_fallback,
+    run_with_outliner_suffix_fallback,
 )
 from scripts.pgso.profile_supplement import (
     MappedProfile,
@@ -128,6 +129,9 @@ BENCHMARK_PLANS = (
             "core.agent.presentation.inline_render.",
             "core.output.activity_runtime.",
             "core.output.worker_status.",
+            # Notice rendering runs rowCellsEnd on every cell of every notice
+            # row; keep link_rows speed-shaped alongside transcript_blocks.
+            "core.shared.link_rows.",
             "ui.transcript.",
             "ui.render_engine.",
         ),
@@ -966,11 +970,15 @@ def relink_profile_linked_benchmarks(
                 production_flags=True,
                 **extra_kwargs,
             )
-            built_candidate = link_candidate(
-                toolchain,
+            built_candidate = run_with_outliner_suffix_fallback(
                 pair_paths,
-                require_release_safe_evidence=False,
-                production_flags=True,
+                lambda enable_suffix: link_candidate(
+                    toolchain,
+                    pair_paths,
+                    require_release_safe_evidence=False,
+                    production_flags=True,
+                    **({} if enable_suffix else {"enable_outliner_suffix": False}),
+                ),
             )
             verify_supplement_functions(
                 read_text(pair_paths.profile_use_ir, "benchmark profile-use IR", errors="replace"),

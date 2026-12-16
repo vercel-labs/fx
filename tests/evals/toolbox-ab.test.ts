@@ -6,8 +6,10 @@ import type { RecordedRequest } from "./prompt-cache-ab";
 import {
   MARKERS,
   TASKS,
+  candidateFailures,
   loadToolboxAbConfigFromEnv,
   mainAgentRequests,
+  missingEvidence,
   runTask,
   runToolboxAbComparison,
   sideTotals,
@@ -26,14 +28,57 @@ const request = (toolNames: string[], usage: RecordedRequest["usage"]): Recorded
   body: { prompt: [{ role: "user", content: "x" }], tools: tools(...toolNames) },
   usage,
 });
-const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ noCache, cacheRead, cacheWrite });
+const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ total: noCache + cacheRead + cacheWrite, noCache, cacheRead, cacheWrite });
 
 describe("toolbox A/B helpers", () => {
-  test("only requests whose tools include read_file are the main agent's", () => {
+  test("the main agent's requests are the ones that send tools, but the reviewer's, wherever read_file is placed", () => {
     const main = request(["read_file", "toolbox"], usage(10, 0));
-    const reviewer = request(["decide"], usage(5, 0));
+    // A tool placement can move read_file behind toolbox.
+    const placed = request(["shell", "toolbox"], usage(10, 0));
+    // The safety reviewer offers one of its two tools per request, never both.
+    const deciding = request(["permission_decision"], usage(5, 0));
+    const reading = request(["read_prior_result"], usage(5, 0));
     const title = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [] }, usage: null };
-    expect(mainAgentRequests([main, reviewer, title])).toEqual([main]);
+    const untooled = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [] }, usage: null };
+    // The proxy records a GET, such as the model catalog, with no body.
+    const catalog = { seq: ++seq, path: "/v1/models", body: null, usage: null };
+    expect(mainAgentRequests([main, placed, deciding, reading, title, untooled, catalog])).toEqual([main, placed]);
+  });
+
+  test("a recorded body whose tools are not a list of tool objects is skipped or kept, never a crash", () => {
+    const notList = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: "shell" }, usage: null };
+    const nullTool = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [null, { name: "shell" }] }, usage: null };
+    expect(mainAgentRequests([notList, nullTool])).toEqual([nullTool]);
+  });
+
+  test("a conversation is no evidence without a main-agent request or its usage, and the candidate's also fails on a wrong answer, an unclean exit, or a changed tool list", () => {
+    const right = `It returned ${MARKERS.mcp}.`;
+    const summarize = (requests: RecordedRequest[], answer = right, exitedCleanly = true) =>
+      summarizeConversation(requests, { task: "mcp", side: "candidate", model: "m", answer, exitedCleanly });
+    const good = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(good)).toEqual([]);
+    expect(candidateFailures(good)).toEqual([]);
+
+    // Only the reviewer's request: the task never reached the main agent.
+    const none = summarize([request(["permission_decision"], usage(5, 0))]);
+    expect(missingEvidence(none)).toEqual(["no main-agent request reached the proxy"]);
+    expect(candidateFailures(none)).toEqual(["no main-agent request reached the proxy"]);
+
+    const noUsage = summarize([request(["toolbox"], null), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(noUsage)).toEqual(["1 main-agent request reported no usage"]);
+    const noUsageTwice = summarize([request(["toolbox"], null), request(["toolbox"], null)]);
+    expect(missingEvidence(noUsageTwice)).toEqual(["2 main-agent requests reported no usage"]);
+    // The reviewer's read round is not a main-agent request, so its tools are no second tool list.
+    const reviewed = summarize([request(["toolbox"], usage(10, 0)), request(["read_prior_result"], usage(5, 0)), request(["toolbox"], usage(2, 8))]);
+    expect(candidateFailures(reviewed)).toEqual([]);
+    const totalOnly = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], { total: 10, noCache: null, cacheRead: null, cacheWrite: null })]);
+    expect(missingEvidence(totalOnly)).toEqual(["a later main-agent request did not report its input or cache reads"]);
+
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], "PINEAPPLE"))).toEqual(["the answer is wrong"]);
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], right, false))).toEqual(["fx did not exit cleanly"]);
+    const changed = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox", "mcp_fixture_echo"], usage(2, 8))]);
+    expect(missingEvidence(changed)).toEqual([]);
+    expect(candidateFailures(changed)).toEqual(["the main agent sent 2 tool lists"]);
   });
 
   test("a conversation counts its tool lists and the later requests' cached input", () => {
@@ -50,6 +95,17 @@ describe("toolbox A/B helpers", () => {
     expect(summary.laterCacheRead).toBe(2700);
     expect(summary.answerRight).toBe(true);
     expect(summary.usageMissing).toBe(0);
+  });
+
+  test("a later request that did not report its input leaves the later totals unknown", () => {
+    const info = { task: "mcp", side: "baseline", model: "m", answer: MARKERS.mcp, exitedCleanly: true } as const;
+    const first = request(["read_file"], usage(1000, 0, 500));
+    const noUsage = summarizeConversation([first, request(["read_file"], null)], info);
+    expect(noUsage).toMatchObject({ laterInput: null, laterCacheRead: null, usageMissing: 1 });
+    const totalOnly = { total: 900, noCache: null, cacheRead: null, cacheWrite: null };
+    expect(summarizeConversation([first, request(["read_file"], totalOnly)], info)).toMatchObject({ laterInput: 900, laterCacheRead: null, usageMissing: 0 });
+    const totals = sideTotals([noUsage, summarizeConversation([first, request(["read_file"], usage(10, 90))], info)], "baseline");
+    expect(totals).toMatchObject({ laterInput: null, laterCacheRead: null, laterUncached: null });
   });
 
   test("each task is right only with its marker", () => {
@@ -259,11 +315,16 @@ const live =
 
 describe.skipIf(!live)("toolbox A/B (live models)", () => {
   test(
-    "the candidate's conversations never change their tools",
+    "the candidate's conversations answer right and never change their tools, and both sides' conversations are evidence",
     async () => {
-      const { totals } = await runToolboxAbComparison();
-      const candidate = totals.find((t) => t.side === "candidate")!;
-      expect(candidate.toolsChanged).toBe(0);
+      const { summaries } = await runToolboxAbComparison();
+      expect(summaries.length).toBeGreaterThan(0);
+      const failures = summaries.flatMap((summary) =>
+        (summary.side === "candidate" ? candidateFailures(summary) : missingEvidence(summary)).map(
+          (why) => `${summary.model} ${summary.task} ${summary.side}: ${why}`,
+        ),
+      );
+      expect(failures).toEqual([]);
     },
     24 * 60 * 60 * 1000,
   );

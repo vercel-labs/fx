@@ -16,6 +16,7 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -107,7 +108,7 @@ fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !v
 fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
     return switch (outcome) {
         .cancelled, .build_failed => null,
-        .write_failed => .unavailable,
+        .write_failed => |failed| .{ .unavailable = failed },
         .written => |written| if (written.copied)
             .{ .copied_file = written.path }
         else if (@import("builtin").target.os.tag == .macos)
@@ -121,7 +122,7 @@ const TraceReportDisposition = union(enum) {
     copied_file: []const u8,
     copy_failed: []const u8,
     saved: []const u8,
-    unavailable,
+    unavailable: app_trace_job_runtime.WriteFailed,
 };
 
 /// Returns an owned trace notice whose bytes belong to the caller. When the
@@ -139,7 +140,7 @@ fn format_trace_notice(
         // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
         .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
         .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
-        .unavailable => try out.writer.writeAll("Could not create trace."),
+        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
@@ -152,7 +153,43 @@ fn format_trace_notice(
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
         .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
-        .copied_file, .unavailable => null,
+        .copied_file => null,
+        .unavailable => |failed| try alloc.print(
+            "Could not create trace in {s}: {s}. {s}",
+            .{ trace_report.traceFolder(), failureDetail(failed), failureFix(failed.reason) },
+        ),
+    };
+}
+
+/// The status line's words for a trace that could not be written: the short cause. The transcript line from
+/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
+fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
+    switch (failed.reason) {
+        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
+        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
+        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
+        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
+        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
+    }
+}
+
+/// Why the write failed, for the transcript line: the cause in words, or the error's name.
+fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
+    return switch (failed.reason) {
+        .missing_folder => "the folder does not exist",
+        .not_folder => "it is not a folder",
+        .no_permission => "fx cannot write to it",
+        .disk_full => "the disk is full",
+        .other => failed.error_name,
+    };
+}
+
+/// The step that lets the next `/trace` write its file.
+fn failureFix(reason: trace_report.WriteFailure) []const u8 {
+    return switch (reason) {
+        .disk_full => "Free some disk space, then run /trace again.",
+        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
+        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
     };
 }
 
@@ -2651,10 +2688,10 @@ fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
     return &held.*.?;
 }
 
-/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
-/// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the choices. A theme file that does not load says why, and the
-/// current theme stays.
+/// `/theme <name>` applies a theme now, or once no finalize reads the theme,
+/// and saves it as the `theme` setting, as `fx config set theme <name>` does.
+/// Bare `/theme` names the current theme and the choices. A theme file that
+/// does not load says why, and the current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
@@ -2675,40 +2712,90 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
-    if (parsed == .named) {
-        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
-        if (result != .loads) {
-            var held: ?themes.Catalog = null;
-            defer if (held) |*list| list.deinit();
-            const list = try themeCatalog(app, &held);
-            // The list also holds files whose name /theme cannot take.
-            const broken: ?themes.Broken = switch (result) {
-                .broken => |found| found,
-                else => broken: {
-                    // The list keeps such a name escaped.
-                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
-                    defer app.alloc.free(escaped);
-                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
-                },
-            };
-            var body: std.Io.Writer.Allocating = .init(app.alloc);
-            defer body.deinit();
-            if (broken) |*found| {
-                try themes.writeBroken(&body.writer, found);
-                try body.writer.writeAll(", so ");
-                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
-                try body.writer.writeAll(" · fix the file, or pick another with /theme");
-            } else {
-                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
-                try themes.writeChoices(&body.writer, list);
-            }
-            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) return;
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    if (comptime @hasDecl(App, "sessionPickerOpenHoldsTheme")) {
+        if (app.sessionPickerOpenHoldsTheme()) {
+            // A finalize reads the theme on its worker, so the switch waits
+            // for it, as the terminal's and another surface's do
+            // (`tests/tla/session_picker/SessionOpen.tla` ThemeChange).
+            app.theme_sync.holdChoice(parsed.text());
+            debug_trace.logf("theme", "event=theme_choice_held reason=session_picker_open", .{});
+            try saveThemeChoice(app, parsed);
+            const held_body = try app.alloc.print("{f} · applies once the session open ends", .{text_utils.terminalSafe(parsed.text())});
+            defer app.alloc.free(held_body);
+            try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = held_body });
             return;
         }
     }
-    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
-
     const named_applied = try app.applyThemeSetting(parsed.text());
+    try saveThemeChoice(app, parsed);
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Applies the theme `/theme` chose while a finalize held the theme, once
+/// the hold ended (`main.zig` `collectThemeFacts`).
+pub fn applyHeldThemeChoice(app: anytype) !void {
+    const App = @TypeOf(app.*);
+    const choice = app.theme_sync.takeHeldChoice() orelse return;
+    const parsed = themes.parseValue(choice.text()) orelse return;
+    // The note that the choice waits ends with the hold, whatever comes of it.
+    if (comptime @hasField(App, "status_note")) {
+        app.status_note.clear();
+        app.shell.render_requests.request(.footer);
+    }
+    // A theme file can change while the choice waits.
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) {
+        debug_trace.logf("theme", "event=theme_choice_refused reason=does_not_load", .{});
+        app_theme_runtime.Runtime(App).noteSettingsNaming(app, parsed.text()) catch |err| {
+            // The next settings check may say it again; nothing else depends on it.
+            debug_trace.logf("theme", "theme_settings_note_failed err={s}", .{@errorName(err)});
+        };
+        return;
+    }
+    debug_trace.logf("theme", "event=theme_choice_applied", .{});
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Whether the named theme `name` loads. When it does not, says why, and the
+/// current theme stays.
+fn namedThemeLoads(app: anytype, name: []const u8) !bool {
+    const result = try themes.check(app.alloc, name, ui_render.themeModeLight());
+    if (result == .loads) return true;
+    var held: ?themes.Catalog = null;
+    defer if (held) |*list| list.deinit();
+    const list = try themeCatalog(app, &held);
+    // The list also holds files whose name /theme cannot take.
+    const broken: ?themes.Broken = switch (result) {
+        .broken => |found| found,
+        else => broken: {
+            // The list keeps such a name escaped.
+            const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(name)});
+            defer app.alloc.free(escaped);
+            break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+        },
+    };
+    var body: std.Io.Writer.Allocating = .init(app.alloc);
+    defer body.deinit();
+    if (broken) |*found| {
+        try themes.writeBroken(&body.writer, found);
+        try body.writer.writeAll(", so ");
+        try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+        try body.writer.writeAll(" · fix the file, or pick another with /theme");
+    } else {
+        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try themes.writeChoices(&body.writer, list);
+    }
+    try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    return false;
+}
+
+/// Saves `/theme`'s choice as the `theme` setting, and says what keeps it
+/// from showing now or at the next start.
+fn saveThemeChoice(app: anytype, parsed: themes.Value) !void {
+    const App = @TypeOf(app.*);
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
@@ -2732,11 +2819,14 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         defer app.alloc.free(env_body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     }
+}
 
+/// Says which theme `/theme`'s choice shows now.
+fn reportThemeApplied(app: anytype, parsed: themes.Value, named_applied: bool) !void {
     if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
-        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(parsed.named), mode, mode });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
@@ -3372,8 +3462,8 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
             .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
-            .disposition = .unavailable,
-            .expected = "Could not create trace.",
+            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
+            .expected = "Could not create trace: the temp folder does not exist.",
         },
     };
 
@@ -3394,7 +3484,33 @@ test "only a saved trace gets a transcript line, which names its whole path" {
         try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
     }
     try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
-    try std.testing.expect(try tracePathLine(std.testing.allocator, .unavailable) == null);
+}
+
+test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
+    const folder = trace_report.traceFolder();
+    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+    const cases = [_]struct {
+        failed: app_trace_job_runtime.WriteFailed,
+        status: []const u8,
+        detail: []const u8,
+        fix: []const u8,
+    }{
+        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
+        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
+    };
+    for (cases) |case| {
+        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(case.status, body);
+        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
+        defer std.testing.allocator.free(line);
+        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, line);
+    }
 }
 
 test "trace notice says when the trace includes a crash report and when it was saved" {
@@ -3407,9 +3523,9 @@ test "trace notice says when the trace includes a crash report and when it was s
         saved,
     );
 
-    const unavailable = try format_trace_notice(std.testing.allocator, .unavailable, timed);
+    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
     defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace.", unavailable);
+    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
 
     const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
     defer std.testing.allocator.free(copied);
@@ -3668,8 +3784,8 @@ test "skills install groups command notice fragments for entry replay" {
 
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "* skills: Installing from "));
-    try std.testing.expect(std.mem.find(u8, rendered, "\n\n* skills: Installed: root-skill") != null);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
+    try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "  Installed: nested-skill"));
 }
 

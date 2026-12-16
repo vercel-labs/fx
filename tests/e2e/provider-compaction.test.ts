@@ -478,6 +478,38 @@ describe("provider compaction", () => {
     }, 240_000);
   });
 
+  // A reply shaped like a block that its model cannot read back is not a
+  // block (FXC-4524): the other family's block, an OpenAI block with no
+  // sealed content, or an Anthropic block whose signed text is blank. fx
+  // writes its own summary in its place, before anything is saved, and the
+  // compacted turns stay saved word for word.
+  const malformed = [
+    { family: FAMILIES.openai, reply: "other_family" },
+    { family: FAMILIES.anthropic, reply: "other_family" },
+    { family: FAMILIES.openai, reply: "no_sealed_content" },
+    { family: FAMILIES.openai, reply: "empty_sealed_content" },
+    { family: FAMILIES.anthropic, reply: "blank_text" },
+  ] as const;
+  for (const { family, reply } of malformed) {
+    test(`a ${family.name} compaction reply with ${reply.replaceAll("_", " ")} ends with fx's summary, and the session goes on`, async () => {
+      await withSession(family.model, { compaction: () => ({ kind: reply }) }, async (session, { observed, counts, edits }) => {
+        const { root, home, cwd, env, sessionId, before } = session;
+        const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+        expect(seventh.code).toBe(0);
+        expect(counts.provider).toBe(1);
+        const conversation = conversationOf(agentRequestFor(observed, before, 7)!);
+        expect(conversation.map(blockKeyOf)).toEqual([null, null]);
+        expect(isFxSummary(conversation[0]!)).toBe(true);
+        expect(trace(root)).toContain("event=provider_block_failed");
+        expect(existsSync(compactionRecordPath(home, sessionId, "compacted-M1.txt") ?? "")).toBe(true);
+        const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
+        expect(eighth.code).toBe(0);
+        expect(conversationOf(agentRequestFor(observed, before, 8)!).map(blockKeyOf).filter((key) => key !== null)).toEqual([]);
+        expect(edits).toEqual([]);
+      });
+    }, 240_000);
+  }
+
   // After a provider's block, GPT-6 runs at the request's own effort plus
   // the updates sent after the block, not at the effort the replaced turns
   // set (measured live). Each turn saves the update it sent, so the kept
@@ -688,7 +720,7 @@ describe("provider compaction", () => {
       expect(first.code).toBe(0);
       const sessionId: string = first.json.session_id;
       for (let turn = 2; turn <= 7; turn += 1) {
-        if (turn === 7) contextWindow = 60_000;
+        if (turn === 7) contextWindow = 45_000;
         const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
         const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
         expect(next.code).toBe(0);

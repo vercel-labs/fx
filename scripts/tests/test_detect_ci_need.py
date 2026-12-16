@@ -298,6 +298,11 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/session/accepted-design-a.cfg",
             "tests/tla/drivers/session/accepted-input.test.ts",
             "tests/tla/session/check.sh",
+            "src/core/app/input_submit_runtime.zig",
+            "src/core/session/submission_state.zig",
+            "tests/tla/submit_gate/SubmitRecord.tla",
+            "tests/tla/submit_gate/record-design.cfg",
+            "tests/tla/submit_gate/check.sh",
         ), libfx=False, mcp=False, subagent=True)
 
     def test_the_session_log_reserve_needs_the_libfx_and_subagent_checks(self) -> None:
@@ -661,7 +666,7 @@ jobs:
         self.commit_each(
             ("tests/tla/drivers/graph.mjs",),
             libfx=True,
-            mcp=False,
+            mcp=True,
             transcript_window=True,
             managed_execution=True,
         )

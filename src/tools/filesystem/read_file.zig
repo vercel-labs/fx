@@ -57,7 +57,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
-    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
+    args.checkFields(parsed.value.object, &fields, &.{"path"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     // Check the line fields before allocating the input, so a rejected call
     // leaves nothing to free.
@@ -603,6 +603,26 @@ test "read_file decode parses its arguments in the scratch allocator and leaves 
     };
     try std.testing.expectEqualStrings("notes.txt", input.path);
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "FXC-4866: read_file names a field it does not take and a wrong path in one refusal" {
+    const alloc = std.testing.allocator;
+    const fields_note = "; its fields are path, start_line, line_count";
+    for ([_][2][]const u8{
+        .{ "{\"file\":\"a.txt\"}", "read_file has no field \"file\"; requires string field \"path\"" ++ fields_note },
+        .{ "{\"path\":7,\"lines\":3}", "read_file has no field \"lines\"; field \"path\" must be a string" ++ fields_note },
+    }) |case| {
+        switch (try decode(.{ .allocator = alloc }, case[0])) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expectEqualStrings(case[1], text);
+            },
+        }
+    }
 }
 
 test "read_file refuses a field it does not take before reading, and names its fields" {
