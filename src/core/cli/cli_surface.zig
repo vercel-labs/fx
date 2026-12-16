@@ -1927,13 +1927,32 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         try writeProviderActivationError(alloc, deps, caller, detail);
         return;
     }
-    try writeProviderActivationError(alloc, deps, caller, switch (err) {
+    const known: ?[]const u8 = switch (err) {
         error.ClientIdMissing => "missing FX_OAUTH_CLIENT_ID; configure the fx Vercel App client id first",
         error.AccessDenied, error.ChatGptAuthorizationFailed, error.GrokAuthorizationFailed => "authorization denied",
         error.ExpiredToken, error.LoginTimedOut, error.ChatGptLoginTimedOut, error.GrokLoginTimedOut => "authorization expired; run fx login again",
         error.TeamRequestFailed => "Vercel teams could not be loaded; the current credential is unchanged",
-        else => "failed to sign in",
-    });
+        else => null,
+    };
+    if (known) |detail| return writeProviderActivationError(alloc, deps, caller, detail);
+    const reason = auth_runtime.signInFailureReason(failure.source, err) orelse
+        return writeProviderActivationError(alloc, deps, caller, "failed to sign in");
+    const detail = try alloc.print("failed to sign in: {s}", .{reason});
+    defer alloc.free(detail);
+    try writeProviderActivationError(alloc, deps, caller, detail);
+}
+
+test "fx login names a DNS failure and keeps an error fx has no words for unnamed" {
+    const alloc = std.testing.allocator;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+
+    try writeProviderLoginFailure(alloc, capture.deps(), .gateway, .provider_login, error.NameServerFailure);
+    try std.testing.expectEqualStrings("fx login: failed to sign in: DNS lookup failed\n", capture.stderr.written());
+
+    capture.stderr.clearRetainingCapacity();
+    try writeProviderLoginFailure(alloc, capture.deps(), .gateway, .provider_login, error.OAuthRequestFailed);
+    try std.testing.expectEqualStrings("fx login: failed to sign in\n", capture.stderr.written());
 }
 
 /// Watches stdout while a CLI command waits on requests: the sign-in refresh,

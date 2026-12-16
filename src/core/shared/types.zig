@@ -733,6 +733,29 @@ test "each refused FX_ override's startup error reads as its rule, which names i
 /// provider's own message, passes through unchanged. Raw names stay in trace
 /// logs. `buf` holds a split name; one too long for it is cut short.
 pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
+    if (knownErrorText(raw)) |text| return text;
+    if (!isErrorName(raw)) return raw;
+    var len: usize = 0;
+    for (raw, 0..) |c, i| {
+        const starts_word = i > 0 and std.ascii.isUpper(c) and
+            (std.ascii.isLower(raw[i - 1]) or (i + 1 < raw.len and std.ascii.isLower(raw[i + 1])));
+        if (starts_word) {
+            if (len >= buf.len) break;
+            buf[len] = ' ';
+            len += 1;
+        }
+        if (len >= buf.len) break;
+        buf[len] = std.ascii.toLower(c);
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// The phrase fx has for an error name, such as "DNS lookup failed" for
+/// `NameServerFailure`, or null when it has none. Unlike `plainErrorText`, it
+/// never makes words from the name itself, so a caller can add it to a fixed
+/// message only when fx knows what the error means.
+pub fn knownErrorText(raw: []const u8) ?[]const u8 {
     const pairs = .{
         .{ "ReadFailed", "connection dropped" },
         .{ "WriteFailed", "connection dropped" },
@@ -791,21 +814,17 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
     }
     // Startup refuses an `FX_*` value fx cannot use.
     if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
-    if (!isErrorName(raw)) return raw;
-    var len: usize = 0;
-    for (raw, 0..) |c, i| {
-        const starts_word = i > 0 and std.ascii.isUpper(c) and
-            (std.ascii.isLower(raw[i - 1]) or (i + 1 < raw.len and std.ascii.isLower(raw[i + 1])));
-        if (starts_word) {
-            if (len >= buf.len) break;
-            buf[len] = ' ';
-            len += 1;
-        }
-        if (len >= buf.len) break;
-        buf[len] = std.ascii.toLower(c);
-        len += 1;
-    }
-    return buf[0..len];
+    return null;
+}
+
+test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
+    try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
+    try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
+    try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
+    try std.testing.expect(knownErrorText("a provider's own message") == null);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("o auth request failed", plainErrorText("OAuthRequestFailed", &buf));
 }
 
 /// A Zig error name, as `@errorName` gives it: one ASCII word that starts
