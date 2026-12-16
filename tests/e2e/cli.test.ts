@@ -11116,6 +11116,48 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask --resume goes on with the Token Pass default its session started on",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startFakeGateway([fakeGatewayFinalText("TOKEN_PASS_START_ASK"), fakeGatewayFinalText("TOKEN_PASS_RESUMED_ASK")], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-token-pass-resume-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const first = await runFx(["ask", "--json", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = JSON.parse(first.stdout).session_id;
+        const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Which model answers now?"], { env, timeoutMs: TIMEOUT });
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(resumed.stdout).toContain("TOKEN_PASS_RESUMED_ASK");
+        expect({
+          sent: gateway.requests.map((request) => request.headers.get("ai-language-model-id")),
+          reported: JSON.parse(resumed.stdout).model,
+        }).toEqual({
+          sent: ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"],
+          reported: "deepseek/deepseek-v4.1-flash",
+        });
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask --no-save leaves the profile as it was when the Token Pass check answers",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-token-pass-"));
