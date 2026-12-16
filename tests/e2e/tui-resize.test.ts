@@ -164,8 +164,8 @@ function expectEmptyStderr(path: string): void {
   expect(readFileSync(path, "utf8")).toBe("");
 }
 
-/** A cell's style: its colors as `38;`/`48;` parameters without the introducer, such as `2;255;0;0`, empty for the default, and whether it is bold. */
-type CellStyle = { fg: string; bg: string; bold: boolean };
+/** A cell's style: its colors as `38;`/`48;` parameters without the introducer, such as `2;255;0;0`, empty for the default, plus bold, dim, and italic flags. */
+type CellStyle = { fg: string; bg: string; bold: boolean; dim?: boolean; italic?: boolean };
 type StyledCell = { ch: string; style: CellStyle };
 
 /** Applies one SGR's parameters, in the forms tmux's `capture-pane -e` writes, to `style`. */
@@ -180,8 +180,15 @@ function applyCapturedSgr(style: CellStyle, params: string): CellStyle {
       next.fg = "";
       next.bg = "";
       next.bold = false;
+      next.dim = false;
+      next.italic = false;
     } else if (code === 1) next.bold = true;
-    else if (code === 22) next.bold = false;
+    else if (code === 2) next.dim = true;
+    else if (code === 3) next.italic = true;
+    else if (code === 22) {
+      next.bold = false;
+      next.dim = false;
+    } else if (code === 23) next.italic = false;
     else if (code === 39) next.fg = "";
     else if (code === 49) next.bg = "";
     else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) next.fg = part;
@@ -199,7 +206,7 @@ function applyCapturedSgr(style: CellStyle, params: string): CellStyle {
 
 /** Each row of a pane as `capture-pane -e` writes it, with the style of each character. */
 function styledRows(escapes: string): StyledCell[][] {
-  let style: CellStyle = { fg: "", bg: "", bold: false };
+  let style: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
   return escapes.split("\n").map((line) => {
     const row: StyledCell[] = [];
     let index = 0;
@@ -232,7 +239,14 @@ function styleOfWord(escapes: string, word: string): CellStyle | null {
 }
 
 function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
-  return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
+  return (
+    got !== null &&
+    got.fg === want.fg &&
+    got.bg === want.bg &&
+    got.bold === want.bold &&
+    (want.dim === undefined || Boolean(got.dim) === want.dim) &&
+    (want.italic === undefined || Boolean(got.italic) === want.italic)
+  );
 }
 
 // FXC-4280: styledRows left all but the ESC of an escape it did not read, so
@@ -6106,6 +6120,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
         }
         // Each held semantic chunk painted visibly before the next chunk was
         // released, proving the styled reply streamed across distinct frames.
+        // Because whole available segments now render on the next writable frame
+        // rather than slicing styled blocks across timed word ticks, balanced
+        // markdown chunks leave no open SGR across frames so restore_log_replayed
+        // is not required here (pacer.zig unit tests and RestoreReplay.tla cover it).
         expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(3);
         expect(session.isPaneAlive()).toBe(true);
         expectEmptyStderr(stderrPath);
@@ -6219,15 +6237,46 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("stu", TIMEOUT);
       held.release("PACED_LIST_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
+      const dimMarkerLook: CellStyle = { fg: "", bg: "", bold: false, dim: true, italic: false };
+      const plainTextLook: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
+      const expectMarkerStyles = (escapes: string): void => {
+        let bullets = 0;
+        let orderedTasks = 0;
+        for (const row of styledRows(escapes)) {
+          const text = row.map((cell) => cell.ch).join("");
+          if (text.startsWith("  │ • ")) {
+            bullets += 1;
+            expect(sameStyle(row[2]!.style, dimMarkerLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, dimMarkerLook)).toBe(true);
+            if (/^ {2}│ • (?:item\d\d|superlongwordthatwr)/.test(text)) {
+              expect(sameStyle(row[6]!.style, plainTextLook)).toBe(true);
+            }
+          } else if (text.startsWith("  │ 12. ☐ ")) {
+            orderedTasks += 1;
+            expect(sameStyle(row[2]!.style, dimMarkerLook)).toBe(true);
+            for (const col of [4, 5, 6, 8]) {
+              expect(sameStyle(row[col]!.style, dimMarkerLook)).toBe(true);
+            }
+            expect(sameStyle(row[10]!.style, plainTextLook)).toBe(true);
+          }
+        }
+        expect(bullets).toBe(18);
+        expect(orderedTasks).toBe(1);
+      };
       expectItemRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       // Each held chunk arrived after the prior frame painted, proving the list
-      // streamed across multiple distinct pacer frames.
+      // streamed across multiple distinct pacer frames. Showing whole available
+      // segments on the next writable frame instead of timed word cuts leaves no
+      // open SGR between balanced lines, so restore_log_replayed is not required
+      // here (pacer.zig unit tests and RestoreReplay.tla cover mid-span restores).
       expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(waitMarkers.length);
 
       await session.resizeWindow(30, 70, 500);
       await waitForTraceCount(tracePath, "settled_reset_committed", 1);
       await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
       expectItemRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -6336,7 +6385,50 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("hbox08", TIMEOUT);
       held.release("PACED_THEMED_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_THEMED_DONE", TIMEOUT);
+      const quoteLook: CellStyle = { fg: "2;200;100;50", bg: "2;10;20;30", bold: true, dim: false, italic: true };
+      const listMarkerLook: CellStyle = { fg: "2;100;200;50", bg: "", bold: true, dim: false, italic: true };
+      const plainBodyLook: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
+      const expectMarkerStyles = (escapes: string): void => {
+        let quotedBullets = 0;
+        let deepBullets = 0;
+        let orderedItems = 0;
+        let headingProse = 0;
+        for (const row of styledRows(escapes)) {
+          const text = row.map((cell) => cell.ch).join("");
+          if (/^ {2}│ • item\d\d /.test(text)) {
+            quotedBullets += 1;
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, listMarkerLook)).toBe(true);
+            expect(sameStyle(row[6]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {2}│ │ • deep\d\d /.test(text)) {
+            deepBullets += 1;
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[6]!.style, listMarkerLook)).toBe(true);
+            expect(sameStyle(row[8]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {3}\d\d\. numbered\d\d /.test(text)) {
+            orderedItems += 1;
+            for (const col of [3, 4, 5]) {
+              expect(sameStyle(row[col]!.style, listMarkerLook)).toBe(true);
+            }
+            expect(sameStyle(row[7]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {2}[│•☐] h(rail|bull|box)\d\d /.test(text)) {
+            headingProse += 1;
+            expect(sameStyle(row[2]!.style, listMarkerLook)).toBe(false);
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(false);
+          }
+        }
+        expect(quotedBullets).toBe(8);
+        expect(deepBullets).toBe(8);
+        expect(orderedItems).toBe(8);
+        expect(headingProse).toBe(24);
+      };
       expectRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
+      // Whole available segments render on the next writable frame instead of
+      // timed word cuts, so balanced markdown lines leave no open SGR across
+      // frames and restore_log_replayed is not required here (covered by
+      // pacer.zig unit tests and RestoreReplay.tla).
       expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(chunkMarkers.length);
 
       // The transcript keeps the streamed text, so resizes draw it again.
@@ -6346,6 +6438,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForTraceCount(tracePath, "settled_reset_committed", 2);
       await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
       expectRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -7322,5 +7415,280 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
       }
     },
     TIMEOUT * 4,
+  );
+
+  for (const kind of ["code", "table"] as const) {
+    test(
+      `95-row ${kind} (individual) shrinks 155x79 -> 80x24 at row 80 without blanking and matches single delivery`,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tall-shrink-${kind}-`)));
+        tempDirs.push(root);
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const tracePath = join(root, "trace.log");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}");
+        writeFileSync(tracePath, "");
+        writeFileSync(stderrPath, "");
+
+        const prefix = kind === "table" ? "KTB" : "KCD";
+        const opener = kind === "table" ? "INTRO_LINE\n\n| id | val |\n| --- | --- |\n" : "INTRO_LINE\n\n```zig\n";
+        const closer = kind === "table" ? "\nAFTER_PROSE done.\n" : "```\n\nAFTER_PROSE done.\n";
+        const fullBlock = opener + buildBlockRows(kind, prefix, 1, 95).join("") + closer;
+
+        const rowGates = Array.from({ length: 97 }, () => createGate());
+        let reqCount = 0;
+        const gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Shrink title");
+          reqCount += 1;
+          if (reqCount === 2) return fakeGatewayFinalText(fullBlock);
+          return createHeldSseResponse(rowGates, async (send, finish, isClosed) => {
+            send({ type: "text-delta", id: "sh_1", delta: opener });
+            await rowGates[0]!.wait();
+            for (let i = 1; i <= 95; i++) {
+              if (isClosed()) return;
+              send({ type: "text-delta", id: "sh_1", delta: buildBlockRows(kind, prefix, i, i)[0] });
+              await rowGates[i]!.wait();
+            }
+            if (isClosed()) return;
+            send({ type: "text-delta", id: "sh_1", delta: closer });
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 4 }, outputTokens: { total: 95 } },
+            });
+            finish();
+          });
+        });
+        gateways.push(gateway);
+
+        const appliedCount = () => (readFileSync(tracePath, "utf8").match(/assistant tail applied/g) ?? []).length;
+
+        try {
+          // Run 1: streamed line-by-line starting at 155x79, shrinking to 80x24 while paused at row 80.
+          session = await createResizeSession({
+            cmd: shellQuote(FX_BIN),
+            cwd: workspace,
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-tall-shrink-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              FX_AUTO_UPGRADE: "0",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "transcript,resize,scroll",
+              NO_COLOR: "1",
+            },
+            width: 155,
+            height: 79,
+            stderrPath,
+          });
+          const active = session;
+          await active.waitForComposer(TIMEOUT);
+          await active.sendText("stream 95 rows");
+          await active.waitForText("INTRO_LINE", TIMEOUT);
+
+          // Deliver rows 1..80 individually, waiting for each tail update to apply.
+          for (let i = 1; i <= 80; i++) {
+            const before = appliedCount();
+            rowGates[i - 1]!.release();
+            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+          }
+
+          await waitForFileState(
+            tracePath,
+            (text) => /tail block preview paused .*has_preview=true/.test(text),
+            TIMEOUT,
+          );
+          const beforeShrinkLen = readFileSync(tracePath, "utf8").length;
+
+          await active.resizeWindow(80, 24, 0);
+          await waitForFileState(
+            tracePath,
+            (text) => text.slice(beforeShrinkLen).includes("settled_reset_committed"),
+            TIMEOUT,
+          );
+          const shrunkPane = await active.capturePane();
+          expect(shrunkPane).toContain(`${prefix}01`);
+          expect(shrunkPane).not.toContain(`${prefix}80`);
+
+          const shrunkIds = extractOrderedMarkers(shrunkPane, prefix);
+          expect(shrunkIds.length).toBeGreaterThan(0);
+          expect(shrunkIds).toEqual(Array.from({ length: shrunkIds.length }, (_, i) => i + 1));
+
+          // Deliver rows 81..94 individually while paused at 80x24: preview stays visible and frozen on every step.
+          for (let i = 81; i <= 94; i++) {
+            const before = appliedCount();
+            rowGates[i - 1]!.release();
+            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+            const stepPane = await active.capturePane();
+            expect(stepPane).toContain(`${prefix}01`);
+            expect(stepPane).not.toContain(`${prefix}${String(i).padStart(2, "0")}`);
+            expect(extractOrderedMarkers(stepPane, prefix)).toEqual(shrunkIds);
+          }
+
+          rowGates[94]!.release();
+          rowGates[95]!.release();
+          await active.waitForReplyAndTurnEnd("AFTER_PROSE", TIMEOUT);
+          const streamedScrollback = await active.captureFullScrollback();
+          expectExactlyOnceInOrder(streamedScrollback, prefix, 95);
+          const streamedSegment = extractBlockSegment(streamedScrollback, "INTRO_LINE", "AFTER_PROSE");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          await active.kill();
+          session = null;
+
+          // Run 2: separate single delivery at the final 80x24 size for exact comparison.
+          const refHome = join(root, "ref-home");
+          const refStderr = join(root, "ref-stderr.log");
+          mkdirSync(join(refHome, ".fx"), { recursive: true });
+          writeFileSync(join(refHome, ".fx", "settings.json"), "{}");
+          writeFileSync(refStderr, "");
+          session = await createResizeSession({
+            cmd: shellQuote(FX_BIN),
+            cwd: workspace,
+            env: {
+              HOME: refHome,
+              AI_GATEWAY_API_KEY: "fake-tall-shrink-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              FX_AUTO_UPGRADE: "0",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              NO_COLOR: "1",
+            },
+            width: 80,
+            height: 24,
+            stderrPath: refStderr,
+          });
+          await session.waitForComposer(TIMEOUT);
+          await session.sendText("single delivery");
+          await session.waitForReplyAndTurnEnd("AFTER_PROSE", TIMEOUT);
+          const refScrollback = await session.captureFullScrollback();
+          expectExactlyOnceInOrder(refScrollback, prefix, 95);
+          const refSegment = extractBlockSegment(refScrollback, "INTRO_LINE", "AFTER_PROSE");
+          expect(streamedSegment).toEqual(refSegment);
+          expect(reqCount).toBe(2);
+          expect(readFileSync(refStderr, "utf8")).toBe("");
+        } finally {
+          for (const gate of rowGates) gate.release();
+        }
+      },
+      TIMEOUT * 6,
+    );
+  }
+
+  test(
+    "repeated Esc Esc cancellation at row 60 while paused commits received rows once without crashing",
+    async () => {
+      const cases = [
+        { kind: "table" as const, width: 80, height: 24, rows: 60, runs: 3 },
+        { kind: "code" as const, width: 155, height: 79, rows: 80, runs: 2 },
+      ];
+      for (const cfg of cases) {
+        for (let run = 0; run < cfg.runs; run++) {
+          const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-esc-paused-${cfg.kind}-${run}-`)));
+          tempDirs.push(root);
+          const home = join(root, "home");
+          const workspace = join(root, "workspace");
+          const tracePath = join(root, "trace.log");
+          const stderrPath = join(root, "stderr.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), "{}");
+          writeFileSync(tracePath, "");
+          writeFileSync(stderrPath, "");
+
+          const prefix = cfg.kind === "table" ? "RTBL" : "RCOD";
+          const opener = cfg.kind === "table" ? "Intro prose.\n\n| id | val |\n| --- | --- |\n" : "Intro prose.\n\n```zig\n";
+          const rowGates = Array.from({ length: cfg.rows + 1 }, () => createGate());
+
+          const gateway = startDynamicFakeGateway((raw) => {
+            if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Cancel title");
+            return createHeldSseResponse(rowGates, async (send, _finish, isClosed) => {
+              send({ type: "text-delta", id: "esc_1", delta: opener });
+              await rowGates[0]!.wait();
+              for (let i = 1; i <= cfg.rows; i++) {
+                if (isClosed()) return;
+                send({ type: "text-delta", id: "esc_1", delta: buildBlockRows(cfg.kind, prefix, i, i)[0] });
+                await rowGates[i]!.wait();
+              }
+            });
+          });
+          gateways.push(gateway);
+
+          const appliedCount = () => (readFileSync(tracePath, "utf8").match(/assistant tail applied/g) ?? []).length;
+
+          try {
+            session = await createResizeSession({
+              cmd: shellQuote(FX_BIN),
+              cwd: workspace,
+              env: {
+                HOME: home,
+                AI_GATEWAY_API_KEY: "fake-esc-paused-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TEST_SKIP_ONBOARDING: "1",
+                FX_AUTO_UPGRADE: "0",
+                FX_MODEL: FAKE_GATEWAY_MODEL,
+                FX_PERMISSION_MODE: "ask",
+                FX_SOUND: "0",
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "transcript",
+                NO_COLOR: "1",
+              },
+              width: cfg.width,
+              height: cfg.height,
+              stderrPath,
+            });
+            const active = session;
+            await active.waitForComposer(TIMEOUT);
+            await active.sendText("Stream the block.");
+            await active.waitForText("Intro prose.", TIMEOUT);
+
+            for (let i = 1; i <= cfg.rows; i++) {
+              const before = appliedCount();
+              rowGates[i - 1]!.release();
+              await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
+            }
+            await waitForFileState(
+              tracePath,
+              (text) => /tail block preview paused .*has_preview=true/.test(text),
+              TIMEOUT,
+            );
+
+            await active.sendInterruptEscapePair(TIMEOUT);
+            await active.waitForText("Cancelled", TIMEOUT);
+            await active.waitForStableComposer(TIMEOUT);
+            for (const gate of rowGates) gate.release();
+
+            expectExactlyOnceInOrder(await active.captureFullScrollback(), prefix, cfg.rows);
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            expect(active.isAlive()).toBe(true);
+            await active.kill();
+            session = null;
+          } finally {
+            for (const gate of rowGates) gate.release();
+          }
+        }
+      }
+    },
+    TIMEOUT * 8,
   );
 });

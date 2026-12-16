@@ -2192,7 +2192,15 @@ pub fn Runtime(comptime App: type) type {
                                 }
                                 if (comptime @hasField(App, "authoritative_start_hold")) {
                                     if (app.authoritative_start_hold.shouldHold()) {
-                                        try retainClaimedEventAndSuffix(agent, &batch, "test_authoritative_start_held");
+                                        const count = batch.claimedAndRemaining().len;
+                                        try batch.giveBack(&agent.worker, false);
+                                        if (app.authoritative_start_hold.claimHoldTrace()) {
+                                            debug_trace.logf(
+                                                "worker",
+                                                "retained detached worker events reason=test_authoritative_start_held count={d}",
+                                                .{count},
+                                            );
+                                        }
                                         drain_owns_current = false;
                                         break :events;
                                     }

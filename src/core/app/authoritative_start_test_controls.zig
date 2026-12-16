@@ -22,6 +22,7 @@ const max_hold_ms: i64 = 60_000;
 pub const Hold = struct {
     state: State = .uninitialized,
     deadline_ms: i64 = 0,
+    traced: bool = false,
 
     const State = enum {
         uninitialized,
@@ -42,6 +43,14 @@ pub const Hold = struct {
             io_mod.milliTimestamp(),
             pathExists,
         );
+    }
+
+    /// Returns true once per active hold so callers trace entering the hold
+    /// without emitting a duplicate trace line on every poll while held.
+    pub fn claimHoldTrace(self: *Hold) bool {
+        if (self.state != .active or self.traced) return false;
+        self.traced = true;
+        return true;
     }
 
     fn shouldHoldWith(
@@ -152,4 +161,23 @@ test "hold releases permanently once its deadline expires" {
     try std.testing.expectEqual(calls_before_expiry, Never.calls);
     try std.testing.expect(!hold.shouldHoldWith("/tmp/release", true, 10_000, Never.exists));
     try std.testing.expectEqual(calls_before_expiry, Never.calls);
+}
+
+test "claimHoldTrace returns true only once across repeated polls while held" {
+    const Never = struct {
+        fn exists(_: []const u8) bool {
+            return false;
+        }
+    };
+
+    var hold: Hold = .{};
+    try std.testing.expect(!hold.claimHoldTrace());
+    try std.testing.expect(hold.shouldHoldWith("/tmp/release", true, 1_000, Never.exists));
+    try std.testing.expect(hold.claimHoldTrace());
+    try std.testing.expect(hold.shouldHoldWith("/tmp/release", true, 1_010, Never.exists));
+    try std.testing.expect(!hold.claimHoldTrace());
+    try std.testing.expect(hold.shouldHoldWith("/tmp/release", true, 1_020, Never.exists));
+    try std.testing.expect(!hold.claimHoldTrace());
+    try std.testing.expect(!hold.shouldHoldWith("/tmp/release", true, 1_000 + max_hold_ms, Never.exists));
+    try std.testing.expect(!hold.claimHoldTrace());
 }

@@ -4126,13 +4126,140 @@ pub const TailBlockPreviewState = struct {
         slot.preview_entry = cloned;
         slot.saved_generation = self.tail_generation;
     }
-
-    fn dropPreview(self: *TailBlockPreviewState, fallback_alloc: Allocator, slot: *Slot) void {
-        const alloc = self.owner_alloc orelse fallback_alloc;
-        if (slot.preview_entry) |*old| old.deinit(alloc);
-        slot.preview_entry = null;
-    }
 };
+
+fn codeLineCount(code: []const u8) usize {
+    if (code.len == 0) return 0;
+    const trimmed = if (code[code.len - 1] == '\n') code[0 .. code.len - 1] else code;
+    if (trimmed.len == 0) return 1;
+    var count: usize = 1;
+    for (trimmed) |byte| {
+        if (byte == '\n') count += 1;
+    }
+    return count;
+}
+
+fn codePrefixEndForLines(code: []const u8, line_limit: usize) usize {
+    if (line_limit == 0 or code.len == 0) return 0;
+    var seen: usize = 0;
+    for (code, 0..) |byte, idx| {
+        if (byte == '\n') {
+            seen += 1;
+            if (seen == line_limit) return idx + 1;
+        }
+    }
+    return code.len;
+}
+
+fn borrowedPreviewPrefix(saved: TranscriptEntry, count: usize) TranscriptEntry {
+    return switch (saved) {
+        .assistant_table => |e| .{ .assistant_table = .{
+            .id = e.id,
+            .created_at_ms = e.created_at_ms,
+            .table = .{
+                .rows = e.table.rows[0..count],
+                .alignments = e.table.alignments,
+                .column_count = e.table.column_count,
+            },
+        } },
+        .assistant_code_block => |e| .{ .assistant_code_block = .{
+            .id = e.id,
+            .created_at_ms = e.created_at_ms,
+            .block = .{
+                .language = e.block.language,
+                .code = e.block.code[0..codePrefixEndForLines(e.block.code, count)],
+            },
+        } },
+        else => unreachable,
+    };
+}
+
+const FittedSavedPreview = struct {
+    entry: TranscriptEntry,
+    block: RenderedBlock,
+    trimmed: bool,
+};
+
+/// Renders `saved` as-is when it fits `max_rows`; when a terminal shrink makes
+/// `saved` taller than `max_rows`, binary-searches the largest fitting prefix
+/// of `saved` (never reading newer unpaused rows) so the pane never blanks.
+fn fitSavedPreview(
+    alloc: Allocator,
+    saved: TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    gap_rows: usize,
+    max_rows: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !?FittedSavedPreview {
+    const full = try renderEntryToBlockForPresentationInterruptible(
+        alloc,
+        saved,
+        cols,
+        styles,
+        .compact,
+        checkpoint,
+    );
+    if (renderedBlockHasContent(full) and gap_rows + renderedVisualRows(full.bytes, cols) <= max_rows) {
+        return .{ .entry = saved, .block = full, .trimmed = false };
+    }
+    full.deinit(alloc);
+
+    const max_count: usize = switch (saved) {
+        .assistant_table => |e| e.table.rows.len -| 1,
+        .assistant_code_block => |e| codeLineCount(e.block.code) -| 1,
+        else => return null,
+    };
+    const min_count: usize = switch (saved) {
+        // Keep header + at least one data row when the saved table has data rows.
+        .assistant_table => |e| if (e.table.rows.len >= 2) 2 else 1,
+        .assistant_code_block => 1,
+        else => return null,
+    };
+    if (max_count < min_count) return null;
+
+    var lo: usize = min_count;
+    var hi: usize = max_count;
+    var best: usize = 0;
+    while (lo <= hi) {
+        const mid = lo + (hi - lo) / 2;
+        const candidate_entry = borrowedPreviewPrefix(saved, mid);
+        const candidate = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            candidate_entry,
+            cols,
+            styles,
+            .compact,
+            checkpoint,
+        );
+        const fits = renderedBlockHasContent(candidate) and
+            gap_rows + renderedVisualRows(candidate.bytes, cols) <= max_rows;
+        candidate.deinit(alloc);
+        if (fits) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if (mid == 0) break;
+            hi = mid - 1;
+        }
+    }
+    if (best == 0) return null;
+
+    const best_entry = borrowedPreviewPrefix(saved, best);
+    const best_block = try renderEntryToBlockForPresentationInterruptible(
+        alloc,
+        best_entry,
+        cols,
+        styles,
+        .compact,
+        checkpoint,
+    );
+    if (!renderedBlockHasContent(best_block)) {
+        best_block.deinit(alloc);
+        return null;
+    }
+    return .{ .entry = best_entry, .block = best_block, .trimmed = true };
+}
 
 fn clonePreviewBlockEntry(alloc: Allocator, entry: TranscriptEntry) !TranscriptEntry {
     return switch (entry) {
@@ -4651,21 +4778,11 @@ fn appendTailEntries(
                         if (existing) |slot_copy| {
                             if (slot_copy.kind == preview_kind) {
                                 if (slot_copy.preview_entry) |saved| {
-                                    const preview_block = try renderEntryToBlockForPresentationInterruptible(
-                                        alloc,
-                                        saved,
-                                        cols,
-                                        styles,
-                                        .compact,
-                                        checkpoint,
-                                    );
-                                    defer preview_block.deinit(alloc);
-                                    if (renderedBlockHasContent(preview_block) and
-                                        gap_rows + renderedVisualRows(preview_block.bytes, cols) <= max_rows)
-                                    {
+                                    if (try fitSavedPreview(alloc, saved, cols, styles, gap_rows, max_rows, checkpoint)) |fitted| {
+                                        defer fitted.block.deinit(alloc);
                                         if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
-                                        try builder.appendBlock(alloc, saved, preview_block, options, &.{}, checkpoint);
-                                        builder.tail_emitted_kind = preview_block.kind;
+                                        try builder.appendBlock(alloc, fitted.entry, fitted.block, options, &.{}, checkpoint);
+                                        builder.tail_emitted_kind = fitted.block.kind;
                                     }
                                 }
                             }
@@ -4702,27 +4819,19 @@ fn appendTailEntries(
                         );
                     }
                     // Paused: skip rendering the growing incoming block (R2.1)
-                    // and show the last fitting preview only if it still fits.
+                    // and keep the fitting portion of the frozen preview visible.
                     if (slot.preview_entry) |saved| {
-                        const preview_block = try renderEntryToBlockForPresentationInterruptible(
-                            alloc,
-                            saved,
-                            cols,
-                            styles,
-                            .compact,
-                            checkpoint,
-                        );
-                        defer preview_block.deinit(alloc);
-                        if (renderedBlockHasContent(preview_block)) {
-                            const preview_rows = gap_rows + renderedVisualRows(preview_block.bytes, cols);
-                            if (preview_rows <= max_rows) {
-                                if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
-                                try builder.appendBlock(alloc, saved, preview_block, options, &.{}, checkpoint);
-                                builder.tail_emitted_kind = preview_block.kind;
-                                continue;
+                        if (try fitSavedPreview(alloc, saved, cols, styles, gap_rows, max_rows, checkpoint)) |fitted| {
+                            defer fitted.block.deinit(alloc);
+                            if (fitted.trimmed) {
+                                try previews.replacePreview(alloc, slot, fitted.entry);
                             }
+                            const emit_entry = slot.preview_entry orelse fitted.entry;
+                            if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+                            try builder.appendBlock(alloc, emit_entry, fitted.block, options, &.{}, checkpoint);
+                            builder.tail_emitted_kind = fitted.block.kind;
+                            continue;
                         }
-                        previews.dropPreview(alloc, slot);
                     }
                     continue;
                 }

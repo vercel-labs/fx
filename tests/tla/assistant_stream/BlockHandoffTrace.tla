@@ -53,7 +53,7 @@ Step ==
                        /\ frozenPreview' = ev.preview
                        /\ unpaused' = unpaused
                /\ seenBlock' = (seenBlock \/ ev.preview > 0)
-               /\ blankHandoff' = (blankHandoff \/ (seenBlock /\ ev.preview = 0 /\ ~ev.hasPrior))
+               /\ blankHandoff' = (blankHandoff \/ (seenBlock /\ ev.preview = 0 /\ (ev.maxRows >= 4 \/ ~ev.hasPrior)))
                /\ UNCHANGED historyBad
           ELSE IF ev.kind = "handoff"
           THEN /\ blankHandoff' = (blankHandoff \/ (seenBlock /\ ~ev.hasBlock))

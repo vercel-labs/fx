@@ -3724,7 +3724,7 @@ test "shrinking terminal during an open block recalculates space and pauses with
     // 25 lines easily fit in 75 reply rows at 155x79.
     _ = try findRowContaining(&h, "SLIN25");
 
-    // Shrink terminal to 80x24 (20 reply rows): 25 lines exceed 20 rows, so block pauses and omits oversized preview.
+    // Shrink terminal to 80x24 (20 reply rows): 25 lines exceed 20 rows, so block pauses and keeps its fitting prefix visible.
     try probe.grid.resize(80, 24);
     try h.driveResize(80, 24, 4, true);
     try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
@@ -3734,7 +3734,9 @@ test "shrinking terminal during an open block recalculates space and pauses with
         try stream.push(try std.mem.print(&buf, "const SLIN{d:0>2} = {d};\n", .{ i, i }));
         try feedPhysicalProbeFrom(&h, &probe, &probe_offset);
     }
-    _ = try findRowContaining(&h, "Shrink intro.");
+    _ = try findRowContaining(&h, "SLIN01");
+    _ = try findRowContaining(&h, "SLIN17");
+    try std.testing.expect(!try gridHasText(&h, "SLIN18"));
     try std.testing.expect(!try gridHasText(&h, "SLIN35"));
 
     try stream.push("```\n\nAFTER_SHRINK\n");
@@ -3905,6 +3907,184 @@ test "closing an oversized paused block unlocks live updates for a same-kind fol
     try expectMarkersOnceInOrder(alloc, &h, &probe, "TONE", 24);
     try expectMarkersOnceInOrder(alloc, &h, &probe, "CONE", 24);
     _ = try findRowContaining(&h, "CTWO02");
+}
+
+test "shrinking from 155x79 to 80x24 while paused keeps fitting preview visible and preserves all 95 rows" {
+    const alloc = std.testing.allocator;
+    inline for (.{ false, true }) |is_table| {
+        var h = try Harness.init(alloc, 155, 79, 4);
+        defer h.deinit();
+        var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+        defer probe.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval: approval_prompt.ApprovalPrompt = .{};
+        defer approval.deinit(alloc);
+
+        const renderFrame = struct {
+            fn call(
+                harness: *Harness,
+                p: *PhysicalHistoryProbe,
+                inp: *const InputRuntime,
+                app: *const approval_prompt.ApprovalPrompt,
+                generating: bool,
+            ) !void {
+                var ctx = defaultFooterContext(inp);
+                ctx.stream.active = generating;
+                if (generating) ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+                harness.frame_redraw = true;
+                try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+                try capturePhysicalFrame(harness, p);
+            }
+        }.call;
+
+        _ = try h.shell.appendRawTranscriptEntry(alloc, "banner\n\n");
+        _ = try h.shell.appendRawTranscriptEntry(alloc, "┃ go\n\n");
+        try renderFrame(&h, &probe, &input, &approval, true);
+
+        var stream = DocumentStream{ .h = &h };
+        defer stream.deinit();
+        var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+        var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+        const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+        const prefix = if (is_table) "STBL" else "SCOD";
+        const opener = if (is_table) "INTRO_LINE\n\n| id | val |\n| --- | --- |\n" else "INTRO_LINE\n\n```zig\n";
+        try stream.processor.pushWithCompletions(alloc, opener, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, true);
+
+        for (1..81) |i| {
+            var buf: [64]u8 = undefined;
+            const row = if (is_table)
+                try std.mem.print(&buf, "| {s}{d:0>2} | v{d} |\n", .{ prefix, i, i })
+            else
+                try std.mem.print(&buf, "const {s}{d:0>2} = {d};\n", .{ prefix, i, i });
+            try stream.processor.pushWithCompletions(alloc, row, &stream.formatted, completions);
+            try stream.commitText(&stream.formatted);
+            try applyProvisionalTail(&h, &stream.processor);
+            try renderFrame(&h, &probe, &input, &approval, true);
+        }
+        try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+
+        // Shrink 155x79 -> 80x24 while paused at row 80: fitting preview stays visible (never blank).
+        try probe.grid.resize(80, 24);
+        probe.history.clearRetainingCapacity();
+        try h.vt.resize(80, 24);
+        try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(80, 24, 4), true);
+        try renderFrame(&h, &probe, &input, &approval, true);
+
+        var first_marker: [16]u8 = undefined;
+        const m01 = try std.mem.print(&first_marker, "{s}01", .{prefix});
+        _ = try findRowContaining(&h, m01);
+
+        var frozen_after_shrink: std.ArrayList(u8) = .empty;
+        defer frozen_after_shrink.deinit(alloc);
+        try appendRows(&h, 1, 18, &frozen_after_shrink);
+
+        // Rows 81..94 arrive while paused: screen stays frozen and non-blank.
+        for (81..95) |i| {
+            var buf: [64]u8 = undefined;
+            const row = if (is_table)
+                try std.mem.print(&buf, "| {s}{d:0>2} | v{d} |\n", .{ prefix, i, i })
+            else
+                try std.mem.print(&buf, "const {s}{d:0>2} = {d};\n", .{ prefix, i, i });
+            try stream.processor.pushWithCompletions(alloc, row, &stream.formatted, completions);
+            try stream.commitText(&stream.formatted);
+            try applyProvisionalTail(&h, &stream.processor);
+            try renderFrame(&h, &probe, &input, &approval, true);
+            _ = try findRowContaining(&h, m01);
+            var cur: std.ArrayList(u8) = .empty;
+            defer cur.deinit(alloc);
+            try appendRows(&h, 1, 18, &cur);
+            try std.testing.expectEqualStrings(frozen_after_shrink.items, cur.items);
+        }
+
+        const closing = if (is_table)
+            "| STBL95 | v95 |\n\nAFTER_PROSE done.\n"
+        else
+            "const SCOD95 = 95;\n```\n\nAFTER_PROSE done.\n";
+        try stream.processor.pushWithCompletions(alloc, closing, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, false);
+
+        try expectMarkersOnceInOrder(alloc, &h, &probe, prefix, 95);
+        _ = try findRowContaining(&h, "AFTER_PROSE");
+    }
+}
+
+test "cancelling a paused table with committed rows in scrollback does not hit InvalidFrameScrollPlan" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+    defer probe.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(alloc);
+
+    const renderFrame = struct {
+        fn call(
+            harness: *Harness,
+            p: *PhysicalHistoryProbe,
+            inp: *const InputRuntime,
+            app: *const approval_prompt.ApprovalPrompt,
+            generating: bool,
+        ) !void {
+            var ctx = defaultFooterContext(inp);
+            ctx.stream.active = generating;
+            if (generating) ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+            harness.frame_redraw = true;
+            try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+            try capturePhysicalFrame(harness, p);
+        }
+    }.call;
+
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "banner\n\n");
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "┃ Stream the block.\n\n");
+    try renderFrame(&h, &probe, &input, &approval, true);
+
+    var stream = DocumentStream{ .h = &h };
+    defer stream.deinit();
+    var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+    var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+    const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+    try stream.processor.pushWithCompletions(alloc, "Intro prose.\n\n| id | val |\n| --- | --- |\n", &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
+    try renderFrame(&h, &probe, &input, &approval, true);
+
+    for (1..61) |i| {
+        var buf: [64]u8 = undefined;
+        const row = try std.mem.print(&buf, "| XTBL{d:0>2} | {d} |\n", .{ i, i });
+        try stream.processor.pushWithCompletions(alloc, row, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, true);
+    }
+    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+    try std.testing.expect(!try gridHasText(&h, "XTBL60"));
+
+    // Mirrors Esc Esc cancellation: freeze tail, append Cancelled line, drop Generating activity row, then paint.
+    try h.shell.freezeAssistantTail(alloc, "cancel");
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "▪ Cancelled · What can fx do differently?\n");
+    try renderFrame(&h, &probe, &input, &approval, false);
+    if (h.shell.render_requests.hasPending()) {
+        try renderFrame(&h, &probe, &input, &approval, false);
+    }
+
+    try expectMarkersOnceInOrder(alloc, &h, &probe, "XTBL", 60);
+    _ = try findRowContaining(&h, "Cancelled");
 }
 
 const s4_chunks = blk: {
