@@ -12547,6 +12547,92 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
+  test("with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, and fx session info reads the new pair first, then the older one; with it off and no MCP tools, none, and never an outer fx's", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const out = join(home, "names");
+    mkdirSync(out);
+    const fx = '"$FX_BIN"';
+    // Each name's value, or "unset".
+    const show = (file: string) =>
+      `printf 'FX_SOCKET=%s\\nFX_TOKEN=%s\\nFX_MCP_CALL_SOCKET=%s\\nFX_MCP_CALL_TOKEN=%s\\n' "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}" "\${FX_MCP_CALL_SOCKET-unset}" "\${FX_MCP_CALL_TOKEN-unset}" > '${out}/${file}'`;
+    // `fx session info` with each pair alone, with both, with the older pair
+    // wrong, with the new pair wrong, and with none.
+    const ask = (name: string, prefix: string) => `${prefix}${fx} session info --json > '${out}/${name}.json' 2> '${out}/${name}.err'; echo $? > '${out}/${name}.code'`;
+    const onCommand = [
+      show("on.txt"),
+      ask("both", ""),
+      ask("new", "env -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+      ask("old", "env -u FX_SOCKET -u FX_TOKEN "),
+      ask("old-wrong", "FX_MCP_CALL_SOCKET=/nonexistent/s FX_MCP_CALL_TOKEN=00 "),
+      ask("new-wrong", "FX_SOCKET=/nonexistent/s "),
+      ask("none", "env -u FX_SOCKET -u FX_TOKEN -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+    ].join("; ");
+    const onGateway = startFakeGateway([
+      fakeGatewayToolCall("names_on", "shell", { request: { action: "run", command: onCommand, profile: "clean" } }),
+      fakeGatewayFinalText("NAMES ON\n"),
+    ]);
+    const offGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off", "shell", { request: { action: "run", command: show("off.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF\n"),
+    ]);
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access under every name.
+    const outer = {
+      FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token",
+      FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token",
+    };
+    const envFor = (gateway: ReturnType<typeof startFakeGateway>) => ({
+      HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "names-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      ...outer,
+    });
+    const names = (file: string) => Object.fromEntries(
+      readFileSync(join(out, file), "utf8").trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+    );
+    const read = (name: string) => ({
+      code: Number(readFileSync(join(out, `${name}.code`), "utf8").trim()),
+      stdout: readFileSync(join(out, `${name}.json`), "utf8"),
+      stderr: readFileSync(join(out, `${name}.err`), "utf8"),
+    });
+    try {
+      enableChildCooperation(home);
+      const on = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(onGateway), timeoutMs: 60_000 });
+      expect({ code: on.code, stderr: on.stderr }).toMatchObject({ code: 0 });
+      const given = names("on.txt");
+      // The same access under both pairs, this fx's own, never the outer one.
+      expect(given.FX_SOCKET).toBe(given.FX_MCP_CALL_SOCKET);
+      expect(given.FX_TOKEN).toBe(given.FX_MCP_CALL_TOKEN);
+      expect(given.FX_SOCKET).not.toBe(outer.FX_SOCKET);
+      expect(given.FX_SOCKET).toStartWith("/");
+      expect(given.FX_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+      const chat = onlySessionId(home);
+      for (const name of ["both", "new", "old", "old-wrong"]) {
+        const answer = read(name);
+        expect({ name, code: answer.code, stderr: answer.stderr }).toEqual({ name, code: 0, stderr: "" });
+        expect({ name, session: JSON.parse(answer.stdout).session_id }).toEqual({ name, session: chat });
+      }
+      // A wrong new pair is not passed over for the older one, and with no pair fx is out of reach.
+      for (const name of ["new-wrong", "none"]) {
+        const answer = read(name);
+        expect({ name, code: answer.code }).toEqual({ name, code: 3 });
+        expect(answer.stderr).toStartWith("fx session info: ");
+      }
+
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: false } }));
+      const off = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offGateway), timeoutMs: 60_000 });
+      expect({ code: off.code, stderr: off.stderr }).toMatchObject({ code: 0 });
+      // With the experiment off and no MCP tools, the bridge registers no
+      // command (mcp-stdio.test.ts has the case with tools), and none of the
+      // outer fx's access passes through.
+      expect(names("off.txt")).toEqual({ FX_SOCKET: "unset", FX_TOKEN: "unset", FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
+    } finally {
+      onGateway.stop();
+      offGateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
   test("with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
     const home = realpathSync(createIsolatedTestHome());
     enableChildCooperation(home);

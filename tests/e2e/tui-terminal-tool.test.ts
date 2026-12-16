@@ -1590,6 +1590,40 @@ test("a process an ended terminal left in its session ends at exit after a full 
   await waitUntilGone([leftPid], Math.max(0, 1_500 - (Date.now() - exitedAt)));
 }, 150_000);
 
+test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names with experimental.child_cooperation on, none with it off and no MCP tools, and never an outer fx's", async () => {
+  for (const on of [true, false]) {
+    const fixture = createFixture(on ? "fx-tty-names-on-" : "fx-tty-names-off-");
+    if (on) enableChildCooperation(fixture.home);
+    const gateway = startFakeGateway([
+      ttyRun("shell_tty_names", "printf 'NAMES=%s|%s|%s|%s|\\n' \"${FX_SOCKET-unset}\" \"${FX_TOKEN-unset}\" \"${FX_MCP_CALL_SOCKET-unset}\" \"${FX_MCP_CALL_TOKEN-unset}\""),
+      fakeGatewayFinalText("TTY_NAMES_DONE"),
+    ]);
+    gateways.push(gateway);
+    // An outer fx's command started this fx, so fx's own environment holds that command's access.
+    const result = await runFx(["ask", "--json", "Show the terminal's names."], {
+      cwd: fixture.workspace,
+      env: { ...askEnv(fixture, gateway), FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" },
+      timeoutMs: TIMEOUT,
+    });
+    expect({ on, code: result.code }).toEqual({ on, code: 0 });
+    const output = toolResultEnvelope(gateway.requests[1]!.body, "shell_tty_names");
+    // The output, not the command's own text, whose values are `%s`.
+    const values = output.match(/NAMES=(\/[^|]*|unset)\|([^|]*)\|([^|]*)\|([^|]*)\|/)?.slice(1);
+    expect({ on, found: values !== undefined }).toEqual({ on, found: true });
+    const [socket, token, olderSocket, olderToken] = values!;
+    if (on) {
+      expect(olderSocket).toStartWith("/");
+      expect(olderSocket).not.toBe("/tmp/fx-mcp-outer/s");
+      expect(olderToken).toMatch(/^[0-9a-f]{64}$/);
+      expect({ socket, token }).toEqual({ socket: olderSocket, token: olderToken });
+    } else {
+      // With no MCP tools and the experiment off, the bridge registers no
+      // command (mcp-stdio.test.ts has the case with tools).
+      expect([socket, token, olderSocket, olderToken]).toEqual(["unset", "unset", "unset", "unset"]);
+    }
+  }
+}, TIMEOUT * 2);
+
 test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
   enableChildCooperation(fixture.home);

@@ -1084,6 +1084,8 @@ fn testPayload(alloc: Allocator, nonce: []const u8, chatter: []const u8) ![]u8 {
         "PATH=/opt/fx-marker/bin:/usr/bin\x00",
         "PWD=/capture/cwd\x00",
         "SHLVL=2\x00",
+        "FX_SOCKET=/tmp/fx-mcp-outer/s\x00",
+        "FX_TOKEN=outer-token\x00",
         "FX_MCP_CALL_SOCKET=/tmp/fx-mcp-outer/s\x00",
         "FX_MCP_CALL_TOKEN=outer-token\x00",
         "MULTI=line one\nline two\x00",
@@ -1123,15 +1125,14 @@ test "snapshot payload parsing ignores startup output and shell-owned variables"
     );
 }
 
-test "snapshot payload parsing drops the fx mcp call names a startup file set" {
+test "snapshot payload parsing drops the bridge's names a startup file set" {
     const generation = try Generation.create();
     defer generation.destroy();
     const nonce = "00112233445566778899aabbccddeeff";
     const payload = try testPayload(generation.arena.allocator(), nonce, "");
     try parsePayload(generation, payload, nonce);
 
-    try testing.expect(generation.environ.get(child_env.bridge_socket_name) == null);
-    try testing.expect(generation.environ.get(child_env.bridge_token_name) == null);
+    for (child_env.bridge_variable_names) |name| try testing.expect(generation.environ.get(name) == null);
     try testing.expectEqualStrings("/opt/fx-marker/bin:/usr/bin", generation.environ.get("PATH").?);
 }
 

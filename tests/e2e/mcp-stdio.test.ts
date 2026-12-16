@@ -7836,27 +7836,38 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 60_000);
 
-  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
+  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx, as FX_SOCKET and FX_TOKEN too only with experimental.child_cooperation on", async () => {
     // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
-    const show = `printf 'socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN"`;
+    const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "ab".repeat(32), FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const show = `printf 'socket=%s token=%s new=%s|%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}"`;
     const calls = [{ action: "run", command: show }, { action: "run", tty: true, command: show }];
 
-    // With MCP tools, the bridge registers each command and gives it its own access.
+    // With MCP tools, the bridge registers each command and gives it its own
+    // access, under the older names only while the experiment is off.
     const withTools = bridgeRoot("bridge-outer-access");
     for (const seen of await runShellCalls(withTools, calls, outer)) {
-      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} new=unset\|unset end/);
       expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
       expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+    }
+
+    // With the experiment on, the same access also goes under FX_SOCKET and FX_TOKEN.
+    const told = bridgeRoot("bridge-outer-access-told", { experimental: { child_cooperation: true } });
+    for (const seen of await runShellCalls(told, calls, outer)) {
+      const match = seen.match(/socket=(\S*fx-mcp-[0-9a-f]+\/s) token=([0-9a-f]{64}) new=([^|]*)\|(\S*) end/);
+      expect(match).not.toBeNull();
+      expect({ socket: match![3], token: match![4] }).toEqual({ socket: match![1], token: match![2] });
+      expect(seen).not.toContain(outer.FX_SOCKET);
+      expect(seen).not.toContain(outer.FX_TOKEN);
     }
 
     // Without MCP tools, the bridge registers no command, so a command gets no access at all.
     const withoutTools = bridgeRoot("bridge-outer-no-tools");
     rmSync(join(withoutTools.home, ".fx", "mcp.json"));
     for (const seen of await runShellCalls(withoutTools, calls, outer)) {
-      expect(seen).toContain("socket= token= end");
+      expect(seen).toContain("socket= token= new=unset|unset end");
     }
-  }, 120_000);
+  }, 180_000);
 
   test.skipIf(!existsSync("/bin/bash"))("a shell's startup files never get the fx mcp call access an outer fx's command gave this fx", async () => {
     // An outer fx's command started this fx. The user's startup files run in the shell fx reads them with, for a

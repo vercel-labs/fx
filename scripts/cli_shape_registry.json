@@ -137,6 +137,14 @@
       "job": "integration",
       "stability": "experimental"
     },
+    "FX_SOCKET": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_TOKEN": {
+      "job": "integration",
+      "stability": "experimental"
+    },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
       "stability": "internal",

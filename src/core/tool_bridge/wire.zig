@@ -34,11 +34,42 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs. `child_env`
-/// owns the name, and removes it from every program the bridge did not register.
-pub const socket_env = child_env.bridge_socket_name;
-/// The token of the command that runs `fx mcp call`, valid until that command ends.
-pub const token_env = child_env.bridge_token_name;
+/// Where a client reaches the bridge as the command it runs in: the socket's
+/// path and that command's token, as text, valid until the command ends.
+pub const Access = struct {
+    socket_path: []const u8,
+    token_text: []const u8,
+};
+
+/// The access of the command a client runs in, from fx's environment: the
+/// first pair of `child_env.bridge_names` whose socket is set, so `FX_SOCKET`
+/// and `FX_TOKEN` win over the older names, and the two are never mixed.
+/// `child_env` owns the names, and removes them from every program the
+/// bridge did not register. Null when no pair is set.
+pub fn commandAccess() ?Access {
+    // One read of each name, in the order of `child_env.bridge_variable_names`.
+    const values = [child_env.bridge_variable_names.len]?[]const u8{
+        io_mod.getenv(child_env.socket_name),
+        io_mod.getenv(child_env.token_name),
+        io_mod.getenv(child_env.mcp_call_socket_name),
+        io_mod.getenv(child_env.mcp_call_token_name),
+    };
+    return firstAccess(&values);
+}
+
+/// The first pair of `values`, each socket before its token, whose socket is
+/// set and names something.
+fn firstAccess(values: *const [child_env.bridge_variable_names.len]?[]const u8) ?Access {
+    var index: usize = 0;
+    while (index < values.len) : (index += 2) {
+        const socket_path = values[index] orelse continue;
+        // An empty value names nothing.
+        if (socket_path.len == 0) continue;
+        return .{ .socket_path = socket_path, .token_text = values[index + 1] orelse "" };
+    }
+    return null;
+}
+
 /// The file beside the socket that the bridge holds an exclusive lock on while
 /// it runs. The system lets the lock go when fx ends, even when it is killed,
 /// so a client that is refused can tell a dead fx from a full listen queue.
@@ -326,6 +357,27 @@ test "a result too large is a failure that says so, which a client that knows no
     try std.testing.expectEqualStrings("{\"v\":1,\"status\":\"failed\",\"bytes\":3}\n", out.written());
     try std.testing.expect(!(try parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"bytes\":3}")).too_large);
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"too_large\":\"yes\",\"bytes\":3}"));
+}
+
+test "a client reads FX_SOCKET and FX_TOKEN before the older names, never mixes two pairs, and skips an empty socket" {
+    // `commandAccess` reads the names in this order.
+    const order = [_][]const u8{ child_env.socket_name, child_env.token_name, child_env.mcp_call_socket_name, child_env.mcp_call_token_name };
+    for (order, child_env.bridge_variable_names) |name, bridge_name| try std.testing.expectEqualStrings(bridge_name, name);
+
+    try std.testing.expect(firstAccess(&.{ null, null, null, null }) == null);
+    const old = firstAccess(&.{ null, null, "/tmp/fx-mcp-old/s", "old-token" }).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-old/s", old.socket_path);
+    try std.testing.expectEqualStrings("old-token", old.token_text);
+    const new = firstAccess(&.{ "/tmp/fx-mcp-new/s", "new-token", "/tmp/fx-mcp-old/s", "old-token" }).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-new/s", new.socket_path);
+    try std.testing.expectEqualStrings("new-token", new.token_text);
+    // A new socket without its token is not given the older token.
+    const new_socket_only = firstAccess(&.{ "/tmp/fx-mcp-new/s", null, "/tmp/fx-mcp-old/s", "old-token" }).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-new/s", new_socket_only.socket_path);
+    try std.testing.expectEqualStrings("", new_socket_only.token_text);
+    const after_empty = firstAccess(&.{ "", "new-token", "/tmp/fx-mcp-old/s", "old-token" }).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-old/s", after_empty.socket_path);
+    try std.testing.expectEqualStrings("old-token", after_empty.token_text);
 }
 
 test "a request line round-trips, and a bad token parses as no token" {

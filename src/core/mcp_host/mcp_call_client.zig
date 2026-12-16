@@ -319,8 +319,9 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         .search => |query| .{ .search = query },
         .help => |tool| .{ .help = tool },
     };
-    const socket_path = io_mod.getenv(wire.socket_env) orelse return unavailable(err);
-    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return unavailable(err);
+    const access = wire.commandAccess() orelse return unavailable(err);
+    const socket_path = access.socket_path;
+    const token = wire.parseToken(access.token_text) orelse return unavailable(err);
 
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,
@@ -374,8 +375,9 @@ const SessionAnswer = union(enum) { answer: []const u8, exit: u8 };
 /// session <op>`. Allocates in `arena`.
 fn askSession(arena: Allocator, io: std.Io, err: *Writer, operation: wire.Operation) !SessionAnswer {
     const verb = @tagName(operation);
-    const socket_path = io_mod.getenv(wire.socket_env) orelse return .{ .exit = try sessionUnavailable(err, verb) };
-    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const access = wire.commandAccess() orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const socket_path = access.socket_path;
+    const token = wire.parseToken(access.token_text) orelse return .{ .exit = try sessionUnavailable(err, verb) };
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.UnsupportedReply => return .{ .exit = try olderSession(err, verb) },
@@ -656,7 +658,7 @@ test "fx mcp call outside a shell command reports it is unavailable" {
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
     var err: std.Io.Writer.Allocating = .init(arena_state.allocator());
-    if (io_mod.getenv(wire.socket_env) != null) return error.SkipZigTest;
+    if (wire.commandAccess() != null) return error.SkipZigTest;
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell command") != null);

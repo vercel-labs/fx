@@ -520,6 +520,8 @@ test "fx session info runs in auto mode without review only in its two forms, an
         "fx session info extra",
         "fx session info --tail 3",
         "FX_MCP_CALL_TOKEN=x fx session info",
+        "FX_TOKEN=x fx session info",
+        "FX_SOCKET=/tmp/s fx session info",
         "fx session info > out.json",
         "fx session info; rm -rf x",
     }) |command| {
@@ -554,6 +556,7 @@ test "fx session status runs in auto mode without review only with one literal T
         "fx session status *",
         "fx session status '(3/7)'",
         "FX_MCP_CALL_TOKEN=x fx session status hi",
+        "FX_TOKEN=x fx session status hi",
         "fx session status hi > out.txt",
         "fx session status hi; rm -rf x",
     }) |command| {
