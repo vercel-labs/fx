@@ -145,6 +145,25 @@
 (* copy and saves none, so the next turn captures the current values ahead *)
 (* of what the turn sent after its summary.                                *)
 (*                                                                         *)
+(* When a rule file the instructions hold was edited earlier in the        *)
+(* session ("edit") and fx's own summary then replaces the history         *)
+(* ("summary"), the summary refreshes the project block in the stable      *)
+(* prefix to the edited rules so the rest of the turn and the next turn    *)
+(* send the current rules and reuse the new prefix; that one summary       *)
+(* request still reads the repo-independent profile prefix (PosProfile).   *)
+(* Mutation "summary_stale_edit" is fx before that: the summary keeps the  *)
+(* stale project rules in the stable prefix and only the next turn         *)
+(* refreshes them.                                                         *)
+(*                                                                         *)
+(* With Notes, fx's own summary also removes any scoped rules carried in   *)
+(* the replaced history, so delivery and reminder eligibility reset at the *)
+(* summary: revisiting the folder delivers its rules again instead of      *)
+(* staying silent or sending a reminder for removed rules. Mutation        *)
+(* "summary_keeps_scoped_state" is fx before that: delivery and reminder   *)
+(* state stay set after the summary removed the rules from the history.    *)
+(* Provider compaction blocks are out of scope of "summary" and remain     *)
+(* governed by tests/tla/compaction/ProviderCompaction.tla.                *)
+(*                                                                         *)
 (* Abstraction: a block is a [k, v] record; equal v means equal bytes.     *)
 (* Tokens, cache lifetime, eviction and the provider's 20-block lookback   *)
 (* window are not modeled: every modeled request is shorter than the       *)
@@ -172,7 +191,8 @@ ASSUME Mutation \in {"none", "mark_every_system", "fence_after_context", "no_aut
                      "note_not_saved", "contract_late", "remind_old_result",
                      "stale_in_instructions", "overlay_rebuilt", "overlay_not_saved",
                      "skill_swapped", "attach_in_instructions", "effort_follows_current",
-                     "summary_stale", "anchor_restarts_at_effort", "edit_in_instructions"}
+                     "summary_stale", "anchor_restarts_at_effort", "edit_in_instructions",
+                     "summary_stale_edit", "summary_keeps_scoped_state"}
 ASSUME Carrier \in {"message", "note"}
 ASSUME MaxSessions \in Nat /\ MaxSteps \in Nat /\ Limit \in Nat
 ASSUME PathScoped \in BOOLEAN
@@ -288,7 +308,8 @@ NoSession == [on |-> FALSE, w |-> "none", s |-> 0, n |-> 0, br |-> "b1", br0 |->
               resumed |-> FALSE, stale |-> FALSE, out |-> FALSE, out0 |-> FALSE,
               attached |-> FALSE, attach |-> FALSE, effort |-> "e1", effortChanged |-> FALSE, anchor |-> "e1",
               own |-> FALSE, pending |-> FALSE, summarized |-> FALSE,
-              edited |-> FALSE, editInLead |-> FALSE]
+              edited |-> FALSE, editInLead |-> FALSE,
+              editSummarized |-> FALSE, pendingEdit |-> FALSE]
 
 (* Whether the request's turn context and runtime block show the outside  *)
 (* change, and which branch they show.                                    *)
@@ -399,7 +420,11 @@ Continue(kind) ==
   LET a == active
       n == a.n + 1
       isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "effort"}
-      editInLead == kind = "edit" /\ (~Notes \/ Mutation = "edit_in_instructions")
+      summarizing == kind = "summary"
+      editRefresh == summarizing /\ a.edited /\ Notes /\ Mutation # "summary_stale_edit"
+      editInLead == (kind = "edit" /\ (~Notes \/ Mutation = "edit_in_instructions"))
+                    \/ editRefresh \/ (isTurn /\ a.pendingEdit)
+      clearScoped == summarizing /\ Notes /\ Mutation # "summary_keeps_scoped_state"
       staleInLead == kind = "resume" /\ (~Notes \/ Mutation = "stale_in_instructions")
       \* The change shows up ahead of the history instead of on a message.
       inLead == staleInLead \/ (kind \in {"switch", "outside"} /\ (~Notes \/ Mutation = "overlay_rebuilt"))
@@ -407,7 +432,6 @@ Continue(kind) ==
       event == kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "effort", "summary"} \/ (kind = "remind" /\ Notes)
       \* The turn's message follows an update; the request keeps its effort.
       effortUpdate == kind = "effort" /\ Notes /\ Mutation # "effort_follows_current"
-      summarizing == kind = "summary"
       \* The effort the turn asks for.
       turnEffort == IF kind = "effort" THEN "e2" ELSE a.effort
       carried == Notes /\ Carrier = "message"
@@ -448,7 +472,7 @@ Continue(kind) ==
                 [] OTHER -> withMsg
       next == [a EXCEPT !.n = n, !.br = br, !.hist = hist,
                         !.switched = a.switched \/ kind = "switch",
-                        !.delivered = a.delivered \/ kind = "deliver",
+                        !.delivered = IF clearScoped THEN FALSE ELSE a.delivered \/ kind = "deliver",
                         !.skilled = a.skilled \/ kind = "skill",
                         !.scopedStable = a.scopedStable \/ (isTurn /\ a.scopedTurn),
                         !.scopedTurn = (IF isTurn THEN FALSE
@@ -458,8 +482,8 @@ Continue(kind) ==
                                        ELSE IF isTurn \/ summarizing THEN 0 ELSE a.skillText),
                         !.carrierAt = (IF kind = "deliver" /\ carried THEN Len(withMsg)
                                        ELSE IF summarizing THEN 0 ELSE a.carrierAt),
-                        !.remindable = a.remindable \/ (isTurn /\ a.delivered),
-                        !.reminded = a.reminded \/ kind = "remind",
+                        !.remindable = IF clearScoped THEN FALSE ELSE a.remindable \/ (isTurn /\ a.delivered),
+                        !.reminded = IF clearScoped THEN FALSE ELSE a.reminded \/ kind = "remind",
                         !.resumed = a.resumed \/ kind = "resume",
                         !.stale = a.stale \/ staleInLead,
                         !.out = a.out \/ kind = "outside",
@@ -477,16 +501,23 @@ Continue(kind) ==
                                     ELSE a.pending \/ (summarizing /\ ~a.own /\ Mutation = "summary_stale"),
                         !.summarized = a.summarized \/ summarizing,
                         !.edited = a.edited \/ kind = "edit",
-                        !.editInLead = a.editInLead \/ editInLead]
+                        !.editInLead = a.editInLead \/ editInLead,
+                        !.editSummarized = a.editSummarized \/ (summarizing /\ a.edited),
+                        !.pendingEdit = IF isTurn THEN FALSE
+                                        ELSE a.pendingEdit \/ (summarizing /\ a.edited /\ Notes /\ Mutation = "summary_stale_edit")]
       req == Lead(next) \o hist
       \* The one miss D106 accepts: fx's own summary restarts the anchor at
       \* the running turn's effort (effort_anchor.zig sessionAnchor), so the
-      \* request right after it names another effort and reads nothing. Only
-      \* a summary whose request effort really changes counts; a summary that
-      \* keeps it, and every other request, keeps the checks below.
-      restarted == summarizing /\ RequestEffort(next) # RequestEffort(a)
-      \* A summary replaces the history: only the stable instructions stay.
-      keep == IF restarted THEN 0
+      \* request right after it names another effort and reads nothing. A
+      \* summary after an edited project rule refreshes the project block in
+      \* the stable prefix and still reads the profile prefix (PosProfile).
+      effortRestart == summarizing /\ RequestEffort(next) # RequestEffort(a)
+      projectRefresh == summarizing /\ next.editInLead /\ ~a.editInLead
+      restarted == effortRestart \/ projectRefresh
+      \* A summary replaces the history: only the stable instructions stay
+      \* (or PosProfile when the summary refreshes an edited project rule).
+      keep == IF effortRestart THEN 0
+              ELSE IF projectRefresh THEN PosProfile
               ELSE IF summarizing THEN PosStable ELSE LastKept(a.last)
   IN /\ a.on
      /\ a.n < MaxSteps
@@ -558,8 +589,8 @@ SessionReuse ==
   \A i \in 1..Len(log) : ~log[i].first /\ ~log[i].changed => log[i].read >= Len(log[i].prev)
 
 (* When the turn context changes mid-session, the stable instructions are   *)
-(* still read, except right after a summary that restarted the request's   *)
-(* effort (D106, effort_anchor.zig sessionAnchor; see restarted above).    *)
+(* still read, except when the summary restarts the request's effort       *)
+(* (D106) or refreshes the edited project rules (D93).                     *)
 ContextChangeKeepsStable ==
   \A i \in 1..Len(log) : log[i].changed /\ ~log[i].restarted => log[i].read >= PosStable
 
@@ -583,4 +614,21 @@ MidSessionKeepsHistory ==
 PreviousFullyReused ==
   \A i \in 1..Len(log) :
     ~log[i].first => log[i].read >= Len(log[i].prev)
+
+(* Once fx's own summary has replaced a session's history after a project  *)
+(* rule edit, the current edited project rule appears in the stable prefix *)
+(* on that summary request and every later request of the session.         *)
+CurrentProjectRuleAfterSummary ==
+  (active.on /\ active.editSummarized) =>
+    active.last[PosOf(active.last, "project")] = Block("project", Scoped(active.w) \o "+edit")
+
+(* With Notes and message carrier, scoped-rule delivery and reminder       *)
+(* eligibility reflect what the active history still holds: after fx's     *)
+(* summary removes delivered scoped rules, neither delivered nor           *)
+(* remindable claims they are still present, so revisiting the folder      *)
+(* delivers them again instead of sending a reminder for removed rules.    *)
+ScopedRulesConsistent ==
+  (active.on /\ Notes /\ Carrier = "message") =>
+    /\ (active.delivered => active.carrierAt > 0)
+    /\ (active.remindable => active.delivered /\ active.carrierAt > 0)
 =============================================================================
