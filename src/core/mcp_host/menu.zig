@@ -207,10 +207,6 @@ pub const Layout = struct {
         return l.lead + l.choices + l.gap + l.waiting + l.tools;
     }
 
-    pub fn selectable(l: Layout) usize {
-        return l.choices + l.tools;
-    }
-
     /// The line the item at place `at` among the choices, then the tools,
     /// is on.
     pub fn line(l: Layout, at: usize) usize {

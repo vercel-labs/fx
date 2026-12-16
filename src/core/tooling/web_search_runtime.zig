@@ -350,8 +350,7 @@ const ProgressForwarder = struct {
 
     fn onProgress(raw_ctx: *anyopaque, progress: web_search_contract.Progress) void {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-        const callback = self.dispatch.on_web_search_progress orelse return;
-        const callback_ctx = self.dispatch.web_search_progress_ctx orelse return;
+        const sink = self.dispatch.web_search_progress orelse return;
         const update: types.WebSearchProgress = switch (progress) {
             .query_update => |query| .{ .query_started = query },
             .results_received => |entry| .{ .results_received = .{
@@ -359,7 +358,7 @@ const ProgressForwarder = struct {
                 .result_count = entry.result_count,
             } },
         };
-        callback(callback_ctx, self.dispatch.tool_call_id, update);
+        sink.on_progress(sink.context, self.dispatch.tool_call_id, update);
     }
 };
 
@@ -375,8 +374,8 @@ fn executeForDispatch(
         request,
         ctx.cancel_flag orelse &self.fallback_cancel_flag,
         ctx.gateway_routing,
-        if (ctx.on_web_search_progress != null) ProgressForwarder.onProgress else null,
-        if (ctx.on_web_search_progress != null) @ptrCast(&progress_forwarder) else null,
+        if (ctx.web_search_progress != null) ProgressForwarder.onProgress else null,
+        if (ctx.web_search_progress != null) @ptrCast(&progress_forwarder) else null,
         ctx.trace_chat,
     );
 }
@@ -396,19 +395,19 @@ fn recordNetworkCall(
     started_at_ms: i64,
     finished_at_ms: i64,
     status: u16,
-    usage: ?web_search_contract.ReportedUsage,
+    usage: ?web_search_contract.ProviderUsage,
     stop_reason: ?[]const u8,
     error_name: []const u8,
 ) void {
-    const reported = usage orelse web_search_contract.ReportedUsage{};
+    const reported: web_search_contract.ProviderUsage = usage orelse .{};
     var call: diagnostics.NetworkCall = .{
         .kind = .web_search,
         .chat = chat,
         .started_at_ms = started_at_ms,
         .duration_ms = clampU64ToU32(elapsedMs(started_at_ms, finished_at_ms)),
         .status = status,
-        .input_tokens = clampTokenCount(reported.input_tokens),
-        .output_tokens = clampTokenCount(reported.output_tokens),
+        .input_tokens = if (reported.input_tokens) |tokens| clampU64ToU32(tokens) else null,
+        .output_tokens = if (reported.output_tokens) |tokens| clampU64ToU32(tokens) else null,
         .is_web_search = true,
         .web_search_requests = reported.web_search_requests,
     };
@@ -420,10 +419,6 @@ fn recordNetworkCall(
 
 fn clampU64ToU32(value: u64) u32 {
     return @intCast(@min(value, std.math.maxInt(u32)));
-}
-
-fn clampTokenCount(value: ?u64) ?u32 {
-    return if (value) |count| clampU64ToU32(count) else null;
 }
 
 fn shouldRecordFailedNetworkCall(err: anyerror) bool {
@@ -794,6 +789,60 @@ test "runtime normalizes source usage and terminal incomplete state" {
     try std.testing.expectEqualStrings("max_tokens", incomplete.output.results[1].terminal_incomplete.stop_reason);
 }
 
+test "a web search reply without token counts leaves them out of its trace call" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var unreported_fake = FakeProvider{ .response_kind = .incomplete };
+    var unreported_runtime = fakeRuntime(&unreported_fake);
+    var unreported = try unreported_runtime.execute(alloc, input, &cancel_flag);
+    defer unreported.deinit(alloc);
+
+    var reported_fake = FakeProvider{ .response_kind = .source };
+    var reported_runtime = fakeRuntime(&reported_fake);
+    var reported = try reported_runtime.execute(alloc, input, &cancel_flag);
+    defer reported.deinit(alloc);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), calls[0].web_search_requests);
+    try std.testing.expectEqual(@as(?u32, 12), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 34), calls[1].output_tokens);
+
+    // The tool's usage report, which libfx hooks show, still counts them as zero.
+    try std.testing.expectEqual(@as(u64, 0), unreported.inner_usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
+}
+
+test "a web search keeps a reported zero in its trace call and a failed one reports no counts" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var zero_fake = FakeProvider{ .response_kind = .zero_usage };
+    var zero_runtime = fakeRuntime(&zero_fake);
+    var zero = try zero_runtime.execute(alloc, input, &cancel_flag);
+    defer zero.deinit(alloc);
+
+    var failing_fake = FakeProvider{ .transport_error = .timeout };
+    var failing_runtime = fakeRuntime(&failing_fake);
+    try std.testing.expectError(error.TimeoutExpired, failing_runtime.execute(alloc, input, &cancel_flag));
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
+}
+
 test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {
     const alloc = std.testing.allocator;
     var fake = FakeProvider{ .response_kind = .interleaved_incomplete };
@@ -812,37 +861,6 @@ test "runtime preserves ordered commentary search errors sources and terminal in
     try std.testing.expectEqualStrings("search_2", output.output.results[4].search.tool_use_id);
     try std.testing.expectEqualStrings("max_tokens", output.output.results[5].terminal_incomplete.stop_reason);
     try std.testing.expect(output.output.incomplete);
-}
-
-test "web search passes on to the trace only the token counts its worker reported" {
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
-    const alloc = std.testing.allocator;
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    const input = web_search_contract.Request{ .query = "latest Zig release" };
-    for ([_]@FieldType(FakeProvider, "response_kind"){ .source, .zero_usage, .incomplete }) |kind| {
-        var fake = FakeProvider{ .response_kind = kind };
-        var runtime = fakeRuntime(&fake);
-        var output = try runtime.execute(alloc, input, &cancel_flag);
-        defer output.deinit(alloc);
-        // The session's usage totals still count a count the worker left
-        // out as zero.
-        if (kind == .incomplete) try std.testing.expectEqual(types.ToolUsage{ .web_search_requests = 1 }, output.inner_usage.?);
-    }
-    var failing = FakeProvider{ .transport_error = .timeout };
-    var failing_runtime = fakeRuntime(&failing);
-    try std.testing.expectError(error.TimeoutExpired, failing_runtime.execute(alloc, input, &cancel_flag));
-
-    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
-    try std.testing.expectEqual(@as(usize, 4), diagnostics.snapshotNetworkCalls(&calls));
-    try std.testing.expectEqual(@as(?u32, 12), calls[0].input_tokens);
-    try std.testing.expectEqual(@as(?u32, 34), calls[0].output_tokens);
-    try std.testing.expectEqual(@as(?u32, 0), calls[1].input_tokens);
-    try std.testing.expectEqual(@as(?u32, 0), calls[1].output_tokens);
-    for (calls[2..4]) |call| {
-        try std.testing.expectEqual(@as(?u32, null), call.input_tokens);
-        try std.testing.expectEqual(@as(?u32, null), call.output_tokens);
-    }
 }
 
 test "runtime reports bounded backend timeout" {

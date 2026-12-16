@@ -111,15 +111,14 @@ pub const ResultItem = union(enum) {
     }
 };
 
-/// The usage a worker's reply reported. A token count the reply left out stays
-/// null, so the trace never shows it as a reported zero.
-pub const ReportedUsage = struct {
+/// The worker reply's counts. A token count the provider did not report
+/// stays null, so the trace call leaves it out (`src/core/app/trace_report.zig`).
+pub const ProviderUsage = struct {
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     web_search_requests: u32 = 0,
 
-    /// The usage the session's totals add, which count a count left out as zero.
-    pub fn toolUsage(self: ReportedUsage) types.ToolUsage {
+    pub fn toolUsage(self: ProviderUsage) types.ToolUsage {
         return .{
             .input_tokens = self.input_tokens orelse 0,
             .output_tokens = self.output_tokens orelse 0,
@@ -132,7 +131,7 @@ pub const ReportedUsage = struct {
 pub const ProviderResponse = struct {
     content: []const ResultItem = &.{},
     stop_reason: ?[]const u8 = null,
-    usage: ?ReportedUsage = null,
+    usage: ?ProviderUsage = null,
 
     pub fn takeContent(self: *ProviderResponse) []const ResultItem {
         const content = self.content;
