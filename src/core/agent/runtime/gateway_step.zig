@@ -90,7 +90,7 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx.turn_id, request.trace_ctx.step_id, request.trace_ctx.subagent_id, @errorName(err), "", .{}, .{
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
         return err;
@@ -199,9 +199,7 @@ fn recordProviderResultMetric(
         truncated_bytes,
         input_tokens,
         output_tokens,
-        trace_ctx.turn_id,
-        trace_ctx.step_id,
-        trace_ctx.subagent_id,
+        trace_ctx,
         "",
         terminal_stop_reason,
         .{
