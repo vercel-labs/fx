@@ -8817,6 +8817,39 @@ tmuxTest(
   90_000,
 );
 
+tmuxTest(
+  "the API key check names a connection AI Gateway refused and stores nothing",
+  async () => {
+    // A port nothing listens on: a server that ended gave it back.
+    const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const closedPort = closed.port;
+    closed.stop(true);
+    home = mkdtempSync(join(tmpdir(), "fx-tui-key-check-refused-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    gateway = startFakeGateway([]);
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+      FX_GATEWAY_BASE_URL: `http://127.0.0.1:${closedPort}`,
+    });
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("fxsentinel-key-check-refused");
+    await session.sendKeys("Enter");
+    await session.waitForText(
+      "Could not verify that API key with AI Gateway: connection refused. Nothing was stored.",
+      TIMEOUT,
+    );
+
+    expect(readFileSync(tracePath, "utf8")).toContain("api key validation failed err=ConnectionRefused");
+    expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 /** A model-list request that waits, once armed, until the test releases it. */
 type HeldModels = { armed: boolean; started: boolean; release: () => void; held: Promise<void> };
 
@@ -13239,6 +13272,41 @@ test(
     } finally {
       grok.stop();
     }
+  },
+  60_000,
+);
+
+test(
+  "fx login names a connection the sign-in server refused and keeps the saved login",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-login-refused-"));
+    writeSeededFxLogin(home);
+    const authPath = join(home, ".fx", "auth.json");
+    const seededAuthFile = readFileSync(authPath, "utf8");
+    // A port nothing listens on: a server that ended gave it back.
+    const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const closedPort = closed.port;
+    closed.stop(true);
+
+    const result = await runFx(["login"], {
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_OAUTH_CLIENT_ID: "test-client",
+        FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${closedPort}`,
+      },
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("fx login: failed to sign in: connection refused\n");
+    expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
   },
   60_000,
 );
