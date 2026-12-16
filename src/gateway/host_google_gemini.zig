@@ -6,6 +6,7 @@
 const std = @import("std");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
@@ -32,8 +33,14 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
-        .fixed_efforts_fn = google_gemini_models.fixedEfforts,
+        .fixed_efforts_fn = fixedEfforts,
     };
+}
+
+/// The thinking levels Google's table fixes for `model`, as the native
+/// provider reads them (`google_gemini_models.fixedEfforts`).
+fn fixedEfforts(_: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions {
+    return .fromSlice(google_gemini_models.fixedEfforts(model));
 }
 
 /// Fixed Google catalog; needs no host fetch.
@@ -185,8 +192,8 @@ test "host Google fixes the same thinking levels as native Google, with no catal
         errdefer std.debug.print("failed case: {s}\n", .{model});
         const native = google_gemini.agent_stream_provider.fixedEfforts(model).?;
         const host = adapter.fixedEfforts(model) orelse return error.TestHostGoogleLevelsUnfixed;
-        try std.testing.expectEqual(native.len, host.len);
-        for (native, host) |want, got| try std.testing.expectEqualStrings(want.label(), got.label());
+        try std.testing.expectEqual(native.slice().len, host.slice().len);
+        for (native.slice(), host.slice()) |want, got| try std.testing.expectEqualStrings(want.label(), got.label());
     }
 }
 
