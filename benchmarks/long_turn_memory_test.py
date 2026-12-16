@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,69 @@ class CleanupTest(unittest.TestCase):
             self.assertEqual(server_close.call_count, 1)
             self.assertEqual(open_fd_count(), before)
             self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())["code"], 3)
+
+    def test_a_binary_that_cannot_run_stops_the_fixture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            binary.chmod(0o644)
+            before, threads = open_fd_count(), set(threading.enumerate())
+            with self.assertRaises(PermissionError):
+                run_main("--binary", str(binary), "--output", f"{folder}/out", "--steps", "1")
+            self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(open_fd_count(), before)
+
+    def test_an_interrupt_kills_and_reaps_fx_and_stops_the_fixture(self):
+        # The deep review of #6802: fx runs in its own session, so Ctrl+C
+        # reaches only the benchmark, and fx was left running.
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
+            spawned = []
+            before, threads = open_fd_count(), set(threading.enumerate())
+            real_popen, real_read_text = subprocess.Popen, pathlib.Path.read_text
+
+            def recording_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            def interrupt_on_first_sample(path, *args, **kwargs):
+                if str(path).startswith("/proc/") and str(path).endswith("/status"):
+                    raise KeyboardInterrupt()
+                return real_read_text(path, *args, **kwargs)
+
+            try:
+                with mock.patch.object(subprocess, "Popen", recording_popen), mock.patch.object(pathlib.Path, "read_text", interrupt_on_first_sample):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_main("--binary", str(binary), "--output", f"{folder}/out", "--steps", "1")
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+                self.assertEqual(set(threading.enumerate()) - threads, set())
+                self.assertEqual(open_fd_count(), before)
+            finally:
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        proc.wait()
+
+    def test_an_fx_that_exits_while_its_status_is_read_ends_the_sampling(self):
+        # The deep review of #6802: reading /proc/<pid>/status of a process
+        # that is exiting can raise ProcessLookupError, not FileNotFoundError.
+        with tempfile.TemporaryDirectory() as folder:
+            release = pathlib.Path(folder) / "release"
+            os.mkfifo(release)
+            binary = fake_fx(pathlib.Path(folder), f"import sys\nopen({str(release)!r}).read()\nsys.exit(3)\n")
+            real_read_text = pathlib.Path.read_text
+
+            def release_fx_then_lose_it(path, *args, **kwargs):
+                if str(path).startswith("/proc/") and str(path).endswith("/status"):
+                    os.close(os.open(release, os.O_WRONLY))
+                    raise ProcessLookupError(3, "No such process")
+                return real_read_text(path, *args, **kwargs)
+
+            with mock.patch.object(pathlib.Path, "read_text", release_fx_then_lose_it):
+                code = run_main("--binary", str(binary), "--output", f"{folder}/out", "--steps", "1")
+            self.assertEqual(code, 1)
             self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())["code"], 3)
 
     def test_a_timeout_survives_an_fx_group_that_is_already_gone(self):

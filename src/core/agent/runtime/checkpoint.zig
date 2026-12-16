@@ -24,6 +24,10 @@ const naming_version: u16 = 3;
 /// D93, D94, D103, D106), so an fx that reads only up to version 3 reports a
 /// newer checkpoint instead of an invalid one.
 const notes_version: u16 = 4;
+/// Version 5 has version 4's layout, and its history holds a steering
+/// handoff (`session_codec.turnHasSteeringHandoff`), so an fx that reads only
+/// up to version 4 reports a newer checkpoint instead of an invalid one.
+const handoff_version: u16 = 5;
 /// Version 1 embedded inline image bytes as base64 inside a JSON-only payload.
 const json_only_version: u16 = 1;
 const header_bytes: usize = 4 + 2 + 2 + 4 + Sha256.digest_length;
@@ -144,6 +148,7 @@ fn encodeWith(
     var blob_section_bytes: usize = 0;
     var names_images = false;
     var uses_notes = false;
+    var has_handoff = false;
 
     json.writer.writeAll("{\"history\":[") catch return error.OutOfMemory;
     for (history, 0..) |turn, index| {
@@ -151,6 +156,7 @@ fn encodeWith(
         const first_new_blob = blobs.items.len;
         names_images = names_images or session_codec.turnNamesImages(turn, stored);
         uses_notes = uses_notes or session_codec.turnUsesNotesSchema(turn);
+        has_handoff = has_handoff or session_codec.turnHasSteeringHandoff(turn);
         const written = if (stored) |names|
             session_codec.writeHistoryTurnNamingImages(&json.writer, turn, .{ .stored = names, .blobs = image_blobs })
         else
@@ -183,7 +189,15 @@ fn encodeWith(
     std.debug.assert(cursor == out.len);
 
     @memcpy(out[0..magic.len], magic);
-    std.mem.writeInt(u16, out[4..6], if (uses_notes) notes_version else if (names_images) naming_version else version, .little);
+    const checkpoint_version = if (has_handoff)
+        handoff_version
+    else if (uses_notes)
+        notes_version
+    else if (names_images)
+        naming_version
+    else
+        version;
+    std.mem.writeInt(u16, out[4..6], checkpoint_version, .little);
     std.mem.writeInt(u16, out[6..8], 0, .little);
     std.mem.writeInt(u32, out[8..12], @intCast(payload_len), .little);
     Sha256.hash(out[header_bytes..], out[12..header_bytes], .{});
@@ -218,9 +232,7 @@ pub fn decodeWithImages(alloc: Allocator, bytes: []const u8, names: ?*session_co
     }
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.CorruptCheckpoint;
     const checkpoint_version = std.mem.readInt(u16, bytes[4..6], .little);
-    if (checkpoint_version != version and checkpoint_version != json_only_version and
-        checkpoint_version != naming_version and checkpoint_version != notes_version)
-    {
+    if (checkpoint_version == 0 or checkpoint_version > handoff_version) {
         return error.UnsupportedCheckpointVersion;
     }
     if (std.mem.readInt(u16, bytes[6..8], .little) != 0) {
@@ -246,10 +258,10 @@ pub fn decodeWithImages(alloc: Allocator, bytes: []const u8, names: ?*session_co
     for (blobs) |*blob| blob.* = reader.section() orelse return error.CorruptCheckpoint;
     if (reader.remaining() != 0) return error.CorruptCheckpoint;
     var blob_reader: session_codec.ImageBlobReader = .{ .blobs = blobs };
-    // Only a version 3 or 4 checkpoint names images.
+    // Only a checkpoint from version 3 on names images.
     return decodeJson(alloc, json, .{
         .blobs = &blob_reader,
-        .names = if (checkpoint_version == naming_version or checkpoint_version == notes_version) names else null,
+        .names = if (checkpoint_version >= naming_version) names else null,
     });
 }
 
@@ -495,11 +507,36 @@ test "kernel checkpoint rejects corruption and unsupported versions" {
 
     const unsupported = try alloc.dupe(u8, bytes);
     defer alloc.free(unsupported);
-    std.mem.writeInt(u16, unsupported[4..6], notes_version + 1, .little);
+    std.mem.writeInt(u16, unsupported[4..6], handoff_version + 1, .little);
     try std.testing.expectError(
         error.UnsupportedCheckpointVersion,
         decode(alloc, unsupported),
     );
+}
+
+// From #6780's deep review (FXC-5049): a checkpoint that held a steering
+// handoff stayed version 2, and an fx from before handoffs refused it as
+// invalid instead of reporting a newer checkpoint.
+test "kernel checkpoint with a steering handoff is a version an fx that reads up to version 4 reports as newer" {
+    const alloc = std.testing.allocator;
+    const plain: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("stop") } } };
+    const handoff: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .assistant = @constCast("partial"),
+        .steering_handoff = true,
+    } };
+    const before = try encode(alloc, &.{plain}, .{}, .{});
+    defer alloc.free(before);
+    try std.testing.expectEqual(version, std.mem.readInt(u16, before[4..6], .little));
+
+    const bytes = try encode(alloc, &.{ plain, handoff }, .{}, .{});
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.readInt(u16, bytes[4..6], .little) > notes_version);
+    var decoded = try decode(alloc, bytes);
+    defer decoded.deinit(alloc);
+    try std.testing.expect(!decoded.history[0].interrupted.steering_handoff);
+    try std.testing.expect(decoded.history[1].interrupted.steering_handoff);
+    try std.testing.expectEqualStrings("partial", decoded.history[1].interrupted.assistant.?);
 }
 
 fn resealForTest(bytes: []u8) void {

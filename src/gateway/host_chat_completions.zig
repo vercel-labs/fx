@@ -173,6 +173,33 @@ test "host chat completions returns the error status and body of a rejected requ
     try std.testing.expectEqual(fake.calls, fake.closed);
 }
 
+test "host chat completions shows no token of a known shape a refusal quotes, plain or JSON-escaped" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    // The host adds the key, so the engine holds none to mask; the shapes
+    // are masked anyway, in any field and after their escapes are decoded.
+    for ([_][]const u8{
+        "{\"detail\":\"rejected vck_HostChatLeak0123456789 and 1//0gHostChatRefresh0123456789abcdef\"}",
+        "{\"detail\":\"rejected \\u0076ck_HostChatLeak0123456789 and 1\\/\\/0gHostChatRefresh0123456789abcdef\"}",
+        "rejected vck_HostChatLeak0123456789 and 1//0gHostChatRefresh0123456789abcdef",
+    }) |body| {
+        var fake = FakeTransport{ .model = "local-model", .responses = &.{.{ .status = 400, .body = body }} };
+        defer fake.deinit();
+        var context = try Context.init(alloc, fake.transport(), test_provider);
+        defer context.deinit(alloc);
+        var result = try bundle(&context, context.definition()).agent_stream.?.stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        const detail = result.failed.detail.?;
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "HostChatLeak") == null);
+            try std.testing.expect(std.mem.find(u8, text, "HostChatRefresh") == null);
+            try std.testing.expect(std.mem.find(u8, text, "rejected [redacted] and [redacted]") != null);
+        }
+    }
+}
+
 test "host chat completions wipes every block that held a refusal's body" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     for (FakeTransport.quoting_refusals) |refusal| {

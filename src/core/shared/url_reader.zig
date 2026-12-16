@@ -283,7 +283,7 @@ pub fn displayAlloc(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocato
 /// https URL in it that already reads as `writeDisplay` shows it stays as it
 /// is: a second mask would cut its tail after a credential key it already
 /// hides. A URL whose host holds a key reads as `[redacted URL]`, as it
-/// shows. A URL runs to whitespace, a quote, `<`, `>` or a backtick. Other
+/// shows. A URL runs as `urlSpanEnd` reads it. Other
 /// text keeps its mask. The result lives in `arena`, or is `text` itself.
 pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -292,7 +292,7 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
     var index: usize = 0;
     while (index < text.len) {
         const start = nextUrlStart(text, index) orelse break;
-        const end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
+        const end = urlSpanEnd(text, start);
         const span = text[start..end];
         index = end;
         const shown = try displayAlloc(arena, span);
@@ -319,14 +319,15 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
 /// (`urlHostHoldsKey`) shown as `shownHidingKeyHosts` shows it, and the rest
 /// as it is. The text rules miss a key that a `.` starts, so a mask of free
 /// text runs this first. A URL runs to whitespace, a quote, `<`, `>` or a
-/// backtick. The result lives in `arena`, or is `text` itself.
+/// backtick, and the backslashes before it stay (`urlSpanEnd`). The result
+/// lives in `arena`, or is `text` itself.
 pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
         const start = nextUrlStart(text, index) orelse break;
-        const end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
+        const end = urlSpanEnd(text, start);
         index = end;
         if (!urlHostHoldsKey(text[start..end])) continue;
         try out.appendSlice(arena, text[copied..start]);
@@ -382,6 +383,17 @@ fn shownHidingKeyHosts(arena: std.mem.Allocator, span: []const u8) std.mem.Alloc
 
 /// The bytes that end a URL in free text.
 const url_span_ends = " \t\r\n\"'<>`";
+
+/// Where the URL that starts at `start` in free text ends: at the first of
+/// `url_span_ends`, before the backslashes right in front of it. Such a
+/// backslash escapes the quote that ends the URL, as `\"` in a JSON string,
+/// so a URL shown in place of the span keeps it, and the string's value
+/// still runs past the URL for a mask that reads it.
+fn urlSpanEnd(text: []const u8, start: usize) usize {
+    var end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
+    while (end > start and text[end - 1] == '\\') end -= 1;
+    return end;
+}
 
 /// Where the next `http://` or `https://`, in any case, starts at or after `from`.
 fn nextUrlStart(text: []const u8, from: usize) ?usize {
@@ -1590,6 +1602,36 @@ test "a URL that is the value of a sensitive assignment is masked with it, also 
         }
         try std.testing.expect(std.mem.startsWith(u8, masked, "no such path: "));
     }
+}
+
+test "a URL whose host holds a key keeps the backslash of an escaped quote after it, so a JSON password or cookie value stays masked whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        \\{"password":"https://AKIAIOSFODNN7EXAMPLE.example.com/x\"opaqueSuffix9876"}
+        ,
+        \\{"password":"pre https://api.sk-proj-abc.../v1\"opaqueSuffix9876"}
+        ,
+        \\{"password":"https://AKIAIOSFODNN7EXAMPLE.example.com/x\\\"opaqueSuffix9876"}
+        ,
+        \\{"cookie":"session=https://AKIAIOSFODNN7EXAMPLE.example.com/x\"opaqueSuffix9876"}
+        ,
+    }) |text| {
+        for ([_][]const u8{ try maskForDisplay(arena, text), try maskSecretsKeepingShownUrls(arena, text) }) |masked| {
+            for ([_][]const u8{ "opaqueSuffix", "IOSFODNN7", "sk-proj" }) |secret| {
+                if (std.mem.find(u8, masked, secret) != null) {
+                    std.debug.print("\nmasked: {s}\n", .{masked});
+                    return error.SecretShown;
+                }
+            }
+        }
+    }
+    // A URL that ends at a quote with no backslash before it reads as before.
+    try std.testing.expectEqualStrings(
+        "upstream refused \"[redacted URL]\" here",
+        try maskForDisplay(arena, "upstream refused \"https://api.sk-proj-abc.../v1\" here"),
+    );
 }
 
 test "a URL in a path or after a path's `//` hides a host that holds a key, whole or ended by a cut marker" {

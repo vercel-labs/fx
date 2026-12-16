@@ -54,7 +54,7 @@ pub const models_path = "/coding-agent/v1/models";
 const credits_path = "/coding-agent/v1/credits";
 pub const retry_count: usize = 3;
 pub const chat_url_env = "FX_GATEWAY_CHAT_URL";
-pub const default_model_catalog_base_url = "https://ai-gateway.vercel.sh";
+pub const default_model_catalog_base_url = gateway_endpoint.public_origin;
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
 const oauth_response_max_bytes: usize = 64 * 1024;
@@ -800,8 +800,11 @@ fn streamAgentCompletion(
         try buildAgentRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     var events = request.events;
+    const file = gateway_endpoint.requestFile();
+    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
+    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const stream_request = gateway_client.StreamRequest{
-        .api_key = request.credential.secret(),
+        .api_key = fresh orelse request.credential.secret(),
         .team = request.credential.tenant(),
         .session_id = request.session_id,
         .agent_trace = request.agent_trace,
@@ -815,6 +818,7 @@ fn streamAgentCompletion(
         .admission = request.admission,
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
+        .on_early_tool_start = agent_stream_provider_contract.EventSink.onEarlyToolStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
@@ -857,11 +861,16 @@ fn streamAgentCompletion(
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key) else null;
+        const renewed = if (result.status == .unauthorized and file != null)
+            gateway_endpoint.changed(alloc, file.?, fresh.?) catch false
+        else
+            false;
         const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
         return .{ .failed = .{
             .kind = kind,
             .http_status = result.status,
+            .renews_credential_on_replay = renewed,
             .detail = detail,
             .diagnostics = .{
                 .schema = diagnostics.schema,
@@ -875,7 +884,7 @@ fn streamAgentCompletion(
         .completion = result.completion,
         .ownership = .owned,
     } };
-    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, stream_request.api_key) catch |err| {
         completed.deinit(alloc);
         return err;
     };
@@ -1169,14 +1178,22 @@ fn fetchCredits(
         return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
     }
     var local_cancel = std.atomic.Value(bool).init(false);
+    const fresh = if (gateway_endpoint.requestFile()) |name| gateway_endpoint.loadKeyFile(alloc, name) catch |err|
+        return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.") else null;
+    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     return fetchCreditsWithFetch(
         alloc,
-        input.credential,
+        fresh orelse input.credential,
         input.tenant,
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
         gateway_client.sleepGatewayRetry,
     );
+}
+
+fn replacementForGateway(alloc: Allocator, used: ?[]const u8) !?[]u8 {
+    const name = gateway_endpoint.requestFile() orelse return null;
+    return gateway_endpoint.replacement(alloc, name, used orelse return null);
 }
 
 /// Waits `delay_ns` before the next try, or ends early with `error.Cancelled`.
@@ -1240,14 +1257,25 @@ fn fetchCreditsWithFetch(
     };
     defer result.deinit(alloc);
 
+    const replacement = if (result.status == .unauthorized and !cancel_flag.load(.seq_cst))
+        replacementForGateway(alloc, api_key) catch |err| return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.")
+    else
+        null;
+    defer if (replacement) |key| secret.zeroAndFree(alloc, key);
+    if (replacement) |key| {
+        const second = fetch_fn(alloc, key, team_path orelse credits_path, cancel_flag) catch return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+        result.deinit(alloc);
+        result = second;
+    }
     if (result.status != .ok) {
-        // The refusal can quote the key the request sent. Only the masked copy
-        // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
+        // A refusal can quote either key after rotation. With no key, still mask known token shapes.
+        var key_slot: [1][]const u8 = undefined;
+        const keys = if (replacement) |next| &[_][]const u8{ api_key.?, next } else chat_completions_protocol.secretList(&key_slot, api_key);
+        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, keys) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
-        } else null;
-        defer if (masked) |detail| alloc.free(detail);
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
+        };
+        defer alloc.free(masked);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -1538,7 +1566,7 @@ fn validateApiKey(
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
-        return .unavailable;
+        return .{ .unavailable = err };
     };
     defer result.deinit(alloc);
     return apiKeyValidationForStatus(result.status);
@@ -1548,7 +1576,7 @@ fn apiKeyValidationForStatus(status: std.http.Status) api_key_validator_contract
     return switch (status) {
         .ok => .accepted,
         .unauthorized, .forbidden => .refused,
-        else => .unavailable,
+        else => .{ .unavailable = null },
     };
 }
 
@@ -1556,7 +1584,7 @@ test "API key validator preserves Gateway status mapping" {
     try std.testing.expectEqual(api_key_validator_contract.Result.accepted, apiKeyValidationForStatus(.ok));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.unauthorized));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.forbidden));
-    try std.testing.expectEqual(api_key_validator_contract.Result.unavailable, apiKeyValidationForStatus(.internal_server_error));
+    try std.testing.expectEqual(api_key_validator_contract.Result{ .unavailable = null }, apiKeyValidationForStatus(.internal_server_error));
 }
 
 pub fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {
@@ -1587,13 +1615,17 @@ fn executeWebSearchProvider(
     on_progress: ?ProgressFn,
     progress_ctx: ?*anyopaque,
 ) !Response {
+    const file = gateway_endpoint.requestFile();
+    if (file != null and inputs.credential_source != credentials.gateway_endpoint_source) return error.GatewayEndpointInUse;
+    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
+    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     return executeGatewayWorker(alloc, .{
-        .api_key = if (inputs.credential_source == .host_managed) null else inputs.api_key,
+        .api_key = if (inputs.credential_source == .host_managed) null else fresh orelse inputs.api_key,
         .credential_source = inputs.credential_source,
         .team = inputs.gateway_team,
         .model = inputs.worker_model,
         .retry_count = inputs.gateway_retry_count,
-        .chat_url = inputs.gateway_chat_url,
+        .chat_url = if (file != null) gateway_endpoint.chatUrl().? else inputs.gateway_chat_url,
     }, request, on_progress, progress_ctx);
 }
 
@@ -1722,9 +1754,26 @@ pub fn executeGatewayWorker(
     const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, tools_json, &messages, options, request.max_output_tokens);
     defer alloc.free(payload);
 
-    var delivery = gateway_client.DeliveryCertainty.init();
     const provider_tool_name = try selectedToolName(request.backend);
-    var stream = try config.stream_fn(
+    var stream = try searchAttempt(alloc, config, request, payload, provider_tool_name, deadline);
+    defer stream.deinit(alloc);
+    if (stream.status == .unauthorized and !request.cancel_flag.load(.seq_cst)) {
+        if (try replacementForGateway(alloc, config.api_key)) |key| {
+            defer secret.zeroAndFree(alloc, key);
+            var retry = config;
+            retry.api_key = key;
+            const second = try searchAttempt(alloc, retry, request, payload, provider_tool_name, deadline);
+            stream.deinit(alloc);
+            stream = second;
+        }
+    }
+    if (stream.status != .ok) return error.GatewayRequestFailed;
+    return normalizeGatewayCompletion(alloc, request, stream.completion, on_progress, progress_ctx);
+}
+
+fn searchAttempt(alloc: Allocator, config: GatewayWorkerConfig, request: Request, payload: []const u8, provider_tool_name: []const u8, deadline: std.Io.Clock.Timestamp) !gateway_client.StreamResult {
+    var delivery = gateway_client.DeliveryCertainty.init();
+    return config.stream_fn(
         config.stream_ctx,
         alloc,
         config.api_key orelse "",
@@ -1738,9 +1787,6 @@ pub fn executeGatewayWorker(
         &delivery,
         @constCast(request.cancel_flag),
     );
-    defer stream.deinit(alloc);
-    if (stream.status != .ok) return error.GatewayRequestFailed;
-    return normalizeGatewayCompletion(alloc, request, stream.completion, on_progress, progress_ctx);
 }
 
 fn deadlineAfterMs(timeout_ms: u32) std.Io.Clock.Timestamp {
@@ -2973,6 +3019,34 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try scan.expectWiped();
 }
 
+/// Answers 401 with a body that quotes a token of a known shape JSON-escaped,
+/// as a refusal of a request sent with no key in hand can.
+fn stubFetchCreditsRefusalQuotingTokenEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    // With no `error.message`, the message shows the body whole, escapes and all.
+    const body = "{\"detail\":\"Invalid token \\u0076ck_CreditsLeak0123456789\"}";
+    return .{ .status = .unauthorized, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal with no key in hand still leaves out a token of a known shape it quotes" {
+    var snapshot = fetchCreditsWithFetch(
+        std.testing.allocator,
+        null,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingTokenEscaped,
+        stubRecordCreditsWait,
+    );
+    defer snapshot.deinit(std.testing.allocator);
+    const message = snapshot.err_message orelse return error.TestExpectedMessage;
+    try std.testing.expect(std.mem.find(u8, message, "CreditsLeak") == null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid token [redacted]") != null);
+}
+
 /// Answers 200 with credits that quote the secret escaped, so only the copies
 /// the parse decodes hold it.
 fn stubFetchCreditsQuotingSecretEscaped(
@@ -3321,11 +3395,14 @@ fn fetchModelCatalogResponse(
     );
     defer alloc.free(model_catalog_url);
 
-    const api_key = access.authorizationCredential();
+    const file = gateway_endpoint.requestFile();
+    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
+    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
+    const api_key = fresh orelse access.authorizationCredential();
     const gateway_team = modelCatalogHeaderTeam(access);
     // One-shot fetches pass no flag but still get the size cap and deadline.
     var never_cancelled = std.atomic.Value(bool).init(false);
-    return gateway_client.fetchGatewayJsonCancellable(
+    const reply = try gateway_client.fetchGatewayJsonCancellable(
         alloc,
         api_key,
         gateway_team,
@@ -3333,6 +3410,10 @@ fn fetchModelCatalogResponse(
         cancel_flag orelse &never_cancelled,
         connected,
     );
+    if (file == null or reply != .http_status or reply.http_status != .unauthorized) return reply;
+    const next = try gateway_endpoint.replacement(alloc, file.?, fresh.?) orelse return reply;
+    defer secret.zeroAndFree(alloc, next);
+    return gateway_client.fetchGatewayJsonCancellable(alloc, next, gateway_team, model_catalog_url, cancel_flag orelse &never_cancelled, connected);
 }
 
 /// The catalog follows the same team contract as `/v1/credits`: it rejects an

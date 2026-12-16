@@ -33,11 +33,14 @@ from scripts.pgso.ir_cold_pre_minsize import (
     select_hot_diff_unmark_targets,
 )
 from scripts.pgso.model import (
+    LLVM_FUNCTION_NAME,
     ArtifactEvidence,
     PgsoError,
     checked_is_dir,
     checked_is_file,
     copy_file,
+    decode_llvm_identifier,
+    find_llvm_function_at,
     is_scenario_name,
     make_folder,
     move_file,
@@ -414,75 +417,18 @@ class CandidateEvidence:
     version_output: str
 
 
-# LLVM IR names, for ordering the outlined helpers after their callers.
-# LLVM's AsmWriter prints quoted identifiers via printEscapedString: `\\` for a
-# literal backslash and `\XX` for `"` (`\22`) and non-printable/non-ASCII bytes.
-_LLVM_FUNCTION_NAME = re.compile(
-    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
-)
-
-
+# Calls to IR outliner helpers, for ordering the helpers after their callers.
 _OUTLINED_IR_CALL = re.compile(
     r"@(outlined_ir_func_[0-9]+(?:\.[0-9]+)?)\("
 )
 
 
-def _decode_llvm_identifier(value: str) -> str:
-    if not value.startswith('"'):
-        return value
-    raw = value[1:-1]
-    decoded = bytearray()
-    index = 0
-    while index < len(raw):
-        if raw[index] == "\\":
-            if index + 1 < len(raw) and raw[index + 1] == "\\":
-                decoded.append(0x5C)
-                index += 2
-            elif index + 2 < len(raw):
-                try:
-                    decoded.append(int(raw[index + 1 : index + 3], 16))
-                except ValueError as error:
-                    raise PgsoError("invalid escape in LLVM function name") from error
-                index += 3
-            else:
-                raise PgsoError("invalid escape in LLVM function name")
-        else:
-            decoded.extend(raw[index].encode())
-            index += 1
-    try:
-        return decoded.decode()
-    except UnicodeDecodeError as error:
-        raise PgsoError("invalid UTF-8 in LLVM function name") from error
-
-
-def _find_llvm_function_at(line: str) -> int:
-    index = 0
-    length = len(line)
-    while index < length:
-        character = line[index]
-        if character == '"':
-            index += 1
-            while index < length and line[index] != '"':
-                if line[index] == "\\":
-                    index += 2
-                else:
-                    index += 1
-            if index >= length:
-                raise PgsoError("invalid LLVM function definition")
-            index += 1
-        elif character == "@":
-            return index
-        else:
-            index += 1
-    raise PgsoError("invalid LLVM function definition")
-
-
 def parse_llvm_function_name(line: str) -> str:
-    at_index = _find_llvm_function_at(line)
-    match = _LLVM_FUNCTION_NAME.match(line, at_index)
+    at_index = find_llvm_function_at(line)
+    match = LLVM_FUNCTION_NAME.match(line, at_index)
     if match is None:
         raise PgsoError("invalid LLVM function definition")
-    return _decode_llvm_identifier(match.group(1))
+    return decode_llvm_identifier(match.group(1))
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
@@ -2806,16 +2752,6 @@ def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[
             "hot-no-outline-inspect.json",
         )
         result = tuple(sorted(info["hot"]))
-    except PgsoError as error:
-        # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
-        one_line_reason = " ".join(str(error).split())
-        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
-        try:
-            remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
-        except PgsoError:
-            # Cleanup failure must not abort the fallback path.
-            pass
-        return ()
     except BaseException as error:
         remove_left_file(
             inspect_json,
@@ -2823,7 +2759,12 @@ def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[
             error,
             made=os.path.lexists(inspect_json),
         )
-        raise
+        if isinstance(error, PipelineCancelled) or not isinstance(error, PgsoError):
+            raise
+        # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
+        one_line_reason = " ".join(str(error).split())
+        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
+        return ()
     remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
     return result
 
@@ -2835,6 +2776,8 @@ def _cold_pre_minsize_applied(logs_dir: pathlib.Path) -> tuple[bool, int]:
         if not checked_is_file(summary_path):
             return False, 0
         raw = json.loads(read_text(summary_path, "cold pre-minsize summary"))
+    except PipelineCancelled:
+        raise
     except (OSError, PgsoError, ValueError, TypeError):
         return False, 0
     if not isinstance(raw, Mapping):
@@ -3267,6 +3210,12 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
 
 
 _AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+OUTLINER_SUFFIX_LOG = "outliner-suffix.json"
+
+
+def _clear_outliner_suffix_record(paths: PipelinePaths) -> None:
+    """Remove an earlier attempt's summary, so it never stands for this one."""
+    remove_file(paths.logs / OUTLINER_SUFFIX_LOG, "earlier outliner-suffix summary", missing_ok=True)
 
 
 def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
@@ -3283,7 +3232,7 @@ def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
     }
     try:
         write_text(
-            paths.logs / "outliner-suffix.json",
+            paths.logs / OUTLINER_SUFFIX_LOG,
             json.dumps(record, indent=2, sort_keys=True) + "\n",
             "outliner-suffix summary",
         )
@@ -3295,11 +3244,13 @@ def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
 
 
 def _outliner_suffix_applied(logs_dir: pathlib.Path) -> bool:
-    summary_path = logs_dir / "outliner-suffix.json"
+    summary_path = logs_dir / OUTLINER_SUFFIX_LOG
     try:
         if not checked_is_file(summary_path):
             return False
         raw = json.loads(read_text(summary_path, "outliner-suffix summary"))
+    except PipelineCancelled:
+        raise
     except (OSError, PgsoError, ValueError, TypeError):
         return False
     return isinstance(raw, Mapping) and bool(raw.get("applied")) and not bool(raw.get("fallback"))
@@ -3312,6 +3263,7 @@ def run_with_outliner_suffix_fallback(
     """Run `build_and_verify(True)` with outliner suffix sharing; on any downstream
     `PgsoError` when the pass applied, rebuild once with `build_and_verify(False)`
     and record the fallback reason. `PipelineCancelled` always propagates."""
+    _clear_outliner_suffix_record(paths)
     try:
         return build_and_verify(True)
     except PipelineCancelled:
@@ -3331,17 +3283,24 @@ def emit_candidate_object(
     *,
     production_flags: bool = False,
     enable_outliner_suffix: bool = True,
-    extra_llc_flags: Sequence[str] = (),
+    obj_argv: Sequence[str] | None = None,
     log_stem: str = "candidate-object",
 ) -> None:
     """Emit `paths.profile_use_object`, applying AArch64 outliner suffix sharing
-    when enabled and falling back cleanly to unmodified `llc -filetype=obj`."""
-    obj_argv = candidate_object_argv(toolchain, paths, production_flags=production_flags)
-    if extra_llc_flags:
-        obj_argv = (*obj_argv[:-3], *extra_llc_flags, *obj_argv[-3:])
+    when enabled and falling back cleanly to unmodified `llc -filetype=obj`.
+    `obj_argv`, `candidate_object_argv` by default, is that `llc` command; it
+    ends with `<bitcode> -o <object>`."""
+    if obj_argv is None:
+        obj_argv = candidate_object_argv(toolchain, paths, production_flags=production_flags)
+    _clear_outliner_suffix_record(paths)
 
     production = production_flags or paths.selector in ("fx", "unit_tests")
-    if enable_outliner_suffix and production and toolchain.target in _AARCH64_TARGETS:
+    if (
+        enable_outliner_suffix
+        and production
+        and toolchain.target in _AARCH64_TARGETS
+        and toolchain.platform.candidate_link_accepts_branch_addends(paths)
+    ):
         is_macos = toolchain.target == "aarch64-macos"
         raw_asm = paths.profile_use_object.with_suffix(".outliner-raw.s")
         rewritten_asm = paths.profile_use_object.with_suffix(".outliner-suffix.s")
@@ -3365,7 +3324,7 @@ def emit_candidate_object(
             if int(summary["rewritten_helpers"]) == 0:
                 raise outliner_suffix.OutlinerSuffixError("no eligible outliner suffix helpers")
             mc_argv = [str(llvm_mc), f"-triple={triple}"]
-            if is_macos and cpu:
+            if cpu:
                 mc_argv.append(f"-mcpu={cpu}")
             mc_argv.extend(("-filetype=obj", str(rewritten_asm), "-o", str(staged_obj)))
             run_checked(
@@ -3378,7 +3337,7 @@ def emit_candidate_object(
             move_file(staged_obj, paths.profile_use_object, "rewritten candidate object")
             summary["selector"] = paths.selector
             write_text(
-                paths.logs / "outliner-suffix.json",
+                paths.logs / OUTLINER_SUFFIX_LOG,
                 json.dumps(summary, indent=2, sort_keys=True) + "\n",
                 "outliner-suffix summary",
             )
@@ -3393,7 +3352,7 @@ def emit_candidate_object(
             remove_file(staged_obj, "candidate staged object", missing_ok=True)
 
     run_checked(
-        obj_argv,
+        tuple(obj_argv),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
@@ -3525,17 +3484,25 @@ def link_candidate(
     production_flags: bool = False,
     enable_outliner_suffix: bool = True,
 ) -> pathlib.Path:
+    """Generate and link the candidate. A link that fails after outliner
+    suffix sharing applied is redone without it inside the same zeroext-i16
+    attempt, so that failure never discards the zeroext-i16 module."""
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
     toolchain.platform.prepare_candidate_bitcode(toolchain, paths)
 
-    def build(candidate: PipelinePaths) -> pathlib.Path:
+    def build_with(candidate: PipelinePaths, enable_suffix: bool) -> pathlib.Path:
         return _link_prepared_candidate(
             toolchain,
             candidate,
             require_release_safe_evidence,
             production_flags,
-            enable_outliner_suffix=enable_outliner_suffix,
+            enable_outliner_suffix=enable_suffix,
         )
+
+    def build(candidate: PipelinePaths) -> pathlib.Path:
+        if not enable_outliner_suffix:
+            return build_with(candidate, False)
+        return run_with_outliner_suffix_fallback(candidate, lambda enable: build_with(candidate, enable))
 
     if paths.selector == "fx" or production_flags:
         return run_with_zeroext_i16(toolchain, paths, build)
