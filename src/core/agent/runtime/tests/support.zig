@@ -991,6 +991,8 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_messages: []const []const u8 = &.{},
     /// Who wrote the fake's steering messages.
     steering_author: worker_runtime.MessageAuthor = .user,
+    /// The fake's steering messages are live steering corrections, numbered from 1 in order.
+    steering_corrections: bool = false,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
     /// The steering at `steering_take_at` cannot join the turn, as a
@@ -1508,7 +1510,11 @@ pub const FakeAgentRuntimeDeps = struct {
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
         self.texts_at_steering_take = self.texts.items.len;
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
-        for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
+        for (source, messages, 1..) |text, *copy, input| copy.* = .{
+            .text = try arena.dupe(u8, text),
+            .author = self.steering_author,
+            .correction = if (self.steering_corrections) .{ .input = input } else null,
+        };
         return .{ .continue_turn = messages };
     }
 
