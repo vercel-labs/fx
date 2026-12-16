@@ -18,6 +18,7 @@ import {
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { completion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
 import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -3516,6 +3517,86 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       await session!.kill();
       session = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  for (const cancel of [false, true]) test(
+    `Chat Completions counts tool arguments before ${cancel ? "cancellation" : "execution"}`,
+    async () => {
+      let stream!: ReadableStreamDefaultController<Uint8Array>;
+      const encoder = new TextEncoder();
+      const send = (data: unknown) => stream.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+      const sendDelta = (delta: unknown) => send({ choices: [{ index: 0, delta }] });
+      const fixture = createConfiguredProviderFixture(body => {
+        if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "EDIT_FINISHED");
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { stream = controller; },
+        }), { headers: { "content-type": "text/event-stream" } });
+      });
+      const stderrPath = join(fixture.home, "stderr");
+      const path = join(fixture.workspace, "a");
+      // The edit spans 512 ASCII bytes. Repeating it would insert the suffix twice.
+      const edit = { path: "a", old_string: "@", new_string: "@" + "x".repeat(466) };
+      const args = JSON.stringify(edit);
+      const read = JSON.stringify({ path: "a" });
+      let tui: TmuxSession | undefined;
+      try {
+        writeFileSync(path, "@");
+        tui = await TmuxSession.create({
+          cwd: fixture.workspace, stderrPath,
+          env: { ...fixture.env, FX_DISABLE_KEYCHAIN: "1", FX_PERMISSION_MODE: "full-access" },
+        });
+        await tui.waitForComposer(TIMEOUT);
+        await tui.sendText("Read and edit a.");
+        await waitForCondition(() => !!stream, "Chat Completions request");
+        sendDelta({ reasoning_content: "r".repeat(args.length) });
+        await tui.waitForText(/Thinking .*↓128\)/, TIMEOUT);
+
+        const waitForCount = async (count: number) => {
+          const pane = await tui!.waitForPane(value => (quietToolPayloadOutputTokens(value) ?? 0) >= count, TIMEOUT);
+          expect(quietToolPayloadOutputTokens(pane)).toBe(count);
+          expect(readFileSync(path, "utf8")).toBe("@");
+          expect(fixture.requests).toHaveLength(1);
+        };
+        // Each half adds 64 tokens, with a three-token read between them.
+        sendDelta({ tool_calls: [{ index: 1, type: "function", function: { name: "edit_file", arguments: args.slice(0, 256) } }] });
+        await waitForCount(192);
+        sendDelta({ tool_calls: [{ index: 0, id: "read", type: "function", function: { name: "read_file", arguments: read } }] });
+        await waitForCount(195);
+        if (cancel) {
+          await tui.sendInterruptEscapePair(TIMEOUT);
+          await tui.waitForText("Cancelled · What can fx do differently?", TIMEOUT);
+          expect(fixture.requests).toHaveLength(1);
+          expect(readFileSync(path, "utf8")).toBe("@");
+        } else {
+          sendDelta({ tool_calls: [{ index: 1, id: "edit", function: { arguments: args.slice(256) } }] });
+          await waitForCount(259);
+          send({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+          send({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 7, total_tokens: 27 } });
+          stream.enqueue(encoder.encode("data: [DONE]\n\n"));
+          stream.close();
+
+          const pane = await tui.waitForReplyAndTurnEnd("EDIT_FINISHED", TIMEOUT);
+          // The provider reported seven tokens for the tools and three for the reply.
+          expect(pane).toContain("↓10)");
+          expect(fixture.requests).toHaveLength(2);
+          const messages = fixture.requests[1]!.body.messages;
+          expect(messages.find((m: any) => m.role === "assistant").tool_calls).toEqual([
+            { id: "read", type: "function", function: { name: "read_file", arguments: read } },
+            { id: "edit", type: "function", function: { name: "edit_file", arguments: args } },
+          ]);
+          expect(messages.filter((m: any) => m.role === "tool").map((m: any) => m.tool_call_id)).toEqual(["read", "edit"]);
+          expect(readFileSync(path, "utf8")).toBe(edit.new_string);
+        }
+        await tui.sendText("/quit");
+        await tui.waitForSessionEnd(TIMEOUT);
+        expect(tui.recordedExitStatus()).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        await tui?.kill();
+        fixture.close();
+      }
     },
     TIMEOUT * 2,
   );

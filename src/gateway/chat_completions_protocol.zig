@@ -869,6 +869,7 @@ const Deltas = struct {
     /// This chunk holds the reply's first reasoning text or detail.
     reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
+    tool_input: []const []const u8 = &.{},
 };
 
 const Tool = struct {
@@ -895,6 +896,7 @@ pub const Reducer = struct {
     requested_model: []const u8,
     call_ids: tool_call_ids.ReplyIds,
     tools: std.ArrayList(Tool) = .empty,
+    tool_input: std.ArrayList([]const u8) = .empty,
     content: std.ArrayList(u8) = .empty,
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
@@ -928,6 +930,7 @@ pub const Reducer = struct {
         self.call_ids.deinit();
         for (self.tools.items) |*tool| tool.deinit(self.alloc);
         self.tools.deinit(self.alloc);
+        self.tool_input.deinit(self.alloc);
         self.content.deinit(self.alloc);
         for (&self.reasoning) |*part| part.bytes.deinit(self.alloc);
         self.reasoning_details.bytes.deinit(self.alloc);
@@ -1022,6 +1025,7 @@ pub const Reducer = struct {
             const refusal = try string(value);
             self.refusal_seen = self.refusal_seen or refusal.len != 0;
         }
+        self.tool_input.clearRetainingCapacity();
         if (non_null(delta, "tool_calls")) |value| try self.accept_tools(value);
         if (non_null(root, "usage")) |usage| try self.accept_usage(usage, non_null(choice, "finish_reason") != null);
         if (non_null(choice, "finish_reason")) |value| {
@@ -1033,6 +1037,7 @@ pub const Reducer = struct {
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
             .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
+            .tool_input = self.tool_input.items,
         };
     }
 
@@ -1166,7 +1171,14 @@ pub const Reducer = struct {
                     const fragment = try string(name_value);
                     try append_bounded(self.alloc, &tool.name, fragment, @min(max_name_bytes, self.limits.identity_bytes), error.IdentityTooLarge);
                 }
-                if (non_null(function, "arguments")) |arguments| try append_bounded(self.alloc, &tool.arguments, try string(arguments), self.limits.arguments_bytes, error.ArgumentsTooLarge);
+                if (non_null(function, "arguments")) |arguments| {
+                    const fragment = try string(arguments);
+                    if (fragment.len == 0) continue;
+                    const start = tool.arguments.items.len;
+                    try append_bounded(self.alloc, &tool.arguments, fragment, self.limits.arguments_bytes, error.ArgumentsTooLarge);
+                    // Each index occurs once per chunk, so later calls cannot move these bytes.
+                    try self.tool_input.append(self.alloc, tool.arguments.items[start..]);
+                }
             }
         }
     }
@@ -1410,6 +1422,10 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             if (deltas.content) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .content_delta = text });
+            }
+            for (deltas.tool_input) |fragment| {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                sink.emit(.{ .tool_input_delta = fragment });
             }
         }
         if (reducer.phase == .done) return reducer.finish(cancel_flag.load(.seq_cst));
@@ -2795,6 +2811,50 @@ test "chat completions owns fragmented interleaved tools and results independent
     try std.testing.expectEqual(types.ToolExecutionProvenance.fx_local, completion.tool_calls[1].provenance);
 }
 
+test "chat completions owns fragmented tool input and presents only new arguments in wire order" {
+    const wire =
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"read_file","arguments":"{\"path\":"}},{"index":0,"id":"first","function":{"name":"read_file","arguments":"{"}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"late","function":{"arguments":""}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"path\":\"a\"}"}},{"index":1,"function":{"arguments":"\"b\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const Observer = struct {
+        fragments: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+
+        fn emit(context: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (event != .tool_input_delta) {
+                self.failed = true;
+                return;
+            }
+            self.fragments.print(std.testing.allocator, "[{s}]", .{event.tool_input_delta}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var observer: Observer = .{};
+    defer observer.fragments.deinit(alloc);
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_tool_request(), .{}, .{ .context = &observer, .emit_fn = Observer.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+    try std.testing.expect(!observer.failed);
+    try std.testing.expectEqualStrings("[{\"path\":][{][\"path\":\"a\"}][\"b\"}]", observer.fragments.items);
+    const calls = result.completed.completion.tool_calls;
+    try std.testing.expectEqual(2, calls.len);
+    try std.testing.expectEqualStrings("late", calls[1].id);
+    try std.testing.expectEqualStrings("{\"path\":\"b\"}", calls[1].arguments_json);
+}
+
 test "chat completions returns unadvertised names and invalid arguments as sent" {
     // The tool loop and the permission reviewer decide what happens to these
     // calls, so the stream must not fail here.
@@ -3259,9 +3319,11 @@ test "chat completions cancellation poisons retained state and progress cannot e
     const Observer = struct {
         flag: *std.atomic.Value(bool),
         count: usize = 0,
+        tool_count: usize = 0,
         fn emit(context: *anyopaque, event: stream_provider.Event) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             if (event == .content_delta) self.count += 1;
+            if (event == .tool_input_delta) self.tool_count += 1;
             self.flag.store(true, .seq_cst);
         }
     };
@@ -3270,6 +3332,15 @@ test "chat completions cancellation poisons retained state and progress cannot e
     source = std.Io.Reader.fixed("data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n\n");
     try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &observer, .emit_fn = Observer.emit }, &cancelled, null));
     try std.testing.expectEqual(@as(usize, 1), observer.count);
+
+    cancelled.store(false, .seq_cst);
+    source = std.Io.Reader.fixed(
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}},{"index":1,"function":{"arguments":"{"}}]}}]}
+        \\
+        \\
+    );
+    try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_tool_request(), .{}, .{ .context = &observer, .emit_fn = Observer.emit }, &cancelled, null));
+    try std.testing.expectEqual(1, observer.tool_count);
 }
 
 fn test_allocation_paths(alloc: Allocator) !void {
