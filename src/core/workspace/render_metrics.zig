@@ -15,6 +15,8 @@ pub const Kind = enum {
     reset,
     redraw,
     resize,
+    /// The surface on top of the footer changed (`surface_frame.noteShownSurface`).
+    surface,
 };
 
 pub const Event = struct {
