@@ -13,10 +13,14 @@ const TailCapture = struct {
     calls: usize = 0,
     rules: usize = 0,
     last_events: usize = 0,
+    last_delta_bytes: usize = 0,
+    max_call_bytes: usize = 0,
+    staged_prefix: std.ArrayList(u8) = .empty,
     last_text: std.ArrayList(u8) = .empty,
     history: std.ArrayList([]u8) = .empty,
 
     fn deinit(self: *TailCapture) void {
+        self.staged_prefix.deinit(self.alloc);
         self.last_text.deinit(self.alloc);
         for (self.history.items) |entry| self.alloc.free(entry);
         self.history.deinit(self.alloc);
@@ -43,18 +47,33 @@ const TailCapture = struct {
         self.rules += 1;
     }
 
-    fn capture(raw: *anyopaque, alloc: std.mem.Allocator, events: []Event) !void {
+    fn capture(raw: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
         const self: *TailCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
-        self.last_events = events.len;
+        self.last_delta_bytes = update.prefix_delta.len;
+        var call_bytes: usize = update.prefix_delta.len;
+        switch (update.mode) {
+            .replace => self.staged_prefix.clearRetainingCapacity(),
+            .staged_start => {
+                self.staged_prefix.clearRetainingCapacity();
+                try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta);
+            },
+            .staged_extend => try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta),
+        }
+        self.last_events = update.events.len + @intFromBool(self.staged_prefix.items.len > 0);
         self.last_text.clearRetainingCapacity();
-        for (events) |event| switch (event) {
-            .text => |text| try self.last_text.appendSlice(self.alloc, text),
+        try self.last_text.appendSlice(self.alloc, self.staged_prefix.items);
+        for (update.events) |event| switch (event) {
+            .text => |text| {
+                call_bytes += text.len;
+                try self.last_text.appendSlice(self.alloc, text);
+            },
             else => {},
         };
+        if (call_bytes > self.max_call_bytes) self.max_call_bytes = call_bytes;
         try self.history.append(self.alloc, try self.alloc.dupe(u8, self.last_text.items));
-        // Freed only on success: on an error the events stay the stream's.
-        assistant_presentation.freeEventSlice(alloc, events);
+        // Freed only on success: on an error the update stays the stream's.
+        update.deinit(alloc);
     }
 
     fn unexpectedTable(_: *anyopaque, _: assistant_presentation.TablePayload) !void {
@@ -316,4 +335,221 @@ test "a live tail sink shows partial words and unfinished bold across staged and
 
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "ld**");
     try std.testing.expectEqualStrings("reading \x1b[1mbold\x1b[22m", capture_state.last_text.items);
+}
+
+fn formatFixedLine(buf: []u8, prefix: []const u8, number: usize, width: usize) []const u8 {
+    std.debug.assert(width <= buf.len and width >= 12);
+    const head = std.mem.print(buf, "{s}-{d:0>3} ", .{ prefix, number }) catch unreachable;
+    const fill_end = width - 1;
+    var i = head.len;
+    while (i < fill_end) : (i += 1) {
+        buf[i] = if ((i - head.len) % 5 == 4 and i + 1 < fill_end) ' ' else 'w';
+    }
+    buf[fill_end] = '\n';
+    return buf[0..width];
+}
+
+test "staged language preview keeps all 45x105 visible lines past 4 KiB and shows the next eligible chunk immediately" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var sink = capture_state.sink();
+    sink.open_line_preview = .live;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = sink,
+        .response_language_expected = .latin,
+        .response_language_hold_until_completion = true,
+    };
+    defer stream_ctx.deinit();
+
+    var all_input: std.ArrayList(u8) = .empty;
+    defer all_input.deinit(alloc);
+
+    var line_buf: [105]u8 = undefined;
+    for (1..46) |number| {
+        const line = formatFixedLine(&line_buf, "vis", number, 105);
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
+        try all_input.appendSlice(alloc, line);
+    }
+    try std.testing.expect(all_input.items.len > 4096);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expect(capture_state.last_text.items.len > 4096);
+    for (1..46) |number| {
+        var marker_buf: [8]u8 = undefined;
+        const marker = std.mem.print(&marker_buf, "vis-{d:0>3}", .{number}) catch unreachable;
+        try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, marker) != null);
+    }
+
+    const extra_eligible = "EXTRA_VISIBLE_45X105";
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, extra_eligible);
+    try all_input.appendSlice(alloc, extra_eligible);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_delta_bytes);
+    try std.testing.expect(capture_state.max_call_bytes <= 128);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "vis-001") != null);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "vis-045") != null);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "EXTRA_VISIBLE_45X105") != null);
+
+    const calls_before_empty = capture_state.calls;
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "");
+    try std.testing.expectEqual(calls_before_empty, capture_state.calls);
+
+    try stream_ctx.accept_staged_response_language();
+    try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+    try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_events);
+
+    var baseline_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer baseline_hooks.deinit();
+    var baseline_deps = baseline_hooks.deps();
+    var baseline_capture = TailCapture{ .alloc = alloc };
+    defer baseline_capture.deinit();
+    var baseline_ctx = StreamChunkContext{
+        .hooks = &baseline_deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = baseline_capture.sink(),
+    };
+    defer baseline_ctx.deinit();
+    runtime_assistant_stream.onStreamContentChunk(&baseline_ctx, all_input.items);
+    try runtime_assistant_stream.flushAssistantStream(&baseline_ctx);
+    try runtime_assistant_stream.finishAssistantTail(&baseline_ctx);
+
+    var staged_joined: std.ArrayList(u8) = .empty;
+    defer staged_joined.deinit(alloc);
+    for (hooks.texts.items) |span| try staged_joined.appendSlice(alloc, span);
+
+    var baseline_joined: std.ArrayList(u8) = .empty;
+    defer baseline_joined.deinit(alloc);
+    for (baseline_hooks.texts.items) |span| try baseline_joined.appendSlice(alloc, span);
+
+    try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, staged_joined.items, "vis-001"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, staged_joined.items, "EXTRA_VISIBLE_45X105"));
+}
+
+test "staged language preview stays current past 4 KiB while active language probe is undecided, and rejection clears without commit" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var sink = capture_state.sink();
+    sink.open_line_preview = .live;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = sink,
+        .response_language_expected = .latin,
+        .response_language_hold_until_completion = false,
+    };
+    defer stream_ctx.deinit();
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "```txt\n");
+    var line_buf: [52]u8 = undefined;
+    var raw_bytes: usize = 7;
+    for (1..86) |number| {
+        const line = std.mem.print(&line_buf, "code-{d:0>3} 1234567890 1234567890 1234567890 123456789\n", .{number}) catch unreachable;
+        try std.testing.expectEqual(@as(usize, 52), line.len);
+        raw_bytes += line.len;
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
+    }
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "```\n");
+    raw_bytes += 4;
+    try std.testing.expect(raw_bytes > 4096);
+    try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expect(capture_state.last_text.items.len > 4096);
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "probe-active-next");
+    try std.testing.expect(stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "code-001") != null);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "probe-active-next") != null);
+
+    stream_ctx.drop_staged_response_language_candidate();
+    try std.testing.expect(!stream_ctx.holdsTextForLanguageCheck());
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), capture_state.last_events);
+
+    try stream_ctx.beginRecoveryAttempt();
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Retry English reply.\n");
+    try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+    try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
+    try std.testing.expect(stream_ctx.response_language_accepted);
+
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    for (hooks.texts.items) |span| try committed.appendSlice(alloc, span);
+    try std.testing.expectEqualStrings("Retry English reply.\n", committed.items);
+    try std.testing.expect(std.mem.find(u8, committed.items, "code-001") == null);
+    try std.testing.expect(std.mem.find(u8, committed.items, "probe-active-next") == null);
+}
+
+test "staged language preview preserves cancellation policy across long Latin and mismatched replies" {
+    const alloc = std.testing.allocator;
+
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = true,
+        };
+        defer stream_ctx.deinit();
+
+        var line_buf: [52]u8 = undefined;
+        for (1..251) |number| {
+            const line = formatFixedLine(&line_buf, "long", number, 52);
+            runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
+            try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, line[0..8]) != null);
+        }
+        try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "long-001") != null);
+        try std.testing.expectEqualStrings("", stream_ctx.accepted_source());
+        const cancelled_source = stream_ctx.interruption_source_or("");
+        try std.testing.expect(std.mem.startsWith(u8, cancelled_source, "long-001 "));
+        try std.testing.expect(std.mem.find(u8, cancelled_source, "long-250 ") != null);
+    }
+
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        var capture_state = TailCapture{ .alloc = alloc };
+        defer capture_state.deinit();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .semantic_presentation = capture_state.sink(),
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = false,
+        };
+        defer stream_ctx.deinit();
+
+        var line_buf: [96]u8 = undefined;
+        for (1..90) |number| {
+            const line = std.mem.print(&line_buf, "第{d:0>3}行：我会先检查锁文件和依赖清单配置。\n", .{number}) catch unreachable;
+            runtime_assistant_stream.onStreamContentChunk(&stream_ctx, line);
+            try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, line[0..9]) != null);
+        }
+        try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+        try std.testing.expectEqualStrings("", stream_ctx.accepted_source());
+        try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
+    }
 }

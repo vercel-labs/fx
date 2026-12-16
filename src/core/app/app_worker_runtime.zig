@@ -132,8 +132,8 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
-fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
-    assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+fn discardAssistantTail(_: *anyopaque, update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
+    update.deinit(std.heap.c_allocator);
 }
 fn discardContextCompaction(_: *anyopaque, _: worker_runtime.ContextCompaction) !void {}
 fn discardCredentialRefresh(_: *anyopaque, _: credentials.Credential) !CredentialEvent {
@@ -170,7 +170,7 @@ pub const WorkerEventHandlers = struct {
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
-    append_assistant_tail: *const fn (*anyopaque, []assistant_presentation.Event, i128) anyerror!void = discardAssistantTail,
+    append_assistant_tail: *const fn (*anyopaque, assistant_presentation.AssistantTailUpdate, i128) anyerror!void = discardAssistantTail,
     drain_assistant_text: *const fn (*anyopaque) anyerror!AssistantTextDrainResult,
     /// Holds a call's Ctrl+O line until the paced text before it is shown;
     /// false when nothing is pending and the line is written now.
@@ -997,11 +997,22 @@ pub fn Runtime(comptime App: type) type {
             try pushEvent(app, agent, .{ .assistant_presentation = .thematic_rule });
         }
 
-        pub fn pushAssistantTail(app: *App, agent: *AppAgent, events: []assistant_presentation.Event) !void {
-            try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = .{
-                .events = events,
-                .queued_ns = io_mod.nanoTimestamp(),
-            } } });
+        pub fn pushAssistantTail(app: *App, agent: *AppAgent, update: assistant_presentation.AssistantTailUpdate) !void {
+            const queued_ns = io_mod.nanoTimestamp();
+            if (update.mode == .replace) {
+                try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = .{
+                    .events = update.events,
+                    .queued_ns = queued_ns,
+                } } });
+                return;
+            }
+            var staged: assistant_presentation.StagedAssistantTail = .{
+                .mode = update.mode,
+                .queued_ns = queued_ns,
+                .prefix_delta = update.prefix_delta,
+                .events = update.events,
+            };
+            try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
         }
 
         pub fn pushCommandOutput(
@@ -1916,7 +1927,20 @@ pub fn Runtime(comptime App: type) type {
                             .assistant_tail => |tail| {
                                 if (!isSubagent(app, agent)) {
                                     drain_owns_current = false;
-                                    try handlers.append_assistant_tail(handlers.ctx, tail.events, tail.queued_ns);
+                                    try handlers.append_assistant_tail(handlers.ctx, .{ .events = tail.events }, tail.queued_ns);
+                                }
+                            },
+                            .staged_assistant_tail => |staged| {
+                                if (!isSubagent(app, agent)) {
+                                    drain_owns_current = false;
+                                    const update: assistant_presentation.AssistantTailUpdate = .{
+                                        .mode = staged.mode,
+                                        .prefix_delta = staged.prefix_delta,
+                                        .events = staged.events,
+                                    };
+                                    const queued_ns = staged.queued_ns;
+                                    std.heap.c_allocator.destroy(staged);
+                                    try handlers.append_assistant_tail(handlers.ctx, update, queued_ns);
                                 }
                             },
                             .attempt_start => {
