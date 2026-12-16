@@ -11669,7 +11669,7 @@ test "a recovered turn saves the rules it gathered when its first attempt's rule
         defer agent.deinit(alloc);
         var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, case.workspace_root));
         defer finalization.deinit();
-        try agent.sent_rules.take(alloc, "rules gathered now", &.{});
+        try agent.sent_rules.take(alloc, "rules gathered now", &.{}, null);
         try keepSentRules(arena, &agent, attempt, case.workspace_root, case.compaction_count, &finalization);
         const saved = finalization.saved_sent_rules.?;
         try std.testing.expectEqualStrings("rules gathered now", saved.instructions);

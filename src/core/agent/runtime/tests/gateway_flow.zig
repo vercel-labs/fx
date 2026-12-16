@@ -35,7 +35,6 @@ const cache_warmer = @import("../cache_warmer.zig");
 const session_usage = @import("../../../session_usage/session_usage.zig");
 
 const test_support = @import("support.zig");
-const runtime_agent = @import("../agent.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 const text_utils = @import("../../../shared/text_utils.zig");
 const recovery = @import("../../../recovery/recovery.zig");
