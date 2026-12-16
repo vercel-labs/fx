@@ -537,14 +537,7 @@ pub fn beginMutation(alloc: Allocator) !Mutation {
 pub fn beginCancellableMutation(alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
-    const ops: io_mod.LockOps = .{ .ctx = @constCast(cancel_flag), .try_lock = tryLockUnlessCancelled };
-    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, ops, storageBackend(), keychainBackend());
-}
-
-fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
-    const cancel_flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    return file.tryLock(io_mod.getIo(), .exclusive);
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, leased_lock.unlessCancelled(cancel_flag), storageBackend(), keychainBackend());
 }
 
 /// Like `beginMutation`, except on profile-file storage it returns null without

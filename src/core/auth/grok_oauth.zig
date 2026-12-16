@@ -387,9 +387,16 @@ pub fn runLogin(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
+    var sigint = login_flow.CliInterrupt.Scope.install(.{});
+    defer sigint.deinit();
     var stdin_code: StdinManualCodeReader = .{};
     defer stdin_code.deinit();
     while (true) {
+        if (sigint.caught() != .none) {
+            var saved = try login_flow.endOnInterrupt(&runtime, alloc);
+            saved.deinit(alloc);
+            return;
+        }
         if (try stdin_code.poll()) |code| {
             _ = try runtime.submitManualCode(alloc, code);
             stdin_code.clear();
@@ -405,7 +412,7 @@ pub fn runLogin(
                 return;
             },
             .failed => |err| return err,
-            .cancelled => return error.Cancelled,
+            .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.Cancelled,
         }
     }
 }

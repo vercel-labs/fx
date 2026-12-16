@@ -1223,6 +1223,20 @@ pub const SignInRuntime = struct {
         return cancelled;
     }
 
+    /// Whether `pollTransition` still has an end to report that a cancel can
+    /// no longer stop: the save passed its gate, or the sign-in already
+    /// published how it ended. After a cancel that returned false, the
+    /// caller keeps what that end needs, such as its screen, until then.
+    pub fn endComing(self: *const Self) bool {
+        const mutable = @constCast(self);
+        mutable.mutex.lockUncancelable(io_mod.getIo());
+        defer mutable.mutex.unlock(io_mod.getIo());
+        return switch (self.state) {
+            .saving, .succeeded, .failed => true,
+            .idle, .polling, .cancelled => false,
+        };
+    }
+
     /// For the owner's end, off the input loop: stops the sign-in, awaits
     /// every attempt, and drops the tokens nobody took.
     pub fn deinit(self: *Self, alloc: Allocator) void {
@@ -1272,24 +1286,9 @@ pub const SignInRuntime = struct {
     /// `deadline_ms` when one is given, and frees each one that did. Off the
     /// input loop: for the owner's end, the process's exit, and the CLI.
     pub fn awaitRetired(self: *Self, deadline_ms: ?i64) void {
-        const io = io_mod.getIo();
         var attempt = self.retired;
         while (attempt) |waiting| : (attempt = waiting.next) {
-            if (deadline_ms) |limit| {
-                while (!waiting.done.isSet()) {
-                    const left_ms = limit - io_mod.awakeMilliTimestamp();
-                    if (left_ms <= 0) break;
-                    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
-                    // A spurious wakeup also reports a timeout, so the clock decides.
-                    waiting.done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
-                        error.Timeout => {},
-                        error.Canceled => break,
-                    };
-                }
-                if (!waiting.done.isSet()) debug_trace.logf("auth", "sign-in attempt left running reason=exit_deadline", .{});
-            } else {
-                waiting.done.waitUncancelable(io);
-            }
+            if (!waitDone(&waiting.done, deadline_ms)) debug_trace.logf("auth", "sign-in attempt left running reason=exit_deadline", .{});
         }
         self.reapRetired();
     }
@@ -1314,21 +1313,7 @@ pub const SignInRuntime = struct {
         self.mutex.unlock(io);
         const attempt = ending orelse return;
         // Only the owner frees the current attempt, so it stays valid here.
-        if (deadline_ms) |limit| {
-            while (!attempt.done.isSet()) {
-                const left_ms = limit - io_mod.awakeMilliTimestamp();
-                if (left_ms <= 0) break;
-                const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
-                // A spurious wakeup also reports a timeout, so the clock decides.
-                attempt.done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => break,
-                };
-            }
-            if (!attempt.done.isSet()) debug_trace.logf("auth", "sign-in save left running reason=exit_deadline", .{});
-        } else {
-            attempt.done.waitUncancelable(io);
-        }
+        if (!waitDone(&attempt.done, deadline_ms)) debug_trace.logf("auth", "sign-in save left running reason=exit_deadline", .{});
     }
 
     /// Hands over the tokens of the sign-in that a failed completion dropped,
@@ -1761,6 +1746,27 @@ pub const SignInRuntime = struct {
         self.state_changed.broadcast(io_mod.getIo());
     }
 };
+
+/// Waits for an attempt's worker to set `done`, until the awake-clock time
+/// `deadline_ms` when one is given. Returns whether `done` is set.
+fn waitDone(done: *std.Io.Event, deadline_ms: ?i64) bool {
+    const io = io_mod.getIo();
+    const limit = deadline_ms orelse {
+        done.waitUncancelable(io);
+        return true;
+    };
+    while (!done.isSet()) {
+        const left_ms = limit - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) break;
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
+        // A spurious wakeup also reports a timeout, so the clock decides.
+        done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => break,
+        };
+    }
+    return done.isSet();
+}
 
 /// Whether the current attempt may still publish, and its save write: the
 /// sign-in still polls and no cancel came
@@ -2769,6 +2775,23 @@ fn waitBetweenPolls(
         remaining_ms -= slice_ms;
     }
     if (pollCancelled(deps)) return error.Cancelled;
+}
+
+/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
+/// saved is too late, so the sign-in's own end stands, and an interrupted
+/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// ToldMatchesSaved). Returns the saved sign-in's completion, which the
+/// caller owns, or `error.Interrupted`.
+pub fn endOnInterrupt(runtime: *SignInRuntime, alloc: Allocator) !SignInCompletion {
+    if (runtime.cancel(alloc)) return error.Interrupted;
+    // The cancel did not wait: a save that passed its gate still ends on its
+    // own, and its end is what fx reports.
+    runtime.awaitSave(null);
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| completion,
+        .failed => |err| err,
+        .none, .cancelled => error.Interrupted,
+    };
 }
 
 /// Ends a login wait when the terminal hung up, so fx exits 129 quietly
@@ -4168,12 +4191,19 @@ fn testDevice() oauth.DeviceAuthorization {
 }
 
 fn testTokenSet(alloc: Allocator) !oauth.TokenSet {
+    const access_token = try alloc.dupe(u8, "access");
+    errdefer alloc.free(access_token);
+    const refresh_token = try alloc.dupe(u8, "refresh");
+    errdefer alloc.free(refresh_token);
+    const scope = try alloc.dupe(u8, oauth.default_scope);
+    errdefer alloc.free(scope);
+    const token_type = try alloc.dupe(u8, "Bearer");
     return .{
-        .access_token = try alloc.dupe(u8, "access"),
-        .refresh_token = try alloc.dupe(u8, "refresh"),
+        .access_token = access_token,
+        .refresh_token = refresh_token,
         .expires_in = 3600,
-        .scope = try alloc.dupe(u8, oauth.default_scope),
-        .token_type = try alloc.dupe(u8, "Bearer"),
+        .scope = scope,
+        .token_type = token_type,
     };
 }
 
@@ -5628,9 +5658,10 @@ test "a save that ends after a cancel ends the sign-in cancelled and hands its t
     }
 }
 
-/// A save that waits for its store's lock until `release`, then passes its
-/// gate as a real store does.
-const LockWaitSave = struct {
+/// Tests only: a save that waits for its store's lock until `release`, then
+/// passes its gate as a real store does. With `wait_after_gate`, it passes
+/// the gate first and holds the sign-in in `.saving` until `release`.
+pub const LockWaitSave = struct {
     waiting: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
     entered: std.Io.Event = .unset,
@@ -5673,7 +5704,7 @@ const LockWaitSave = struct {
         _ = testing_event.setInTime(&self.finish_release);
     }
 
-    fn start(self: *LockWaitSave, runtime: *SignInRuntime, alloc: Allocator) !void {
+    pub fn start(self: *LockWaitSave, runtime: *SignInRuntime, alloc: Allocator) !void {
         try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
             .ctx = self,
             .poll = .{ .ctx = self, .poll_device_token = poll },
@@ -5787,6 +5818,57 @@ test "a cancel that came too late reports the saved login even when the save pub
     lock_wait.finish_release.set(io);
     thread.join();
     try std.testing.expectEqual(@as(?std.meta.Tag(SignInTransition), .succeeded), reporter.end);
+}
+
+test "a CLI Ctrl+C ends a running sign-in as interrupted, and reports a saved one that it came too late for" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // The save still waits for its store's lock: the sign-in ends interrupted.
+    {
+        var lock_wait: LockWaitSave = .{};
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        defer lock_wait.release.set(io_mod.getIo());
+        try lock_wait.start(&runtime, alloc);
+        try std.testing.expect(testing_event.setInTime(&lock_wait.waiting));
+        try std.testing.expectError(error.Interrupted, endOnInterrupt(&runtime, alloc));
+        lock_wait.release.set(io_mod.getIo());
+        runtime.awaitRetired(null);
+        try std.testing.expectEqual(@as(?bool, false), lock_wait.gate_let_in);
+        var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+        late.tokens.deinit(alloc);
+    }
+    // The save passed its gate: Ctrl+C waits for it and reports the saved login.
+    {
+        var lock_wait: LockWaitSave = .{ .wait_after_gate = true };
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        defer lock_wait.release.set(io_mod.getIo());
+        try lock_wait.start(&runtime, alloc);
+        try std.testing.expect(testing_event.setInTime(&lock_wait.entered));
+        // The save lands while Ctrl+C waits for it, or just before.
+        const Release = struct {
+            fn run(event: *std.Io.Event) void {
+                event.set(io_mod.getIo());
+            }
+        };
+        const thread = try std.Thread.spawn(.{}, Release.run, .{&lock_wait.release});
+        defer thread.join();
+        var saved = try endOnInterrupt(&runtime, alloc);
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved == .vercel);
+    }
+}
+
+test "an attempt's wait ends when its worker ends, or at the deadline while it runs" {
+    var done: std.Io.Event = .unset;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + 20;
+    try std.testing.expect(!waitDone(&done, deadline_ms));
+    try std.testing.expect(io_mod.awakeMilliTimestamp() >= deadline_ms);
+    // A deadline that already passed still sees an ended worker.
+    done.set(io_mod.getIo());
+    try std.testing.expect(waitDone(&done, deadline_ms));
+    try std.testing.expect(waitDone(&done, null));
 }
 
 test "a save writes only while the sign-in runs, and a failed save after a cancel ends as the cancel" {

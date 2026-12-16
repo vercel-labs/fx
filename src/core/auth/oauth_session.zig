@@ -219,11 +219,16 @@ pub fn refresh_deadline_ms(expires_at_ms: i64) i64 {
 
 const MutationLockProbe = struct {
     fx_dir: std.Io.Dir,
+    /// A sign-in's cancel flag, which ends the wait with `error.Cancelled`.
+    cancel_flag: ?*const std.atomic.Value(bool),
     signaled: bool = false,
 
     fn tryLock(raw_ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
-        const locked = try file.tryLock(io_mod.getIo(), .exclusive);
         const self: *MutationLockProbe = @ptrCast(@alignCast(raw_ctx.?));
+        const locked = if (self.cancel_flag) |flag|
+            try leased_lock.tryLockUnlessCancelled(flag, file)
+        else
+            try file.tryLock(io_mod.getIo(), .exclusive);
         if (!locked and !self.signaled) {
             signalE2ELockContention(self.fx_dir);
             self.signaled = true;
@@ -845,7 +850,9 @@ pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.S
         if (!gate.enter()) return error.Cancelled;
         return mutation.save(alloc, session);
     }
-    var mutation = try beginMutation();
+    // The sign-in's cancel ends the lock wait
+    // (`tests/tla/gemini_auth/GoogleSignInCancel.tla` CancelStopsLockWait).
+    var mutation = try beginMutation(gate.cancel_flag);
     defer mutation.deinit();
     if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, session);
@@ -856,14 +863,14 @@ pub fn beginExistingMutation() !?Mutation {
         return @as(?Mutation, HostMutation.init(js_host_auth.oauth_session_store));
     }
     if (storageBackend() == .macos_keychain) {
-        return @as(?Mutation, beginMutation() catch |err| return session_presence.storageError(auth_file_name, err));
+        return @as(?Mutation, beginMutation(null) catch |err| return session_presence.storageError(auth_file_name, err));
     }
     return beginExistingNativeMutation() catch |err| return session_presence.storageError(auth_file_name, err);
 }
 
 fn beginExistingNativeMutation() !?Mutation {
     const fx_dir = (try openExistingNativeFxDir()) orelse return null;
-    return @as(?Mutation, try lockMutation(fx_dir));
+    return @as(?Mutation, try lockMutation(fx_dir, null));
 }
 
 /// The fx profile folder, null when it does not exist.
@@ -932,7 +939,8 @@ fn loadKeychainWithoutProfile(alloc: Allocator) !?Session {
     };
 }
 
-fn beginMutation() !Mutation {
+/// `cancel_flag`, when given, ends the wait for the fx login lock.
+fn beginMutation(cancel_flag: ?*const std.atomic.Value(bool)) !Mutation {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     var home_dir = io_mod.VerifiedDir{
         .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
@@ -940,11 +948,11 @@ fn beginMutation() !Mutation {
     defer home_dir.close();
 
     const fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
-    return lockMutation(fx_dir);
+    return lockMutation(fx_dir, cancel_flag);
 }
 
-fn lockMutation(open_fx_dir: io_mod.VerifiedDir) !Mutation {
-    var probe = MutationLockProbe{ .fx_dir = open_fx_dir.dir };
+fn lockMutation(open_fx_dir: io_mod.VerifiedDir, cancel_flag: ?*const std.atomic.Value(bool)) !Mutation {
+    var probe = MutationLockProbe{ .fx_dir = open_fx_dir.dir, .cancel_flag = cancel_flag };
     return lockMutationWithOps(open_fx_dir, mutation_lock_wait_ms, .{
         .ctx = &probe,
         .try_lock = MutationLockProbe.tryLock,
@@ -2028,6 +2036,61 @@ test "OAuth session mutation lock serializes independent handles" {
             .{},
         ),
     );
+}
+
+/// Far below the 17 s lock wait, and far above its 10 ms tries.
+const cancel_ends_lock_wait_within_ms: u32 = 2_000;
+
+test "a cancel ends a sign-in save's wait for the fx login lock, and the save writes nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    // Another fx holds the fx login lock, so the save waits for it. It lets
+    // go before the save's thread is joined on every way out.
+    var other_fx = try beginMutation(null);
+    var other_fx_holds = true;
+    defer if (other_fx_holds) other_fx.deinit();
+    var save_waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    const Save = struct {
+        gate: save_gate.TestGate = .{},
+        result: anyerror!void = {},
+        returned: std.Io.Event = .unset,
+
+        fn run(self: *@This(), session: Session) void {
+            self.result = saveNewSessionGated(std.testing.allocator, session, self.gate.gate());
+            self.returned.set(io_mod.getIo());
+        }
+    };
+    var session = try parse(alloc, test_session_json);
+    defer session.deinit(alloc);
+    var save: Save = .{};
+    const thread = try std.Thread.spawn(.{}, Save.run, .{ &save, session });
+    var joined = false;
+    defer if (!joined) {
+        other_fx.deinit();
+        other_fx_holds = false;
+        thread.join();
+    };
+    try std.testing.expect(testing_event.setInTime(&save_waits));
+
+    // The person cancels the sign-in while the other fx keeps the lock.
+    save.gate.cancel.store(true, .seq_cst);
+    const ended_while_held = testing_event.setWithin(&save.returned, cancel_ends_lock_wait_within_ms);
+    other_fx.deinit();
+    other_fx_holds = false;
+    thread.join();
+    joined = true;
+    try std.testing.expect(ended_while_held);
+    try std.testing.expectError(error.Cancelled, save.result);
+    try std.testing.expect(!save.gate.entered.load(.seq_cst));
+    try std.testing.expect((try load(alloc)) == null);
 }
 
 test "the fx login lock records each wait it makes, and none for a lock it only tries" {

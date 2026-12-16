@@ -189,7 +189,9 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         /// login's lock, and returns `error.Cancelled` when it does not.
         pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
             if (comptime host_target.is_wasm) return unavailable;
-            var mutation = try beginMutation();
+            // The sign-in's cancel ends the lock wait
+            // (`tests/tla/gemini_auth/GoogleSignInCancel.tla` CancelStopsLockWait).
+            var mutation = try beginMutation(leased_lock.unlessCancelled(gate.cancel_flag));
             defer mutation.deinit();
             if (!gate.enter()) return error.Cancelled;
             try mutation.save(alloc, session);
@@ -207,10 +209,11 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 error.FileNotFound => return null,
                 else => return session_presence.storageError(spec.auth_file_name, err),
             };
-            return try lockMutation(fx_dir);
+            return try lockMutation(fx_dir, .{});
         }
 
-        fn beginMutation() !Mutation {
+        /// `ops` tries the lock, such as one whose wait a cancel ends.
+        fn beginMutation(ops: io_mod.LockOps) !Mutation {
             const home = io_mod.homeDir() orelse return error.HomeNotSet;
             var home_dir = io_mod.VerifiedDir{
                 .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| return session_presence.storageError(spec.auth_file_name, err),
@@ -218,10 +221,10 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             defer home_dir.close();
 
             const fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
-            return lockMutation(fx_dir);
+            return lockMutation(fx_dir, ops);
         }
 
-        fn lockMutation(open_fx_dir: io_mod.VerifiedDir) !Mutation {
+        fn lockMutation(open_fx_dir: io_mod.VerifiedDir, ops: io_mod.LockOps) !Mutation {
             var fx_dir = open_fx_dir;
             errdefer fx_dir.close();
             const taken = leased_lock.acquire(
@@ -229,7 +232,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 spec.mutation_lock_file_name,
                 io_mod.awakeMilliTimestamp(),
                 mutation_lock_wait_ms,
-                .{},
+                ops,
                 "auth",
                 spec.trace_label ++ " login",
             ) catch |err| return session_presence.storageError(spec.auth_file_name, err);
@@ -318,6 +321,65 @@ const TestStore = Store(.{
     .mutation_lock_file_name = "test-auth.lock",
     .trace_label = "Test",
 }, error.InvalidTestAuthSession, error.TestOAuthUnavailable);
+
+/// Far below the 17 s lock wait, and far above its 10 ms tries.
+const cancel_ends_lock_wait_within_ms: u32 = 2_000;
+
+test "a cancel ends a subscription sign-in save's wait for its login lock, and the save writes nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const testing_event = @import("../shared/testing_event.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    // Another fx holds the login's lock, so the save waits for it. It lets
+    // go before the save's thread is joined on every way out.
+    var other_fx = try TestStore.beginMutation(.{});
+    var other_fx_holds = true;
+    defer if (other_fx_holds) other_fx.deinit();
+    var save_waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    const Save = struct {
+        gate: save_gate.TestGate = .{},
+        result: anyerror!void = {},
+        returned: std.Io.Event = .unset,
+
+        fn run(self: *@This(), session: TestStore.Session) void {
+            self.result = TestStore.saveNewSessionGated(std.testing.allocator, session, self.gate.gate());
+            self.returned.set(io_mod.getIo());
+        }
+    };
+    const session: TestStore.Session = .{
+        .access_token = @constCast(@as([]const u8, "access")),
+        .refresh_token = @constCast(@as([]const u8, "refresh")),
+        .expires_at_ms = 1234,
+        .account_id = @constCast(@as([]const u8, "acct_123")),
+    };
+    var save: Save = .{};
+    const thread = try std.Thread.spawn(.{}, Save.run, .{ &save, session });
+    var joined = false;
+    defer if (!joined) {
+        other_fx.deinit();
+        other_fx_holds = false;
+        thread.join();
+    };
+    try std.testing.expect(testing_event.setInTime(&save_waits));
+
+    // The person cancels the sign-in while the other fx keeps the lock.
+    save.gate.cancel.store(true, .seq_cst);
+    const ended_while_held = testing_event.setWithin(&save.returned, cancel_ends_lock_wait_within_ms);
+    other_fx.deinit();
+    other_fx_holds = false;
+    thread.join();
+    joined = true;
+    try std.testing.expect(ended_while_held);
+    try std.testing.expectError(error.Cancelled, save.result);
+    try std.testing.expect(!save.gate.entered.load(.seq_cst));
+    try std.testing.expect((try TestStore.load(alloc)) == null);
+}
 
 test "subscription auth session round trips without exposing token fields to structure" {
     const alloc = std.testing.allocator;

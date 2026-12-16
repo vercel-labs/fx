@@ -3371,9 +3371,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return false;
             const picker = app.auth.pickerView();
             if (!picker.active) return false;
-            cancelPromptRetryAfterAuth(app, agent);
             if (picker.stage == .root and picker.include_skip) app.auth.skipOnboarding();
-            return app.auth.popPickerStage(app.alloc);
+            return app_auth_runtime.Runtime(App).cancelAndPopPickerStage(app, agent);
         }
 
         fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
@@ -7771,6 +7770,37 @@ test "app_input_runtime Escape closes auth picker without arming composer clear"
     try std.testing.expect(!app.auth.pickerView().active);
     try std.testing.expect(!app.prompt_retry_after_auth);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+}
+
+test "app_input_runtime Escape while a sign-in's save is in flight keeps the sign-in and the prompt that waits for it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const login_flow = @import("../auth/login_flow.zig");
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var held: login_flow.LockWaitSave = .{ .wait_after_gate = true };
+    defer held.release.set(io_mod.getIo());
+    try held.start(&app.auth.sign_in_flow, alloc);
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    app.auth.sign_in_source = .fx_login;
+    try std.testing.expect(@import("../shared/testing_event.zig").setInTime(&held.entered));
+    app.prompt_retry_after_auth = true;
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
+
+    // The save still writes, so its end decides; the prompt waits for it.
+    try std.testing.expect(app.auth.signInEntryActive());
+    try std.testing.expect(app.prompt_retry_after_auth);
+    held.release.set(io_mod.getIo());
+    try app.auth.sign_in_flow.awaitEndForTest(5_000);
+    switch (app.auth.pollSignInTransition(alloc)) {
+        .succeeded => |completion| {
+            var owned = completion;
+            owned.deinit(alloc);
+        },
+        else => return error.TestExpectedSucceededSignIn,
+    }
 }
 
 test "app_input_runtime onboarding Escape skips setup for the session" {

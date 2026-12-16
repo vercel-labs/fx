@@ -568,7 +568,7 @@ pub fn runLoginWithOptions(
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.caught() != .none) return endOnInterrupt(&runtime, alloc);
+        if (sigint.caught() != .none) return connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -595,22 +595,6 @@ pub fn runLoginWithOptions(
             .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.GoogleAccessDenied,
         }
     }
-}
-
-/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
-/// saved is too late, so the sign-in's own end stands, and an interrupted
-/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
-/// ToldMatchesSaved). Returns the connected email, owned by the caller.
-fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
-    if (runtime.cancel(alloc)) return error.Interrupted;
-    // The cancel did not wait: a save that passed its gate still ends on its
-    // own, and its end is what fx reports.
-    runtime.awaitSave(null);
-    return switch (runtime.pollTransition(alloc)) {
-        .succeeded => |completion| connectedEmail(alloc, completion),
-        .failed => |err| err,
-        .none, .cancelled => error.Interrupted,
-    };
 }
 
 /// The email of a sign-in's completion, owned by the caller. Frees `completion`.
@@ -2154,7 +2138,7 @@ test "a Ctrl+C after the Google login was saved reports the saved login" {
     // The save landed and the worker returned before the Ctrl+C.
     try runtime.awaitEndForTest(5_000);
 
-    const email = try endOnInterrupt(&runtime, alloc);
+    const email = try connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
     defer alloc.free(email);
     try testing.expectEqualStrings("save-wait@example.com", email);
     var saved = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedLogin;

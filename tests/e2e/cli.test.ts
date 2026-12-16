@@ -4653,6 +4653,208 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  /** Holds lock file `name` in `home`'s profile from another process, as another fx would, until `release`. */
+  async function holdProfileLock(home: string, name: string): Promise<{ release: () => Promise<void> }> {
+    const script = [
+      "import fcntl, sys",
+      "held = open(sys.argv[1], 'a+')",
+      "fcntl.flock(held.fileno(), fcntl.LOCK_EX)",
+      "print('locked', flush=True)",
+      "sys.stdin.read()",
+    ].join("\n");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    const lockPath = join(home, ".fx", name);
+    // fx uses only a private lock file, so the holder opens one fx would make.
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    const holder = Bun.spawn(["python3", "-c", script, lockPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const { value } = await holder.stdout.getReader().read();
+    if (!new TextDecoder().decode(value).includes("locked")) {
+      throw new Error(`lock holder failed: ${await new Response(holder.stderr).text()}`);
+    }
+    let released = false;
+    return {
+      async release() {
+        if (released) return;
+        released = true;
+        holder.stdin.end();
+        await holder.exited;
+      },
+    };
+  }
+
+  /** Logs each page fx opens with `open` or `xdg-open` to the returned file, from a bin folder in `home`. */
+  function logOpenedPages(home: string): { bin: string; opened: string } {
+    const bin = join(home, "opener-bin");
+    mkdirSync(bin, { recursive: true });
+    const opened = join(home, "opened.log");
+    for (const name of ["open", "xdg-open"]) {
+      writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\nexit 0\n`);
+      chmodSync(join(bin, name), 0o700);
+    }
+    return { bin, opened };
+  }
+
+  /** Starts fx with `argv` and only the names in `own` set, and stdio piped. */
+  function spawnSignIn(argv: string[], home: string, own: Record<string, string | undefined>) {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(fxChildEnv(own))) {
+      if (value !== undefined) env[key] = value;
+    }
+    return bunSpawnFx(argv, { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  }
+
+  /** How long fx may take to exit after Ctrl+C: a lock wait checks the cancel every 10 ms. */
+  const CTRL_C_EXIT_BOUND_MS = 2_000;
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login codex Ctrl+C while its save waits on chatgpt-auth.lock exits 130 at once, saves no login, and keeps the tokens to revoke",
+    async () => {
+      const home = createIsolatedTestHome();
+      const claims = Buffer.from(JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_cli" },
+      })).toString("base64url");
+      const codex = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/oauth/authorize") {
+            const callback = new URL(url.searchParams.get("redirect_uri")!.replace("localhost", "127.0.0.1"));
+            callback.searchParams.set("code", "codex-code");
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(callback.toString(), 302);
+          }
+          if (url.pathname === "/token") {
+            return Response.json({ access_token: `header.${claims}.signature`, refresh_token: "codex-granted-refresh", expires_in: 3600 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${codex.port}`;
+      const { bin, opened } = logOpenedPages(home);
+      // Another fx holds the Codex login's lock, so the sign-in's save waits for it.
+      const otherFx = await holdProfileLock(home, "chatgpt-auth.lock");
+      const tracePath = join(home, "trace.log");
+      const fx = spawnSignIn(["login", "codex"], home, {
+        HOME: home,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        TERM: "xterm-256color",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_NO_OPEN_BROWSER: undefined,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "auth",
+        FX_TEST_CHATGPT_ISSUER_URL: base,
+        FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+        FX_TEST_CHATGPT_REVOKE_URL: `${base}/revoke`,
+      });
+      const stdout = new Response(fx.stdout).text();
+      try {
+        const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+        await pollUntil(home, openedLine, 6000, "fx to open the Codex sign-in page");
+        // The browser follows the page to fx's callback, which answers only after the save ends.
+        fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+        const saveWaits = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("ChatGPT login lock waiting");
+        await pollUntil(home, saveWaits, 6000, "the save to wait on chatgpt-auth.lock");
+
+        // The person presses Ctrl+C; the other fx keeps the lock.
+        const pressedAt = Date.now();
+        fx.kill("SIGINT");
+        const code = await Promise.race([fx.exited, Bun.sleep(CTRL_C_EXIT_BOUND_MS).then(() => null)]);
+        expect(code, `fx did not exit within ${CTRL_C_EXIT_BOUND_MS} ms of Ctrl+C`).not.toBeNull();
+        expect(Date.now() - pressedAt).toBeLessThan(CTRL_C_EXIT_BOUND_MS);
+        // fx ended the sign-in itself, rather than the signal killing it.
+        expect(fx.signalCode).toBeNull();
+        expect(code).toBe(130);
+        expect(await stdout).not.toContain("Signed in");
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
+        // OpenAI granted the login, so fx keeps its refresh token to revoke at the next start.
+        expect(readFileSync(join(home, ".fx", "chatgpt-revocations.json"), "utf8")).toContain("codex-granted-refresh");
+      } finally {
+        fx.kill("SIGKILL");
+        await otherFx.release();
+        codex.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const argv of [["login", "grok"], ["provider", "grok"]]) test(
+    `fx ${argv.join(" ")} Ctrl+C after the grant exits 130, saves no login, and keeps the tokens to revoke`,
+    async () => {
+      const home = createIsolatedTestHome();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let userinfoAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { userinfoAsked = resolve; });
+      const grok = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${grok.port}`;
+          if (url.pathname.endsWith("/authorize")) {
+            const callback = new URL(url.searchParams.get("redirect_uri")!);
+            callback.searchParams.set("code", "grok-code");
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(callback.toString(), 302);
+          }
+          if (url.pathname === "/token") {
+            return Response.json({ access_token: "grok-granted-access", refresh_token: "grok-granted-refresh", expires_in: 3600 });
+          }
+          if (url.pathname === "/userinfo") {
+            // xAI granted the tokens; fx asks for the account while the person presses Ctrl+C.
+            userinfoAsked();
+            await held;
+            return Response.json({ sub: "acct_grok_cli" });
+          }
+          return Response.json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token` });
+        },
+      });
+      const { bin, opened } = logOpenedPages(home);
+      const fx = spawnSignIn(argv, home, {
+        HOME: home,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        TERM: "xterm-256color",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_NO_OPEN_BROWSER: undefined,
+        FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grok.port}`,
+        FX_TEST_GROK_TOKEN_URL: `http://127.0.0.1:${grok.port}/token`,
+        FX_TEST_GROK_USERINFO_URL: `http://127.0.0.1:${grok.port}/userinfo`,
+      });
+      const stdout = new Response(fx.stdout).text();
+      try {
+        const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+        await pollUntil(home, openedLine, 6000, "fx to open the Grok sign-in page");
+        fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+        await asked;
+
+        const pressedAt = Date.now();
+        fx.kill("SIGINT");
+        const code = await Promise.race([fx.exited, Bun.sleep(CTRL_C_EXIT_BOUND_MS).then(() => null)]);
+        expect(code, `fx did not exit within ${CTRL_C_EXIT_BOUND_MS} ms of Ctrl+C`).not.toBeNull();
+        expect(Date.now() - pressedAt).toBeLessThan(CTRL_C_EXIT_BOUND_MS);
+        // fx ended the sign-in itself, rather than the signal killing it.
+        expect(fx.signalCode).toBeNull();
+        expect(code).toBe(130);
+        expect(await stdout).not.toContain("Signed in");
+        expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(false);
+        // xAI granted the login, so fx keeps its refresh token to revoke at the next start.
+        expect(readFileSync(join(home, ".fx", "grok-revocations.json"), "utf8")).toContain("grok-granted-refresh");
+      } finally {
+        release();
+        fx.kill("SIGKILL");
+        grok.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   // FXC-4585: a terminal whose paste mode is on sends a pasted code between
   // its markers; fx reads the code without them.
   test(
