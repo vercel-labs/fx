@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import random
 import shutil
+import struct
 import subprocess
 import tempfile
 import types
@@ -319,6 +321,7 @@ _cold_alias = _cold_internal
         platform = types.SimpleNamespace(
             prepare_candidate_bitcode=lambda _t, _p: None,
             candidate_object_flags=lambda _p: (),
+            candidate_link_accepts_branch_addends=lambda _p: True,
             link_candidate_binary=lambda _t, p: actions.append(p.profile_use_object.read_bytes().decode()),
         )
         tc = Toolchain(
@@ -338,15 +341,12 @@ _cold_alias = _cold_internal
 
     def test_downstream_fallback_rebuilds_once_and_propagates_cancellation(self) -> None:
         paths = PipelinePaths.create(self.root / "fb")
-        (paths.logs / "outliner-suffix.json").write_text(
-            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 10}) + "\n",
-            encoding="utf-8",
-        )
         calls: list[bool] = []
 
         def flaky(enable: bool) -> str:
             calls.append(enable)
             if enable:
+                _applied_record(paths.logs)
                 raise PgsoError("apple ld rejected addend")
             return "recovered"
 
@@ -357,14 +357,11 @@ _cold_alias = _cold_internal
         self.assertFalse(rec["applied"])
         self.assertIn("apple ld rejected addend", rec["fallback_reason"])
 
-        (paths.logs / "outliner-suffix.json").write_text(
-            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 10}) + "\n",
-            encoding="utf-8",
-        )
         cancel_calls: list[bool] = []
 
         def cancelled(enable: bool) -> str:
             cancel_calls.append(enable)
+            _applied_record(paths.logs)
             raise PipelineCancelled("stopped")
 
         with self.assertRaises(PipelineCancelled):
@@ -758,7 +755,10 @@ OUTLINED_FUNCTION_31:
                     target="aarch64-linux",
                     llc=pathlib.Path("/usr/bin/llc"),
                     llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
-                    platform=types.SimpleNamespace(candidate_object_flags=lambda _p: ()),
+                    platform=types.SimpleNamespace(
+                        candidate_object_flags=lambda _p: (),
+                        candidate_link_accepts_branch_addends=lambda _p: True,
+                    ),
                 )
                 seen_argv: list[tuple[str, ...]] = []
 
@@ -796,7 +796,10 @@ OUTLINED_FUNCTION_31:
                     target="aarch64-linux",
                     llc=pathlib.Path("/usr/bin/llc"),
                     llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
-                    platform=types.SimpleNamespace(candidate_object_flags=lambda _p: ()),
+                    platform=types.SimpleNamespace(
+                        candidate_object_flags=lambda _p: (),
+                        candidate_link_accepts_branch_addends=lambda _p: True,
+                    ),
                 )
 
                 def fake_asm(argv: tuple[str, ...], **kwargs: object) -> None:
@@ -808,6 +811,406 @@ OUTLINED_FUNCTION_31:
                     self.assertRaises(type(fatal)),
                 ):
                     emit_candidate_object(tc, paths, production_flags=True)
+
+
+def _macho_object(symbols: list[tuple[str, int, int]]) -> bytes:
+    """A 64-bit arm64 `MH_OBJECT` with one `LC_SYMTAB` that lists
+    `(name, n_type, n_desc)` for each symbol."""
+    strtab = b"\x00"
+    entries = b""
+    for name, n_type, n_desc in symbols:
+        entries += struct.pack("<IBBHQ", len(strtab), n_type, 1, n_desc, 0)
+        strtab += name.encode("latin-1") + b"\x00"
+    header_size, symtab_size = 32, 24
+    symoff = header_size + symtab_size
+    stroff = symoff + len(entries)
+    header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 1, symtab_size, 0, 0)
+    symtab = struct.pack("<IIIIII", 2, symtab_size, symoff, len(symbols), stroff, len(strtab))
+    return header + symtab + entries + strtab
+
+
+def _write_tool(root: pathlib.Path, name: str, body: str) -> pathlib.Path:
+    path = root / name
+    path.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _applied_record(logs: pathlib.Path) -> None:
+    (logs / "outliner-suffix.json").write_text(
+        json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+
+class OutlinerSuffixParserFollowUpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-parse-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def rewrite(self, asm: str, *, is_macos: bool, **kwargs: object) -> tuple[dict[str, object], str]:
+        in_asm = self.root / "in.s"
+        out_asm = self.root / "out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=is_macos, **kwargs)
+        return summary, out_asm.read_text(encoding="utf-8")
+
+    def test_cold_ir_names_follow_the_parameter_list_not_the_last_paren(self) -> None:
+        ir_path = self.root / "cold.ll"
+        ir_path.write_text(
+            'define internal %"core.Wrap(@import(\\22std\\22))" @actual_target() #0 {\n'
+            "define internal void @cold_comdat() #0 comdat($foo) {\n"
+            "define internal void @cold_mem() cold memory(none) {\n"
+            'define internal void @"weird(name"(ptr byval(%T) align 8 %0, ptr "x)y" %1) #0 section "a)b" {\n'
+            "define internal void @warm_mem() #1 memory(none) {\n"
+            'define internal void @warm_section() #1 section "cold" {\n'
+            "attributes #0 = { cold }\n"
+            "attributes #1 = { nounwind }\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            {"_actual_target", "_cold_comdat", "_cold_mem", "_weird(name"},
+            outliner_suffix.parse_ir_cold_symbols(ir_path),
+        )
+
+    def test_an_unparseable_ir_define_fails_closed(self) -> None:
+        for line in (
+            "define internal void garbage\n",
+            "define internal void @open_params(i32 %0 #0 {\n",
+            'define internal void @"unterminated() #0 {\n',
+        ):
+            with self.subTest(line=line):
+                ir_path = self.root / "bad.ll"
+                ir_path.write_text(line + "attributes #0 = { cold }\n", encoding="utf-8")
+                with self.assertRaises(outliner_suffix.OutlinerSuffixError):
+                    outliner_suffix.parse_ir_cold_symbols(ir_path)
+
+    def test_macho_cold_symbols_skip_debugging_stab_entries(self) -> None:
+        obj = self.root / "stab.o"
+        n_sect_ext, n_fun_stab = 0x0F, 0x24
+        obj.write_bytes(_macho_object([
+            ("_cold", n_sect_ext, 0x0400),
+            ("_stab_with_cold_bit", n_fun_stab, 0x0400),
+            ("_warm", n_sect_ext, 0),
+        ]))
+        self.assertEqual({"_cold"}, outliner_suffix.read_macho_cold_symbols(obj))
+
+        bad_strx = bytearray(_macho_object([("_cold", n_sect_ext, 0x0400), ("_stab", n_fun_stab, 0x0400)]))
+        struct.pack_into("<I", bad_strx, 32 + 24 + 16, 0xFFFF)
+        obj.write_bytes(bytes(bad_strx))
+        self.assertEqual({"_cold"}, outliner_suffix.read_macho_cold_symbols(obj))
+
+    def test_malformed_macho_objects_fail_closed(self) -> None:
+        good = _macho_object([("_cold", 0x0F, 0x0400)])
+
+        def patched(offset: int, fmt: str, value: int) -> bytes:
+            data = bytearray(good)
+            struct.pack_into(fmt, data, offset, value)
+            return bytes(data)
+
+        cases = {
+            "empty": b"",
+            "short header": good[:31],
+            "wrong magic": patched(0, "<I", 0xFEEDFACE),
+            "big-endian magic": patched(0, "<I", 0xCFFAEDFE),
+            "load command size under 8": patched(36, "<I", 4),
+            "load command past the end": patched(36, "<I", 4096),
+            "short LC_SYMTAB": patched(36, "<I", 16),
+            "symbols past the end": patched(44, "<I", 1000),
+            "strings past the end": patched(52, "<I", 4096),
+            "string offset past the table": patched(56, "<I", 4096),
+            "unterminated string": good[:-1] + b"X",
+            "no LC_SYMTAB": patched(32, "<I", 0x19),
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                obj = self.root / "bad.o"
+                obj.write_bytes(data)
+                with self.assertRaises(outliner_suffix.OutlinerSuffixError):
+                    outliner_suffix.read_macho_cold_symbols(obj)
+
+    def test_mutated_macho_objects_only_ever_fail_closed(self) -> None:
+        good = _macho_object([("_cold", 0x0F, 0x0400), ("_warm", 0x0F, 0), ("_stab", 0x24, 0x0400)])
+        generator = random.Random(6401)
+        obj = self.root / "mutated.o"
+        for _ in range(2000):
+            data = bytearray(good)
+            for _ in range(generator.randint(1, 4)):
+                data[generator.randrange(len(data))] = generator.randrange(256)
+            obj.write_bytes(bytes(data[: generator.randint(0, len(data))]))
+            try:
+                outliner_suffix.read_macho_cold_symbols(obj)
+            except outliner_suffix.OutlinerSuffixError:
+                pass
+
+    def test_macos_assembler_local_labels_stay_inside_the_helper(self) -> None:
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tbl _OUTLINED_FUNCTION_3
+\tret
+_OUTLINED_FUNCTION_0:
+\tmov x0, #1
+\tadd x1, x1, #2
+\tret
+LBB0_1:
+\t.p2align 4
+\tunknown_bad_op
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tadd x1, x1, #2
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_2:
+Lloh0:
+\tadrp x10, _g@PAGE
+Lloh1:
+\tadd x10, x10, _g@PAGEOFF
+\tmov x2, #3
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_3:
+\tmov x2, #3
+\tret
+\t; -- End function
+\t.loh AdrpAdd Lloh0, Lloh1
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True)
+        self.assertEqual(2, summary["eligible_helpers"])
+        self.assertEqual(0, summary["rewritten_helpers"])
+        self.assertIn("\tbl _OUTLINED_FUNCTION_1\n", rewritten)
+        self.assertIn("\tbl _OUTLINED_FUNCTION_3\n", rewritten)
+
+    def test_macos_local_labels_end_no_helper_but_lfunc_end_stays_allowed(self) -> None:
+        asm = """\
+_caller:
+\tbl _OUTLINED_FUNCTION_1
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x0, x0, #1
+\tmov x1, #5
+\tret
+Lfunc_end0:
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tmov x1, #5
+\tret
+\t; -- End function
+.subsections_via_symbols
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=True)
+        self.assertEqual(1, summary["rewritten_helpers"])
+        self.assertIn("\tbl _OUTLINED_FUNCTION_0+4\n", rewritten)
+
+    def test_numeric_local_labels_and_branches_never_share_a_suffix(self) -> None:
+        asm = """\
+\t.section .text.caller,"ax",@progbits
+caller:
+\tbl OUTLINED_FUNCTION_1
+\tbl OUTLINED_FUNCTION_3
+\tret
+\t.section .text.OUTLINED_FUNCTION_0,"ax",@progbits
+OUTLINED_FUNCTION_0:
+\tadd x0, x0, #1
+\tmov x1, #5
+\tb 1f
+\t.size OUTLINED_FUNCTION_0, .-OUTLINED_FUNCTION_0
+\t.section .text.OUTLINED_FUNCTION_1,"ax",@progbits
+OUTLINED_FUNCTION_1:
+\tmov x1, #5
+\tb 1f
+\t.size OUTLINED_FUNCTION_1, .-OUTLINED_FUNCTION_1
+\t.section .text.OUTLINED_FUNCTION_2,"ax",@progbits
+OUTLINED_FUNCTION_2:
+\tmov x0, #1
+\tret
+1:
+\tunknown_bad_op
+\tadd x3, x3, #4
+\tret
+\t.size OUTLINED_FUNCTION_2, .-OUTLINED_FUNCTION_2
+\t.section .text.OUTLINED_FUNCTION_3,"ax",@progbits
+OUTLINED_FUNCTION_3:
+\tadd x3, x3, #4
+\tret
+\t.size OUTLINED_FUNCTION_3, .-OUTLINED_FUNCTION_3
+"""
+        summary, rewritten = self.rewrite(asm, is_macos=False)
+        self.assertEqual(0, summary["rewritten_helpers"])
+        self.assertIn("\tbl OUTLINED_FUNCTION_1\n", rewritten)
+        self.assertIn("\tbl OUTLINED_FUNCTION_3\n", rewritten)
+
+    def test_set_aliases_with_commas_inside_quoted_names_stay_cold(self) -> None:
+        ir_path = self.root / "alias.ll"
+        ir_path.write_text(
+            'define private void @"mod.Pair(u8,u32)"() #0 {\n  ret void\n}\nattributes #0 = { cold }\n',
+            encoding="utf-8",
+        )
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+"l_mod.Pair(u8,u32)":
+\tret
+.set "l_mod.Alias(u8,u32)", "l_mod.Pair(u8,u32)"
+"_eq = alias" = "l_mod.Pair(u8,u32)"
+.subsections_via_symbols
+"""
+        summary, _ = self.rewrite(asm, is_macos=True, ir_path=ir_path, apply_rewrites=False)
+        self.assertEqual(
+            ["_eq = alias", "l_mod.Alias(u8,u32)", "l_mod.Pair(u8,u32)"],
+            summary["expected_cold_symbols"],
+        )
+
+
+class OutlinerSuffixPipelineFollowUpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-pipe-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def emit(self, *, target: str, selector: str, ir: str, **kwargs: object) -> tuple[PipelinePaths, list[tuple[str, ...]]]:
+        """Run `emit_candidate_object` with fake `llc` and `llvm-mc` and a
+        rewrite that shares one helper; return every command it ran."""
+        from scripts.pgso import linux, macos
+
+        paths = PipelinePaths.create(self.root / f"{target}-{selector}", selector=selector)
+        paths.profile_use_ir.write_text(ir, encoding="utf-8")
+        tc = types.SimpleNamespace(
+            target=target,
+            llc=pathlib.Path("/usr/bin/llc"),
+            llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
+            platform=macos if target == "aarch64-macos" else linux.ARM64,
+        )
+        seen: list[tuple[str, ...]] = []
+
+        def fake_run(argv: tuple[str, ...], **_kwargs: object) -> None:
+            seen.append(tuple(argv))
+            pathlib.Path(argv[-1]).write_bytes(b"object" if "-filetype=obj" in argv else b"asm\n")
+
+        def fake_rewrite(_in: pathlib.Path, out: pathlib.Path, **_kw: object) -> dict[str, object]:
+            out.write_text("rewritten\n", encoding="utf-8")
+            return {"applied": True, "fallback": False, "rewritten_helpers": 1, "expected_cold_symbols": []}
+
+        with (
+            mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+            mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=fake_rewrite),
+            mock.patch("scripts.pgso.outliner_suffix.verify_macho_cold_symbols"),
+        ):
+            emit_candidate_object(tc, paths, **kwargs)
+        return paths, seen
+
+    def test_llvm_mc_gets_the_target_cpu_on_linux_too(self) -> None:
+        ir = 'target triple = "aarch64-unknown-linux-musl"\nattributes #0 = { "target-cpu"="neoverse-n1" }\n'
+        _, seen = self.emit(target="aarch64-linux", selector="fx", ir=ir)
+        mc = [argv for argv in seen if argv[0].endswith("llvm-mc")]
+        self.assertEqual(1, len(mc), seen)
+        self.assertIn("-mcpu=neoverse-n1", mc[0])
+
+        ir_without_cpu = 'target triple = "aarch64-unknown-linux-musl"\n'
+        _, seen = self.emit(target="aarch64-linux", selector="file_index", ir=ir_without_cpu, production_flags=True)
+        mc = [argv for argv in seen if argv[0].endswith("llvm-mc")]
+        self.assertFalse(any(arg.startswith("-mcpu") for arg in mc[0]), mc)
+
+    def test_macos_zig_linked_benchmarks_skip_suffix_sharing(self) -> None:
+        ir = 'target triple = "aarch64-apple-macosx15.0.0"\n'
+        paths, seen = self.emit(target="aarch64-macos", selector="file_index", ir=ir, production_flags=True)
+        self.assertEqual(1, len(seen), seen)
+        self.assertIn("-filetype=obj", seen[0])
+        self.assertFalse((paths.logs / "outliner-suffix.json").exists())
+
+        paths, seen = self.emit(target="aarch64-macos", selector="fx", ir=ir)
+        self.assertIn("-filetype=asm", seen[0])
+        self.assertTrue(json.loads((paths.logs / "outliner-suffix.json").read_text())["applied"])
+
+    def test_emit_without_suffix_sharing_clears_a_stale_record(self) -> None:
+        paths = PipelinePaths.create(self.root / "stale-emit", selector="fx")
+        _applied_record(paths.logs)
+        tc = types.SimpleNamespace(
+            target="aarch64-linux",
+            llc=pathlib.Path("/usr/bin/llc"),
+            platform=types.SimpleNamespace(candidate_object_flags=lambda _p: ()),
+        )
+        with mock.patch(
+            "scripts.pgso.pipeline.run_checked",
+            side_effect=lambda argv, **_k: pathlib.Path(argv[-1]).write_bytes(b"object"),
+        ):
+            emit_candidate_object(tc, paths, enable_outliner_suffix=False)
+        self.assertFalse((paths.logs / "outliner-suffix.json").exists())
+
+    def test_a_stale_applied_record_never_triggers_a_fallback(self) -> None:
+        paths = PipelinePaths.create(self.root / "stale-wrap")
+        _applied_record(paths.logs)
+        calls: list[bool] = []
+
+        def fails_before_code_generation(enable: bool) -> str:
+            calls.append(enable)
+            raise PgsoError("opt -S failed")
+
+        with self.assertRaisesRegex(PgsoError, "opt -S failed"):
+            run_with_outliner_suffix_fallback(paths, fails_before_code_generation)
+        self.assertEqual([True], calls)
+
+    def test_summary_readers_propagate_cancellation(self) -> None:
+        from scripts.pgso import pipeline as pgso_pipeline
+
+        paths = PipelinePaths.create(self.root / "cancel-read")
+        _applied_record(paths.logs)
+        (paths.logs / "cold-pre-minsize.json").write_text('{"applied": true}\n', encoding="utf-8")
+        for reader in (pgso_pipeline._outliner_suffix_applied, pgso_pipeline._cold_pre_minsize_applied):
+            with (
+                self.subTest(reader=reader.__name__),
+                mock.patch.object(pgso_pipeline, "read_text", side_effect=PipelineCancelled("stop")),
+                self.assertRaises(PipelineCancelled),
+            ):
+                reader(paths.logs)
+
+    def test_a_suffix_link_failure_falls_back_inside_the_zeroext_stage(self) -> None:
+        from scripts.pgso import pipeline as pgso_pipeline
+
+        paths = PipelinePaths.create(self.root / "nested", selector="file_index")
+        paths.profile_use_bitcode.write_bytes(b"BC\xc0\xdeoriginal")
+        calls: list[tuple[str, bool]] = []
+
+        def stage(_toolchain: object, _paths: PipelinePaths, staged: pathlib.Path) -> dict:
+            staged.write_bytes(b"BC\xc0\xdestaged")
+            return {"pass": "zeroext-i16", "functions": 1, "calls": 1}
+
+        def link(_toolchain: object, candidate: PipelinePaths, *_args: object, enable_outliner_suffix: bool = True) -> pathlib.Path:
+            staged = candidate.profile_use_bitcode != paths.profile_use_bitcode
+            calls.append(("staged" if staged else "original", enable_outliner_suffix))
+            if enable_outliner_suffix:
+                _applied_record(candidate.logs)
+                raise PgsoError("ld: ARM64_RELOC_ADDEND followed by ARM64_RELOC_BRANCH26")
+            return candidate.candidate_binary
+
+        tc = types.SimpleNamespace(
+            target="aarch64-linux",
+            platform=types.SimpleNamespace(prepare_candidate_bitcode=lambda *_: None),
+        )
+        with (
+            mock.patch.object(pgso_pipeline, "_stage_zeroext_i16", side_effect=stage),
+            mock.patch.object(pgso_pipeline, "_link_prepared_candidate", side_effect=link),
+        ):
+            link_candidate(tc, paths, require_release_safe_evidence=False, production_flags=True)
+            self.assertEqual([("staged", True), ("staged", False)], calls)
+            zeroext = json.loads((paths.logs / "zeroext-i16.json").read_text())
+            self.assertTrue(zeroext["applied"])
+            self.assertFalse(zeroext["fallback"])
+            suffix = json.loads((paths.logs / "outliner-suffix.json").read_text())
+            self.assertTrue(suffix["fallback"])
+            self.assertIn("ARM64_RELOC_ADDEND", suffix["fallback_reason"])
+
+            calls.clear()
+            link_candidate(
+                tc, paths, require_release_safe_evidence=False, production_flags=True, enable_outliner_suffix=False,
+            )
+            self.assertEqual([("staged", False)], calls)
 
 
 if __name__ == "__main__":

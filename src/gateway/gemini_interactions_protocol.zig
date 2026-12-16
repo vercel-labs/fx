@@ -461,8 +461,16 @@ const Deltas = struct {
     content: ?[]const u8 = null,
     reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
-    tool_started: ?struct { id: []const u8, name: []const u8 } = null,
+    tool_started: ?struct {
+        id: []const u8,
+        name: []const u8,
+        arguments_json: ?[]const u8 = null,
+    } = null,
     tool_input: ?[]const u8 = null,
+    tool_input_progress: ?struct {
+        id: []const u8,
+        arguments: []const u8,
+    } = null,
 };
 
 const Step = struct {
@@ -726,7 +734,8 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .function_call, .slot = self.tools.items.len });
         self.tools.appendAssumeCapacity(tool);
         const stored = &self.tools.items[self.tools.items.len - 1];
-        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+        if (stored.name.?.len == 0) return .{};
+        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
@@ -769,7 +778,11 @@ const Reducer = struct {
                 const partial = try string(delta.get("arguments") orelse return error.InvalidEvent);
                 const start = tool.arguments.items.len;
                 try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
-                return .{ .tool_input = if (partial.len == 0) null else tool.arguments.items[start..] };
+                if (partial.len == 0) return .{};
+                return .{
+                    .tool_input = tool.arguments.items[start..],
+                    .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
+                };
             },
             .thought_signature => {
                 if (step.kind != .thought) return error.InvalidEvent;
@@ -1048,7 +1061,7 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
     if (deltas.tool_started) |tool| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
+        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
     }
     if (deltas.reasoning_started) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -1065,6 +1078,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
     if (deltas.tool_input) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
+    }
+    if (deltas.tool_input_progress) |progress| {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
     }
 }
 
@@ -2212,4 +2229,74 @@ test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes clea
 
 test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_interactions_stream, gemini_interactions_stream_buffer_bytes);
+}
+
+test "gemini interactions reports complete function_call steps and argument progress once per request before completion" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom"),
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    const wire = sse_wire(&.{
+        test_created,
+        // Call 0: complete arguments on step.start.
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"write_file\",\"arguments\":{\"path\":\"a.txt\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        // Call 1: empty start followed by partial argument deltas.
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"c2\",\"name\":\"read_file\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"\\\"b.txt\\\"}\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":1}",
+        // Call 2: repeated id gets distinct fx id.
+        "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"grep_files\",\"arguments\":{\"pattern\":\"x\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":2}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
+    });
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_tool_request(), .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;fx_call_1:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+
+    // Empty tool name never emits a guessed start before finish rejects it.
+    var empty_sink: Sink = .{ .alloc = alloc };
+    defer empty_sink.deinit();
+    const empty_wire = sse_wire(&.{
+        test_created,
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c0\",\"name\":\"\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
+    });
+    var empty_source = std.Io.Reader.fixed(empty_wire);
+    try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
+    try std.testing.expectEqualStrings("", empty_sink.started.items);
 }
