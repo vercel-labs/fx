@@ -78,6 +78,7 @@ pub const replacesPriorContext = checkpoint.replacesPriorContext;
 pub const contextStart = checkpoint.contextStart;
 pub const ProviderBlock = checkpoint.ProviderBlock;
 pub const providerBlock = checkpoint.providerBlock;
+pub const withoutProviderBlock = checkpoint.withoutProviderBlock;
 pub const savedRuntimeContext = checkpoint.savedRuntimeContext;
 pub const ToolboxMenu = checkpoint.ToolboxMenu;
 pub const toolboxMenu = checkpoint.toolboxMenu;

@@ -3932,6 +3932,66 @@ test "steering while the hooks before a refold run keeps the refold, so the stee
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
+/// Checkpoints an fx from before FXC-4524 saved with a reply that is not a
+/// whole block of its model's provider: Claude's block over blank text, and
+/// OpenAI's item saved as Claude's block. fx's text of the same turns holds
+/// TEXT_OF_TURNS_MARK.
+const unreadable_block_checkpoints = [_][]const u8{
+    \\fx-compactor-v1
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"   ","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_UNREADABLE\"}}}]","kept_turns":0,"runtime_context":[]}}
+    ,
+    \\fx-compactor-v1
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"","parts_json":"[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"BLK_UNREADABLE\",\"encryptedContent\":\"sealed\"}}}]","kept_turns":0,"runtime_context":[]}}
+    ,
+};
+
+const whole_block_checkpoint =
+    \\fx-compactor-v1
+    \\{"earlier":"TEXT_OF_TURNS_MARK","provider":{"provider":"gateway","model":"anthropic/claude-opus-5.5","text":"PLUM","parts_json":"[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"BLK_WHOLE\"}}}]","kept_turns":0,"runtime_context":[]}}
+;
+
+/// Runs one prompt on claude-opus-5.5 after `summary` and one later turn, and
+/// checks the saved checkpoint is left as it was.
+fn runAfterSavedCheckpoint(gateway: *FakeGateway, summary: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 2, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("LATER_REQUEST") }, .assistant = @constCast("later answer") } },
+    };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("anthropic/claude-opus-5.5");
+    job.history = &history;
+    try runFakePrompt(gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqualStrings(summary, history[0].compacted_summary.summary);
+    try std.testing.expectEqualStrings("Done", hooks.finish_assistant_text.?);
+}
+
+test "a compaction block an older fx saved that its own model cannot read goes as fx's text of those turns (FXC-4524)" {
+    for (unreadable_block_checkpoints, 0..) |summary, case| {
+        errdefer std.debug.print("failed case {d}\n", .{case});
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(std.testing.allocator, &completions);
+        defer gateway.deinit();
+        try runAfterSavedCheckpoint(&gateway, summary);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 0, "BLK_UNREADABLE");
+        try expectBodyContainsInOrder(&gateway, 0, &.{ "TEXT_OF_TURNS_MARK", "LATER_REQUEST", "user prompt" });
+    }
+}
+
+test "a whole compaction block an older fx saved still goes to the model that wrote it" {
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(std.testing.allocator, &completions);
+    defer gateway.deinit();
+    try runAfterSavedCheckpoint(&gateway, whole_block_checkpoint);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 0, &.{ "BLK_WHOLE", "LATER_REQUEST", "user prompt" });
+    try expectBodyNotContains(&gateway, 0, "TEXT_OF_TURNS_MARK");
+}
+
 /// Six finished GPT-6 turns that started the session at high, so a
 /// compaction has older turns to cut. The second asked for xhigh and saved
 /// its update, so the compacted part holds one update message.

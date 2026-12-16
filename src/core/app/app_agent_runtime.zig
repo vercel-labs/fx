@@ -1898,10 +1898,11 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
+            const history = try agent_runtime.readableProviderBlocks(arena, deps.agent_stream_provider, job.provider, job.history);
             // Raw turns fx's own summary kept with reasoning this route binds
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
@@ -1911,14 +1912,14 @@ pub fn Runtime(comptime App: type) type {
                 .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
-                    .history = job.history,
+                    .history = history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model),
+                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, history, capabilities, settings.auto_compact_percent, job.provider, job.model),
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
-                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
+                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, history),
                     .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
                 },
