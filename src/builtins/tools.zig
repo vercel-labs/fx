@@ -2075,5 +2075,6 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
         .failure => return false,
     };
     const validate = tool.validate orelse return true;
-    return try validate(.{ .allocator = arena }, input) == null;
+    // ask_user_question reads its fields only where someone can answer it.
+    return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
 }
