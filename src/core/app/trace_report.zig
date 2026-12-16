@@ -7374,7 +7374,7 @@ test "trace tool rows mark a cut call ID and keep a key of the whole ID" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeToolProblems(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
