@@ -78,6 +78,7 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
+        .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
