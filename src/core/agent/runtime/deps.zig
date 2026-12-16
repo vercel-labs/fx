@@ -181,7 +181,7 @@ pub const BillingFacts = struct {
     credential_source: []const u8,
     account: []const u8 = "",
     team: []const u8 = "",
-    /// For a key with no account, such as an AI Gateway API key: the first
+    /// For a key with no account, like an AI Gateway API key: the first
     /// bytes of its SHA-256 in hex, so two keys never share a signal. Never
     /// the key itself. Empty for a sign-in, whose token rotates.
     credential_digest: [16]u8 = @splat(0),
