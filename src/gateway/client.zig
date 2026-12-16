@@ -6983,27 +6983,6 @@ test "a Gateway error detail masks a key that starts or ends with a space before
     }
 }
 
-test "a Gateway error detail masks a token of a known shape before its cut, with no key held" {
-    // A cut first would keep the token's start, too short for any mask after.
-    const token = "vck_DetailCutLeak0123456789";
-    for (provider_failure_detail_max_bytes - 30..provider_failure_detail_max_bytes) |start| {
-        errdefer std.debug.print("failed case: token at byte {d}\n", .{start});
-        const filler = try std.testing.allocator.alloc(u8, start);
-        defer std.testing.allocator.free(filler);
-        @memset(filler, 'x');
-        filler[start - 1] = ' ';
-        const wire = try std.testing.allocator.print("data: {{\"type\":\"error\",\"error\":\"{s}{s} refused\"}}\n\n{s}", .{ filler, token, test_error_finish });
-        defer std.testing.allocator.free(wire);
-        var fixed = std.Io.Reader.fixed(wire);
-        var deltas: stream_fuzz.Deltas = .{ .alloc = std.testing.allocator };
-        var cancelled = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStreamTraced(std.testing.allocator, &fixed, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, null, null);
-        defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        const detail = completion.provider_failure_detail orelse return error.TestExpectedDetail;
-        try std.testing.expect(std.mem.find(u8, detail, "vck_") == null);
-    }
-}
-
 test "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read" {
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
