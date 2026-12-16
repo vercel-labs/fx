@@ -1009,6 +1009,19 @@ pub noinline fn composePickerDetailRow(
     return row;
 }
 
+fn filePickerLabelWidth(item: file_index.SearchResult) usize {
+    return display_width.visibleWidth(item.path) +| @intFromBool(item.kind == .directory);
+}
+
+pub fn filePickerStartColumn(anchor: u16, items: []const file_index.SearchResult, width: u16) u16 {
+    var widest: usize = 0;
+    for (items) |item| {
+        widest = @max(widest, filePickerLabelWidth(item));
+        if (widest >= width) return 1;
+    }
+    return @intCast(@min(anchor, width - widest + 1));
+}
+
 pub fn composeFilePickerOptionRow(
     alloc: Allocator,
     start_col: u16,
@@ -1120,7 +1133,7 @@ fn appendFilePickerLabel(
     const path = item.path;
     const width_usize: usize = width;
     const slash_width: usize = @intFromBool(item.kind == .directory);
-    if (display_width.visibleWidth(path) + slash_width <= width_usize) {
+    if (filePickerLabelWidth(item) <= width_usize) {
         try appendStyledPathRange(alloc, row, item, 0, path.len, base_style);
         if (item.kind == .directory) try row.append(alloc, '/');
         return;

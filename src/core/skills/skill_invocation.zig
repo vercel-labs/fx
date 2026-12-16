@@ -19,7 +19,13 @@ const Allocator = std.mem.Allocator;
 const ambiguous_skill_suffix_fmt = "; {d} additional advertised location{s} omitted by the {d}-byte tool-result limit. Refresh available skills and retry with an advertised name and location.";
 const discovery_model_notice = "<skill_discovery_warning details=\"context_notice\" />\n";
 /// How a skill's text starts when a call opens the skill.
-pub const content_name_prefix = "<skill_content name=\"";
+const content_name_prefix = "<skill_content name=\"";
+
+pub fn isSkillContent(output: []const u8) bool {
+    const content = if (std.mem.startsWith(u8, output, discovery_model_notice)) output[discovery_model_notice.len..] else output;
+    return std.mem.startsWith(u8, content, content_name_prefix);
+}
+
 const test_workspace_roots = [_]skill_contract.RootSpec{
     .{ .source = .workspace_fx, .path = "skills" },
 };

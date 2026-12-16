@@ -195,6 +195,10 @@ fn persistInterruptedTurnWithPresentation(
     const execution = try finalization.persistedExecution(projection_arena.allocator(), full_execution);
     terminal_materializing.* = true;
 
+    const handed_off = if (hooks.turn_handed_off) |check|
+        active_tool_call == null and check(hooks.ctx, finalization.turn_id)
+    else
+        false;
     if (retained_candidate) |candidate| {
         const assistant = try runtime_finalization.stopTerminalText(
             std.heap.c_allocator,
@@ -210,6 +214,7 @@ fn persistInterruptedTurnWithPresentation(
             .execution = execution,
             .cancelled_command = cancelled_command,
             .cancelled_wait = cancelled_wait,
+            .steering_handoff = handed_off,
             .cancellation_origin = cancellation_origin,
             .cancel_question = cancelQuestion(hooks, finalization),
             .saved_execution = finalization.savedExecution(full_execution),
@@ -257,6 +262,7 @@ fn persistInterruptedTurnWithPresentation(
         .execution = execution,
         .cancelled_command = cancelled_command,
         .cancelled_wait = cancelled_wait,
+        .steering_handoff = handed_off,
         .cancellation_origin = cancellation_origin,
         .cancel_question = cancelQuestion(hooks, finalization),
         .saved_execution = finalization.savedExecution(full_execution),
