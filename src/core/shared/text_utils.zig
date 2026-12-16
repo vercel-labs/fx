@@ -3517,24 +3517,73 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     return covered;
 }
 
-/// Whether a key whose body can hold dots, a Google OAuth access token
-/// (`ya29.`), whole or ended by a cut marker, starts at the start of `text`
-/// or right after one of its dots, whatever comes before that dot. The labels
-/// of a host hold such a key across their dots, where `hasSecretToken`, which
-/// starts no key right after a `.`, misses one that a label starts. A start
-/// inside the run of body bytes that an earlier start read is not read
-/// again: it would hold a shorter body of the same run, with no more pieces,
-/// so it holds no key either, and the work stays linear.
-pub fn hasDottedKeyAfterDot(text: []const u8) bool {
+/// Whether a URL's host, with its port, holds a key, whole or ended by a cut
+/// marker, in any case. A host's case does not matter (RFC 3986 3.2.2), and
+/// web_fetch shows it lowered, so a prefix is matched in any case and a
+/// body's case is no evidence (`looksRandom` is not asked); a name that
+/// starts like a key and is as long as one hides too. Each label is read on
+/// its own: a `.` can be part of a token, so read whole, a key in a later
+/// label, as in `api.sk-proj-abc...`, or one that a `.` ends, as an AWS key
+/// before `.example.com`, would be missed, and `sk-docs.example.com` would
+/// read as one key. A run of dots stays with the label before it, as the cut
+/// marker that ends it. A key whose body holds dots, a `ya29.` Google token,
+/// runs across labels (`hostHoldsDottedKey`).
+pub fn hostHoldsKey(host: []const u8) bool {
+    if (hostHoldsDottedKey(host)) return true;
+    var start: usize = 0;
+    for (host, 0..) |byte, at| {
+        if (byte != '.' or at + 1 >= host.len or host[at + 1] == '.') continue;
+        const end = if (at > 0 and host[at - 1] == '.') at + 1 else at;
+        if (hostLabelHoldsKey(host[start..end])) return true;
+        start = at + 1;
+    }
+    return hostLabelHoldsKey(host[start..]);
+}
+
+/// Whether a label of a host starts with a key, as `hostHoldsKey` reads one.
+fn hostLabelHoldsKey(label: []const u8) bool {
+    for (aws_key_prefixes) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(label, prefix)) continue;
+        var end: usize = 0;
+        while (end < label.len and std.ascii.isAlphanumeric(label[end])) end += 1;
+        if (end == aws_access_key_bytes or std.mem.startsWith(u8, label[end..], "...")) return true;
+    }
+    for (inline_token_shapes) |shape| {
+        if (shape.body == .dotted_random or !std.ascii.startsWithIgnoreCase(label, shape.prefix)) continue;
+        if (hostKeyEnds(label, 0, shape) != null) return true;
+    }
+    return false;
+}
+
+/// The end of the run of `shape`'s body bytes after its prefix at `start` of
+/// `text` when the run is a key in a host, as `hostHoldsKey` reads one: ended
+/// by a cut marker, or as long as the shape needs, with its longest piece as
+/// long as a dotted shape needs. Null otherwise.
+fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
+    var end = start + shape.prefix.len;
+    while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
+    if (std.mem.endsWith(u8, text[start..end], "...")) return end;
+    var key_end = end;
+    while (key_end > start + shape.prefix.len and text[key_end - 1] == '.') key_end -= 1;
+    if (key_end - start < shape.min_bytes) return null;
+    if (shape.body == .dotted_random and longestPiece(text[start + shape.prefix.len .. key_end], '.') < shape.min_piece_bytes) return null;
+    return end;
+}
+
+/// Whether a key whose body can hold dots, a `ya29.` Google token, starts at
+/// the start of `host` or right after one of its dots, as `hostHoldsKey`
+/// reads one. A start inside the run of body bytes that an earlier start
+/// read is not read again: it would hold a shorter body of the same run,
+/// with no more pieces, so it holds no key either, and the work stays linear.
+fn hostHoldsDottedKey(host: []const u8) bool {
     var read_to: usize = 0;
-    for (0..text.len) |start| {
-        if (start < read_to or (start > 0 and text[start - 1] != '.')) continue;
+    for (0..host.len) |start| {
+        if (start < read_to or (start > 0 and host[start - 1] != '.')) continue;
         for (inline_token_shapes) |shape| {
-            if (shape.body != .dotted_random or !std.mem.startsWith(u8, text[start..], shape.prefix)) continue;
-            if (tokenEnd(text, start, shape) != null) return true;
+            if (shape.body != .dotted_random or !std.ascii.startsWithIgnoreCase(host[start..], shape.prefix)) continue;
+            if (hostKeyEnds(host, start, shape) != null) return true;
             var end = start + shape.prefix.len;
-            while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
-            if (std.mem.endsWith(u8, text[start..end], "...") or std.mem.startsWith(u8, text[end..], "\u{2026}")) return true;
+            while (end < host.len and isTokenBodyChar(shape.body, host[end])) end += 1;
             read_to = @max(read_to, end);
         }
     }
@@ -5802,21 +5851,29 @@ fn expectCutShortIntoWithin(arena: std.mem.Allocator, text: []const u8) !void {
     try std.testing.expect(std.mem.endsWith(u8, masked, maskSecretsCutShortTailInto(buf.len, &buf, text, 0)));
 }
 
-test "hasDottedKeyAfterDot finds a Google access token that a host's label starts, whole or cut short" {
+test "hostHoldsKey finds a key in any label of a host, in any case, and leaves names that only start like one" {
     for ([_][]const u8{
         "ya29.a0AfBfakeAccessToken0123456789.example.com",
         "api.ya29.c.a0AfBfakeAccessToken0123456789",
         "api.ya29.a0AfBfake...",
-    }) |host| try std.testing.expect(hasDottedKeyAfterDot(host));
-    for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "" }) |host| {
-        try std.testing.expect(!hasDottedKeyAfterDot(host));
+        "ya29.aafbfakeaccesstokenabcdefgh.invalid",
+        "YA29.a0AfBfakeAccessToken0123456789.example.com",
+        "aizasydfake0fake1fake2fake3fake4fake56.invalid",
+        "api.sk-proj-abc...",
+        "SK-PROJ-ABC...",
+        "AKIAIOSFODNN7EXAMPLE.example.com",
+        "a.b.akiaiosfodnn7example:8443",
+        "api.akiaiosfod...:443",
+    }) |host| try std.testing.expect(hostHoldsKey(host));
+    for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "sk-docs.example.com", "akamai.example.com", "a.example.com...", "" }) |host| {
+        try std.testing.expect(!hostHoldsKey(host));
     }
-    // Labels that each start like a token but hold none are read once.
+    // Labels that each start like a dotted key but hold none are read once.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var many: std.ArrayList(u8) = .empty;
     for (0..20_000) |_| try many.appendSlice(arena_state.allocator(), "ya29.docs.");
-    try std.testing.expect(!hasDottedKeyAfterDot(many.items));
+    try std.testing.expect(!hostHoldsKey(many.items));
 }
 
 test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {

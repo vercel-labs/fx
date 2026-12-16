@@ -147,7 +147,7 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
     };
     // A host that holds a key hides as a URL that does not read does: no
     // part of it shows, as a nested URL with such a host shows none.
-    if (hostHoldsKey(url.host_and_port)) return writer.writeAll(unreadable_text);
+    if (text_utils.hostHoldsKey(url.host_and_port)) return writer.writeAll(unreadable_text);
     try writer.writeAll(url.scheme);
     try writer.writeAll("://");
     if (url.has_user_info) try writer.writeAll(redacted_text ++ "@");
@@ -225,42 +225,7 @@ fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
     };
     const after_host = authority[host_end..];
     if (after_host.len > 0 and !isPort(after_host[1..])) return false;
-    return !hostHoldsKey(authority);
-}
-
-/// The longest label that `hostHoldsKey` also reads in upper case: the most
-/// bytes a DNS label holds (RFC 1035 2.3.4), with the longest port after the
-/// last one.
-const max_upper_label_bytes = 63 + ":65535".len;
-
-/// Whether a label of a host, with its port, holds a key, whole or ended by
-/// a cut marker (`text_utils.hasSecretTokenCutShort`). Each label is read on
-/// its own: a `.` can be part of a token, so read whole, a key in a later
-/// label, as in `api.sk-proj-abc...`, or one that a `.` ends, as an AWS key
-/// before `.example.com`, would be missed, and a name such as
-/// `sk-docs.example.com` would read as one key. A run of dots stays with the
-/// label before it, as the cut marker that ends it. A host's case does not
-/// matter (RFC 3986 3.2.2), and web_fetch shows it lowered, so a label is
-/// read in upper case too, for a key whose shape needs it. A key whose body
-/// holds dots runs across labels, so it is read from each label's start to
-/// the host's end (`text_utils.hasDottedKeyAfterDot`).
-fn hostHoldsKey(host: []const u8) bool {
-    if (text_utils.hasDottedKeyAfterDot(host)) return true;
-    var start: usize = 0;
-    for (host, 0..) |byte, at| {
-        if (byte != '.' or at + 1 >= host.len or host[at + 1] == '.') continue;
-        const end = if (at > 0 and host[at - 1] == '.') at + 1 else at;
-        if (labelHoldsKey(host[start..end])) return true;
-        start = at + 1;
-    }
-    return labelHoldsKey(host[start..]);
-}
-
-fn labelHoldsKey(label: []const u8) bool {
-    if (text_utils.hasSecretTokenCutShort(label)) return true;
-    if (label.len > max_upper_label_bytes) return false;
-    var upper_buf: [max_upper_label_bytes]u8 = undefined;
-    return text_utils.hasSecretTokenCutShort(std.ascii.upperString(&upper_buf, label));
+    return !text_utils.hostHoldsKey(authority);
 }
 
 /// Where the hidden part of a nested URL's path starts: after the `=` of a
@@ -334,7 +299,7 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         // A URL whose host holds a key reads as it shows, since the text
         // rules miss a key that a `.` starts or ends.
         const host_hidden = switch (read(span)) {
-            .url => |url| hostHoldsKey(url.host_and_port),
+            .url => |url| text_utils.hostHoldsKey(url.host_and_port),
             .unreadable => false,
         };
         if (!host_hidden and !std.mem.eql(u8, shown, span)) continue;
@@ -537,7 +502,7 @@ fn writeNestedUrl(writer: *std.Io.Writer, nested: []const u8, depth: usize) std.
     if (depth == max_nested_url_depth) return writer.writeAll(redacted_text);
     switch (read(nested)) {
         .unreadable => return writer.writeAll(redacted_text),
-        .url => |url| if (hostHoldsKey(url.host_and_port)) return writer.writeAll(redacted_text),
+        .url => |url| if (text_utils.hostHoldsKey(url.host_and_port)) return writer.writeAll(redacted_text),
     }
     // `read` trims spaces at the end, which are part of the text around it.
     const url = std.mem.trimEnd(u8, nested, trimmed_bytes);
@@ -1513,6 +1478,12 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
         .{ .url = "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .secret = "fakeAccess" },
         .{ .url = "https://api.ya29.c.a0AfBfakeAccessToken0123456789/x", .secret = "fakeAccess" },
         .{ .url = "https://api.ya29.a0AfBfake...", .secret = "a0AfB" },
+        // A host's case does not matter, and web_fetch shows it lowered.
+        .{ .url = "https://aizasydfake0fake1fake2fake3fake4fake56.invalid/x", .secret = "fake0fake1" },
+        .{ .url = "https://ya29.aafbfakeaccesstokenabcdefgh.invalid/x", .secret = "fakeaccess" },
+        .{ .url = "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1", .secret = "fakeAccess" },
+        .{ .url = "https://SK-PROJ-ABC.../v1", .secret = "PROJ-ABC" },
+        .{ .url = "https://api.akiaiosfod...:443/v1", .secret = "iosfod" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(unreadable_text, shown);
