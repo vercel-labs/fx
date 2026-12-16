@@ -3517,30 +3517,58 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     var covered = span;
     var unit = from;
     while (unit.at < span.prefix_end and unit.at < seg.end) unit.read(seg);
-    while (unit.at < covered.prefix_end + covered.value_len and unit.at < seg.end) {
-        var inner = findKnownSecretSpan(text, unit.at);
-        if (inner) |found| {
-            if (own_close) |close| {
-                if (close.readAsOwn(unit.at, found)) inner = null;
+    var joined_read = false;
+    while (true) {
+        while (unit.at < covered.prefix_end + covered.value_len and unit.at < seg.end) {
+            var inner = findKnownSecretSpan(text, unit.at);
+            if (inner) |found| {
+                if (own_close) |close| {
+                    if (close.readAsOwn(unit.at, found)) inner = null;
+                }
             }
+            if (inner == null and unit.startsWord(seg)) inner = matchesPasswordOrCookie(unit.ruleAt(seg));
+            if (inner) |found| {
+                const inner_end = found.prefix_end + found.value_len;
+                if (!seg.takeWork(inner_end -| unit.at)) {
+                    covered.value_len = seg.end - covered.prefix_end;
+                    covered.inexact = true;
+                    return covered;
+                }
+                if (inner_end > covered.prefix_end + covered.value_len) {
+                    covered.value_len = inner_end - covered.prefix_end;
+                    covered.quote = found.quote;
+                    covered.inexact = true;
+                }
+            }
+            unit.read(seg);
         }
-        if (inner == null and unit.startsWord(seg)) inner = matchesPasswordOrCookie(unit.ruleAt(seg));
-        if (inner) |found| {
-            const inner_end = found.prefix_end + found.value_len;
-            if (!seg.takeWork(inner_end -| unit.at)) {
-                covered.value_len = seg.end - covered.prefix_end;
-                covered.inexact = true;
-                return covered;
-            }
-            if (inner_end > covered.prefix_end + covered.value_len) {
-                covered.value_len = inner_end - covered.prefix_end;
-                covered.quote = found.quote;
-                covered.inexact = true;
-            }
-        }
-        unit.read(seg);
+        // A word right after the value's own closing quote is part of the
+        // value, as a shell joins it, so the cover reads it too. Its secrets
+        // are found in the same walk.
+        if (joined_read or covered.value_len != span.value_len) break;
+        joined_read = true;
+        const word = joinedWord(seg, span, unit) orelse break;
+        covered.value_len = word.end - covered.prefix_end;
+        covered.quote = word.unclosed;
+        covered.inexact = true;
     }
     return covered;
+}
+
+/// The shell word right after the quote that closes `span`'s own value, when
+/// it starts with another quoted part, as `\''b'` after `'a'` in
+/// `KEY='a'\''b' echo`: an escaped quote or a reopened quote, which a shell
+/// joins to that value. Null otherwise; plain text right after the quote,
+/// as in `KEY="$x"suffix`, stays. `unit` stands at that quote, so a quote
+/// that ends the string around the value, read from the start of its line,
+/// ends the word too.
+fn joinedWord(seg: Segment, span: SecretSpan, unit: UnitContext) ?ShellWord {
+    const close = OwnClose.closeQuote(seg, span) orelse return null;
+    if (close.end >= seg.end or quoteAt(seg, close.end) == null) return null;
+    const line_start = unit.ruleAt(seg).line_start;
+    const around = if (line_start) |start| openQuoteAt(seg, start, close.end) else null;
+    const word = readShellWord(seg, close.end, around, null);
+    return if (word.end > close.end) word else null;
 }
 
 /// The quote that closes a span's own value, at `at`, and the last quote
@@ -3556,18 +3584,33 @@ const OwnClose = struct {
     /// `TOKEN=\"a API_KEY="b"`, or a quote that a word follows, as in
     /// `KEY='a TOKEN='b c'`.
     fn of(seg: Segment, span: SecretSpan) ?OwnClose {
+        const close = closeQuote(seg, span) orelse return null;
+        if (wordFollows(seg, close)) return null;
+        const end = span.prefix_end + span.value_len;
+        const last = std.mem.findLastAny(u8, seg.text[span.prefix_end..end], "'\"");
+        return .{ .at = end, .last_inner_quote = if (last) |i| span.prefix_end + i else null };
+    }
+
+    /// The quote right after `span`'s value, when it is of the kind that
+    /// opened that value, right before it: the same quote after as many
+    /// backslashes.
+    fn closeQuote(seg: Segment, span: SecretSpan) ?QuoteAt {
         if (span.quote == null) return null;
         const end = span.prefix_end + span.value_len;
         if (end >= seg.end) return null;
         const close = quoteAt(seg, end) orelse return null;
         const open = quoteEndingAt(seg, span.prefix_end) orelse return null;
         if (open.char != close.char or open.escapes != close.escapes) return null;
-        if (close.end < seg.end) {
-            const next = seg.unitAt(close.end).byte;
-            if (!std.ascii.isWhitespace(next) and !isShellOperator(next)) return null;
-        }
-        const last = std.mem.findLastAny(u8, seg.text[span.prefix_end..end], "'\"");
-        return .{ .at = end, .last_inner_quote = if (last) |i| span.prefix_end + i else null };
+        return close;
+    }
+
+    /// Whether a word goes on right after `close`, which a shell joins to
+    /// the value it closes: neither whitespace, a shell operator, nor the
+    /// segment's end comes there.
+    fn wordFollows(seg: Segment, close: QuoteAt) bool {
+        if (close.end >= seg.end) return false;
+        const next = seg.unitAt(close.end).byte;
+        return !std.ascii.isWhitespace(next) and !isShellOperator(next);
     }
 
     /// The quote, with the backslashes before it, that ends right before
@@ -8116,6 +8159,23 @@ test "a cover reads the fields inside a secret's value with the string and line 
         for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text), try maskToolSecrets(arena, text) }) |masked| {
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
             try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // A shell joins the word right after a value's closing quote to the
+    // value, as the escaped apostrophe and the reopened part of `'a'\''b'`,
+    // so that word is masked too, and the text after it stays.
+    for ([_][2][]const u8{
+        .{ "SECRET_HEADER='Cookie: sid=abc'\\''opaque secret+value' done", " done" },
+        .{ "MY_TOKEN='abc'\\''opaque secret+value' done", " done" },
+        .{ "MY_TOKEN='abc'\"opaque secret+value\" done", " done" },
+        .{ "{\"cmd\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''opaque secret+value' && echo done\"}", " && echo done\"}" },
+    }) |case| {
+        const text = case[0];
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text), try maskToolSecrets(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+            try std.testing.expect(std.mem.endsWith(u8, masked, case[1]));
         }
     }
 }
