@@ -17663,3 +17663,148 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
   },
   60_000,
 );
+
+/** A 429 that names a Codex plan's usage limit, with when it resets. */
+function codexUsageLimit(resetsInSeconds: number): Response {
+  return Response.json({
+    error: {
+      type: "usage_limit_reached",
+      message: "The usage limit has been reached",
+      plan_type: "plus",
+      resets_at: Math.floor(Date.now() / 1000) + resetsInSeconds,
+      resets_in_seconds: resetsInSeconds,
+    },
+  }, { status: 429 });
+}
+
+/** A Grok subscription that answers its first `refusals` requests with its
+ * free-usage limit, which names no reset, and then with `text`. */
+function startFakeGrokPlanLimit(refusals: number, text: string) {
+  const accessToken = "grok-plan-limit-token";
+  let calls = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/models") return Response.json({ data: [grokSubscriptionModel("grok-4.20", 500_000)] });
+      if (path === "/modalities") return Response.json({ models: [grokModalityModel("grok-4.20", false)] });
+      const body = await request.text();
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      calls += 1;
+      if (calls <= refusals) {
+        return Response.json({
+          code: "subscription:free-usage-exhausted",
+          error: "You've used all the included free usage for a rolling 24-hour window.",
+        }, { status: 429 });
+      }
+      return new Response(
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n` +
+          'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  return {
+    accessToken,
+    get calls() { return calls; },
+    env: {
+      FX_TEST_XAI_GROK_RESPONSES_URL: `http://127.0.0.1:${server.port}/responses`,
+      FX_TEST_XAI_GROK_MODELS_URL: `http://127.0.0.1:${server.port}/models`,
+      FX_TEST_XAI_GROK_MODALITIES_URL: `http://127.0.0.1:${server.port}/modalities`,
+    },
+    stop() { server.stop(true); },
+  };
+}
+
+/** The pane with its rows joined, for a question that wraps. */
+const joined = (pane: string) => pane.replace(/\s+/g, " ");
+
+// tests/tla/billing_wait/BillingWait.tla Heals, BoundedRate: a plan's usage
+// limit resets by itself, so fx sends once, waits for the reset with the
+// picker open, and then sends again on its own.
+tmuxTest("a Codex usage limit stops after one request, names its reset, and sends again by itself at the reset", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-plan-limit-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let calls = 0;
+  chatgptOauth = startFakeChatGptOAuth({
+    responsesHandler: async () => {
+      calls += 1;
+      return calls === 1 ? codexUsageLimit(3) : codexTextReply("PLAN_LIMIT_HEALED");
+    },
+  });
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "2000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("Fix the failing test.");
+  const asked = await session.waitForPane((pane) => joined(pane).includes("Usage limit reached for gpt-5.6-sol · resets in under a minute. fx continues by itself then."), TIMEOUT);
+  // BoundedRate: the picker shows after one request, not a retry loop.
+  expect(calls).toBe(1);
+  expect(asked).toContain("Switch to another model");
+  // Heals: nobody answers, and the request goes out again at the reset.
+  await session.waitForText("PLAN_LIMIT_HEALED", TIMEOUT);
+  expect(calls).toBe(2);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// tests/tla/billing_wait/BillingWait.tla NoCancelledResend.
+tmuxTest("Esc on a Codex usage limit's picker ends the request, and its reset sends nothing", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-plan-limit-esc-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  const bodies: string[] = [];
+  chatgptOauth = startFakeChatGptOAuth({
+    responsesHandler: async (body) => {
+      bodies.push(body);
+      return body.includes("NEXT_PROMPT") ? codexTextReply("NEXT_DONE") : codexUsageLimit(2);
+    },
+  });
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "1000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("FIRST_PROMPT");
+  await session.waitForPane((pane) => joined(pane).includes("fx continues by itself then"), TIMEOUT);
+  await session.sendKeys("Escape");
+  await session.waitForComposer(TIMEOUT);
+  // The next prompt goes out and ends; the first request never went out again.
+  await session.sendText("NEXT_PROMPT");
+  await session.waitForText("NEXT_DONE", TIMEOUT);
+  const first = bodies.filter((body) => body.includes("FIRST_PROMPT") && !body.includes("NEXT_PROMPT"));
+  expect(first).toHaveLength(1);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// tests/tla/billing_wait/BillingWait.tla Heals: Grok names no reset, so fx
+// tries again by itself on its slow poll.
+tmuxTest("a Grok free-usage limit waits with its picker open and tries again by itself", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-plan-limit-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  const grok = startFakeGrokPlanLimit(1, "GROK_PLAN_HEALED");
+  try {
+    writeSeededGrokLogin(home, grok.accessToken, "acct_plan_limit");
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "grok", grok_model: "grok-4.20" }) + "\n", { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      ...grok.env, FX_MODEL: undefined, FX_TEST_BILLING_POLL_MS: "2000",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Fix the failing test.");
+    await session.waitForPane((pane) => joined(pane).includes("Usage limit reached for grok-4.20. fx tries again by itself in under a minute."), TIMEOUT);
+    expect(grok.calls).toBe(1);
+    await session.waitForText("GROK_PLAN_HEALED", TIMEOUT);
+    expect(grok.calls).toBe(2);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    grok.stop();
+  }
+}, 60_000);

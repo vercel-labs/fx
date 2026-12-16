@@ -18,8 +18,9 @@ const max_wait_ticks: u32 = 120;
 /// How long a send stays silent on the wire before its next model step: a
 /// minute, as on a slow link, well past fx's old two-second hand-off.
 const silent_send_ticks: u32 = 60;
-/// A wait for a sign-in resends after three minutes, so its resend is always
-/// within this many ticks.
+/// A wait for a sign-in resends after three minutes, and a plan limit that
+/// resets by itself after five when it names no reset, so either resend is
+/// always within this many ticks.
 const max_poll_ticks: u32 = 400;
 
 const Op = struct {
@@ -33,6 +34,8 @@ const Op = struct {
     updates_refused: bool = false,
     /// The failure carries the provider's own waits (`Recovery.tla` capped).
     capped: bool = false,
+    /// A plan limit that resets by itself (`Recovery.tla` planLimit "heals").
+    heals: bool = false,
 };
 
 /// The provider's waits a capped failure carries: the Google AI Ultra plan's
@@ -62,6 +65,7 @@ const StateOut = struct {
     streak: u8,
     streak_kind: ?[]const u8,
     no_effort_updates: bool,
+    heals: bool,
 };
 
 const DiskOut = struct {
@@ -142,6 +146,7 @@ fn stateOut(state: *const recovery.State) StateOut {
         .streak = state.streak,
         .streak_kind = if (state.streak_kind) |kind| @tagName(kind) else null,
         .no_effort_updates = state.no_effort_updates,
+        .heals = state.heals,
     };
 }
 
@@ -229,6 +234,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             .kind = kind,
             .updates_refused = op.updates_refused,
             .resend_waits_ms = if (op.capped) &lab_resend_waits_ms else null,
+            .heals = op.heals,
         } }));
     } else if (is(op.op, "wait")) {
         result.plan = planOut(lab.wait());

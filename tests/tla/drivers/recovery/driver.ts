@@ -23,7 +23,7 @@
 //
 // Exit codes: 0 every walk matched, 1 a mismatch (or a self-check that was
 // not rejected), 2 a toolchain or build failure.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { REPO_ROOT, TLA_ROOT, outDir, runTlc } from "../lib/tlc";
@@ -34,7 +34,7 @@ type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; inits: str
 type Op = Record<string, unknown> & { continues?: boolean; crashes?: number };
 type Result = {
   plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
-  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
+  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean; heals: boolean };
   disk: { ph: string; clean: boolean; deaths: number; need: string | null; cause: string | null } | null;
   error: string | null;
 };
@@ -45,7 +45,7 @@ const MaxAttempt = 3; // Recovery.tla MaxAttempt
 const FilterResends = 3; // Recovery.tla FilterResends
 const Active = new Set(["working", "waiting", "need_user"]);
 // Steps after which the model has a send on the wire, when it has one.
-const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked", "Refused"]);
+const Sends = new Set(["Init", "TimerFires", "SignInPoll", "HealPoll", "UserActs", "Relaunch", "Continue", "Blocked", "Refused"]);
 
 function flag(name: string): boolean {
   return process.argv.includes(name);
@@ -143,8 +143,12 @@ async function loadGraph(out: string): Promise<Graph> {
 // 5xx that carries the provider's waits: the Google AI Ultra plan has no
 // refused fx login. A block is a content filter's failure, and
 // fx ending a request nobody can answer drops the module's state, since
-// that host keeps no record.
-function opsFor(label: string, s: Model): Op[] {
+// that host keeps no record. Trouble only the user can fix is a plan limit
+// when the model's next state says so: a Codex or Grok usage limit that
+// resets by itself, or a Gemini daily limit that does not. Its resend at
+// the reset comes after five minutes, since it names none, and the person
+// answers it by picking another model, since a plain continue does not.
+function opsFor(label: string, s: Model, t: Model): Op[] {
   switch (label) {
     // A minute of silence on the wire first, as on a slow link: a resend's
     // retry status must still show when the first byte comes
@@ -152,12 +156,15 @@ function opsFor(label: string, s: Model): Op[] {
     case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
+      if (s.needUser && t.planLimit === "heals") return [{ op: "failed", kind: "daily_limit", heals: true }];
+      if (s.needUser && t.planLimit === "waits") return [{ op: "failed", kind: "daily_limit" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
       if (s.gateway === "broken" && s.capped) return [{ op: "failed", kind: "server", capped: true }];
       if (s.gateway === "broken") return [{ op: "failed", kind: s.attempt % 2 === 0 ? "refused" : "server" }];
       return [{ op: "event", name: "succeeded" }];
     case "SignInPoll":
       return s.attempt % 2 === 0 ? [{ op: "event", name: "sign_in_closed" }] : [{ op: "poll" }];
+    case "HealPoll": return [{ op: "poll" }];
     case "Blocked": return [{ op: "failed", kind: "content_filter" }];
     case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
@@ -170,7 +177,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "Yield": return [{ op: "event", name: "closing" }, { op: "exit" }];
     case "Continue": return [{ op: "start", resume: true, continues: true, crashes: s.deaths }];
     case "UserCancels": return [{ op: "event", name: "user_cancel" }];
-    case "UserActs": return [{ op: "event", name: "user_continue" }];
+    case "UserActs": return [{ op: "event", name: s.planLimit === "none" ? "user_continue" : "model_picked" }];
     case "PickDuringPoll": return [{ op: "event", name: "model_picked" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
     case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
@@ -211,7 +218,7 @@ function randomWalks(graph: Graph, seed: number): Walk[] {
         if (pick < 0) { edge = edges[k]!; break; }
       }
       taken.set(edge.label, (taken.get(edge.label) ?? 0) + 1);
-      steps.push({ label: edge.label, from: at, to: edge.to, ops: opsFor(edge.label, graph.states.get(at)!) });
+      steps.push({ label: edge.label, from: at, to: edge.to, ops: opsFor(edge.label, graph.states.get(at)!, graph.states.get(edge.to)!) });
       at = edge.to;
     }
     walks.push({ steps });
@@ -245,23 +252,35 @@ function edgeWalks(graph: Graph): Walk[] {
         root = link.from;
       }
       const steps: Step[] = [initStep(graph, root)];
-      for (const hop of hops) steps.push({ ...hop, ops: opsFor(hop.label, graph.states.get(hop.from)!) });
+      for (const hop of hops) steps.push({ ...hop, ops: opsFor(hop.label, graph.states.get(hop.from)!, graph.states.get(hop.to)!) });
       walks.push({ steps });
     }
   }
   return walks;
 }
 
-function runLab(bin: string, walks: Walk[], out: string, name: string): Result[] {
-  const opsPath = join(out, `${name}.ops.jsonl`);
-  const resultsPath = join(out, `${name}.results.jsonl`);
+// The walks' operations, written once for the module and every mutant.
+type Ops = { path: string; count: number };
+
+function writeOps(walks: Walk[], out: string): Ops {
+  const path = join(out, "walks.ops.jsonl");
   const lines: string[] = [];
   for (const walk of walks) for (const step of walk.steps) for (const op of step.ops) lines.push(JSON.stringify(op));
-  writeFileSync(opsPath, `${lines.join("\n")}\n`);
-  const run = Bun.spawnSync([bin, opsPath, resultsPath], { stdout: "pipe", stderr: "pipe" });
+  writeFileSync(path, `${lines.join("\n")}\n`);
+  return { path, count: lines.length };
+}
+
+// The lab's answers, one JSON line per operation. They stay text until
+// `check` reads them: the walks reach every edge of the graph, so the
+// answers run to millions. Only the module's file stays on disk, since each
+// mutant's is as large.
+function runLab(bin: string, ops: Ops, out: string, name: string, keep = true): string[] {
+  const resultsPath = join(out, `${name}.results.jsonl`);
+  const run = Bun.spawnSync([bin, ops.path, resultsPath], { stdout: "pipe", stderr: "pipe" });
   if (run.exitCode !== 0) fail(2, `${name} exited ${run.exitCode}:\n${new TextDecoder().decode(run.stderr)}`);
-  const results = readFileSync(resultsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Result);
-  if (results.length !== lines.length) fail(2, `${name} answered ${results.length} of ${lines.length} operations`);
+  const results = readFileSync(resultsPath, "utf8").trim().split("\n");
+  if (!keep) rmSync(resultsPath);
+  if (results.length !== ops.count) fail(2, `${name} answered ${results.length} of ${ops.count} operations`);
   return results;
 }
 
@@ -273,17 +292,21 @@ const phaseOf = (phase: string, tamper: boolean) =>
 
 type Mismatch = { walk: number; step: number; label: string; path: string[]; field: string; model: unknown; real: unknown };
 
-function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean): { mismatches: Mismatch[]; seen: Map<string, number> } {
+// `firstOnly` stops at the first mismatch, which is all a planted defect
+// needs to be rejected.
+function check(walks: Walk[], graph: Graph, results: string[], tamper: boolean, firstOnly = false): { mismatches: Mismatch[]; seen: Map<string, number> } {
   const mismatches: Mismatch[] = [];
   const seen = new Map<string, number>();
   let r = 0;
   walks.forEach((walk, w) => {
+    if (firstOnly && mismatches.length > 0) return;
     let shown = "clear";
     let failed = false;
     walk.steps.forEach((step, i) => {
-      const own = results.slice(r, r + step.ops.length);
+      const lines = results.slice(r, r + step.ops.length);
       r += step.ops.length;
       if (failed) return;
+      const own = lines.map((line) => JSON.parse(line) as Result);
       seen.set(step.label, (seen.get(step.label) ?? 0) + 1);
       const s = graph.states.get(step.from)!;
       const t = graph.states.get(step.to)!;
@@ -354,6 +377,10 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         return;
       }
       expect("phase", t.phase, phaseOf(real.phase, tamper));
+      // Only a wait for a plan limit that resets by itself sends again on its
+      // own at the reset, and only in the process that saw it.
+      expect("sends again at the reset", t.planLimit === "heals", real.heals);
+      if (t.phase === "need_user") expect("waits on a plan limit", t.planLimit !== "none", real.need === "daily_limit");
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
       expect("effort updates dropped", t.dropped, real.no_effort_updates);
@@ -386,13 +413,20 @@ const module = join(REPO_ROOT, "src", "core", "recovery", "recovery.zig");
 const lab = buildLab(module, out, "recovery_lab");
 const graph = await loadGraph(out);
 const walks = [...edgeWalks(graph), ...randomWalks(graph, options.seed)];
-const results = runLab(lab, walks, out, "recovery_lab");
+const ops = writeOps(walks, out);
+const results = runLab(lab, ops, out, "recovery_lab");
 const outcome = check(walks, graph, results, false);
 let ok = report("module", walks, outcome);
 const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([label, count]) => `${label} ${count}`).join(", ");
 console.log(`steps per action: ${coverage}`);
 
 if (options.selfCheck) {
+  // A tampered expectation: the mapping reads waiting as working.
+  const tamperCaught = check(walks, graph, results, true, true).mismatches.length > 0;
+  console.log(`self-check: tampered expectation ${tamperCaught ? "rejected" : "NOT rejected"}`);
+  // Each mutant's answers take the place of the module's.
+  results.length = 0;
+  Bun.gc(true);
   // Planted defects in the module, each a line of recovery.zig changed.
   const source = readFileSync(module, "utf8");
   const mutants = [
@@ -413,8 +447,8 @@ if (options.selfCheck) {
     },
     {
       name: "never resends while waiting for a sign-in",
-      target: ".need_user => if (state.need != .sign_in)",
-      planted: ".need_user => if (true)",
+      target: "(if (now_ms >= state.wait_until_ms) poll(state, now_ms) else refresh(state, signInStatus(state, now_ms)))",
+      planted: "(refresh(state, signInStatus(state, now_ms)))",
     },
     {
       name: "shows the retry status on a resend while waiting for a sign-in",
@@ -482,6 +516,21 @@ if (options.selfCheck) {
       planted: "",
     },
     {
+      name: "never sends a plan limit that resets by itself again on its own",
+      target: "else if (state.heals and now_ms >= state.wait_until_ms)",
+      planted: "else if (false and state.heals and now_ms >= state.wait_until_ms)",
+    },
+    {
+      name: "sends a plan limit that does not reset by itself again on its own",
+      target: "    state.heals = heals;\n",
+      planted: "    state.heals = true;\n",
+    },
+    {
+      name: "keeps a plan limit's own resend after the request was sent",
+      target: "    state.heals = false;\n    state.attempt +|= 1;",
+      planted: "    state.attempt +|= 1;",
+    },
+    {
       name: "keeps the cause of a send fx could not make on a later question, as fx did",
       target: "    noteCause(state, .sign_in, null);\n    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
       planted: "    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
@@ -495,13 +544,13 @@ if (options.selfCheck) {
     writeFileSync(join(dir, "recovery.zig"), source.replace(mutant.target, mutant.planted));
     const name = `recovery_lab_mutant_${index}`;
     const bin = buildLab(join(dir, "recovery.zig"), out, name);
-    const caught = check(walks, graph, runLab(bin, walks, out, name), false).mismatches.length > 0;
+    const caught = check(walks, graph, runLab(bin, ops, out, name, false), false, true).mismatches.length > 0;
     console.log(`self-check: module that ${mutant.name} ${caught ? "rejected" : "NOT rejected"}`);
     mutantsCaught &&= caught;
+    // Bun frees a mutant's answers only on a full collection, and the next
+    // mutant's answers are as large.
+    Bun.gc(true);
   });
-  // A tampered expectation: the mapping reads waiting as working.
-  const tamperCaught = check(walks, graph, results, true).mismatches.length > 0;
-  console.log(`self-check: tampered expectation ${tamperCaught ? "rejected" : "NOT rejected"}`);
   ok = ok && mutantsCaught && tamperCaught;
 }
 

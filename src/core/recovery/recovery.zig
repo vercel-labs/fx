@@ -90,6 +90,9 @@ pub const Start = struct {
     /// null keeps retrying transient failures without a time cap. Only `fx ask`
     /// sets this (`tests/tla/recovery/Recovery.tla` BudgetEnds).
     retry_budget_ms: ?u64 = null,
+    /// How long a wait whose limit heals by itself waits when the provider
+    /// names no reset; null is `billing_poll_ms`. Tests shorten it.
+    billing_poll_ms: ?u64 = null,
 };
 
 pub const Failure = struct {
@@ -114,6 +117,13 @@ pub const Failure = struct {
     /// `step` call; text longer than `max_cause_text_bytes` is left out. The
     /// record never holds them, so a resumed request names its kind.
     cause_text: ?[]const u8 = null,
+    /// With `daily_limit`: the limit resets by itself, as a Codex or Grok
+    /// plan limit does, so the module sends the request again on its own at
+    /// the reset (`retry_after_ms`), or after `Start.billing_poll_ms` when
+    /// none is named, while the person's picker waits. A person's plain
+    /// continue still does not answer it (`tests/tla/billing_wait/
+    /// BillingWait.tla` Heals, BoundedRate).
+    heals: bool = false,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -272,6 +282,12 @@ pub const State = struct {
     /// Resends after failures that named their own waits
     /// (`Failure.resend_waits_ms`). A new process counts from zero.
     scheduled_resends: u8 = 0,
+    /// The wait for the person is for a limit that resets by itself, so the
+    /// module sends again at `wait_until_ms` (`Failure.heals`). A new process
+    /// asks again without it, as for any other question.
+    heals: bool = false,
+    /// `Start.billing_poll_ms`, or `billing_poll_ms`.
+    billing_poll_ms: u64 = billing_poll_ms,
 };
 
 const Phase = enum(u8) { idle = 0, sending = 1, waiting = 2, need_user = 3 };
@@ -348,6 +364,12 @@ const content_filter_resends: u8 = 3;
 /// Long, so a login that stays bad costs one refused request every few
 /// minutes (`tests/tla/recovery/RecoveryTimed.tla` PollBounded, PollWaits).
 const sign_in_poll_ms: u64 = 180_000;
+/// How long a wait for a limit that resets by itself waits before the module
+/// tries again when the provider names no reset (`Failure.heals`).
+pub const billing_poll_ms: u64 = 5 * 60 * 1_000;
+/// The shortest such wait, so a reset of zero or in the past never sends in
+/// a loop (`tests/tla/billing_wait/BillingWait.tla` BoundedRate).
+const min_heal_wait_ms: u64 = 30 * 1_000;
 /// The longest wait the sign-in status counts, so its short form always
 /// fits: 999 hours and 59 minutes.
 const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
@@ -394,6 +416,7 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
         .started_ms = now_ms,
         .fast = start.fast,
         .retry_budget_ms = start.retry_budget_ms,
+        .billing_poll_ms = start.billing_poll_ms orelse billing_poll_ms,
     };
     return .{ .save = encode(state, now_ms), .send = .{} };
 }
@@ -408,6 +431,7 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.fast = start.fast;
     state.started_ms = now_ms;
     state.retry_budget_ms = start.retry_budget_ms;
+    state.billing_poll_ms = start.billing_poll_ms orelse billing_poll_ms;
     state.first_failure_ms = null;
     state.flags.clean_exit = false;
     // A relaunch can clear what kept fx from sending, and nothing reached the
@@ -484,7 +508,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else
             askSignIn(state, now_ms),
         .quota => askUser(state, .quota, now_ms),
-        .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
+        .daily_limit => askDailyLimit(state, failure.retry_after_ms, failure.heals, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
         .not_sent => if (polled and !signed_in)
             waitForSignInAgain(state, now_ms)
@@ -526,12 +550,12 @@ fn onTick(state: *State, now_ms: u64) Plan {
             refresh(state, signInStatus(state, now_ms))
         else
             .{},
-        .need_user => if (state.need != .sign_in)
-            .{}
-        else if (now_ms >= state.wait_until_ms)
-            poll(state, now_ms)
+        .need_user => if (state.need == .sign_in)
+            (if (now_ms >= state.wait_until_ms) poll(state, now_ms) else refresh(state, signInStatus(state, now_ms)))
+        else if (state.heals and now_ms >= state.wait_until_ms)
+            sendAfterReset(state, now_ms)
         else
-            refresh(state, signInStatus(state, now_ms)),
+            .{},
         .idle => .{},
     };
 }
@@ -664,6 +688,9 @@ fn onClosing(state: *State, now_ms: u64) Plan {
 fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     state.phase = .sending;
     state.flowing = false;
+    // A send ends the wait, so a later question never sends on its own at
+    // this one's reset (`tests/tla/recovery/Recovery.tla` AskingHostWaits).
+    state.heals = false;
     state.attempt +|= 1;
     const send: Send = .{
         .compact_first = extra.compact_first,
@@ -778,11 +805,13 @@ fn compactAndSend(state: *State, now_ms: u64) Plan {
     return sendNow(state, now_ms, .{ .compact_first = true });
 }
 
-fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
+fn askDailyLimit(state: *State, reset_after_ms: ?u32, heals: bool, now_ms: u64) Plan {
     noteCause(state, .daily_limit, null);
     state.phase = .need_user;
     state.need = .daily_limit;
     state.flowing = false;
+    state.heals = heals;
+    if (heals) state.wait_until_ms = now_ms +| healWaitMs(state, reset_after_ms);
     return .{
         .save = encode(state, now_ms),
         .status = show(state, dailyLimitStatus(reset_after_ms)),
@@ -835,6 +864,34 @@ fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
         .save = encode(state, now_ms),
         .status = show(state, signInStatus(state, now_ms)),
     };
+}
+
+/// How long a healing wait waits: until the reset the provider named, or
+/// `billing_poll_ms` when it named none, never less than `min_heal_wait_ms`
+/// unless the poll itself is shorter, as a test sets it.
+fn healWaitMs(state: *const State, reset_after_ms: ?u32) u64 {
+    const floor = @min(min_heal_wait_ms, state.billing_poll_ms);
+    const reset = reset_after_ms orelse return state.billing_poll_ms;
+    if (reset == 0) return state.billing_poll_ms;
+    return @max(@as(u64, reset), floor);
+}
+
+/// The limit a wait was for reset by itself: the request goes out again
+/// on its own, as the person's answer would send it. A refusal the same way
+/// waits again (`tests/tla/billing_wait/BillingWait.tla` Heals).
+fn sendAfterReset(state: *State, now_ms: u64) Plan {
+    state.need = null;
+    state.retry_label = .after_user;
+    return sendNow(state, now_ms, .{});
+}
+
+/// How long until a healing wait sends again on its own, or null when the
+/// request does not wait on a limit that resets by itself. The host's picker
+/// for the wait wakes then, so the next tick can send
+/// (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
+pub fn healsInMs(state: *const State, now_ms: u64) ?u64 {
+    if (state.phase != .need_user or !state.heals) return null;
+    return state.wait_until_ms -| now_ms;
 }
 
 /// Resends while waiting for a sign-in, in case the saved login works again:
@@ -1943,6 +2000,76 @@ test "a model pick during a sign-in wait's resend outlasts a continue given with
         _ = step(&state, answers[1], 181_600);
         try testing.expect(fail(&state, .rejected, 182_000).send != null);
     }
+}
+
+test "a limit that resets by itself sends again on its own at the reset, and not before" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const asked = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 7_200_000, .heals = true } }, 1_000);
+    try testing.expectEqual(Status.Need.daily_limit, asked.status.?.need.?);
+    try testing.expectEqual(@as(?u64, 7_200_000), healsInMs(&state, 1_000));
+    try testing.expect(step(&state, .tick, 7_200_999).send == null);
+    const sent = step(&state, .tick, 7_201_000);
+    try testing.expect(sent.send != null);
+    try testing.expectEqual(@as(?u64, null), healsInMs(&state, 7_201_000));
+}
+
+test "a limit that heals but names no reset sends again after the billing poll" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{ .billing_poll_ms = 4_000 } }, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .heals = true } }, 1_000);
+    try testing.expect(step(&state, .tick, 4_999).send == null);
+    try testing.expect(step(&state, .tick, 5_000).send != null);
+    // Without the start option, the wait is the five minute poll.
+    var plain: State = .{};
+    _ = startNew(&plain, 0, false);
+    _ = step(&plain, .{ .failed = .{ .kind = .daily_limit, .heals = true } }, 1_000);
+    try testing.expectEqual(@as(?u64, billing_poll_ms), healsInMs(&plain, 1_000));
+}
+
+test "a healing limit takes no plain continue, and a zero reset never sends in a loop" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 0, .heals = true } }, 1_000);
+    try testing.expect(step(&state, .user_continue, 1_500).send == null);
+    // A reset of zero waits the poll, never at once.
+    try testing.expect(step(&state, .tick, 2_000).send == null);
+    var floor: State = .{};
+    _ = startNew(&floor, 0, false);
+    _ = step(&floor, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 1, .heals = true } }, 1_000);
+    try testing.expect(step(&floor, .tick, 1_000 + min_heal_wait_ms - 1).send == null);
+    try testing.expect(step(&floor, .tick, 1_000 + min_heal_wait_ms).send != null);
+}
+
+test "a healing limit refused again waits again, and a cancel ends it for good" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{ .billing_poll_ms = 1_000 } }, 0);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .heals = true } }, 0);
+    try testing.expect(step(&state, .tick, 1_000).send != null);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .heals = true } }, 1_200);
+    try testing.expect(step(&state, .tick, 2_199).send == null);
+    try testing.expect(step(&state, .tick, 2_200).send != null);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .heals = true } }, 2_400);
+    try testing.expectEqual(@as(?Finish, .cancelled), step(&state, .user_cancel, 2_500).finish);
+    try testing.expect(step(&state, .tick, 10_000).send == null);
+}
+
+test "a send ends a healing wait, so a later question never sends on its own" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 60_000, .heals = true } }, 1_000);
+    try testing.expect(step(&state, .model_picked, 2_000).send != null);
+    try testing.expectEqual(false, state.heals);
+    _ = step(&state, .{ .failed = .{ .kind = .rejected } }, 3_000);
+    try testing.expect(step(&state, .tick, 1_000_000).send == null);
+}
+
+test "a daily limit that does not heal never sends on its own" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 2_000 } }, 1_000);
+    try testing.expectEqual(@as(?u64, null), healsInMs(&state, 1_000));
+    try testing.expect(step(&state, .tick, 1_000_000).send == null);
 }
 
 test "a plain continue answers every wait but a daily limit's" {

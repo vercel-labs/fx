@@ -7963,6 +7963,7 @@ fn waitForUser(
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+        .heals = kind == .daily_limit and failure.heals,
     });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
@@ -7991,7 +7992,12 @@ fn waitForUser(
         };
     };
     if (kind == .daily_limit) if (deps.ask_daily_limit) |ask| {
-        const choice = try ask(deps.ctx, job.model, job.credential_source == .google_subscription);
+        const choice = try ask(deps.ctx, .{
+            .model = job.model,
+            .on_google_plan = job.credential_source == .google_subscription,
+            .heals_in_ms = request_recovery.healsInMs(),
+            .reset_named = failure.heals and failure.retry_after_seconds != null,
+        });
         debug_trace.logf("recovery", "daily limit choice={s}", .{@tagName(choice)});
         return switch (choice) {
             .switch_model => .switch_model,
@@ -8003,6 +8009,10 @@ fn waitForUser(
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
+            // The limit reset by itself: the module's next tick sends the
+            // request again (`tests/tla/billing_wait/BillingWait.tla`
+            // TimerFires); a refusal the same way asks again.
+            .woke => waitForAnswer(request_recovery),
         };
     };
     return waitForAnswer(request_recovery);

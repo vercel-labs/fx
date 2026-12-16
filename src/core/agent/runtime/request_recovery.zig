@@ -45,6 +45,14 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
+
+/// `FX_TEST_BILLING_POLL_MS` shortens the wait of a limit that resets by
+/// itself, for tests; null keeps `recovery.billing_poll_ms`.
+fn testBillingPollMs() ?u64 {
+    const text = io_mod.getenv("FX_TEST_BILLING_POLL_MS") orelse return null;
+    const ms = std.fmt.parseInt(u64, text, 10) catch return null;
+    return if (ms >= 100) ms else null;
+}
 pub const Send = recovery.Send;
 /// The longest `Failure.cause_text` the status line shows.
 pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
@@ -274,6 +282,7 @@ pub const RequestRecovery = struct {
             .crashes = from.crashes,
             .continues = from.continues,
             .retry_budget_ms = self.retry_budget_ms,
+            .billing_poll_ms = testBillingPollMs(),
         } });
     }
 
@@ -609,6 +618,16 @@ pub const RequestRecovery = struct {
 
     /// Whether the request waits, for time or for the user, with no send on
     /// the wire (`recovery.waitsToResend`).
+    /// How long until a wait for a limit that resets by itself sends again
+    /// on its own, or null when the request does not wait on one. The
+    /// person's picker for the wait wakes then (`recovery.healsInMs`).
+    pub fn healsInMs(self: *RequestRecovery) ?u64 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.healsInMs(&self.state, self.nowMs());
+    }
+
     pub fn waitsToResend(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);

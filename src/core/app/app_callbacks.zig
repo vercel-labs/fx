@@ -147,6 +147,53 @@ fn dailyLimitOptions(on_google_plan: bool, subagent: bool) []const types.Questio
     return if (subagent) &subagent_key_daily_limit_options else &key_daily_limit_options;
 }
 
+/// The daily-limit picker's question. A limit that resets by itself says
+/// when fx sends again on its own; one that waits for the person, as a
+/// Gemini daily limit does, keeps its words. The caller owns the text.
+fn dailyLimitQuestion(alloc: Allocator, ask: agent_runtime.DailyLimitAsk) ![]u8 {
+    if (ask.on_google_plan) return alloc.dupe(u8, "Monthly Google AI Ultra plan allowance used up. What should fx do?");
+    const heals_in_ms = ask.heals_in_ms orelse {
+        if (ask.model.len > 0) return alloc.print("Daily limit reached for {s}. What should fx do?", .{ask.model});
+        return alloc.dupe(u8, "Daily limit reached. What should fx do?");
+    };
+    var when_buf: [32]u8 = undefined;
+    const when = waitWords(&when_buf, heals_in_ms);
+    const for_model: []const u8 = if (ask.model.len > 0) " for " else "";
+    if (ask.reset_named) {
+        return alloc.print("Usage limit reached{s}{s} · resets in {s}. fx continues by itself then. What should fx do now?", .{ for_model, ask.model, when });
+    }
+    return alloc.print("Usage limit reached{s}{s}. fx tries again by itself in {s}. What should fx do now?", .{ for_model, ask.model, when });
+}
+
+/// `2 h`, `2 h 15 min`, `15 min`, or `under a minute`, as the usage limit's
+/// status line says it.
+fn waitWords(buf: []u8, ms: u64) []const u8 {
+    const minutes_total = ms / std.time.ms_per_min;
+    if (minutes_total == 0) return "under a minute";
+    const hours = minutes_total / 60;
+    const minutes = minutes_total % 60;
+    if (hours > 0 and minutes > 0) return std.mem.print(buf, "{d} h {d} min", .{ hours, minutes }) catch "a while";
+    if (hours > 0) return std.mem.print(buf, "{d} h", .{hours}) catch "a while";
+    return std.mem.print(buf, "{d} min", .{minutes}) catch "a while";
+}
+
+test "the daily-limit question says when a limit that heals sends again, and keeps Gemini's words" {
+    const alloc = std.testing.allocator;
+    const Case = struct { ask: agent_runtime.DailyLimitAsk, want: []const u8 };
+    const cases = [_]Case{
+        .{ .ask = .{ .model = "gpt-5.6-sol", .heals_in_ms = 2 * std.time.ms_per_hour, .reset_named = true }, .want = "Usage limit reached for gpt-5.6-sol · resets in 2 h. fx continues by itself then. What should fx do now?" },
+        .{ .ask = .{ .model = "grok-4.6", .heals_in_ms = 5 * std.time.ms_per_min }, .want = "Usage limit reached for grok-4.6. fx tries again by itself in 5 min. What should fx do now?" },
+        .{ .ask = .{ .model = "gpt-5.6-sol", .heals_in_ms = 6_000, .reset_named = true }, .want = "Usage limit reached for gpt-5.6-sol · resets in under a minute. fx continues by itself then. What should fx do now?" },
+        .{ .ask = .{ .model = "gemini-4-hydrogen" }, .want = "Daily limit reached for gemini-4-hydrogen. What should fx do?" },
+        .{ .ask = .{ .model = "", .on_google_plan = true }, .want = "Monthly Google AI Ultra plan allowance used up. What should fx do?" },
+    };
+    for (cases) |case| {
+        const got = try dailyLimitQuestion(alloc, case.ask);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.want, got);
+    }
+}
+
 /// The daily-limit picker's choice for `label`, the option picked; a label
 /// the picker did not offer, or Esc, cancels.
 fn dailyLimitChoice(on_google_plan: bool, subagent: bool, label: []const u8) agent_runtime.DailyLimitChoice {
@@ -572,7 +619,7 @@ pub fn Bindings(comptime App: type) type {
                     agentAskOutOfCredits
                 else
                     null,
-                .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
+                .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerUntil"))
                     agentAskDailyLimit
                 else
                     null,
@@ -1818,31 +1865,29 @@ pub fn Bindings(comptime App: type) type {
         /// Google AI Ultra plan every Gemini model shares one monthly
         /// allowance, so it offers a Gemini API key instead of another model.
         /// Esc on the picker cancels.
-        fn agentAskDailyLimit(
-            ctx: *anyopaque,
-            model: []const u8,
-            on_google_plan: bool,
-        ) !agent_runtime.DailyLimitChoice {
+        fn agentAskDailyLimit(ctx: *anyopaque, ask: agent_runtime.DailyLimitAsk) !agent_runtime.DailyLimitChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
-            const question = if (on_google_plan)
-                try std.heap.c_allocator.dupe(u8, "Monthly Google AI Ultra plan allowance used up. What should fx do?")
-            else if (model.len > 0)
-                try std.heap.c_allocator.print("Daily limit reached for {s}. What should fx do?", .{model})
-            else
-                try std.heap.c_allocator.dupe(u8, "Daily limit reached. What should fx do?");
+            const question = try dailyLimitQuestion(std.heap.c_allocator, ask);
             defer std.heap.c_allocator.free(question);
             const entry = types.QuestionBatchEntry{
                 .question = question,
-                .options = dailyLimitOptions(on_google_plan, subagent),
+                .options = dailyLimitOptions(ask.on_google_plan, subagent),
             };
-            const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
-            defer if (answers) |owned| {
+            // A limit that resets by itself wakes the picker at its reset
+            // (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
+            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms);
+            const labels: ?[][]u8 = switch (answer) {
+                .answered => |owned| owned,
+                .cancelled => null,
+                .woke => return .woke,
+            };
+            defer if (labels) |owned| {
                 for (owned) |label| std.heap.c_allocator.free(label);
                 std.heap.c_allocator.free(owned);
             };
-            const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            return dailyLimitChoice(on_google_plan, subagent, label);
+            const label = if (labels) |owned| (if (owned.len > 0) owned[0] else "") else "";
+            return dailyLimitChoice(ask.on_google_plan, subagent, label);
         }
 
         fn agentFormatToolExecutionError(ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -2220,6 +2265,16 @@ const FakeWorker = struct {
         const out = try a.alloc([]u8, 1);
         out[0] = try a.dupe(u8, self.recovery_reply);
         return out;
+    }
+
+    pub fn requestRouteRecoveryAnswerUntil(
+        self: *FakeWorker,
+        a: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        _: ?u64,
+    ) !worker_runtime.WorkerRuntime.RouteRecoveryAnswer {
+        const labels = (try self.requestRouteRecoveryAnswerBlocking(a, entries)) orelse return .cancelled;
+        return .{ .answered = labels };
     }
 
     pub fn markBeganWork(_: *FakeWorker) void {}
@@ -4006,7 +4061,7 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
 
     // Plan route: one monthly allowance for every Gemini model, so no other model.
     app.agent().worker.recovery_reply = "Use a Gemini API key";
-    const plan_choice = try ask(deps.ctx, "gemini-4-hydrogen", true);
+    const plan_choice = try ask(deps.ctx, .{ .model = "gemini-4-hydrogen", .on_google_plan = true });
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.use_api_key, plan_choice);
     try std.testing.expectEqualStrings(
         "Monthly Google AI Ultra plan allowance used up. What should fx do?",
@@ -4017,11 +4072,11 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     try std.testing.expectEqualStrings("Switch provider", app.agent().worker.recovery_options.items[1]);
     try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
     app.agent().worker.recovery_reply = "Switch to another model";
-    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, try ask(deps.ctx, "gemini-4-hydrogen", true));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, try ask(deps.ctx, .{ .model = "gemini-4-hydrogen", .on_google_plan = true }));
 
     // API key route: a daily quota per model, so another model, and no key.
     app.agent().worker.recovery_reply = "Switch to another model";
-    const key_choice = try ask(deps.ctx, "gemini-4-hydrogen", false);
+    const key_choice = try ask(deps.ctx, .{ .model = "gemini-4-hydrogen" });
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, key_choice);
     try std.testing.expectEqualStrings(
         "Daily limit reached for gemini-4-hydrogen. What should fx do?",
