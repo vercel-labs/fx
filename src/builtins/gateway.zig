@@ -155,6 +155,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .stream_fn = streamAgentCompletion,
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
+    .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
@@ -859,7 +860,7 @@ fn streamAgentCompletion(
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key orelse "") else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key) else null;
         const renewed = if (result.status == .unauthorized and file != null)
             gateway_endpoint.changed(alloc, file.?, fresh.?) catch false
         else
@@ -1266,13 +1267,14 @@ fn fetchCreditsWithFetch(
         result = second;
     }
     if (result.status != .ok) {
-        // The refusal can quote the key the request sent. Only the masked copy
-        // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{ key, replacement orelse key }) catch {
+        // A refusal can quote either key after rotation. With no key, still mask known token shapes.
+        var key_slot: [1][]const u8 = undefined;
+        const keys = if (replacement) |next| &[_][]const u8{ api_key.?, next } else chat_completions_protocol.secretList(&key_slot, api_key);
+        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, keys) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
-        } else null;
-        defer if (masked) |detail| alloc.free(detail);
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
+        };
+        defer alloc.free(masked);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -3014,6 +3016,34 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
     try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
     try scan.expectWiped();
+}
+
+/// Answers 401 with a body that quotes a token of a known shape JSON-escaped,
+/// as a refusal of a request sent with no key in hand can.
+fn stubFetchCreditsRefusalQuotingTokenEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    // With no `error.message`, the message shows the body whole, escapes and all.
+    const body = "{\"detail\":\"Invalid token \\u0076ck_CreditsLeak0123456789\"}";
+    return .{ .status = .unauthorized, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal with no key in hand still leaves out a token of a known shape it quotes" {
+    var snapshot = fetchCreditsWithFetch(
+        std.testing.allocator,
+        null,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingTokenEscaped,
+        stubRecordCreditsWait,
+    );
+    defer snapshot.deinit(std.testing.allocator);
+    const message = snapshot.err_message orelse return error.TestExpectedMessage;
+    try std.testing.expect(std.mem.find(u8, message, "CreditsLeak") == null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid token [redacted]") != null);
 }
 
 /// Answers 200 with credits that quote the secret escaped, so only the copies

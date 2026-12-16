@@ -2704,6 +2704,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
     scope.token_pass_run = &token_pass_run;
+    var token_pass_start = false;
     // Unit tests share the real provider bundles, so a test's check would ask
     // AI Gateway, and a request it walked away from frees into the test
     // allocator after the test ended.
@@ -2742,6 +2743,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             if (token_pass_run.?.has_pass and nothing_chose_model) {
                 debug_trace.logf("token_pass", "start model={s}", .{token_pass.default_model});
                 ctx.model = token_pass.default_model;
+                token_pass_start = true;
                 // Token Pass credit pays only for standard speed.
                 if (options.fast_override == null) ctx.turn_settings.fast_mode = false;
                 if (options.ultrafast_override == null) ctx.turn_settings.ultrafast_mode = false;
@@ -2768,6 +2770,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer ctx.session_write_mutex.unlock(io_mod.getIo());
             try saveRunChoices(alloc, v2, run_choices);
+        }
+        if (token_pass_start) {
+            ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer ctx.session_write_mutex.unlock(io_mod.getIo());
+            try saveStartModel(alloc, v2, ctx.model);
         }
         if (run_choices.provider_not_kept) |not_kept| {
             const line = try not_kept.text(alloc);
@@ -3553,6 +3560,13 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
     try v2.setPreferences(current.withRunChoices(choices));
 }
 
+/// Saves the Token Pass start model as the new session's model: a resume
+/// runs the saved model and never the start model, so it goes on with the
+/// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
+fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const u8) !void {
+    try saveRunChoices(alloc, v2, .{ .pair = .{ .provider = .gateway, .model = model } });
+}
+
 /// Why `--effort` names a level the run's model does not list, or null, by
 /// the decision every host makes (`model_capabilities.effortVerdict`). fx ask
 /// refuses such a run here, before its turn starts, so the refusal exits 2
@@ -3842,6 +3856,7 @@ fn finishCliPermissionOutcome(
         "Permission required",
         null,
         null,
+        .{},
     );
     return failPermissionOutcome(error.NonInteractivePermissionRequired);
 }
@@ -4224,6 +4239,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
@@ -4248,6 +4264,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     _: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.output_mode.capturesJson()) return;
@@ -11700,7 +11717,7 @@ test "fx ask JSON records permission-denied tool calls as error status" {
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}");
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}", .{});
 
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -11793,7 +11810,7 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
             .id = "toolbox-fetch",
             .name = "toolbox",
             .arguments_json = arguments,
-        }, "toolbox does not take the field \"note\"", null, null);
+        }, "toolbox does not take the field \"note\"", null, null, .{});
     }
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -11845,7 +11862,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .id = "shell-invalid-action",
         .name = "shell",
         .arguments_json = "{\"action\":\"legacy\"}",
-    }, "Invalid shell action", null, null);
+    }, "Invalid shell action", null, null, .{});
 
     const records = try takeToolCallRecords(&ctx, alloc);
     const result = PromptRunResult{
@@ -11975,7 +11992,7 @@ test "fx ask JSON permission-denied capture is best effort under allocation fail
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, .{});
 
     try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_records.items.len);
 }
