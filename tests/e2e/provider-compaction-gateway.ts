@@ -158,6 +158,17 @@ function updateRefusal(model: string): Response {
   }, { status: 400 });
 }
 
+/** The 400 AI Gateway returned live for an OpenAI compaction request whose
+ * output limit was 8,192 tokens. */
+function openaiCompactionOutputRefusal(model: string): Response {
+  const message = "'compaction_trigger' requires 'max_output_tokens' to be at least 20000 when specified.";
+  const type = "AI_APICallError";
+  return Response.json({
+    error: { message, type, param: { error: message, statusCode: 400, name: type, message, isRetryable: false, type } },
+    providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+  }, { status: 400 });
+}
+
 /** How the provider answers a compaction request. `hold` never answers. */
 /** The 400 a provider returns for a request longer than its context window. */
 function contextOverflow(): Response {
@@ -266,6 +277,13 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (kind === "compaction") {
       counts.provider += 1;
+      // OpenAI refuses an on-demand compaction whose output limit is below
+      // 20,000 tokens (recorded live through AI Gateway, December 2026).
+      const outputLimit = (body as { maxOutputTokens?: number }).maxOutputTokens;
+      if (family.name === "openai" && outputLimit !== undefined && outputLimit < 20_000) {
+        edits.push(`request ${request.index}: compaction with maxOutputTokens ${outputLimit}`);
+        return openaiCompactionOutputRefusal(model);
+      }
       const answer = options.compaction(request);
       switch (answer.kind) {
         case "block": {
