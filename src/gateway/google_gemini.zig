@@ -67,7 +67,7 @@ pub const agent_stream_provider = stream_provider.Provider{
 
 /// The thinking levels Google's table fixes for `model`
 /// (`google_gemini_models.fixedEfforts`).
-fn fixedEfforts(_: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions {
+pub fn fixedEfforts(_: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions {
     return .fromSlice(google_gemini_models.fixedEfforts(model));
 }
 
