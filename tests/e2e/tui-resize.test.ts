@@ -164,8 +164,8 @@ function expectEmptyStderr(path: string): void {
   expect(readFileSync(path, "utf8")).toBe("");
 }
 
-/** A cell's style: its colors as `38;`/`48;` parameters without the introducer, such as `2;255;0;0`, empty for the default, and whether it is bold. */
-type CellStyle = { fg: string; bg: string; bold: boolean };
+/** A cell's style: its colors as `38;`/`48;` parameters without the introducer, such as `2;255;0;0`, empty for the default, plus bold, dim, and italic flags. */
+type CellStyle = { fg: string; bg: string; bold: boolean; dim?: boolean; italic?: boolean };
 type StyledCell = { ch: string; style: CellStyle };
 
 /** Applies one SGR's parameters, in the forms tmux's `capture-pane -e` writes, to `style`. */
@@ -180,8 +180,15 @@ function applyCapturedSgr(style: CellStyle, params: string): CellStyle {
       next.fg = "";
       next.bg = "";
       next.bold = false;
+      next.dim = false;
+      next.italic = false;
     } else if (code === 1) next.bold = true;
-    else if (code === 22) next.bold = false;
+    else if (code === 2) next.dim = true;
+    else if (code === 3) next.italic = true;
+    else if (code === 22) {
+      next.bold = false;
+      next.dim = false;
+    } else if (code === 23) next.italic = false;
     else if (code === 39) next.fg = "";
     else if (code === 49) next.bg = "";
     else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) next.fg = part;
@@ -199,7 +206,7 @@ function applyCapturedSgr(style: CellStyle, params: string): CellStyle {
 
 /** Each row of a pane as `capture-pane -e` writes it, with the style of each character. */
 function styledRows(escapes: string): StyledCell[][] {
-  let style: CellStyle = { fg: "", bg: "", bold: false };
+  let style: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
   return escapes.split("\n").map((line) => {
     const row: StyledCell[] = [];
     let index = 0;
@@ -232,7 +239,14 @@ function styleOfWord(escapes: string, word: string): CellStyle | null {
 }
 
 function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
-  return got !== null && got.fg === want.fg && got.bg === want.bg && got.bold === want.bold;
+  return (
+    got !== null &&
+    got.fg === want.fg &&
+    got.bg === want.bg &&
+    got.bold === want.bold &&
+    (want.dim === undefined || Boolean(got.dim) === want.dim) &&
+    (want.italic === undefined || Boolean(got.italic) === want.italic)
+  );
 }
 
 // FXC-4280: styledRows left all but the ESC of an escape it did not read, so
@@ -6106,6 +6120,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
         }
         // Each held semantic chunk painted visibly before the next chunk was
         // released, proving the styled reply streamed across distinct frames.
+        // Because whole available segments now render on the next writable frame
+        // rather than slicing styled blocks across timed word ticks, balanced
+        // markdown chunks leave no open SGR across frames so restore_log_replayed
+        // is not required here (pacer.zig unit tests and RestoreReplay.tla cover it).
         expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(3);
         expect(session.isPaneAlive()).toBe(true);
         expectEmptyStderr(stderrPath);
@@ -6219,15 +6237,46 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("stu", TIMEOUT);
       held.release("PACED_LIST_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_LIST_DONE", TIMEOUT);
+      const dimMarkerLook: CellStyle = { fg: "", bg: "", bold: false, dim: true, italic: false };
+      const plainTextLook: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
+      const expectMarkerStyles = (escapes: string): void => {
+        let bullets = 0;
+        let orderedTasks = 0;
+        for (const row of styledRows(escapes)) {
+          const text = row.map((cell) => cell.ch).join("");
+          if (text.startsWith("  │ • ")) {
+            bullets += 1;
+            expect(sameStyle(row[2]!.style, dimMarkerLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, dimMarkerLook)).toBe(true);
+            if (/^ {2}│ • (?:item\d\d|superlongwordthatwr)/.test(text)) {
+              expect(sameStyle(row[6]!.style, plainTextLook)).toBe(true);
+            }
+          } else if (text.startsWith("  │ 12. ☐ ")) {
+            orderedTasks += 1;
+            expect(sameStyle(row[2]!.style, dimMarkerLook)).toBe(true);
+            for (const col of [4, 5, 6, 8]) {
+              expect(sameStyle(row[col]!.style, dimMarkerLook)).toBe(true);
+            }
+            expect(sameStyle(row[10]!.style, plainTextLook)).toBe(true);
+          }
+        }
+        expect(bullets).toBe(18);
+        expect(orderedTasks).toBe(1);
+      };
       expectItemRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       // Each held chunk arrived after the prior frame painted, proving the list
-      // streamed across multiple distinct pacer frames.
+      // streamed across multiple distinct pacer frames. Showing whole available
+      // segments on the next writable frame instead of timed word cuts leaves no
+      // open SGR between balanced lines, so restore_log_replayed is not required
+      // here (pacer.zig unit tests and RestoreReplay.tla cover mid-span restores).
       expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(waitMarkers.length);
 
       await session.resizeWindow(30, 70, 500);
       await waitForTraceCount(tracePath, "settled_reset_committed", 1);
       await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
       expectItemRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -6336,7 +6385,50 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("hbox08", TIMEOUT);
       held.release("PACED_THEMED_DONE\n");
       await session.waitForReplyAndTurnEnd("PACED_THEMED_DONE", TIMEOUT);
+      const quoteLook: CellStyle = { fg: "2;200;100;50", bg: "2;10;20;30", bold: true, dim: false, italic: true };
+      const listMarkerLook: CellStyle = { fg: "2;100;200;50", bg: "", bold: true, dim: false, italic: true };
+      const plainBodyLook: CellStyle = { fg: "", bg: "", bold: false, dim: false, italic: false };
+      const expectMarkerStyles = (escapes: string): void => {
+        let quotedBullets = 0;
+        let deepBullets = 0;
+        let orderedItems = 0;
+        let headingProse = 0;
+        for (const row of styledRows(escapes)) {
+          const text = row.map((cell) => cell.ch).join("");
+          if (/^ {2}│ • item\d\d /.test(text)) {
+            quotedBullets += 1;
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, listMarkerLook)).toBe(true);
+            expect(sameStyle(row[6]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {2}│ │ • deep\d\d /.test(text)) {
+            deepBullets += 1;
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[4]!.style, quoteLook)).toBe(true);
+            expect(sameStyle(row[6]!.style, listMarkerLook)).toBe(true);
+            expect(sameStyle(row[8]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {3}\d\d\. numbered\d\d /.test(text)) {
+            orderedItems += 1;
+            for (const col of [3, 4, 5]) {
+              expect(sameStyle(row[col]!.style, listMarkerLook)).toBe(true);
+            }
+            expect(sameStyle(row[7]!.style, plainBodyLook)).toBe(true);
+          } else if (/^ {2}[│•☐] h(rail|bull|box)\d\d /.test(text)) {
+            headingProse += 1;
+            expect(sameStyle(row[2]!.style, listMarkerLook)).toBe(false);
+            expect(sameStyle(row[2]!.style, quoteLook)).toBe(false);
+          }
+        }
+        expect(quotedBullets).toBe(8);
+        expect(deepBullets).toBe(8);
+        expect(orderedItems).toBe(8);
+        expect(headingProse).toBe(24);
+      };
       expectRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
+      // Whole available segments render on the next writable frame instead of
+      // timed word cuts, so balanced markdown lines leave no open SGR across
+      // frames and restore_log_replayed is not required here (covered by
+      // pacer.zig unit tests and RestoreReplay.tla).
       expect(countOccurrences(readFileSync(tracePath, "utf8"), "[pacer] reveal ")).toBeGreaterThanOrEqual(chunkMarkers.length);
 
       // The transcript keeps the streamed text, so resizes draw it again.
@@ -6346,6 +6438,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForTraceCount(tracePath, "settled_reset_committed", 2);
       await session.waitForText(/^ {2}│ • item01 alpha beta gamma$/m, TIMEOUT);
       expectRows(await session.capturePaneGrid());
+      expectMarkerStyles(await session.capturePaneEscapes());
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },

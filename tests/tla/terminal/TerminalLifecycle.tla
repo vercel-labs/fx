@@ -373,8 +373,11 @@ ExitSweep(x, t) ==
 \* The host collects an ended launcher, once, and so gives up its entry. The
 \* design does it when the session can hold no process any more (nothing
 \* joins an empty session), or after the exit close has ended what was left
-\* in it. A terminal's close and the freeing of its session are the same
-\* step here. The planted `early_reap` does it as soon as the launcher ended.
+\* in it. A terminal's close and the freeing of its session, when a later
+\* start takes its slot, are the same step here: a slot whose terminal still
+\* holds its launcher is not freed until this step collects it. The planted
+\* `early_reap` does it as soon as the launcher ended, as a freeing that ignored
+\* the hold would.
 \* It waits for an exit close between its decision and its sweep, which holds
 \* the terminal's exit lock; the planted `reap_in_sweep` does not.
 ReapLauncher(x, t) ==

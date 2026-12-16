@@ -29,6 +29,8 @@ pub const ArmInput = struct {
     session_id: ?[]const u8,
     /// The agent that sent the request, so each ping names the same one.
     agent_trace: agent_stream_provider.AgentTrace,
+    /// The chat whose request it was, which each ping's trace record carries.
+    trace_chat: u64 = 0,
     /// The exact body the request sent.
     body: []const u8,
     api_key: []const u8,
@@ -47,6 +49,7 @@ const Snapshot = struct {
     session_id: ?[]u8,
     trace_kind: agent_stream_provider.AgentTrace.Kind,
     parent_session_id: ?[]u8,
+    trace_chat: u64,
     ping_body: []u8,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
@@ -78,6 +81,7 @@ const Snapshot = struct {
             .session_id = session_id,
             .trace_kind = input.agent_trace.kind,
             .parent_session_id = parent_session_id,
+            .trace_chat = input.trace_chat,
             .ping_body = ping_body,
             .api_key = api_key,
             .credential_source = input.credential_source,
@@ -555,7 +559,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
         .provider_options = .{},
         .max_output_tokens = 1,
         .prepared_request_body = snapshot.ping_body,
-        .trace_ctx = .{},
+        .trace_ctx = .{ .chat = snapshot.trace_chat },
         .content_capture_limit = 64,
         .deadline = deadline,
         .delivery = &delivery,

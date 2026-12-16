@@ -10,6 +10,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const ring_capacity: usize = 128;
 pub const max_session_id_len: usize = 64;
@@ -23,6 +24,8 @@ pub const running_label = "running";
 
 pub const Turn = struct {
     subagent_id: u64 = 0,
+    /// The chat at the top of the subagent's tree (`diagnostics.openChat`).
+    chat: u64 = 0,
     started_at_ms: i64 = 0,
     /// Zero while the turn runs.
     ended_at_ms: i64 = 0,
@@ -66,6 +69,7 @@ pub const Turn = struct {
 
 pub const Start = struct {
     subagent_id: u64,
+    chat: u64 = 0,
     session_id: []const u8,
     model: []const u8,
     effort: []const u8,
@@ -80,6 +84,13 @@ var ring: [ring_capacity]Turn = std.mem.zeroes([ring_capacity]Turn);
 var head: usize = 0;
 var stored: usize = 0;
 var total: u64 = 0;
+const ChatTurns = struct { turns: u64 = 0 };
+
+fn addTurn(counted: *ChatTurns, _: void) void {
+    counted.turns += 1;
+}
+/// The turns each open chat's subagents started, so a chat's trace counts only its own.
+var chat_turns: chat_totals.ChatTotals(ChatTurns) = .{};
 
 fn copyInto(buf: []u8, len: *u8, value: []const u8) void {
     const kept = text_utils.utf8PrefixByBytes(value, buf.len);
@@ -107,7 +118,9 @@ pub fn recordStart(start: Start) void {
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
     total += 1;
+    chat_turns.add(start.chat, addTurn, {});
     slot.subagent_id = start.subagent_id;
+    slot.chat = start.chat;
     slot.started_at_ms = start.started_at_ms;
     slot.ended_at_ms = 0;
     slot.outcome_len = 0;
@@ -158,6 +171,32 @@ pub fn totalTurns() u64 {
     return total;
 }
 
+/// Starts counting the subagent turns of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_turns.open(chat);
+}
+
+/// Stops counting the subagent turns of `chat`.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_turns.close(chat);
+}
+
+/// Subagent turns `chat` started since it opened, kept or not, or null when
+/// it keeps no count (`chat_totals.capacity`).
+pub fn chatTotalTurns(chat: u64) ?u64 {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    const counted = chat_turns.get(chat) orelse return null;
+    return counted.turns;
+}
+
 pub fn reset() void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -165,6 +204,7 @@ pub fn reset() void {
     head = 0;
     stored = 0;
     total = 0;
+    chat_turns.clear();
 }
 
 const testing = std.testing;
