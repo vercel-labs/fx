@@ -1779,11 +1779,19 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .@"error",
                     .body = "The AI Gateway refused that API key. Nothing was stored.",
                 }, true),
-                .gateway_unavailable => try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .@"error",
-                    .body = "Could not verify that API key with AI Gateway. Nothing was stored.",
-                }, true),
+                .gateway_unavailable => |cause| {
+                    const reason = if (cause) |err| auth_runtime.signInFailureReason(.stored_key, err) else null;
+                    const body = if (reason) |text|
+                        try app.alloc.print("Could not verify that API key with AI Gateway: {s}. Nothing was stored.", .{text})
+                    else
+                        try app.alloc.dupe(u8, "Could not verify that API key with AI Gateway. Nothing was stored.");
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = body,
+                    }, true);
+                },
                 .store_unsupported_for_keychain => try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
@@ -4093,13 +4101,13 @@ pub fn Runtime(comptime App: type) type {
                 switch (err) {
                     error.ChatGptAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Codex sign-in was denied. The current credential is unchanged." },
                     error.ChatGptLoginTimedOut, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Codex sign-in expired. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Codex sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Codex", source, err),
                 }
             else if (source == .grok_subscription)
                 switch (err) {
                     error.GrokAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Grok sign-in was denied. The current credential is unchanged." },
                     error.GrokLoginTimedOut, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Grok sign-in expired. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Grok sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Grok", source, err),
                 }
             else if (source == .google_subscription)
                 switch (err) {
@@ -4108,16 +4116,27 @@ pub fn Runtime(comptime App: type) type {
                     error.GoogleOAuthStateMismatch => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in could not be verified. The current credential is unchanged." },
                     error.GoogleAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in was denied. The current credential is unchanged." },
                     error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Google sign-in timed out. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Google", source, err),
                 }
             else switch (err) {
                 error.ClientIdMissing => .{ .topic = "auth", .tone = .@"error", .body = "fx login is not configured yet. The current credential is unchanged." },
                 error.AccessDenied => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in was denied. The current credential is unchanged." },
                 error.TeamRequestFailed => .{ .topic = "auth", .tone = .@"error", .body = "Your Vercel teams could not be loaded. The current credential is unchanged." },
                 error.ExpiredToken, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "The Vercel sign-in code expired. The current credential is unchanged; run /login to try again." },
-                else => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in failed. The current credential is unchanged." },
+                else => return writeSignInFailed(app, "Vercel", source, err),
             };
             try writeAuthNotice(app, notice);
+        }
+
+        /// "<label> sign-in failed", with the reason when fx has words for it
+        /// (`auth_runtime.signInFailureReason`).
+        fn writeSignInFailed(app: *App, label: []const u8, source: credentials.Source, err: anyerror) !void {
+            const body = if (auth_runtime.signInFailureReason(source, err)) |reason|
+                try app.alloc.print("{s} sign-in failed: {s}. The current credential is unchanged.", .{ label, reason })
+            else
+                try app.alloc.print("{s} sign-in failed. The current credential is unchanged.", .{label});
+            defer app.alloc.free(body);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
         }
 
         fn writeAuthNotice(app: *App, notice: types.SemanticNotice) !void {
@@ -6792,6 +6811,40 @@ test "cancelled login and rejected API key do not persist a source" {
 
     try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a Vercel sign-in that could not look up its server says DNS lookup failed" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.NameServerFailure };
+
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in failed: DNS lookup failed. The current credential is unchanged.") != null);
+}
+
+test "an API key check that could not look up AI Gateway says DNS lookup failed and stores nothing" {
+    var app: TestApp = .{};
+    defer app.deinit();
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gateway_unavailable = error.NameServerFailure });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not verify that API key with AI Gateway: DNS lookup failed. Nothing was stored.") != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gateway_unavailable = null });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not verify that API key with AI Gateway. Nothing was stored.") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
+}
+
+test "a denied Vercel sign-in and one fx has no words for keep their notices" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.AccessDenied };
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in was denied. The current credential is unchanged.") != null);
+
+    app.auth.sign_in_transition = .{ .failed = error.OAuthRequestFailed };
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in failed. The current credential is unchanged.") != null);
 }
 
 test "gemini API key save writes notice, remembers gemini_api_key preference, and reports store failure" {

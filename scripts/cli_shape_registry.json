@@ -179,6 +179,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_AUTHORITATIVE_START_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_AUTH_LOCK_CONTENTION": {
       "job": "test",
       "stability": "internal"

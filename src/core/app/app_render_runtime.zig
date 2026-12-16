@@ -1850,6 +1850,15 @@ pub fn Runtime(comptime App: type) type {
                 if (!presentation_shell.fullTranscriptActive()) {
                     const prepare = loop_trace.span(.prepare);
                     defer prepare.end();
+                    const prev_tail_max = presentation_shell.tail_preview_max_rows;
+                    defer presentation_shell.tail_preview_max_rows = prev_tail_max;
+                    if (footer_measurement) |*measurement| {
+                        presentation_shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
+                            presentation_shell.layout,
+                            measurement.frameLayoutMeasurement(),
+                            frameActivityStateFromMeasurement(presentation_shell, measurement),
+                        );
+                    }
                     if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
@@ -6854,8 +6863,8 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
     var waiting_note_buf: [128]u8 = undefined;
     const steering: SteeringProjection = .{};
 
-    // Tick 1 releases "hello " and keeps "world" + deferred presentation -> Generating.
-    try pacer.tick(alloc, 0, pacer_cb);
+    // While pending text and deferred finish sit in the pacer (before its tick),
+    // the activity row shows Generating.
     try std.testing.expect(pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), Callbacks.countSummaries(&app));
     {
@@ -6873,8 +6882,9 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
         }
     }
 
-    // Tick 2 releases "world", writes the summary row, and clears deferred presentation in the same tick -> done.
-    try pacer.tick(alloc, assistant_pacer.reveal_frame_ns, pacer_cb);
+    // One tick releases all of "hello world", writes the summary row, and clears
+    // deferred presentation in the same tick -> done.
+    try pacer.tick(alloc, 0, pacer_cb);
     try std.testing.expect(!pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 1), Callbacks.countSummaries(&app));
     {
@@ -10386,6 +10396,98 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
     var wire: [16]u8 = undefined;
     const n = try file.readPositionalAll(std.testing.io, &wire, 0);
     try std.testing.expectEqualStrings("\x1b]9;4;0\x07", wire[0..n]);
+}
+
+test "first writable frame after a blocked write shows all pending pacer chunks in order" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "pacer-blocked-write.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+        .pacer = .{ .real = .{} },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    const Callbacks = struct {
+        fn emit(raw: *anyopaque, text: []const u8) anyerror!void {
+            const target: *CoordinatorTestApp = @ptrCast(@alignCast(raw));
+            _ = try target.shell.streamAssistantChunk(target.alloc, &target.metrics, text);
+        }
+        fn finish(_: *anyopaque, _: assistant_pacer.DeferredPresentation) anyerror!assistant_pacer.FinishResult {
+            return .committed;
+        }
+    };
+    const pacer = &app.pacer.real.?;
+    const pacer_cb: assistant_pacer.TickCallbacks = .{
+        .emit_ctx = &app,
+        .emit_fn = Callbacks.emit,
+        .finish_ctx = &app,
+        .finish_fn = Callbacks.finish,
+    };
+
+    // Block the terminal right after a partial write, then stream multiple chunks through the pacer.
+    var tty = transcript_io.TestTty{ .file = file, .budget = 12 };
+    app.shell.test_tty = &tty;
+    try pacer.enqueue(alloc, "first blocked line\n");
+    try pacer.tick(alloc, 0, pacer_cb);
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.hasOwedBytes());
+
+    // While the terminal stays blocked (budget = 0), more chunks arrive and drain cleanly into the transcript.
+    tty.budget = 0;
+    try pacer.enqueue(alloc, "second line while busy\n");
+    try pacer.enqueue(alloc, "third line while busy\n");
+    try pacer.tick(alloc, 1, pacer_cb);
+    try std.testing.expect(!pacer.hasPending());
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.hasOwedBytes());
+
+    // Once writable, draining owed bytes and painting the next writable frame shows all three lines in order.
+    tty.budget = std.math.maxInt(usize);
+    var frames: usize = 0;
+    while (app.shell.hasOwedBytes() or app.shell.render_requests.hasPending()) : (frames += 1) {
+        try std.testing.expect(frames < 4);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    }
+
+    const wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(wire);
+    var rows = try busyTerminalScrollRows(alloc, 80, 24, wire);
+    defer {
+        for (rows.items) |row| alloc.free(row);
+        rows.deinit(alloc);
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    for (rows.items) |row| {
+        try joined.appendSlice(alloc, row);
+        try joined.append(alloc, '\n');
+    }
+    const pos1 = std.mem.find(u8, joined.items, "first blocked line") orelse return error.TestExpectedFirstLine;
+    const pos2 = std.mem.find(u8, joined.items, "second line while busy") orelse return error.TestExpectedSecondLine;
+    const pos3 = std.mem.find(u8, joined.items, "third line while busy") orelse return error.TestExpectedThirdLine;
+    try std.testing.expect(pos1 < pos2 and pos2 < pos3);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "first blocked line"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "second line while busy"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "third line while busy"));
 }
 
 test "approval screen clear decision rebuilds first request replacements and resizes only" {

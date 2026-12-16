@@ -172,17 +172,38 @@ pub const ReplyIds = struct {
     /// arguments (`sameArguments`). Such a call keeps its id, so work keyed
     /// by it, such as a subagent message, is not done twice; only one call
     /// per reply may.
+    fn matchesEarlierCall(
+        self: *const ReplyIds,
+        scratch_alloc: std.mem.Allocator,
+        id: []const u8,
+        name: []const u8,
+        arguments_json: []const u8,
+    ) std.mem.Allocator.Error!bool {
+        for (self.earlier_calls.items) |call| {
+            if (!std.mem.eql(u8, call.id, id) or !std.mem.eql(u8, call.name, name)) continue;
+            if (try sameArguments(scratch_alloc, call.arguments_json, arguments_json)) return true;
+        }
+        return false;
+    }
+
     pub fn sameCallAgain(self: *ReplyIds, source: ?[]const u8, name: []const u8, arguments_json: []const u8) std.mem.Allocator.Error!bool {
         const id = source orelse return false;
         if (!usable(id) or self.sent_again.contains(id)) return false;
         const alloc = self.arena.allocator();
-        for (self.earlier_calls.items) |call| {
-            if (!std.mem.eql(u8, call.id, id) or !std.mem.eql(u8, call.name, name)) continue;
-            if (!try sameArguments(alloc, call.arguments_json, arguments_json)) continue;
-            try self.sent_again.put(alloc, try alloc.dupe(u8, id), {});
-            return true;
-        }
-        return false;
+        if (!try self.matchesEarlierCall(alloc, id, name, arguments_json)) return false;
+        try self.sent_again.put(alloc, try alloc.dupe(u8, id), {});
+        return true;
+    }
+
+    /// Read-only check matching `sameCallAgain`, without claiming `source` in
+    /// `sent_again`. Uses a scratch arena so live-preview checks never grow
+    /// `self.arena`.
+    pub fn isEarlierCall(self: *const ReplyIds, scratch_alloc: std.mem.Allocator, source: ?[]const u8, name: []const u8, arguments_json: []const u8) std.mem.Allocator.Error!bool {
+        const id = source orelse return false;
+        if (!usable(id) or self.sent_again.contains(id)) return false;
+        var scratch = std.heap.ArenaAllocator.init(scratch_alloc);
+        defer scratch.deinit();
+        return self.matchesEarlierCall(scratch.allocator(), id, name, arguments_json);
     }
 
     /// Takes the id of a call the provider ran: its result comes back under

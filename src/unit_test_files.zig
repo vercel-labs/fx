@@ -137,6 +137,7 @@ test {
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
+    _ = @import("core/app/authoritative_start_test_controls.zig");
     _ = @import("core/app/composer_clipboard.zig");
     _ = @import("core/app/composer_menu.zig");
     _ = @import("core/app/copy_targets.zig");
