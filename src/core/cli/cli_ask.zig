@@ -3390,6 +3390,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
+        .push_turn_failure_notice = pushTurnFailureNotice,
         .turn_failure_told = &ctx.turn_failure_told,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
@@ -5244,6 +5245,19 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         .body = text,
     });
     try writeNoticeLine(ctx, text);
+}
+
+/// The text that ends a turn on an error. A terminal shows it as an error
+/// line, as the TUI does; text and `--json` output keep it a system notice.
+fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const presenter = ctx.presenter orelse return pushSystemNotice(raw_ctx, text);
+    recordNotice(ctx, "system", "neutral", text);
+    return presenter.pushNotice(.{
+        .topic = "",
+        .tone = .@"error",
+        .body = text,
+    });
 }
 
 fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
