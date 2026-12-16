@@ -15023,10 +15023,9 @@ pub const TranscriptRuntime = struct {
         for (rows) |row| {
             if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
             const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
-            // A pending local tool request (`streaming` before execution) stays
-            // separate only while pending; do not pin `compact_row_shown` until
-            // execution starts so completed calls keep final compact grouping.
-            if (detail.origin != .live or detail.compact_row_shown or (detail.streaming and detail.outcome == null and !detail.provider_executed)) continue;
+            // Once a child has reached the screen, folding it into another row
+            // would move the composer when arguments or results arrive.
+            if (detail.origin != .live or detail.compact_row_shown) continue;
             detail.compact_row_shown = true;
             derived.noteEntryId(&self.notebook, detail.entry_id);
         }
