@@ -5078,6 +5078,18 @@ fn snapshotCoversUpdate(snapshot: []const context_contract.RuleStamp, updates: c
     return true;
 }
 
+/// The update note queued for this turn that the instructions gathered
+/// after fx's summary repeat, or null. Only a summary before the turn's
+/// first step that kept no turns makes it redundant: a kept turn may hold
+/// an older note on the same file, after which the update must still come
+/// to stay the newest copy the model reads.
+fn redundantUpdate(covered: ?[]const u8, step: usize, kept_turns: usize, instructions: ?[]const u8) ?[]const u8 {
+    const update = covered orelse return null;
+    if (step != 1 or kept_turns != 0) return null;
+    const text = instructions orelse return null;
+    return if (text.len > 0) update else null;
+}
+
 // Only the note queued for this turn can be redundant at preflight. Match
 // its allocation, not the text of an earlier note or a tool result.
 fn removeCoveredUpdate(messages: *std.ArrayList(ChatMessage), cut: usize, update: []const u8) void {
@@ -5109,7 +5121,9 @@ fn checkRuleFiles(
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
         const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
-        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
+        var checked = heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp);
+        checked.may_diff = gathered(session_start_stamps, copy.path);
+        try held.append(arena, checked);
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
@@ -5153,6 +5167,17 @@ fn checkRuleFiles(
         .notes = sources.len,
         .covered_update = if (snapshotCoversUpdate(session_start_stamps, updates)) pending_notes.items[pending_notes.items.len - 1].content else null,
     };
+}
+
+/// Whether the turn's gather took `path`, so fx's summary sends it in the
+/// instructions it gathers again. Only such a file's change goes as its
+/// changed lines: any other copy's base is a note, which a compaction can
+/// drop while it keeps a later diff (D93).
+fn gathered(session_start_stamps: []const context_contract.RuleStamp, path: []const u8) bool {
+    for (session_start_stamps) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) return true;
+    }
+    return false;
 }
 
 /// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
@@ -5301,6 +5326,102 @@ test "a recovered turn's own notes end the reminders an earlier turn's notes lef
     try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
     try std.testing.expectEqualStrings(sent_again, state.delivered_sources.items[0]);
     try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
+test "an update note is redundant only when the gather holds every file it names as it sends it (D93)" {
+    var project_note = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 5 }};
+    var combined_note = [_]context_contract.RuleStamp{ .{ .path = @constCast("/w/AGENTS.md"), .stamp = 5 }, .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 6 } };
+    var deleted_note = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 0 }};
+    const gather = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 5 }};
+    try std.testing.expect(snapshotCoversUpdate(&gather, .{ .note_sources = &project_note }));
+    try std.testing.expect(!snapshotCoversUpdate(&gather, .{}));
+    // A folder file the gather does not hold makes the whole note needed.
+    try std.testing.expect(!snapshotCoversUpdate(&gather, .{ .note_sources = &combined_note }));
+    // A deletion is news even for a file the gather holds.
+    try std.testing.expect(!snapshotCoversUpdate(&gather, .{ .note_sources = &deleted_note }));
+    const older = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 4 }};
+    try std.testing.expect(!snapshotCoversUpdate(&older, .{ .note_sources = &project_note }));
+
+    // A host gather keeps text, which must match what the note sends.
+    const host_gather = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 0, .text = @constCast("rules v2") }};
+    var same = [_]context_contract.RuleCopy{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 5, .text = @constCast("rules v2") }};
+    var newer = [_]context_contract.RuleCopy{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 5, .text = @constCast("rules v3") }};
+    try std.testing.expect(snapshotCoversUpdate(&host_gather, .{ .note_sources = &project_note, .copies = &same }));
+    try std.testing.expect(!snapshotCoversUpdate(&host_gather, .{ .note_sources = &project_note, .copies = &newer }));
+    try std.testing.expect(!snapshotCoversUpdate(&host_gather, .{ .note_sources = &project_note }));
+}
+
+test "only the turn's own update note after the cut is removed, and only after a summary that kept no turns (D93)" {
+    const update: []const u8 = "update for this turn";
+    const same_text = try std.testing.allocator.dupe(u8, update);
+    defer std.testing.allocator.free(same_text);
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    defer messages.deinit(std.testing.allocator);
+    try messages.appendSlice(std.testing.allocator, &.{
+        .{ .role = .system, .content = update, .context_note = true },
+        .{ .role = .system, .content = same_text, .context_note = true },
+        .{ .role = .tool, .content = update },
+        .{ .role = .system, .content = update, .context_note = true },
+    });
+    // Before the cut, and a message that is not a note, stay.
+    removeCoveredUpdate(&messages, 1, update);
+    try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    try std.testing.expectEqual(same_text.ptr, messages.items[1].content.?.ptr);
+    try std.testing.expectEqual(types.ChatRole.tool, messages.items[2].role);
+    try std.testing.expectEqual(update.ptr, messages.items[0].content.?.ptr);
+    removeCoveredUpdate(&messages, 3, update);
+    try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+
+    try std.testing.expectEqual(@as(?[]const u8, update), redundantUpdate(update, 1, 0, "rules"));
+    try std.testing.expectEqual(@as(?[]const u8, null), redundantUpdate(update, 1, 1, "rules"));
+    try std.testing.expectEqual(@as(?[]const u8, null), redundantUpdate(update, 2, 0, "rules"));
+    try std.testing.expectEqual(@as(?[]const u8, null), redundantUpdate(update, 1, 0, ""));
+    try std.testing.expectEqual(@as(?[]const u8, null), redundantUpdate(null, 1, 0, "rules"));
+}
+
+test "after a cut only the notes of kept turns and the kept part of the turn count as delivered (D93)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kept_path = "/workspace/kept/AGENTS.md";
+    const stale_path = "/workspace/stale/AGENTS.md";
+    const suffix_path = "/workspace/suffix/AGENTS.md";
+    const cut_path = "/workspace/cut/AGENTS.md";
+    const current = SeedHost.files.sourceStamp(arena, kept_path);
+    var kept_sources = [_]types.ContextNoteSource{ .{ .path = kept_path, .stamp = current }, .{ .path = stale_path, .stamp = current + 1 } };
+    var kept_notes = [_]types.PersistedContextNote{.{ .text = @constCast("kept rules"), .after_tool_step_count = 0, .sources = &kept_sources }};
+    const history = [_]types.HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("<context_handoff>summary</context_handoff>"), .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer"), .execution = .{ .context_notes = &kept_notes } } },
+    };
+    const suffix_sources = [_]types.ContextNoteSource{.{ .path = suffix_path, .stamp = current }};
+    const suffix = [_]ChatMessage{
+        .{ .role = .system, .content = "suffix rules", .context_note = true, .context_note_sources = &suffix_sources },
+        // Only a note delivers.
+        .{ .role = .system, .content = "runtime context", .context_note_sources = &.{.{ .path = cut_path, .stamp = current }} },
+    };
+    var snapshot_sources = [_][]u8{@constCast("/workspace/AGENTS.md")};
+    const snapshot: context_contract.GatheredContextSnapshot = .{ .delivered_sources = &snapshot_sources };
+
+    // What the cut turns delivered and reminded of before.
+    var state: context_contract.DeliveryState = .{};
+    try state.delivered_sources.append(arena, try arena.dupe(u8, cut_path));
+    var replaced: std.ArrayList([]const u8) = .empty;
+    try replaced.append(arena, cut_path);
+    var remindable: std.ArrayList([]const u8) = .empty;
+    try remindable.append(arena, cut_path);
+    try rebuildRuleDelivery(arena, &state, &replaced, &remindable, SeedHost.files, .{ .workspace_root = "/workspace" }, snapshot, &history, &suffix);
+
+    try std.testing.expectEqual(@as(usize, 3), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings("/workspace/AGENTS.md", state.delivered_sources.items[0]);
+    try std.testing.expectEqualStrings(kept_path, state.delivered_sources.items[1]);
+    try std.testing.expectEqualStrings(suffix_path, state.delivered_sources.items[2]);
+    // A kept turn's file is reminded of; the turn's own is in its request.
+    try std.testing.expectEqual(@as(usize, 1), remindable.items.len);
+    try std.testing.expectEqualStrings(kept_path, remindable.items[0]);
+    // A kept note on a file that changed since asks for its rules again.
+    try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
+    try std.testing.expectEqualStrings(stale_path, replaced.items[0]);
 }
 
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
@@ -10634,13 +10755,16 @@ fn processQueuedPromptInner(
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
-    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
+    const rules_prefix: RulePrefix = .{
+        .stamps = job.context_snapshot.rule_stamps,
+        .compaction_count = try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root),
+    };
     const stable_inputs: StableInputs = .{
         .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
         .session_context = turn_hooks.sessionContext(arena),
     };
-    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
-    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
+    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, rules_prefix, stable_inputs, &stable_prefix);
+    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, finalization);
     const active_history = job.history;
     const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
@@ -11322,13 +11446,21 @@ const StableInputs = struct {
     session_context: ?[]const u8,
 };
 
+/// What the instructions' project rules are taken with when the
+/// conversation holds none: the turn's gather, and the compaction count of
+/// fx's summary that began the prefix (`runtime_agent.prefixCompactionCount`).
+const RulePrefix = struct {
+    stamps: []const context_contract.RuleStamp,
+    compaction_count: usize,
+};
+
 fn appendStablePromptContext(
     owner: Allocator,
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
     agent: *runtime_agent.Agent,
-    rule_stamps: []const context_contract.RuleStamp,
+    rules: RulePrefix,
     inputs: StableInputs,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
@@ -11348,7 +11480,7 @@ fn appendStablePromptContext(
     }
     // The session-start project rules; rules a tool call reaches later ride
     // on its tool result instead (D93).
-    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, messages);
+    try appendProjectRules(owner, alloc, deps, agent, rules, messages);
     // The skill catalog and project rules name workspace paths. A breakpoint
     // at the end of the stable instructions keeps them cached when only the
     // per-step turn context after them changes (PromptCache.tla
@@ -11359,16 +11491,59 @@ fn appendStablePromptContext(
     }
 }
 
+/// Whether a turn sends the project rules it holds again after a compaction
+/// inside it: `off` when it holds none, `pending` until fx's own summary
+/// first begins a new prefix in it, and `done` after.
+const RuleRefresh = enum { off, pending, done };
+
+/// The instructions after a compaction inside a turn, or null to keep the
+/// ones it sends (D93, `tests/tla/prompt_context/PromptCache.tla`). A
+/// provider's block keeps the prefix it was written after. fx's summary
+/// begins a new one, and the notes that told the model of rule edits may
+/// have gone with the cut turns, so the turn's first such summary sends
+/// the rules the turn began with. A later one keeps those, and so do the
+/// turns after it. `rules.compaction_count` is the compaction's.
+fn rulesAfterCompaction(
+    owner: Allocator,
+    arena: Allocator,
+    deps: *const AgentRuntimeDeps,
+    config: Config,
+    agent: *runtime_agent.Agent,
+    refresh: *RuleRefresh,
+    rules: RulePrefix,
+    inputs: StableInputs,
+    summary: []const u8,
+) !?[]const ChatMessage {
+    if (refresh.* == .off) return null;
+    const kept = &agent.sent_rules;
+    if (try compactor.providerBlock(arena, summary) != null) {
+        // The turn that saved the rules may be gone with the block.
+        if (kept.instructions != null) kept.unsaved = true;
+        return null;
+    }
+    if (refresh.* == .done) {
+        kept.compaction_count = rules.compaction_count;
+        if (kept.instructions != null) kept.unsaved = true;
+        return null;
+    }
+    refresh.* = .done;
+    kept.clear(owner);
+    var fresh: std.ArrayList(ChatMessage) = .empty;
+    try appendStablePromptContext(owner, arena, deps, config, agent, rules, inputs, &fresh);
+    agent.request_fixed_tokens = null;
+    return fresh.items;
+}
+
 /// The rules every save of the turn carries (D93): what its first attempt
 /// saved, when it is being recovered, or the rules this turn gathered. A
 /// turn saves rules once, so an item near its start never changes; rules
-/// gathered again after a compaction inside it wait for the next turn.
+/// gathered again, or kept through a compaction that can drop the turn
+/// that saved them, inside it wait for the next turn.
 fn keepSentRules(
     arena: Allocator,
     agent: *runtime_agent.Agent,
     attempt: ?types.ExecutionMemory,
     workspace_root: []const u8,
-    compaction_count: usize,
     finalization: *TurnFinalizationGuard,
 ) Allocator.Error!void {
     if (finalization.saved_sent_rules != null) return;
@@ -11377,7 +11552,7 @@ fn keepSentRules(
         return;
     };
     if (!agent.sent_rules.unsaved) return;
-    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root);
     agent.sent_rules.unsaved = false;
 }
 
@@ -11392,7 +11567,7 @@ fn appendProjectRules(
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
     agent: *runtime_agent.Agent,
-    rule_stamps: []const context_contract.RuleStamp,
+    rules: RulePrefix,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const append = deps.append_static_context orelse return;
@@ -11405,8 +11580,8 @@ fn appendProjectRules(
             return messages.appendSlice(arena, fresh.items);
         }
         const text = if (fresh.items.len == 1) fresh.items[0].content orelse "" else "";
-        try agent.sent_rules.take(owner, text, rule_stamps);
-        debug_trace.logf("context", "project rules kept bytes={d} files={d}", .{ text.len, rule_stamps.len });
+        try agent.sent_rules.take(owner, text, rules.stamps, rules.compaction_count);
+        debug_trace.logf("context", "project rules kept bytes={d} files={d} compaction_count={d}", .{ text.len, rules.stamps.len, rules.compaction_count });
     }
     const text = agent.sent_rules.instructions.?;
     if (text.len > 0) try messages.append(arena, .{ .role = .system, .content = try arena.dupe(u8, text) });
@@ -12438,7 +12613,7 @@ fn processQueuedPromptLoop(
     // so its size can be checked against the room compaction had.
     var trace_count_after_compaction = false;
     var stable_prefix = initial_prefix;
-    var refresh_rules = deps.context_enabled and deps.context_registry != null and agent.sent_rules.instructions != null;
+    var rule_refresh: RuleRefresh = if (deps.context_enabled and deps.context_registry != null and agent.sent_rules.instructions != null) .pending else .off;
     var compaction_history = job.history;
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
@@ -13571,6 +13746,7 @@ fn processQueuedPromptLoop(
                             .toolbox_name = toolbox.call_name,
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
+                            .sent_rules = if (agent.sent_rules.instructions != null) try agent.sent_rules.saved(arena, config.workspace_root) else null,
                             .fold_every_turn = refold_kept != null,
                         },
                     });
@@ -13657,19 +13833,13 @@ fn processQueuedPromptLoop(
                             }
                             debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
                         }
-                        // A provider block keeps its original prefix. After fx's own
-                        // summary the update may be gone, so use the rules already
-                        // gathered for this turn. They stay fixed through later cuts.
-                        if (refresh_rules and try compactor.providerBlock(overlay_arena, outcome.checkpoint.summary) == null) {
-                            var fresh: std.ArrayList(ChatMessage) = .empty;
-                            agent.sent_rules.clear(lifecycle.outcome_allocator);
-                            try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
-                            stable_prefix = fresh.items;
-                            agent.request_fixed_tokens = null;
-                            refresh_rules = false;
-                            const instructions: []const u8 = agent.sent_rules.instructions orelse "";
-                            if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
-                                if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
+                        if (try rulesAfterCompaction(lifecycle.outcome_allocator, arena, deps, config, agent, &rule_refresh, .{
+                            .stamps = job.context_snapshot.rule_stamps,
+                            .compaction_count = outcome.checkpoint.compaction_count,
+                        }, stable_inputs, outcome.checkpoint.summary)) |fresh| {
+                            stable_prefix = fresh;
+                            if (redundantUpdate(covered_update, current_step_index, next_history.len - 1, agent.sent_rules.instructions)) |update| {
+                                removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
                             }
                         }
                         if (deps.context_enabled) if (deps.context_registry) |registry| {

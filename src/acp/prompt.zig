@@ -3574,7 +3574,7 @@ pub fn runSubagentChild(
         .custom_tool_guidance = child_projection.custom_guidance,
         .context_registry = state.cfg.context_registry,
         .context_enabled = state.context_enabled,
-        .project_context = project_context.modelVisibleBytes(),
+        .context_snapshot = project_context,
         .lifecycle_view = state.lifecycle_view,
         .workspace_capture = childCaptureTarget(state),
         .user_hooks = state.hooksRuntime(),

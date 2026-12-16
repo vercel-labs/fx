@@ -223,9 +223,14 @@ pub const ProviderBlock = struct {
     /// effort changes as messages. Later requests name it too, so the block's
     /// reasoning stays valid (D106). An older block has none.
     reasoning_anchor: ?[]const u8 = null,
+    /// The project rules of the instructions the block was written after,
+    /// and the copy of each rule file the model held then. Later requests
+    /// send the same instructions, so a resume restores them when the turn
+    /// that saved them went with the block (D93). An older block has none.
+    sent_rules: ?types.SavedSentRules = null,
 
-    /// Leaves out an absent anchor, so a block without one keeps the bytes an
-    /// fx from before anchors wrote.
+    /// Leaves out an absent anchor and rules, so a block without them keeps
+    /// the bytes an fx from before them wrote.
     pub fn jsonStringify(self: ProviderBlock, writer: anytype) !void {
         try writer.beginObject();
         inline for (.{ "provider", "model", "text", "parts_json", "kept_turns", "runtime_context" }) |name| {
@@ -235,6 +240,10 @@ pub const ProviderBlock = struct {
         if (self.reasoning_anchor) |anchor| {
             try writer.objectField("reasoning_anchor");
             try writer.write(anchor);
+        }
+        if (self.sent_rules) |rules| {
+            try writer.objectField("sent_rules");
+            try writer.write(rules);
         }
         try writer.endObject();
     }

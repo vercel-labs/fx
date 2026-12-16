@@ -8,6 +8,11 @@ stateDiagram-v2
         Edited --> Current: fx summarizes the earlier messages
         Current: The instructions include the edit
         Current --> Current: next step or turn
+        Current --> Current: fx summarizes again in the same turn
+        Current --> ReEdited: edit the file again
+        ReEdited: The instructions keep the first edit, the next message carries the new one
+        Current --> Dropped: bug, the second summary drops the kept rules
+        Dropped: MidSessionKeepsHistory fails when the next turn gathers them again
         Edited --> Stale: bug, keep the old instructions
         Stale: CurrentProjectRuleAfterSummary fails
         Stale --> Late: refresh on the next turn instead

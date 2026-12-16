@@ -170,6 +170,15 @@
 (* staying silent or sending a reminder for removed rules. Mutation        *)
 (* "summary_keeps_scoped_state" is fx before that: delivery and reminder   *)
 (* state stay set after the summary removed the rules from the history.    *)
+(* Event "resummary" is a second fx summary in the same turn, and event    *)
+(* "re_edit" a user turn after the person edited the rule file again,      *)
+(* once a summary put the first edit in the instructions. With Notes the   *)
+(* second summary keeps the rules the first gathered, so the re-edit rides *)
+(* on its turn's message (src/core/agent/runtime/orchestrator.zig          *)
+(* rulesAfterCompaction, agent.zig restoreSentRules). Mutation             *)
+(* "resummary_drops_rules" is fx before that: the second summary dropped   *)
+(* the rules the conversation kept, so the next turn gathers them again    *)
+(* into the instructions, which MidSessionKeepsHistory catches.            *)
 (* Provider compaction blocks are out of scope of "summary" and remain     *)
 (* governed by tests/tla/compaction/ProviderCompaction.tla.                *)
 (*                                                                         *)
@@ -190,7 +199,7 @@ CONSTANTS
   Limit,        \* blocks per request that may carry a cache marker
   PathScoped,   \* toolbox menu and project rules embed the worktree path
   Family,       \* "anthropic" | "openai": the provider's cache rules
-  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"}
+  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary", "resummary", "re_edit"}
   Notes,        \* mid-session changes join the conversation, not the instructions
   Carrier       \* "message" | "note": where such a change goes
 
@@ -202,12 +211,14 @@ ASSUME Mutation \in {"none", "mark_every_system", "fence_after_context", "no_aut
                      "skill_swapped", "attach_in_instructions", "effort_follows_current",
                      "summary_stale", "anchor_restarts_at_effort", "edit_in_instructions",
                      "regather_on_resume", "closed_edit_not_noted",
-                     "summary_stale_edit", "summary_keeps_scoped_state"}
+                     "summary_stale_edit", "summary_keeps_scoped_state",
+                     "resummary_drops_rules"}
 ASSUME Carrier \in {"message", "note"}
 ASSUME MaxSessions \in Nat /\ MaxSteps \in Nat /\ Limit \in Nat
 ASSUME PathScoped \in BOOLEAN
-ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} /\ Notes \in BOOLEAN
+ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary", "resummary", "re_edit"} /\ Notes \in BOOLEAN
 ASSUME "attach" \in Events => Notes
+ASSUME "re_edit" \in Events => Notes
 
 Block(k, v) == [k |-> k, v |-> v]
 
@@ -319,7 +330,9 @@ NoSession == [on |-> FALSE, w |-> "none", s |-> 0, n |-> 0, br |-> "b1", br0 |->
               attached |-> FALSE, attach |-> FALSE, effort |-> "e1", effortChanged |-> FALSE, anchor |-> "e1",
               own |-> FALSE, pending |-> FALSE, summarized |-> FALSE,
               edited |-> FALSE, closedEdited |-> FALSE, editInLead |-> FALSE,
-              editSummarized |-> FALSE, pendingEdit |-> FALSE]
+              editSummarized |-> FALSE, pendingEdit |-> FALSE,
+              turnSummarized |-> FALSE, resummarized |-> FALSE, reEdited |-> FALSE,
+              rulesDropped |-> FALSE, reEditInLead |-> FALSE]
 
 (* Whether the request's turn context and runtime block show the outside  *)
 (* change, and which branch they show.                                    *)
@@ -349,10 +362,12 @@ LeadBlocks(a) ==
          \o Overlay(a.w, LeadBranch(a))
 
 (* The project rules as the request's instructions hold them: edited once  *)
-(* the turn gathered them again.                                           *)
+(* the turn gathered them again, and edited twice once a turn gathered     *)
+(* them again after the re-edit.                                           *)
 WithEdit(a, lead) ==
   IF a.editInLead
-  THEN [lead EXCEPT ![PosOf(lead, "project")] = Block("project", Scoped(a.w) \o "+edit")]
+  THEN [lead EXCEPT ![PosOf(lead, "project")] =
+          Block("project", Scoped(a.w) \o "+edit" \o (IF a.reEditInLead THEN "+edit2" ELSE ""))]
   ELSE lead
 
 (* The effort the request itself names. With Notes it is the anchor: the   *)
@@ -431,9 +446,11 @@ Uncarried(b) ==
 Continue(kind) ==
   LET a == active
       n == a.n + 1
-      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "closed_edit", "effort"}
-      summarizing == kind = "summary"
-      summaryAfterEdit == summarizing /\ (a.edited \/ a.closedEdited)
+      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "closed_edit", "effort", "re_edit"}
+      summarizing == kind \in {"summary", "resummary"}
+      summaryAfterEdit == kind = "summary" /\ (a.edited \/ a.closedEdited)
+      \* The turn gathers the rules again after a summary dropped them.
+      reEditInLead == kind = "re_edit" /\ a.rulesDropped
       editRefresh == summaryAfterEdit /\ Notes /\ Mutation # "summary_stale_edit"
       editInLead == \/ kind = "edit" /\ (~Notes \/ Mutation = "edit_in_instructions")
                     \/ kind = "closed_edit" /\ (~Notes \/ Mutation = "regather_on_resume")
@@ -445,8 +462,8 @@ Continue(kind) ==
       staleInLead == kind = "resume" /\ (~Notes \/ Mutation = "stale_in_instructions")
       \* The change shows up ahead of the history instead of on a message.
       inLead == staleInLead \/ (kind \in {"switch", "outside"} /\ (~Notes \/ Mutation = "overlay_rebuilt"))
-                \/ (kind = "attach" /\ Mutation = "attach_in_instructions") \/ editInLead
-      event == \/ kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "effort", "summary"}
+                \/ (kind = "attach" /\ Mutation = "attach_in_instructions") \/ editInLead \/ reEditInLead
+      event == \/ kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "effort", "summary", "resummary", "re_edit"}
                \/ (kind = "remind" /\ Notes)
                \/ (kind = "closed_edit" /\ ~unnoted)
       \* The turn's message follows an update; the request keeps its effort.
@@ -487,7 +504,7 @@ Continue(kind) ==
                 [] kind = "remind" -> Append(withMsg, Block("note", "remind"))
                 [] kind = "resume" /\ ~staleInLead -> Append(withMsg, Block("note", "stale"))
                 [] kind = "outside" /\ ~inLead -> Append(withMsg, Block("note", "outside"))
-                [] kind \in {"edit", "closed_edit"} /\ event /\ ~inLead -> Append(withMsg, Block("note", "edit"))
+                [] kind \in {"edit", "closed_edit", "re_edit"} /\ event /\ ~inLead -> Append(withMsg, Block("note", "edit"))
                 [] OTHER -> withMsg
       next == [a EXCEPT !.n = n, !.br = br, !.hist = hist,
                         !.switched = a.switched \/ kind = "switch",
@@ -518,13 +535,19 @@ Continue(kind) ==
                         !.own = IF isTurn THEN a.pending ELSE a.own \/ restart,
                         !.pending = IF isTurn THEN FALSE
                                     ELSE a.pending \/ (summarizing /\ ~a.own /\ Mutation = "summary_stale"),
-                        !.summarized = a.summarized \/ summarizing,
+                        !.summarized = a.summarized \/ kind = "summary",
                         !.edited = a.edited \/ kind = "edit",
                         !.closedEdited = a.closedEdited \/ kind = "closed_edit",
                         !.editInLead = a.editInLead \/ editInLead,
                         !.editSummarized = a.editSummarized \/ summaryAfterEdit,
                         !.pendingEdit = IF isTurn THEN FALSE
-                                        ELSE a.pendingEdit \/ (summaryAfterEdit /\ Notes /\ Mutation = "summary_stale_edit")]
+                                        ELSE a.pendingEdit \/ (summaryAfterEdit /\ Notes /\ Mutation = "summary_stale_edit"),
+                        !.turnSummarized = IF isTurn THEN FALSE ELSE a.turnSummarized \/ summarizing,
+                        !.resummarized = a.resummarized \/ kind = "resummary",
+                        !.reEdited = a.reEdited \/ kind = "re_edit",
+                        !.rulesDropped = IF isTurn THEN FALSE
+                                         ELSE a.rulesDropped \/ (kind = "resummary" /\ Mutation = "resummary_drops_rules"),
+                        !.reEditInLead = a.reEditInLead \/ reEditInLead]
       req == Lead(next) \o hist
       \* The one miss D106 accepts: fx's own summary restarts the anchor at
       \* the running turn's effort (effort_anchor.zig sessionAnchor), so the
@@ -540,11 +563,11 @@ Continue(kind) ==
               ELSE IF projectRefresh THEN PosProfile
               ELSE IF summarizing THEN PosStable ELSE LastKept(a.last)
       \* The turn after an edit shows it: in the instructions, or on its message.
-      edit == kind \in {"edit", "closed_edit"}
-      told == editInLead \/ (event /\ ~inLead)
+      edit == kind \in {"edit", "closed_edit", "re_edit"}
+      told == editInLead \/ reEditInLead \/ (event /\ ~inLead)
   IN /\ a.on
      /\ a.n < MaxSteps
-     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} => kind \in Events
+     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary", "resummary", "re_edit"} => kind \in Events
      /\ kind = "switch" => ~a.switched
      /\ kind = "deliver" => ~a.delivered
      /\ kind = "skill" => ~a.skilled
@@ -556,6 +579,8 @@ Continue(kind) ==
      /\ kind = "closed_edit" => ~a.closedEdited
      /\ kind = "effort" => ~a.effortChanged
      /\ kind = "summary" => ~a.summarized
+     /\ kind = "resummary" => a.turnSummarized /\ ~a.resummarized
+     /\ kind = "re_edit" => a.editSummarized /\ ~a.reEdited
      /\ active' = [next EXCEPT !.last = req]
      /\ Send(a.w, a.s, req, FALSE, a.last, event, keep, restarted, edit, told)
      /\ branchOf' = [branchOf EXCEPT ![a.w] = br]
@@ -576,7 +601,7 @@ ExternalSwitch(w) ==
 
 Next ==
   \/ \E w \in Worktrees : Start(w)
-  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} : Continue(kind)
+  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary", "resummary", "re_edit"} : Continue(kind)
   \/ End
   \/ \E w \in Worktrees : ExternalSwitch(w)
 
@@ -646,8 +671,9 @@ EditReachesModel ==
   \A i \in 1..Len(log) : log[i].edit => log[i].told
 
 (* Once fx's own summary has replaced a session's history after a project  *)
-(* rule edit, the current edited project rule appears in the stable prefix *)
-(* on that summary request and every later request of the session.         *)
+(* rule edit, the edited project rule as that summary gathered it appears  *)
+(* in the stable prefix on that summary request and every later request of *)
+(* the session; a later edit rides on its turn's message.                  *)
 CurrentProjectRuleAfterSummary ==
   (active.on /\ active.editSummarized) =>
     active.last[PosOf(active.last, "project")] = Block("project", Scoped(active.w) \o "+edit")

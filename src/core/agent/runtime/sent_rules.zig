@@ -29,10 +29,12 @@ const Copy = struct {
 
 pub const SentRules = struct {
     /// The project-rules text of the instructions, empty when they held none.
-    /// Null before the conversation's first request in this process and after
-    /// a compaction, which starts a new prefix.
+    /// Null before the conversation's first request in this process.
     instructions: ?[]u8 = null,
     copies: std.ArrayList(Copy) = .empty,
+    /// The compaction count of fx's summary that began the prefix these
+    /// rules are in, or 0 before any (`agent.prefixCompactionCount`).
+    compaction_count: usize = 0,
     /// `take` gathered these rules and no turn has saved them yet.
     unsaved: bool = false,
 
@@ -43,13 +45,15 @@ pub const SentRules = struct {
         self.* = .{};
     }
 
-    /// Keeps `text` as the instructions' project rules, and starts the
-    /// copies from what the gather recorded: each file's stamp, or for a host
-    /// file the text it sent. Copies `text` and the entries.
-    pub fn take(self: *SentRules, alloc: Allocator, text: []const u8, stamps: []const context_contract.RuleStamp) Allocator.Error!void {
+    /// Keeps `text` as the project rules of the prefix that fx's summary
+    /// with `compaction_count` began, and starts the copies from what the
+    /// gather recorded: each file's stamp, or for a host file the text it
+    /// sent. Copies `text` and the entries.
+    pub fn take(self: *SentRules, alloc: Allocator, text: []const u8, stamps: []const context_contract.RuleStamp, compaction_count: usize) Allocator.Error!void {
         self.clear(alloc);
         errdefer self.clear(alloc);
         self.instructions = try alloc.dupe(u8, text);
+        self.compaction_count = compaction_count;
         for (stamps) |entry| {
             try self.put(alloc, entry.path, entry.stamp, entry.text);
             self.copies.items[self.index(entry.path).?].seeded = true;
@@ -63,6 +67,7 @@ pub const SentRules = struct {
         self.clear(alloc);
         errdefer self.clear(alloc);
         self.instructions = try alloc.dupe(u8, from.instructions);
+        self.compaction_count = from.compaction_count;
         for (from.copies) |copy| {
             try self.put(alloc, copy.path, copy.stamp, copy.text);
             self.copies.items[self.index(copy.path).?].seeded = copy.seeded;
@@ -76,9 +81,9 @@ pub const SentRules = struct {
         for (notes) |note| for (note.sources) |source| try self.put(alloc, source.path, source.stamp, null);
     }
 
-    /// These rules as a turn saves them, with `workspace_root` and the
-    /// conversation's `compaction_count`. Allocated in `arena`.
-    pub fn saved(self: *const SentRules, arena: Allocator, workspace_root: []const u8, compaction_count: usize) Allocator.Error!types.SavedSentRules {
+    /// These rules as a turn saves them, with `workspace_root`. Allocated in
+    /// `arena`.
+    pub fn saved(self: *const SentRules, arena: Allocator, workspace_root: []const u8) Allocator.Error!types.SavedSentRules {
         const copies = try arena.alloc(types.SavedRuleCopy, self.copies.items.len);
         for (self.copies.items, copies) |copy, *entry| {
             entry.* = .{
@@ -92,7 +97,7 @@ pub const SentRules = struct {
             .workspace_root = try arena.dupe(u8, workspace_root),
             .instructions = try arena.dupe(u8, self.instructions orelse ""),
             .copies = copies,
-            .compaction_count = compaction_count,
+            .compaction_count = self.compaction_count,
         };
     }
 
@@ -150,7 +155,7 @@ test "take starts copies from stamps, put replaces a copy, and remove drops it" 
     var rules: SentRules = .{};
     defer rules.clear(alloc);
     var path = "/w/AGENTS.md".*;
-    try rules.take(alloc, "<project-rules>", &.{.{ .path = &path, .stamp = 7 }});
+    try rules.take(alloc, "<project-rules>", &.{.{ .path = &path, .stamp = 7 }}, 0);
     try std.testing.expectEqualStrings("<project-rules>", rules.instructions.?);
     try std.testing.expect(rules.holds("/w/AGENTS.md"));
     try std.testing.expectEqual(@as(?[]u8, null), rules.copies.items[0].text);
@@ -174,10 +179,10 @@ test "saved rules restore the same instructions and copies, and a restore is not
     var rules: SentRules = .{};
     defer rules.clear(alloc);
     var path = "/w/AGENTS.md".*;
-    try rules.take(alloc, "<project-rules>", &.{.{ .path = &path, .stamp = 7 }});
+    try rules.take(alloc, "<project-rules>", &.{.{ .path = &path, .stamp = 7 }}, 2);
     try std.testing.expect(rules.unsaved);
     try rules.put(alloc, "/w/sub/AGENTS.md", 9, "sub rules");
-    const kept = try rules.saved(arena, "/w", 2);
+    const kept = try rules.saved(arena, "/w");
     try std.testing.expectEqual(@as(usize, 2), kept.compaction_count);
     try std.testing.expectEqualStrings("/w", kept.workspace_root);
     try std.testing.expectEqual(@as(usize, 2), kept.copies.len);
@@ -191,6 +196,7 @@ test "saved rules restore the same instructions and copies, and a restore is not
     try std.testing.expectEqualStrings("sub rules", restored.copies.items[1].text.?);
     try std.testing.expectEqual(@as(u64, 9), restored.copies.items[1].stamp);
     try std.testing.expect(!restored.unsaved);
+    try std.testing.expectEqual(@as(usize, 2), restored.compaction_count);
 }
 
 test "take frees what it held on every allocation failure" {
@@ -202,7 +208,7 @@ test "take frees what it held on every allocation failure" {
             var rules: SentRules = .{};
             defer rules.clear(alloc);
             try rules.put(alloc, "/w/sub/AGENTS.md", 1, "sub");
-            try rules.take(alloc, "rules", entries);
+            try rules.take(alloc, "rules", entries, 0);
         }
     }.run, .{&stamps});
 }

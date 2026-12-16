@@ -339,6 +339,8 @@ pub const HeldRule = struct {
     stamp: u64,
     /// The text fx sent, or null when fx knows only the stamp.
     text: ?[]const u8,
+    /// Whether a change may go as its changed lines, or must go whole.
+    may_diff: bool = true,
 };
 
 /// The rule files a turn checks against the copies the conversation holds.

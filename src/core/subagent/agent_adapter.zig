@@ -71,7 +71,10 @@ pub const Config = struct {
     custom_tool_guidance: []const u8 = "",
     context_registry: context_contract.Registry,
     context_enabled: bool,
-    project_context: []const u8 = "",
+    /// The parent's gathered project context: the instructions' rules and
+    /// the files they hold, so the child's turn checks those files for edits
+    /// and counts them as delivered (D93). Borrowed for the run.
+    context_snapshot: context_contract.GatheredContextSnapshot = .{},
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
@@ -429,6 +432,7 @@ pub fn run(
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
+        .context_snapshot = try config.context_snapshot.dupe(arena),
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = child_settings,
@@ -1034,7 +1038,7 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, me
 fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     try context.config.context_registry.appendDefaultStatic(.{
-        .project_context = context.config.project_context,
+        .project_context = context.config.context_snapshot.modelVisibleBytes(),
     }, arena, messages);
     // The toolbox menu lists the child's MCP servers (its config's
     // toolbox_mcp_servers), so there is no MCP block here.

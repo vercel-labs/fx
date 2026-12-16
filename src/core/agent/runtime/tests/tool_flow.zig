@@ -4455,6 +4455,7 @@ fn runInProcessRuleTurn(
     hooks.static_context_text = snapshot.modelVisibleBytes();
     defer hooks.static_context_text = null;
     hooks.workspace_root = workspace;
+    hooks.compaction_agent = agent;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
     var job = job_in;
@@ -4578,6 +4579,9 @@ test "each summary in a long turn keeps the edited project rules (D93)" {
         }
     }
 
+    // An edit after the second summary reaches the next turn as a note: the
+    // instructions keep the rules the first summary gathered.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: ROOT_RULE_V3_AFTER_SECOND_SUMMARY\n" });
     var t3_gateway = FakeGateway.init(alloc, &answer);
     defer t3_gateway.deinit();
     var t3_hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -4588,8 +4592,159 @@ test "each summary in a long turn keeps the edited project rules (D93)" {
     try runInProcessRuleTurn(alloc, &agent, registry, &t3_gateway, &t3_hooks, fixture.config(), t3);
     const t3_body = t3_gateway.request_bodies.items[0];
     try expectSameInstructions(alloc, t2_gateway.request_bodies.items[4], t3_body);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3_body, "ROOT_RULE_V2_MANDATORY_POLICY"));
+    const t3_sys = try leadingSystemContents(arena, t3_body);
+    try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(t3_sys.items, "ROOT_RULE_V2_MANDATORY_POLICY"));
+    try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(t3_sys.items, "ROOT_RULE_V3_AFTER_SECOND_SUMMARY"));
+    try expectRulesOnTurnMessage(alloc, t3_body, "ROOT_RULE_V3_AFTER_SECOND_SUMMARY");
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t3_body, "ROOT_RULE_V1_STALE"));
+}
+
+test "a provider's compaction block keeps the instructions' rules in the next turn and after a resume (D93)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: BLOCK_RULE_V1_CACHED\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    const model = "openai/gpt-6.1-sol";
+    const capabilities = [_]test_support.ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+
+    const answer = [_]FakeCompletion{.{ .content = "Done" }};
+    var t1_gateway = FakeGateway.init(alloc, &answer);
+    defer t1_gateway.deinit();
+    var t1_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t1_hooks.deinit();
+    t1_hooks.available_capability_overrides = &capabilities;
+    var t1 = fixture.job();
+    t1.model = @constCast(model);
+    t1.prompt = @constCast("Turn 1.");
+    try runInProcessRuleTurn(alloc, &agent, registry, &t1_gateway, &t1_hooks, fixture.config(), t1);
+
+    // A `/compact` makes the provider write a block before turn 2's request.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: BLOCK_RULE_V2_NOTED\n" });
+    agent.requestCompaction(model);
+    var t2_gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "Compacted.", .provider_state_json = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_rules\",\"encryptedContent\":\"x\"}}}]" },
+        .{ .content = "Done" },
+    });
+    defer t2_gateway.deinit();
+    t2_gateway.allow_compaction_reply_tail = true;
+    var t2_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t2_hooks.deinit();
+    t2_hooks.available_capability_overrides = &capabilities;
+    var t2 = fixture.job();
+    t2.model = @constCast(model);
+    t2.prompt = @constCast("Turn 2.");
+    t2.history = t1_hooks.history_turns.items;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t2_gateway, &t2_hooks, fixture.config(), t2);
+    try std.testing.expectEqual(@as(usize, 2), t2_gateway.request_bodies.items.len);
+    try expectBodyContains(&t2_gateway, 1, "cmp_rules");
+    const after_block = t2_gateway.request_bodies.items[1];
+    try expectSameInstructions(alloc, t1_gateway.request_bodies.items[0], after_block);
+
+    // The next turn, in this process and in a new one, sends the same
+    // instructions, and a later edit rides on its message.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: BLOCK_RULE_V3_LATER\n" });
+    var history: std.ArrayList(types.HistoryTurn) = .empty;
+    defer history.deinit(alloc);
+    for (t2_hooks.history_turns.items) |turn| switch (turn) {
+        // The block replaced turn 1, as the session's commit does.
+        .compacted_summary => {
+            history.clearRetainingCapacity();
+            try history.append(alloc, turn);
+        },
+        else => try history.append(alloc, turn),
+    };
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    for ([_]*runtime_agent.Agent{ &agent, &resumed }) |conversation| {
+        var t3_gateway = FakeGateway.init(alloc, &answer);
+        defer t3_gateway.deinit();
+        var t3_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer t3_hooks.deinit();
+        t3_hooks.available_capability_overrides = &capabilities;
+        var t3 = fixture.job();
+        t3.model = @constCast(model);
+        t3.prompt = @constCast("Turn 3.");
+        t3.history = history.items;
+        try runInProcessRuleTurn(alloc, conversation, registry, &t3_gateway, &t3_hooks, fixture.config(), t3);
+        const t3_body = t3_gateway.request_bodies.items[0];
+        try expectSameInstructions(alloc, after_block, t3_body);
+        try expectRulesOnTurnMessage(alloc, t3_body, "BLOCK_RULE_V3_LATER");
+    }
+}
+
+test "an edited folder rule file reaches the next turn whole, so a summary of its first copy keeps every rule (D93)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rules_v1 = "# Sub Rules\nCRITICAL_RULE_LINE_1\nCRITICAL_RULE_LINE_2\nCRITICAL_RULE_LINE_3\nCRITICAL_RULE_LINE_4\nCRITICAL_RULE_LINE_5\nPolicy: OLD_VALUE\n";
+    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/AGENTS.md", .data = rules_v1 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/a.txt", .data = "a" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/b.txt", .data = "b" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+
+    var t1_gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &.{toolCall("first", "read_file", "{\"path\":\"sub/a.txt\"}")} },
+        .{ .tool_calls = &.{toolCall("big", "read_file", "{\"path\":\"big.txt\"}")} },
+        .{ .content = "T1 done" },
+    });
+    defer t1_gateway.deinit();
+    var t1_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t1_hooks.deinit();
+    t1_hooks.permission_decisions = &.{ .once, .once };
+    t1_hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "first file" } },
+        .{ .result = .{ .model_output = "BIG\n" ++ text_utils.repeat("q", 10_000) } },
+    };
+    var t1 = fixture.job();
+    t1.prompt = @constCast("Turn 1.");
+    t1.permission_mode = .auto;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t1_gateway, &t1_hooks, fixture.config(), t1);
+    try expectRulesOnLastToolResult(alloc, t1_gateway.request_bodies.items[1], "CRITICAL_RULE_LINE_1");
+
+    // Only the last line changes, and the summary before turn 2's first
+    // request removes turn 1, which held the only whole copy.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/AGENTS.md", .data = rules_v1[0 .. rules_v1.len - "OLD_VALUE\n".len] ++ "NEW_VALUE\n" });
+    const small_model = "provider/small-window";
+    const capabilities = [_]test_support.ModelCapabilityOverride{.{ .model = small_model, .capabilities = .{ .context_window = 3_000 } }};
+    var t2_gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "Turn 1\nIn between: read sub/a.txt and big.txt." },
+        .{ .tool_calls = &.{toolCall("second", "read_file", "{\"path\":\"sub/b.txt\"}")} },
+        .{ .content = "T2 done" },
+    });
+    defer t2_gateway.deinit();
+    var t2_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t2_hooks.deinit();
+    t2_hooks.available_capability_overrides = &capabilities;
+    t2_hooks.permission_decisions = &.{.once};
+    t2_hooks.exec_plans = &.{.{ .result = .{ .model_output = "second file" } }};
+    var t2 = fixture.job();
+    t2.model = @constCast(small_model);
+    t2.prompt = @constCast("Turn 2.");
+    t2.permission_mode = .auto;
+    t2.history = t1_hooks.history_turns.items;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t2_gateway, &t2_hooks, fixture.config(), t2);
+
+    try std.testing.expectEqual(@as(usize, 3), t2_gateway.request_bodies.items.len);
+    const last = t2_gateway.request_bodies.items[2];
+    try expectBodyContains(&t2_gateway, 2, "compacted_conversation");
+    try expectRulesOnTurnMessage(alloc, last, "The rules below replace the earlier copy from the same file.");
+    try std.testing.expect(std.mem.find(u8, last, "@@ line") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, last, "CRITICAL_RULE_LINE_1"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, last, "NEW_VALUE"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, last, "OLD_VALUE"));
 }
 
 test "a summary before the first step keeps both rule edits exactly once (D93)" {

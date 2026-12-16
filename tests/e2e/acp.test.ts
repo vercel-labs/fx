@@ -22057,6 +22057,173 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // Replies without usage, so fx sizes the conversation by its own estimate.
+  // About 30,000 estimated tokens each: past 20 percent of the model's input.
+  const LARGE_STEP_TEXT = "Large step text, kept only until the next summary.\n".repeat(2_400);
+  const estimatedReply = (text: string, call?: { id: string; name: string; input: object }) => fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    ...(call ? [{ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input }] : []),
+    { type: "finish", finishReason: call ? { unified: "tool-calls", raw: "tool-calls" } : { unified: "stop", raw: "stop" } },
+  ]);
+  const isSummaryRequest = (body: string) => body.includes("compaction notes");
+  const compactingEnv = (root: ReturnType<typeof createIsolatedRoot>, gateway: ReturnType<typeof startDynamicFakeGateway>) => ({
+    ...fakeGatewayEnv(root, gateway),
+    FX_AUTO_COMPACT_PERCENT: "20",
+  });
+  const instructionsOf = (body: string) =>
+    JSON.stringify((JSON.parse(body) as { prompt: Array<{ role: string }> }).prompt.filter((message) => message.role === "system"));
+  const lastUserOf = (body: string) =>
+    JSON.stringify((JSON.parse(body) as { prompt: Array<{ role: string }> }).prompt.filter((message) => message.role === "user").at(-1));
+
+  test(
+    "two summaries in one ACP turn keep the rules the first gathered, and a later edit rides on the next turn (D93)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-two-summaries-rules-");
+      const rulesPath = join(root.workspace, "AGENTS.md");
+      writeFileSync(rulesPath, "Policy: ACP_TWO_SUMMARIES_V1\n");
+      writeFileSync(join(root.workspace, "notes.txt"), "notes\n");
+      const agentBodies: string[] = [];
+      let turnTwoSteps = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isSummaryRequest(body)) return estimatedReply("Turn in progress\nIn between: read notes.txt.");
+        agentBodies.push(body);
+        if (!lastUserOf(body).includes("Second turn") || body.includes("TWO_SUMMARIES_DONE")) {
+          return estimatedReply(lastUserOf(body).includes("Third turn") ? "THIRD_DONE" : "FIRST_DONE");
+        }
+        turnTwoSteps += 1;
+        if (turnTwoSteps <= 2) {
+          return estimatedReply(LARGE_STEP_TEXT, { id: `two_summaries_read_${turnTwoSteps}`, name: "read_file", input: { path: "notes.txt" } });
+        }
+        return estimatedReply("TWO_SUMMARIES_DONE");
+      }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: compactingEnv(root, gateway) });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "First turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        writeFileSync(rulesPath, "Policy: ACP_TWO_SUMMARIES_V2\n");
+        expect((await runPrompt(client, "Second turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const second = agentBodies.filter((body) => lastUserOf(body).includes("Second turn"));
+        const summarized = second.filter((body) => body.includes("compacted_conversation"));
+        expect(summarized.length).toBeGreaterThanOrEqual(2);
+        const kept = instructionsOf(summarized.at(-1)!);
+        expect(kept).toContain("ACP_TWO_SUMMARIES_V2");
+
+        writeFileSync(rulesPath, "Policy: ACP_TWO_SUMMARIES_V3\n");
+        expect((await runPrompt(client, "Third turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const third = agentBodies.at(-1)!;
+        expect(instructionsOf(third)).toBe(kept);
+        expect(lastUserOf(third)).toContain("ACP_TWO_SUMMARIES_V3");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an edited folder rule file reaches the next ACP turn whole, so the summary before its first request leaves every rule (D93)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-folder-edit-summary-");
+      const subRules = (policy: string) =>
+        ["# Sub rules", "CRITICAL_RULE_LINE_1", "CRITICAL_RULE_LINE_2", "CRITICAL_RULE_LINE_3", "CRITICAL_RULE_LINE_4", "CRITICAL_RULE_LINE_5", `Policy: ${policy}`].join("\n") + "\n";
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(join(root.workspace, "sub", "AGENTS.md"), subRules("OLD_VALUE"));
+      writeFileSync(join(root.workspace, "sub", "a.txt"), "a\n");
+      writeFileSync(join(root.workspace, "sub", "b.txt"), "b\n");
+      const agentBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isSummaryRequest(body)) return estimatedReply("Turn 1\nIn between: read sub/a.txt.");
+        agentBodies.push(body);
+        const last = (JSON.parse(body) as { prompt: Array<{ role: string }> }).prompt.at(-1)!;
+        if (lastUserOf(body).includes("First turn")) {
+          if (last.role !== "tool") return estimatedReply("Reading.", { id: "folder_read_a", name: "read_file", input: { path: "sub/a.txt" } });
+          return estimatedReply(LARGE_STEP_TEXT);
+        }
+        if (last.role !== "tool") return estimatedReply("Reading.", { id: "folder_read_b", name: "read_file", input: { path: "sub/b.txt" } });
+        return estimatedReply("FOLDER_DONE");
+      }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: compactingEnv(root, gateway) });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "First turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(agentBodies[1]!).toContain("CRITICAL_RULE_LINE_1");
+        writeFileSync(join(root.workspace, "sub", "AGENTS.md"), subRules("NEW_VALUE"));
+        expect((await runPrompt(client, "Second turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        const last = agentBodies.at(-1)!;
+        expect(last).toContain("compacted_conversation");
+        expect(last.split("CRITICAL_RULE_LINE_1")).toHaveLength(2);
+        expect(last).toContain("NEW_VALUE");
+        expect(last).not.toContain("OLD_VALUE");
+        expect(last).not.toContain("@@ line");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an ACP subagent's next turn carries a rule file edited since its instructions",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-rule-update-");
+      const firstMarker = "ACP_CHILD_RULE_FIRST_SENTINEL";
+      const editMarker = "ACP_CHILD_RULE_EDIT_SENTINEL";
+      const rulesPath = join(root.workspace, "AGENTS.md");
+      writeFileSync(rulesPath, `${firstMarker}\n`);
+      const childBodies: string[] = [];
+      let parentTurns = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        // A child has no subagent tool of its own.
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          return finalText(`CHILD_REPORT_${childBodies.length}`);
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_PARENT_SAW_REPORT");
+        const callId = `child_rules_message_${parentTurns}`;
+        if (body.includes(callId)) return finalText(`ACP_PARENT_TURN_DONE_${parentTurns}`);
+        return fakeGatewayToolCall(callId, "subagent", {
+          request: { action: "message", agent: "reader", message: `Child task ${parentTurns}.` },
+        });
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        parentTurns = 1;
+        expect((await runPrompt(client, "Ask the helper.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await waitForCondition("the child's first turn", () => childBodies.length >= 1, TIMEOUT);
+        writeFileSync(rulesPath, `${firstMarker}\n${editMarker}\n`);
+        parentTurns = 2;
+        expect((await runPrompt(client, "Ask the helper again.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await waitForCondition("the child's second turn", () => childBodies.length >= 2, TIMEOUT);
+
+        // The child's instructions keep their bytes, and the edit rides on
+        // its second turn's message.
+        type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+        const firstPrompt = (JSON.parse(childBodies[0]!) as Prompt).prompt;
+        const secondPrompt = (JSON.parse(childBodies[1]!) as Prompt).prompt;
+        const instructions = (prompt: Prompt["prompt"]) =>
+          JSON.stringify(prompt.filter((message) => message.role === "system"));
+        expect(instructions(firstPrompt)).toContain(firstMarker);
+        expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+        const secondTurn = JSON.stringify(secondPrompt.filter((message) => message.role === "user").at(-1));
+        expect(secondTurn).toContain(editMarker);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "a deleted outside rule file that a read rule denies by name gets no note",
     async () => {

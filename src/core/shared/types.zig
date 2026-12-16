@@ -2338,9 +2338,11 @@ pub const SavedSentRules = struct {
     /// The project-rules text of the instructions, empty when they held none.
     instructions: []u8,
     copies: []SavedRuleCopy = &.{},
-    /// The conversation's compactions before the turn gathered them: a
-    /// compaction gathers the rules again (D93), so only rules saved since
-    /// the newest one are restored.
+    /// The compaction count of fx's summary that began the prefix they are
+    /// in: such a summary gathers the rules again (D93), so only rules saved
+    /// since the newest one are restored. A provider's compaction block keeps
+    /// the prefix. An older fx saved the count of any compaction, which a
+    /// restore matches only when no provider block came after the summary.
     compaction_count: usize = 0,
 };
 
