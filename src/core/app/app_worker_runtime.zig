@@ -13,6 +13,7 @@ const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
@@ -43,6 +44,8 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
+
+pub const AuthoritativeStartHold = authoritative_start_test_controls.Hold;
 
 /// How long one interactive drain applies worker events before it lets the
 /// loop read keys and paint. Late in a long session an event costs several
@@ -2232,11 +2235,33 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .tool_lifecycle => |lifecycle| {
                         switch (lifecycle.*) {
-                            .provisional, .authoritative_started => {
+                            .provisional => {
                                 if (!try requireAssistantTextDrain(handlers)) {
                                     try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                     drain_owns_current = false;
                                     break :events;
+                                }
+                            },
+                            .authoritative_started => {
+                                if (!try requireAssistantTextDrain(handlers)) {
+                                    try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                                    drain_owns_current = false;
+                                    break :events;
+                                }
+                                if (comptime @hasField(App, "authoritative_start_hold")) {
+                                    if (app.authoritative_start_hold.shouldHold()) {
+                                        const count = batch.claimedAndRemaining().len;
+                                        try batch.giveBack(&agent.worker, false);
+                                        if (app.authoritative_start_hold.claimHoldTrace()) {
+                                            debug_trace.logf(
+                                                "worker",
+                                                "retained detached worker events reason=test_authoritative_start_held count={d}",
+                                                .{count},
+                                            );
+                                        }
+                                        drain_owns_current = false;
+                                        break :events;
+                                    }
                                 }
                             },
                             .progress, .terminal, .turn_finished => {},
