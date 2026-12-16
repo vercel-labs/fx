@@ -1328,14 +1328,13 @@ describe("fx ask presentation", () => {
       .filter((message) => message.role === "system")
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
-    expect(firstPrompt).toContain(
-      "Before the first tool call, state the goal and next step in one short update.",
-    );
-    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
-    expect(firstPrompt).toContain(
-      "explain what failed and what's next before another call. Retry only with new evidence.",
-    );
-    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
+    expect(firstPrompt).toContain("verify its outcome before repeating it");
+    expect(firstPrompt).toContain("Continue work that does not need a user decision");
+    expect(firstPrompt).not.toContain("Before the first tool call");
+    expect(firstPrompt).not.toContain("Retry only with new evidence");
+    expect(firstPrompt).not.toContain("Do not write there");
+    expect(firstPrompt).not.toContain("Use named skills and clearly matching skills");
+    expect(firstPrompt).not.toContain("never for the repository you are working in");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
