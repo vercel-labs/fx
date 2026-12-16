@@ -3849,6 +3849,9 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
     /// What the turn's "Cancelled" line asked, live and in a replay. A v2
     /// session saves `none` as a `cancel_question` item right before the
     /// turn's interruption piece; a turn without one asks.
@@ -4363,6 +4366,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
                 .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,

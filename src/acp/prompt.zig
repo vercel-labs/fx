@@ -4192,6 +4192,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .context_enabled = ctx.state.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
+        .turn_handed_off = turnHandedOff,
         // The web core's host keeps its steering queue, so the core asks it
         // while a reply streams whether a steer should cut it short.
         .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
@@ -4617,6 +4618,11 @@ fn availableModelCapabilities(
         model,
         ctx.state.cfg.provider_set.select(ctx.routeView(session).provider).fallbackModelCapabilities(model),
     );
+}
+
+fn turnHandedOff(raw_ctx: *anyopaque, _: u64) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.steeringHandoffPending(ctx.state);
 }
 
 fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {

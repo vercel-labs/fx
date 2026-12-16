@@ -1795,6 +1795,7 @@ pub const ConversationTurnBuilder = struct {
             .terminal_reason = value.reason,
             .cancellation_origin = value.cancellation_origin,
             .cancel_question = self.takeCancelQuestion(),
+            .steering_handoff = value.steering_handoff and value.reason == .cancelled and tool_call == null,
         } };
     }
 

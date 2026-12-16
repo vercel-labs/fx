@@ -300,6 +300,8 @@ pub const ConversationInterruption = struct {
     /// v2 session saves `none` as a `cancel_question` item right before the
     /// piece, which older fx versions skip.
     cancel_question: types.CancelQuestion = .ask,
+    /// Kept as a separate v2 item so older readers can skip it.
+    steering_handoff: bool = false,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -840,6 +842,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_wait_call_id = cancelledWaitCall(entry),
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
                 .cancel_question = entry.cancel_question,
+                .steering_handoff = entry.steering_handoff,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,
