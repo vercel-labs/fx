@@ -58,18 +58,26 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
 }
 
 // What `agent.session(id, { model, instructions })` sets for the turns it
-// starts, checked as the engine checks it and copied, since the core stores
-// it with each prompt; undefined when it sets neither.
+// starts, checked as the engine checks it, since the core stores it with each
+// prompt; undefined when it sets neither. Each setting is read once, into a
+// copy, and the copy is what is checked and stored: an accessor can return
+// something else the next time it is read.
 function sessionSettings({ model, instructions } = {}) {
+  if (model === undefined && instructions === undefined) return undefined;
+  const settings = {};
   if (model !== undefined) {
     if (typeof model !== "string" && (model === null || typeof model !== "object" || Array.isArray(model))) {
       throw new TypeError("session model must be a model id or a model object");
     }
-    normalizeModelChoice({ model });
+    settings.model = typeof model === "string" ? model : { ...model };
+    normalizeModelChoice({ model: settings.model });
   }
-  if (instructions !== undefined) normalizeInstructions(instructions);
-  if (model === undefined && instructions === undefined) return undefined;
-  return JSON.parse(JSON.stringify({ model, instructions }));
+  if (instructions !== undefined) {
+    // By index, as an Array subclass can make its own copy return anything.
+    settings.instructions = Array.isArray(instructions) ? Array.from({ length: instructions.length }, (_, index) => instructions[index]) : instructions;
+    normalizeInstructions(settings.instructions);
+  }
+  return JSON.parse(JSON.stringify(settings));
 }
 
 // The agent's engine options with a session's settings over them. A

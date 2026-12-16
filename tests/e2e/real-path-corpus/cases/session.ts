@@ -168,7 +168,6 @@ const c27: Case = {
   bugs: ["grouped-row checkmark flash (today)"],
   covers: TURN_FILES,
   splits: ["in-order"],
-  openBug: "grouped-row checkmark flash (reported today; no fix in main yet)",
   async run(ctx) {
     const holds = [1, 2, 3].map((n) => new Held(ctx.run.workspace, `call${n}`));
     const { gateway } = scriptedGateway([

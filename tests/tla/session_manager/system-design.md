@@ -1712,6 +1712,12 @@ only by quitting):
     every request saved before it. A resume or a fork reads the newest
     value; nothing replays a saved request into it, so a replay adds
     nothing, and each request the resumed turn sends again counts.
+  - **Gateway prices:** an AI Gateway request's price is the debit its
+    finish frame confirms, `gatewayCost`, surcharges included
+    (`src/gateway/gateway_charge.zig`); without one it is pending while its
+    generation id can still confirm one, and unavailable otherwise. A
+    request that a stop ends after its finish keeps a confirmed price
+    (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
   - **Older sessions:** a value with no `providers` keeps its totals
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or
@@ -3088,9 +3094,9 @@ not drop the cached prompt):
     batch before it touches the file, with the `NoSpaceLeft` cause (D29).
     The session is then failed as D40 says, with one exception: the log is
     whole, so the open turn's cancel mark alone still lands, once, in the
-    reserve, and is synced. A write that tore, a failed sync, and a failed
-    cut leave the log's end unknown, and the session takes no mark after
-    them. A snapshot the disk has no room for touches nothing, so it is
+    reserve, and is synced. A failed sync and a failed cut leave the log's
+    end unknown, and the session takes no mark after them, nor after a
+    write that tore, which D123 cuts back. A snapshot the disk has no room for touches nothing, so it is
     skipped and reported, and the session goes on (D114).
   - **The mark:** a lone `turn_cancelling` batch may use the reserve
     whenever the disk refuses more, while the session is live too. Then
@@ -3306,6 +3312,25 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   subagent message path a parent reads today, which carries what the
   sender's person typed (`current`, OnlyExplicit); or no busy delivery,
   which the Intercom spec does not allow.
+
+- **D123 Decision (amends D117):** an append whose write tore, as on a
+  full disk, a file-size limit, or an I/O error, is cut back to where its
+  batch began (`Log.cutBack`), as D114 cuts back a snapshot, and the
+  session is then failed as D40 says. A later open finds none of the
+  batch's lines, so a batch lands whole or not at all for every write
+  failure fx lives through. The session still takes no cancel mark after
+  a torn write, as D117 says, and a cut that fails too leaves the log
+  down, so the next open cuts only its torn last line, as before. A
+  `kill -9` or a machine crash inside the write can still leave a prefix
+  of the batch. **Why:** a prompt's batch (`turn_started`, its `user`
+  item, `input_delivered`) that a file-size limit cut after the item kept
+  the item and lost the marker. The next launch continued the turn, so
+  the prompt reached the model, and also put it back in the composer as
+  not delivered, so Enter sent it a second time (FXC-4217,
+  `tests/tla/session/AcceptedInput.tla` `FailDelivery`, config
+  `accepted-current-failed-write`). **Alternative:** settle a prompt by
+  its id in the item line itself, which also covers a crash inside the
+  write but changes the item format that every released fx reads.
 
 ## Design Risks And Failure Behavior
 

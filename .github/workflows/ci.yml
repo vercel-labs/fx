@@ -436,6 +436,8 @@ jobs:
 
       - name: Model-check who billed each request of a session and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
+      - name: Model-check confirmed Gateway charges and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
 
       - name: Model-check the task snapshot and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/task_snapshot/check.sh
@@ -477,9 +479,17 @@ jobs:
       - name: Walk the Fast Talker attempts and live steering along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/driver.ts
 
+      - name: Walk the Fast Talker route on the Codex and Grok serializers along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/connection.ts
+
+      - name: Walk the Fast Talker route on the Google adapter along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/google.ts
+
       - name: Walk the session usage record along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
 
+      - name: Walk the Gateway charge decoder along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
       - name: Walk the task snapshot board along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
 
@@ -2094,6 +2104,7 @@ jobs:
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
             tests/tla/live_steering/check.sh

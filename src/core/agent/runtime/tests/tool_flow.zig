@@ -3643,7 +3643,7 @@ fn expectSameInstructions(alloc: std.mem.Allocator, a: []const u8, b: []const u8
 }
 
 /// The request ends with a tool result whose text ends with a rules block
-/// holding `rule`, and no system message follows the instructions (D93).
+/// holding `rule` and fx's repository note after it, and no system message follows the instructions (D93).
 fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -3660,7 +3660,7 @@ fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule:
     const parts = last.get("content").?.array.items;
     const output = parts[parts.len - 1].object.get("output").?.object.get("value").?.string;
     try std.testing.expect(std.mem.find(u8, output, rule) != null);
-    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>\n" ++ builtin_context.repository_rules_note));
 }
 
 /// The request ends with a tool result whose text ends with the reminder
