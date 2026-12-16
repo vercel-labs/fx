@@ -4953,11 +4953,23 @@ const UnitContext = struct {
     }
 
     /// Whether a word can start at `at`: at the segment's start, after a
-    /// byte that can come before a command word (`isWordGap`), or right after
-    /// a terminal escape sequence, as after the `\x1b[1m` of a styled word.
+    /// byte that can come before a command word (`isWordGap`), right after
+    /// a terminal escape sequence, as after the `\x1b[1m` of a styled word,
+    /// or after the `Set-` of a `Set-Cookie` header, whose `Cookie` the
+    /// cookie rule reads.
     fn startsWord(self: UnitContext, seg: Segment) bool {
         const prev = self.prev orelse return true;
-        return isWordGap(prev) or escapeSequenceEndsAt(seg.text, self.at);
+        return isWordGap(prev) or escapeSequenceEndsAt(seg.text, self.at) or afterSetPrefix(seg, self.at);
+    }
+
+    /// Whether `Set-`, in any case, ends right before `at` in `seg` and
+    /// starts a word there.
+    fn afterSetPrefix(seg: Segment, at: usize) bool {
+        const prefix = "set-";
+        if (at < seg.begin + prefix.len) return false;
+        const start = at - prefix.len;
+        if (!std.ascii.eqlIgnoreCase(seg.text[start..at], prefix)) return false;
+        return start == seg.begin or isWordGap(seg.text[start - 1]);
     }
 };
 
@@ -7755,6 +7767,8 @@ test "a cover reads the fields inside a secret's value with the string and line 
         // A word right after the closing quote can be a value that the quote
         // opens.
         "MY_TOKEN='abc TOKEN='opaque secret+value'",
+        // The `Cookie` of a `Set-Cookie` header starts a field after its `-`.
+        "password: \"abc Set-Cookie: \"sid=opaque secret+value\"",
     }) |text| {
         for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text), try maskToolSecrets(arena, text) }) |masked| {
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
