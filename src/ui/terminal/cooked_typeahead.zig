@@ -424,9 +424,24 @@ const cooked: FoundMode = .{ .canonical = true, .cr_to_nl = true };
 /// first `ready_at_end` bytes past the type-ahead wait in the tty when its
 /// paste is about to end; the rest come after.
 fn drain(typeahead: *Typeahead, tty: []const u8, ready_at_end: usize, read_size: usize, out: []u8) []const u8 {
+    return drainEnds(typeahead, tty, ready_at_end, read_size, out).bytes;
+}
+
+/// What `drain` hands on, and the reads that ended a delivery there
+/// (`Typeahead.takeEnd`).
+const Drained = struct {
+    bytes: []const u8,
+    ends: usize = 0,
+    /// How many bytes were handed on when the last such read returned.
+    end_at: usize = 0,
+};
+
+/// `drain`, which also counts the reads that ended a delivery.
+fn drainEnds(typeahead: *Typeahead, tty: []const u8, ready_at_end: usize, read_size: usize, out: []u8) Drained {
     const ready_end = typeahead.left + ready_at_end;
     var tty_at: usize = 0;
     var len: usize = 0;
+    var drained: Drained = .{ .bytes = "" };
     var buf: [64]u8 = undefined;
     while (true) {
         const chunk = buf[0..read_size];
@@ -441,9 +456,16 @@ fn drain(typeahead: *Typeahead, tty: []const u8, ready_at_end: usize, read_size:
             const n = typeahead.handOn(chunk);
             @memcpy(out[len..][0..n], chunk[0..n]);
             len += n;
+            if (typeahead.takeEnd()) {
+                drained.ends += 1;
+                drained.end_at = len;
+            }
             continue;
         }
-        if (tty_at == tty.len) return out[0..len];
+        if (tty_at == tty.len) {
+            drained.bytes = out[0..len];
+            return drained;
+        }
         if (typeahead.holding()) {
             const space = typeahead.holdSpace();
             const n = @min(space.len, read_size, tty.len - tty_at);
@@ -500,6 +522,40 @@ test "from the first byte that is no text, the waiting bytes come right after th
     try expectReadsJoined("\x1b[200~ab\x1b[201~\x03", "ab\n", "\x03", "");
     try expectReadsJoined("\x1b[200~ab\n\xc3\xa9\x1b[201~\x80x\x7f", "ab\n", "\xc3\xa9\x80x\x7f", "");
     try expectReadsJoined("\x1b[200~ab\x1b[201~\xc2\x9bx", "ab\n", "\xc2\x9bx", "");
+}
+
+/// `expectReadsJoined` for `later` empty, which also checks whether the read
+/// that handed on the end marker ended a delivery, and only that read.
+fn expectJoinEnds(expected: []const u8, queued: []const u8, ready: []const u8, ends_delivery: bool) !void {
+    var tty: [2 * held_capacity]u8 = undefined;
+    @memcpy(tty[0..queued.len], queued);
+    @memcpy(tty[queued.len..][0..ready.len], ready);
+    for ([_]usize{ 1, 7, 64 }) |read_size| {
+        var typeahead = Typeahead.start(cooked, queued.len);
+        var out: [2 * held_capacity + 16]u8 = undefined;
+        const got = drainEnds(&typeahead, tty[0 .. queued.len + ready.len], ready.len, read_size, &out);
+        try std.testing.expectEqualStrings(expected, got.bytes);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ends_delivery)), got.ends);
+        if (ends_delivery) try std.testing.expectEqual(std.mem.find(u8, got.bytes, paste_end).? + paste_end.len, got.end_at);
+    }
+}
+
+test "join takes at most one byte less than the hold, and a paste whose waiting bytes it did not all take ends no delivery" {
+    const fill: [held_capacity - 1]u8 = @splat('x');
+    // Exactly as many bytes as join reads: all of them join, and the paste's end is a delivery's.
+    try expectJoinEnds("\x1b[200~ab\n" ++ fill ++ "\x1b[201~", "ab\n", &fill, true);
+    // One byte more: it comes after the end marker, in the paste's delivery.
+    try expectJoinEnds("\x1b[200~ab\n" ++ fill ++ "\x1b[201~q", "ab\n", fill ++ "q", false);
+}
+
+test "a UTF-8 character that the end of join's read cuts comes whole after the end marker" {
+    const fill: [held_capacity - 2]u8 = @splat('x');
+    // `é` is c3 a9: join reads its c3 as its last byte, and the a9 waits in the tty.
+    try expectJoinEnds("\x1b[200~ab\n" ++ fill ++ "\x1b[201~\xc3\xa9yz", "ab\n", fill ++ "\xc3\xa9yz", false);
+    // `€` is e2 82 ac, cut after its second byte.
+    try expectJoinEnds("\x1b[200~ab\n" ++ fill[1..] ++ "\x1b[201~\xe2\x82\xac", "ab\n", fill[1..] ++ "\xe2\x82\xac", false);
+    // Without a line feed to give back, the text moves to the front of the hold.
+    try expectJoinEnds("\x1b[200~ab" ++ fill ++ "\x1b[201~\xc3\xa9", "ab", fill ++ "\xc3\xa9", false);
 }
 
 test "type-ahead that makes no paste leaves the waiting bytes as they came" {
@@ -713,4 +769,178 @@ test "the trace counts the sequences dropped, once the type-ahead was read" {
     _ = drain(&typeahead, queued, 0, 64, &out);
     try std.testing.expectEqual(@as(?usize, 2), typeahead.report());
     try std.testing.expect(typeahead.report() == null);
+}
+
+test "cooked type-ahead reads as one paste of its text, joins only the text that waited, and keeps every other byte in order, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTypeahead, .{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
+            "",
+            "ab\ne",
+            "ab\n\x1b[?997;1nc\rd\x1b[12;1Rx\r",
+            "one\ntwo\rrm -rf ~\r\x1b[200~p\x1b[201~",
+            "\x1b]11;rgb:0/0/0\x1b\\hi\n\xc3\xa9\xe2\x82\xac\x9b13u\x85\x7f\x03",
+            "a\x1b[201~\x1b[13u\n\xc5\x9b\xc2\x9bx\xff\xed\xa0\x80",
+            // Waiting bytes past what join reads, and a character its read cuts.
+            "ab\n" ++ @as([held_capacity - 2]u8, @splat('x')) ++ "\xc3\xa9yz",
+            "ab\n" ++ @as([held_capacity]u8, @splat('x')),
+            // Type-ahead past the hold, with a sequence that the end of the hold splits.
+            @as([held_capacity - 3]u8, @splat('a')) ++ "x\x1b]11;1\x07" ++ @as([64]u8, @splat('b')) ++ "\nlater",
+        }, &.{
+            &.{ .{ .int = 3 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 64 } },
+            &.{ .{ .int = 3 }, .{ .int = typeahead_input_bytes }, .{ .int = 7 }, .{ .int = 2 } },
+            &.{ .{ .int = held_capacity + 61 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 64 } },
+        }) ++ @import("fuzz_corpus").cooked_typeahead.*),
+    });
+}
+
+test "every saved input of the cooked_typeahead fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cooked_typeahead, typeahead_input_bytes);
+}
+
+/// The most bytes of the tty in one input: room for type-ahead past the hold
+/// and waiting bytes past what `join` reads.
+const typeahead_input_bytes = 3 * held_capacity;
+
+/// One input is the bytes the tty holds, then how many of them waited when
+/// raw mode turned on, how many of the rest wait when the paste is about to
+/// end, and two read sizes. For each read size, a run with no bytes waiting
+/// at the end gives the type-ahead's own paste; with them, the output must be
+/// that paste with the text that waited joined before its end marker, and
+/// every byte after that text as it came.
+fn fuzzTypeahead(_: void, smith: *std.testing.Smith) !void {
+    var tty: [typeahead_input_bytes]u8 = undefined;
+    const len: usize = smith.slice(&tty);
+    const queued = @min(len, smith.valueRangeAtMost(u16, 0, typeahead_input_bytes));
+    const ready = @min(len - queued, smith.valueRangeAtMost(u16, 0, typeahead_input_bytes));
+    const read_sizes = [_]usize{ smith.valueRangeAtMost(u8, 1, 64), smith.valueRangeAtMost(u8, 1, 64) };
+    const after = tty[queued..len];
+
+    var outs: [read_sizes.len][typeahead_input_bytes + paste_start.len + paste_end.len]u8 = undefined;
+    var runs: [read_sizes.len]Drained = undefined;
+    for (read_sizes, &outs, &runs) |read_size, *out, *run| {
+        var alone = Typeahead.start(cooked, queued);
+        var alone_out: [typeahead_input_bytes + paste_start.len + paste_end.len]u8 = undefined;
+        const own = drainEnds(&alone, tty[0..len], 0, read_size, &alone_out);
+        var typeahead = Typeahead.start(cooked, queued);
+        run.* = drainEnds(&typeahead, tty[0..len], ready, read_size, out);
+        if (try ownPasteText(own, tty[0..queued], after)) |typed| {
+            try expectJoined(run.*, typed, after, ready, alone.final_lf);
+        } else {
+            // Type-ahead with no text makes no paste, and joins nothing.
+            try expectFuzzBytes(after, run.bytes);
+            try std.testing.expectEqual(@as(usize, 0), run.ends);
+        }
+    }
+    try expectSameForReadSizes(runs[0], runs[1], queued);
+}
+
+/// The text of the paste that type-ahead `queued`, followed by `after`, made
+/// alone, with no byte waiting when it was about to end; null when it made
+/// none.
+fn ownPasteText(own: Drained, queued: []const u8, after: []const u8) !?[]const u8 {
+    if (own.bytes.len == after.len) {
+        try expectFuzzBytes(after, own.bytes);
+        try std.testing.expectEqual(@as(usize, 0), own.ends);
+        return null;
+    }
+    try std.testing.expect(own.bytes.len >= paste_start.len + paste_end.len + after.len);
+    const paste = own.bytes[0 .. own.bytes.len - after.len];
+    try std.testing.expect(std.mem.startsWith(u8, paste, paste_start));
+    try std.testing.expect(std.mem.endsWith(u8, paste[paste_start.len..], paste_end));
+    try expectFuzzBytes(after, own.bytes[paste.len..]);
+    const typed = paste[paste_start.len .. paste.len - paste_end.len];
+    try std.testing.expect(typed.len > 0);
+    // No byte of a marker or a key: only bytes the type-ahead holds, in order.
+    try std.testing.expect(std.mem.findScalar(u8, typed, escape) == null);
+    try std.testing.expect(isSubsequence(typed, queued));
+    // Nothing waited, so the paste's end is a delivery's.
+    try std.testing.expectEqual(@as(usize, 1), own.ends);
+    try std.testing.expectEqual(paste.len, own.end_at);
+    return typed;
+}
+
+/// Two read sizes read the same. Type-ahead that the hold has room for is
+/// read whole first; past the hold, its final line feed is dropped only when
+/// it is the last byte the last read kept, so one read size may keep a line
+/// feed right before the end marker that the other dropped.
+fn expectSameForReadSizes(one: Drained, other: Drained, queued: usize) !void {
+    try std.testing.expectEqual(one.ends, other.ends);
+    if (std.mem.eql(u8, one.bytes, other.bytes)) {
+        try std.testing.expectEqual(one.end_at, other.end_at);
+        return;
+    }
+    try std.testing.expect(queued > held_capacity);
+    const longer, const shorter = if (one.bytes.len > other.bytes.len) .{ one, other } else .{ other, one };
+    try std.testing.expectEqual(shorter.bytes.len + 1, longer.bytes.len);
+    const end = std.mem.find(u8, shorter.bytes, paste_end) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, '\n'), longer.bytes[end]);
+    try expectFuzzBytes(shorter.bytes[0..end], longer.bytes[0..end]);
+    try expectFuzzBytes(shorter.bytes[end..], longer.bytes[end + 1 ..]);
+    if (longer.ends > 0) try std.testing.expectEqual(shorter.end_at + 1, longer.end_at);
+}
+
+/// Checks a run whose type-ahead made the paste of `typed`, with the first
+/// `ready` bytes of `after` waiting when it was about to end.
+fn expectJoined(got: Drained, typed: []const u8, after: []const u8, ready: usize, final_lf: bool) !void {
+    try std.testing.expect(std.mem.startsWith(u8, got.bytes, paste_start));
+    const end = std.mem.findPos(u8, got.bytes, paste_start.len, paste_end) orelse return error.TestUnexpectedResult;
+    const text = got.bytes[paste_start.len..end];
+    try std.testing.expect(std.mem.findScalar(u8, text, escape) == null);
+    try std.testing.expect(std.mem.startsWith(u8, text, typed));
+    // Every byte after the end marker is the rest of the bytes after the type-ahead, as they came.
+    const rest = got.bytes[end + paste_end.len ..];
+    try std.testing.expect(rest.len <= after.len);
+    try expectFuzzBytes(after[after.len - rest.len ..], rest);
+    const joined_len = after.len - rest.len;
+    const read_len = @min(ready, held_capacity - 1);
+    try std.testing.expect(joined_len <= read_len);
+    // The bytes that joined are text, but for one carriage return or line
+    // feed at their end, the Enter that ended them, which is dropped.
+    var joined = after[0..joined_len];
+    if (joined.len > 0 and (joined[joined.len - 1] == '\r' or joined[joined.len - 1] == '\n')) joined = joined[0 .. joined.len - 1];
+    try std.testing.expect(isPasteText(joined));
+    // And they are all the text that join read: the byte after them is no text.
+    if (joined_len < read_len) try std.testing.expect(!startsWithPasteText(after[joined_len..read_len]));
+    // The line feed that ended the type-ahead's text comes back only before joined text.
+    const given_back: usize = @intFromBool(joined.len > 0 and final_lf);
+    try std.testing.expectEqual(typed.len + given_back + joined.len, text.len);
+    if (given_back == 1) try std.testing.expectEqual(@as(u8, '\n'), text[typed.len]);
+    try expectFuzzBytes(joined, text[typed.len + given_back ..]);
+    // Its end is a delivery's only when join took every byte that waited.
+    const boundary = ready <= held_capacity - 1 and joined_len == ready;
+    try std.testing.expectEqual(@as(usize, @intFromBool(boundary)), got.ends);
+    if (boundary) try std.testing.expectEqual(end + paste_end.len, got.end_at);
+}
+
+fn expectFuzzBytes(expected: []const u8, actual: []const u8) !void {
+    try @import("fuzz_seed").expectEqualEscaped(expected, actual);
+}
+
+/// Whether every byte of `part` is in `whole`, in the same order.
+fn isSubsequence(part: []const u8, whole: []const u8) bool {
+    var at: usize = 0;
+    for (whole) |byte| {
+        if (at < part.len and part[at] == byte) at += 1;
+    }
+    return at == part.len;
+}
+
+/// Whether all of `bytes` is text a paste keeps, judged apart from
+/// `textRun`: valid UTF-8 with no C0 or C1 control but a tab, a line feed,
+/// or a carriage return, and no DEL.
+fn isPasteText(bytes: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(bytes)) return false;
+    var code_points = std.unicode.Utf8View.initUnchecked(bytes).iterator();
+    while (code_points.nextCodepoint()) |code_point| {
+        if (code_point == '\t' or code_point == '\n' or code_point == '\r') continue;
+        if (code_point < 0x20 or (code_point >= 0x7f and code_point < 0xa0)) return false;
+    }
+    return true;
+}
+
+/// Whether `bytes` begin with one whole character of paste text.
+fn startsWithPasteText(bytes: []const u8) bool {
+    if (bytes.len == 0) return false;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return false;
+    return len <= bytes.len and isPasteText(bytes[0..len]);
 }

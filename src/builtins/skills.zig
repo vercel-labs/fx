@@ -3,8 +3,8 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const process_group = @import("../core/shared/process_group.zig");
+const close_latch = @import("../core/shared/close_latch.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
@@ -80,11 +80,16 @@ const CommandRequest = skill_commands.CommandRequest;
 const InstallCommand = skill_commands.InstallCommand;
 const Command = skill_commands.Command;
 const CommandResult = skill_commands.CommandResult;
+const InstallStop = skill_commands.InstallStop;
 
 pub const command_provider = skill_commands.Provider{
     .parse_command_fn = parseCommand,
     .execute_command_fn = executeCommand,
+    .install_fn = installCommandResult,
 };
+
+/// How often a clone that can be stopped looks at its cancel and deadline.
+const clone_stop_poll_ms: i64 = 100;
 
 fn parseCommand(rest: []const u8) Command {
     const trimmed = std.mem.trim(u8, rest, " \t");
@@ -123,7 +128,7 @@ fn executeCommand(alloc: Allocator, command: Command, request: CommandRequest) !
     return switch (command) {
         .list => .open_menu,
         .show => |name| focusSkillResult(alloc, name, request),
-        .install => |install| installCommandResult(alloc, request.skills_dir, install),
+        .install => |install| installCommandResult(alloc, request.skills_dir, install, .{}),
         .create => |name| createCommandResult(alloc, request.skills_dir, name),
         .remove => |name| removeCommandResult(alloc, request, name),
         .path => noticeFmt(
@@ -144,9 +149,11 @@ fn focusSkillResult(alloc: Allocator, name: []const u8, request: CommandRequest)
     return noticeFmt(alloc, "Skill '{s}' not found.", .{name}, false);
 }
 
-fn installCommandResult(alloc: Allocator, skills_dir: []const u8, install: InstallCommand) !CommandResult {
-    var result = installFromSource(alloc, skills_dir, install.source, install.filter) catch |err| switch (err) {
+fn installCommandResult(alloc: Allocator, skills_dir: []const u8, install: InstallCommand, stop: InstallStop) !CommandResult {
+    var result = installFromSourceStoppable(alloc, skills_dir, install.source, install.filter, stop) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return noticeFmt(alloc, "Stopped installing from {s}.", .{install.source}, false),
+        error.SkillInstallTimedOut => return noticeFmt(alloc, "Stopped installing from {s}: the clone took too long.", .{install.source}, false),
         else => return noticeLiteral(alloc, "Failed to install. Check the source path or URL and try again.", false),
     };
 
@@ -194,14 +201,54 @@ fn noticeFmt(alloc: Allocator, comptime fmt: []const u8, args: anytype, reload: 
 }
 
 pub fn installFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) !InstallResult {
+    return installFromSourceStoppable(alloc, skills_dir, source, filter, .{});
+}
+
+/// `installFromSource` that `stop` ends: before its clone, during it, which
+/// it stops through the process door, and before its copy. Returns
+/// error.Canceled or error.SkillInstallTimedOut then.
+fn installFromSourceStoppable(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
     var request = try normalizeInstallRequest(alloc, source, filter);
     defer request.deinit(alloc);
+    try checkStop(stop);
 
-    if (try installFromLocalDirectory(alloc, skills_dir, request.source, request.filter)) |result| {
-        return result;
+    if (try resolveInstallDirectory(alloc, request.source)) |source_dir| {
+        defer alloc.free(source_dir);
+        const copy = try beginCopy(stop);
+        defer copy.end();
+        return installFromDirectory(alloc, skills_dir, source_dir, std.Io.Dir.path.basename(source_dir), request.filter);
     }
 
-    return installFromGitHub(alloc, skills_dir, request.source, request.filter);
+    return installFromGitHub(alloc, skills_dir, request.source, request.filter, stop);
+}
+
+fn checkStop(stop: InstallStop) error{ Canceled, SkillInstallTimedOut }!void {
+    if (stop.cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
+    if (stop.deadline_ms) |deadline| if (io_mod.awakeMilliTimestamp() >= deadline) return error.SkillInstallTimedOut;
+}
+
+/// Holds the copy into the skills folder for one install at a time. An
+/// install that was cancelled while it waited copies nothing.
+const CopyHold = struct {
+    mutex: ?*std.Io.Mutex,
+
+    fn end(self: CopyHold) void {
+        if (self.mutex) |held| held.unlock(io_mod.getIo());
+    }
+};
+
+fn beginCopy(stop: InstallStop) error{Canceled}!CopyHold {
+    const mutex = stop.copy_mutex orelse return .{ .mutex = null };
+    // Once a close began, an install job holds here until fx ends, so it
+    // changes no skill after the close (`tests/tla/recovery/HeadlessClose.tla`
+    // NoStepAfterClose).
+    close_latch.holdWhileClosing("skills_install_copy");
+    mutex.lockUncancelable(io_mod.getIo());
+    if (stop.cancel) |flag| if (flag.load(.acquire)) {
+        mutex.unlock(io_mod.getIo());
+        return error.Canceled;
+    };
+    return .{ .mutex = mutex };
 }
 
 fn normalizeInstallRequest(alloc: Allocator, raw_source: []const u8, explicit_filter: ?[]const u8) !InstallRequest {
@@ -257,7 +304,7 @@ pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []con
     return skill_file_path;
 }
 
-fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8) !InstallResult {
+fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
     try io_mod.makeDirRecursive(skills_dir);
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
@@ -268,27 +315,16 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
-    // N987: `/skills install` runs here on the input loop and waits for the
-    // clone, from its start through its end.
-    const known = input_loop_guard.beginKnownWait(.skills_install_clone, &.{.process_spawn});
-    var known_open = true;
-    defer if (known_open) known.end();
-    const term = try runClone(alloc, &argv);
-    known_open = false;
-    known.end();
+    const term = try runClone(alloc, &argv, stop);
 
     switch (term) {
         .exited => |code| if (code != 0) return error.SkillInstallFailed,
         else => return error.SkillInstallFailed,
     }
 
+    const copy = try beginCopy(stop);
+    defer copy.end();
     return installFromDirectory(alloc, skills_dir, tmp_dir, extractRepoName(url), filter);
-}
-
-fn installFromLocalDirectory(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) !?InstallResult {
-    const source_dir = try resolveInstallDirectory(alloc, source) orelse return null;
-    defer alloc.free(source_dir);
-    return try installFromDirectory(alloc, skills_dir, source_dir, std.Io.Dir.path.basename(source_dir), filter);
 }
 
 fn installFromDirectory(alloc: Allocator, skills_dir: []const u8, source_dir: []const u8, fallback_name: []const u8, filter: ?[]const u8) !InstallResult {
@@ -539,31 +575,39 @@ fn cloneUrlForSource(alloc: Allocator, url: []const u8) ![]u8 {
 }
 
 /// Runs the clone in `argv` to its end, reading its output, and returns how
-/// it ended. Its listing at the process door ends before the install copies
-/// the files.
-fn runClone(alloc: Allocator, argv: []const []const u8) !std.process.Child.Term {
+/// it ended. `stop` ends it early with error.Canceled or
+/// error.SkillInstallTimedOut. Its listing at the process door ends before
+/// the install copies the files.
+fn runClone(alloc: Allocator, argv: []const []const u8, stop: InstallStop) !std.process.Child.Term {
+    // A group of its own, so a stop ends the helpers git starts too.
     const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
+        .stdin = .ignore,
         .stderr = .pipe,
         .stdout = .pipe,
+        .pgid = 0,
     }, .{});
     var child = spawned.child;
-    // A clone left running is killed while it is listed; one the wait
-    // reaped only loses its listing.
+    // A clone left running is stopped with its group and killed while it is
+    // listed; one the wait reaped only loses its listing.
     errdefer {
+        process_group.stopChild(spawned.slot);
         process_group.killAndReap(&child, spawned.slot, "skill clone");
         if (child.stdout) |file| file.close(io_mod.getIo());
         if (child.stderr) |file| file.close(io_mod.getIo());
     }
 
-    try drainCloneOutput(alloc, &child);
+    try drainCloneOutput(alloc, &child, stop);
     const term = try child.wait(io_mod.getIo());
     // Reaped, so its id is free.
     process_group.release(spawned.slot);
     return term;
 }
 
-fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
+/// Reads the clone's output until it ends. With a cancel or a deadline in
+/// `stop`, it looks at them between reads and returns error.Canceled or
+/// error.SkillInstallTimedOut, and its caller stops the clone.
+fn drainCloneOutput(alloc: Allocator, child: *std.process.Child, stop: InstallStop) !void {
     var stdout_capture: std.ArrayList(u8) = .empty;
     defer stdout_capture.deinit(alloc);
     var stderr_capture: std.ArrayList(u8) = .empty;
@@ -577,11 +621,17 @@ fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
     const stdout_reader = multi_reader.reader(0);
     const stderr_reader = multi_reader.reader(1);
 
+    const stoppable = stop.cancel != null or stop.deadline_ms != null;
+    const timeout: std.Io.Timeout = if (stoppable)
+        .{ .duration = .{ .raw = .fromMilliseconds(clone_stop_poll_ms), .clock = .awake } }
+    else
+        .none;
     while (true) {
-        const keep_reading = if (multi_reader.fill(4096, .none))
+        const keep_reading = if (multi_reader.fill(4096, timeout))
             true
         else |err| switch (err) {
             error.EndOfStream => false,
+            error.Timeout => true,
             else => |e| return e,
         };
 
@@ -589,6 +639,7 @@ fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
         try appendCappedOutput(alloc, &stderr_capture, stderr_reader);
 
         if (!keep_reading) break;
+        try checkStop(stop);
     }
 
     try multi_reader.checkAnyError();
@@ -1735,7 +1786,7 @@ test "install_skill clone output drain consumes stdout and stderr" {
     var child_needs_cleanup = true;
     errdefer if (child_needs_cleanup) child.kill(io_mod.getIo());
 
-    try drainCloneOutput(std.testing.allocator, &child);
+    try drainCloneOutput(std.testing.allocator, &child, .{});
     const term = try child.wait(io_mod.getIo());
     child_needs_cleanup = false;
 
@@ -1743,6 +1794,24 @@ test "install_skill clone output drain consumes stdout and stderr" {
         .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
         else => return error.TestExpectedEqual,
     }
+}
+
+test "a held clone stops at its cancel and at its deadline, between reads" {
+    // Each clone holds its pipes open for 5 s and writes nothing. A drain
+    // that does not look at its stop between reads reads to the clone's end
+    // and returns no error, so the test fails then, in 5 s, instead of
+    // hanging.
+    const io = io_mod.getIo();
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 5" };
+
+    var cancel = std.atomic.Value(bool).init(true);
+    var cancelled = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stderr = .pipe, .stdout = .pipe });
+    defer cancelled.kill(io);
+    try std.testing.expectError(error.Canceled, drainCloneOutput(std.testing.allocator, &cancelled, .{ .cancel = &cancel }));
+
+    var timed_out = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stderr = .pipe, .stdout = .pipe });
+    defer timed_out.kill(io);
+    try std.testing.expectError(error.SkillInstallTimedOut, drainCloneOutput(std.testing.allocator, &timed_out, .{ .deadline_ms = io_mod.awakeMilliTimestamp() }));
 }
 
 /// What `process_group.test_before_kill` saw: whether it ran, and whether the
@@ -1762,7 +1831,7 @@ test "a clone whose output fails to read is killed while it is still listed at t
     defer process_group.test_before_kill = null;
     // No byte of the output fits, so the read fails while the clone runs.
     var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }));
+    try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }, .{}));
     try std.testing.expect(clone_kill_seen.load(.seq_cst));
     try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
 }
@@ -1865,8 +1934,7 @@ test "installFromDirectory installs root skill using fallback when no frontmatte
     const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
     defer alloc.free(dest_dir);
 
-    const maybe_result = try installFromLocalDirectory(alloc, dest_dir, pack_dir, null);
-    var result = maybe_result.?;
+    var result = try installFromSource(alloc, dest_dir, pack_dir, null);
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), result.installed.items.len);
@@ -1877,6 +1945,58 @@ test "installFromDirectory installs root skill using fallback when no frontmatte
     const content = try readAbsoluteFile(alloc, installed_path, 1024 * 1024);
     defer alloc.free(content);
     try std.testing.expectEqualStrings("# Untitled\n\nbody\n", content);
+}
+
+/// A local install on its own task, which copies under `mutex`.
+const CopyWaitInstall = struct {
+    alloc: Allocator,
+    dest_dir: []const u8,
+    pack_dir: []const u8,
+    mutex: *std.Io.Mutex,
+    ended: std.Io.Event = .unset,
+    result: anyerror!InstallResult = error.NotRun,
+
+    fn run(self: *CopyWaitInstall) void {
+        defer self.ended.set(io_mod.getIo());
+        self.result = installFromSourceStoppable(self.alloc, self.dest_dir, self.pack_dir, null, .{ .copy_mutex = self.mutex });
+    }
+};
+
+test "one install at a time copies into the skills folder" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "pack/SKILL.md", "# Untitled\n\nbody\n");
+    try tmp.dir.createDirPath(io, "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+
+    // Another install copies now.
+    var mutex: std.Io.Mutex = .init;
+    mutex.lockUncancelable(io);
+    var copying = true;
+    var install: CopyWaitInstall = .{ .alloc = alloc, .dest_dir = dest_dir, .pack_dir = pack_dir, .mutex = &mutex };
+    var future = try io.concurrent(CopyWaitInstall.run, .{&install});
+    defer {
+        if (copying) mutex.unlock(io);
+        future.await(io);
+        if (install.result) |*result| result.deinit(alloc) else |_| {}
+    }
+
+    // It waits for that copy to end. Without the mutex it would copy now,
+    // and end within the wait.
+    try std.testing.expectError(error.Timeout, install.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "dest/pack/SKILL.md", .{}));
+
+    mutex.unlock(io);
+    copying = false;
+    install.ended.waitUncancelable(io);
+    const result = try install.result;
+    try std.testing.expectEqual(@as(usize, 1), result.installed.items.len);
+    try tmp.dir.access(io, "dest/pack/SKILL.md", .{});
 }
 
 test "installFromDirectory filters root skill by parsed or fallback name" {
@@ -2126,6 +2246,7 @@ test "built-in skills install cleans empty result before notice allocation failu
         counting.allocator(),
         dest_dir,
         .{ .source = pack_dir, .filter = "missing" },
+        .{},
     );
     counted.deinit(counting.allocator());
     try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
@@ -2136,6 +2257,7 @@ test "built-in skills install cleans empty result before notice allocation failu
             failing.allocator(),
             dest_dir,
             .{ .source = pack_dir, .filter = "missing" },
+            .{},
         )) |result| {
             var owned = result;
             owned.deinit(failing.allocator());

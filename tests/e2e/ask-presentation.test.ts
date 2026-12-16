@@ -102,6 +102,16 @@ function createRoot() {
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
+/// A PATH whose `osascript` fails, so `/trace` on macOS saves its report and
+/// names the file, as on Linux, instead of copying it to the clipboard.
+function pathWithFailingOsascript(root: string): string {
+  const bin = join(root, "clipboard-bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "osascript"), "#!/bin/sh\nexit 1\n");
+  chmodSync(join(bin, "osascript"), 0o755);
+  return `${bin}:${process.env.PATH}`;
+}
+
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
   roots.push(root);
@@ -170,11 +180,11 @@ test("short response style keeps earlier prompts stable without changing saved t
   const users = prompts.map(messages => messages.filter((m: { role: string }) => m.role === "user")
     .map((m: { content: { text: string }[] }) => m.content[0]!.text));
   expect(users).toEqual([
-    [`${prompt}\n\nrespond simply`],
-    [`${prompt}\n\nrespond simply`],
-    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [`${prompt}\n\nsimple`],
+    [`${prompt}\n\nsimple`],
+    [`${prompt}\n\nsimple`, "Follow up\n\nsimple"],
     [prompt, "Follow up", "Next question"],
-    ["Summarize\n\nrespond simply"],
+    ["Summarize\n\nsimple"],
     ["Compare"],
   ]);
   const get = await runFx(["config", "get", key], options);
@@ -662,6 +672,35 @@ describe("fx ask presentation", () => {
     expect(result.stderr).not.toContain("pa/ss");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
+
+  test("a FX_GATEWAY_BASE_URL whose host holds a key, whole or ended by a cut marker, shows none of the URL", async () => {
+    for (const base of [
+      "https://sk-proj-abc.../v1",
+      "https://ghp_SplitSecret123456\u2026/v1?q=zig",
+      "https://api.sk-proj-abc.../v1",
+      "https://AKIAIOSFODNN7EXAMPLE.example.com/v1",
+      "https://aizasydfake0fake1fake2fake3fake4fake56.example.com/v1",
+      "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1",
+      "https://ya29.a0AfBfake....example.com/v1",
+    ]) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(["ask", "--json", "--no-save", "--no-color", "Say hello."], {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, base),
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, base).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, base).toHaveLength(1);
+      expect(warnings[0], base).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
+      for (const secret of ["sk-proj", "SplitSecret", "IOSFODNN7", "fake0fake1", "fakeAccess", "a0AfBfake"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }
+  }, TIMEOUT * 2);
 
   // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
   test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
@@ -1299,14 +1338,13 @@ describe("fx ask presentation", () => {
       .filter((message) => message.role === "system")
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
-    expect(firstPrompt).toContain(
-      "Before the first tool call, state the goal and next step in one short update.",
-    );
-    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
-    expect(firstPrompt).toContain(
-      "explain what failed and what's next before another call. Retry only with new evidence.",
-    );
-    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
+    expect(firstPrompt).toContain("verify its outcome before repeating it");
+    expect(firstPrompt).toContain("Continue work that does not need a user decision");
+    expect(firstPrompt).not.toContain("Before the first tool call");
+    expect(firstPrompt).not.toContain("Retry only with new evidence");
+    expect(firstPrompt).not.toContain("Do not write there");
+    expect(firstPrompt).not.toContain("Use named skills and clearly matching skills");
+    expect(firstPrompt).not.toContain("never for the repository you are working in");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
@@ -3966,10 +4004,6 @@ describe("fx ask shell startup files", () => {
       const root = createRoot();
       const secret = `FX_SENTINEL_${crypto.randomUUID()}`;
       writeStartupFiles(root.home, `export FX_E2E_SECRET=${secret}\n`);
-      const clipboardBin = join(root.root, "clipboard-bin");
-      mkdirSync(clipboardBin);
-      writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
-      chmodSync(join(clipboardBin, "osascript"), 0o755);
       const tracePath = join(root.root, "fx-trace.log");
       const gateway = startFakeGateway([
         userShellRun("secret", "test -n \"$FX_E2E_SECRET\" && printf FX_SECRET_VISIBLE"),
@@ -3988,7 +4022,7 @@ describe("fx ask shell startup files", () => {
           FX_AUTO_UPGRADE: "0",
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: "core,tool,agent,session",
-          PATH: `${clipboardBin}:${process.env.PATH}`,
+          PATH: pathWithFailingOsascript(root.root),
           TMPDIR: root.root,
         },
       });
@@ -4111,6 +4145,73 @@ describe("fx ask web_fetch URLs", () => {
     }
   }, TIMEOUT * 2);
 
+  // A key that a cut marker (`...` or `…`) ends, or that a terminal escape sequence styles, shows masked as a whole
+  // key does, in a fetch's URL and in a tool's arguments (vercel-labs/fx#6588).
+  const cutShortCalls = [
+    { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
+    { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
+    { id: "cut_args", toolName: "grep_files", input: { pattern: "ghp_SplitSecret123456... \u001b(0sk-proj-abc..." } },
+    // A key in a later label of a host, or one that a `.` ends.
+    { id: "host_label", toolName: "web_fetch", input: { url: "https://api.sk-proj-abc.../x" } },
+    { id: "host_aws", toolName: "web_fetch", input: { url: "https://AKIAIOSFODNN7EXAMPLE.example.com/x" } },
+    { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    // A Google access token's body holds dots, so it runs across labels.
+    { id: "host_google", toolName: "web_fetch", input: { url: "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x" } },
+    // A URL in another URL's path, and a path's `//` authority, in a tool's free-text arguments.
+    { id: "nested_args", toolName: "grep_files", input: { pattern: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    { id: "netpath_args", toolName: "grep_files", input: { pattern: "https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x" } },
+    // A host name that only starts like a key still shows.
+    { id: "host_benign", toolName: "web_fetch", input: { url: "https://sk-docs.example.com/v1" } },
+  ];
+
+  function denyAllFetchRoot() {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:*": "deny" } } }));
+    return root;
+  }
+
+  test("fx ask --json and --stream-events name no key that a cut marker ends in a fetch's URL or a tool's arguments", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = denyAllFetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...cutShortCalls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.toolName, input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FX6588_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
+      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7", "fakeAccessToken"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of cutShortCalls) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          if (call.id === "host_benign") {
+            expect(record?.arguments, call.id).toEqual({ url: "https://sk-docs.example.com/v1" });
+            continue;
+          }
+          expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of cutShortCalls) {
+        expect(events.find((event) => event.type === "tool_end" && event.call_id === call.id), call.id).toBeDefined();
+      }
+    }
+  }, TIMEOUT * 2);
+
   // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
   // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
   // toolbox keeps, and a run of toolbox that carries the fetch.
@@ -4223,7 +4324,7 @@ describe("fx ask web_fetch URLs", () => {
         width: 110,
         height: 34,
         stderrPath: join(root.root, "stderr.log"),
-        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root },
+        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root, PATH: pathWithFailingOsascript(root.root) },
       });
       try {
         await session.waitForComposer(TIMEOUT);

@@ -230,6 +230,8 @@ describe("toolbox", () => {
 
     const system = systemTexts(first).join("\n");
     expect(system).not.toContain("<available_skills>");
+    expect(system).not.toContain("Use named skills and clearly matching skills");
+    expect(system).toContain("Read selected skills completely, including required references.");
     expect(system).not.toContain("Configured MCP servers visible to this model turn");
     const menu = systemTexts(first).find((text) => text.includes("demo-review"));
     expect(menu).toBeDefined();
@@ -299,6 +301,8 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     const system = systemTexts(body(modelRequests(active)[0]!)).join("\n");
     expect(system).toContain("<available_skills>");
+    expect(system).not.toContain("Use named skills and clearly matching skills");
+    expect(system).toContain("Read selected skills completely, including required references.");
     expect(system).toContain(`${"w".repeat(120)} ${"x".repeat(60)}...`);
     expect(system).not.toContain(`${"w".repeat(120)}...`);
   }, 40_000);
