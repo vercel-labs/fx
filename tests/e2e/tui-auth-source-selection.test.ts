@@ -17842,3 +17842,41 @@ tmuxTest("a Grok free-usage limit waits with its picker open and tries again by 
     grok.stop();
   }
 }, 60_000);
+
+// tests/tla/billing_wait/BillingWait.tla Heals: a subagent's usage limit
+// heals the same way, with nobody answering its picker.
+tmuxTest("a subagent at a Codex usage limit goes on by itself at the reset", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-plan-limit-subagent-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let childCalls = 0;
+  chatgptOauth = startFakeChatGptOAuth({
+    responsesHandler: async (body) => {
+      if (!body.includes("PLAN_LIMIT_MAIN_TASK")) {
+        childCalls += 1;
+        return childCalls === 1 ? codexUsageLimit(3) : codexTextReply("PLAN_LIMIT_CHILD_DONE");
+      }
+      if (!body.includes('"main_call_1"')) {
+        return codexToolCallReply("main_call_1", "subagent", { request: { action: "message", agent: "payer", message: "PLAN_LIMIT_CHILD_TASK" } });
+      }
+      return codexTextReply("PLAN_LIMIT_MAIN_DONE");
+    },
+  });
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }), { mode: 0o600 });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "2000", FX_PERMISSION_MODE: "full-access",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("PLAN_LIMIT_MAIN_TASK");
+  // The subagent's picker, lent to the screen, names the reset.
+  const asked = await session.waitForPane((pane) => joined(pane).includes("Usage limit reached for gpt-5.6-sol · resets in under a minute. fx continues by itself then."), TIMEOUT);
+  expect(childCalls).toBe(1);
+  expect(asked).toContain("Switch to another model");
+  // Nobody answers; the subagent sends again at the reset and finishes.
+  await session.waitForText("payer finished", TIMEOUT);
+  expect(childCalls).toBe(2);
+  expect(joined(await session.capturePane())).not.toContain("What should fx do now?");
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
