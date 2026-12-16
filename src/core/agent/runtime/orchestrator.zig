@@ -15467,7 +15467,7 @@ fn processQueuedPromptLoop(
                         null;
                     if (refused_here) |refused_tokens| {
                         agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
-                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                        compactor.traceLog(step_ctx, false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
                             gateway_model,
                             refused_tokens,
                             taken.estimated_input_tokens,
