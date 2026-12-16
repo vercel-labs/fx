@@ -14014,6 +14014,11 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
         .{ .working, .working },
         .{ .thinking, .thinking },
         .{ .running, .hidden },
+        // The step after a call begins as working before its model does
+        // anything: the row stays hidden, as the TUI keeps Running.
+        .{ .working, .hidden },
+        .{ .thinking, .thinking },
+        .{ .generating, .hidden },
         .{ .working, .working },
     };
     for (steps) |step| {

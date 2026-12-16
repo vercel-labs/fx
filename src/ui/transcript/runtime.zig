@@ -6201,6 +6201,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
+    "tail_kept_up_to",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -6515,6 +6516,12 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
+    /// Set on the mutation shadows cloned from a runtime that shows its
+    /// assistant tail: how many entries the runtime held. A shadow carries
+    /// no tail, but its commit keeps the runtime's while it appends no
+    /// entry, so it projects the reply after its entries until then
+    /// (`store.zig` `replyFollows`).
+    tail_kept_up_to: ?usize = null,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,

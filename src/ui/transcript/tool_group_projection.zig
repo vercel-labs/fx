@@ -2216,10 +2216,9 @@ fn isSessionCheck(scratch: std.mem.Allocator, record: *const ToolDetailRecord) b
 /// Whether the turn of the call at `status_index` has ended: its summary or
 /// cancellation notice, or a later turn's, follows the call.
 fn turnEndedAfter(entries: []const TranscriptEntry, status_index: usize) bool {
-    for (entries[status_index + 1 ..]) |entry| switch (entry) {
-        .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return true,
-        else => {},
-    };
+    for (entries[status_index + 1 ..]) |entry| {
+        if (endsTurn(entry)) return true;
+    }
     return false;
 }
 
@@ -7293,9 +7292,9 @@ const StoryRowText = struct {
 fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: SummaryStyle, cols: u16) !StoryRowText {
     if (rowListsNames(row)) return nameListRowText(scratch, row, cols);
     if (row.identity.kind == .commands) {
-        const own_label = try openRowPhrase(scratch, row, try commandRowLabel(scratch, row.entry, row.detail) orelse "Ran ");
+        const own_label = try commandRowLabel(scratch, row.entry, row.detail) orelse "Ran ";
         const check_label = try checkRowPhrase(scratch, row, own_label) orelse own_label;
-        const label = try combinedCommandRowLabel(scratch, check_label, row.combined.items);
+        const label = try combinedCommandRowLabel(scratch, try openRowPhrase(scratch, row, check_label), row.combined.items);
         var steps = try combinedCommandSteps(scratch, row.combined.items);
         var display = try std.mem.concat(scratch, u8, &.{ label, try formatShortCommand(scratch, steps, style.text_style) });
         // The row names each step once, so only its count says how many
@@ -8296,10 +8295,11 @@ fn writeGroupBlock(
 
     const header = if (single_row) |row| blk: {
         const text = single_text.?;
+        // The ✓ waits for the model to move on, as `writeResultMark`'s does.
         const succeeded_command = if (row.detail) |record|
             isShellCommandCall(scratch, record) and record.outcome == .completed and
                 !storyCallFailed(row.detail) and !phraseNamesFailure(text.display) and
-                !phraseShowsProgress(text.display)
+                !phraseShowsProgress(text.display) and !tally.group_open
         else
             false;
         // A failure the phrase does not name, such as a status line `fx ask`
@@ -10460,18 +10460,39 @@ fn groupStaysOpen(
     }
     const last = std.mem.max(usize, status_indices);
     for (entries[last + 1 ..]) |entry| {
-        // The turn's end and its cancel close it even where the group draws
-        // their line itself.
-        if (endsTurn(entry)) return false;
-        if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry) or isAttachedEntry(entry)) continue;
-        if (toolStatusEntryId(entry)) |entry_id| {
-            const detail = detailForEntry(details, detail_indices, entry_id, null);
-            if (statusNamesAsk(entry, detail) or presentationGroupId(detail) != null) return false;
-            continue;
+        const detail = if (toolStatusEntryId(entry)) |entry_id| detailForEntry(details, detail_indices, entry_id, null) else null;
+        switch (entryAfterCall(entry, detail)) {
+            .passes => {},
+            .grouped_call, .moved_on => return false,
         }
-        if (!isTransparentCompactEntry(entry)) return false;
     }
     return true;
+}
+
+/// What an entry after a grouped call says about whether the model may still
+/// add a call to that call's group (`groupStaysOpen`).
+const EntryAfterCall = enum {
+    /// Output, a hidden entry, or a call core has not grouped, such as a
+    /// subagent's report: it says nothing either way.
+    passes,
+    /// A call core grouped.
+    grouped_call,
+    /// The reply, a notice, a question, a message, or the turn's end or
+    /// cancel: the model moved on.
+    moved_on,
+};
+
+/// `detail` is the entry's tool detail, when it is a call and has one.
+fn entryAfterCall(entry: TranscriptEntry, detail: ?*const ToolDetailRecord) EntryAfterCall {
+    // The turn's end and its cancel close it even where the group draws
+    // their line itself.
+    if (endsTurn(entry)) return .moved_on;
+    if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry) or isAttachedEntry(entry)) return .passes;
+    if (toolStatusEntryId(entry) != null) {
+        if (statusNamesAsk(entry, detail)) return .moved_on;
+        return if (presentationGroupId(detail) != null) .grouped_call else .passes;
+    }
+    return if (isTransparentCompactEntry(entry)) .passes else .moved_on;
 }
 
 /// Whether `entry` is its turn's end or cancel line.
@@ -10541,22 +10562,20 @@ pub fn endsInGroupedCall(entries: []const TranscriptEntry, details: []const Tool
     return groupedCallRightBefore(entries, details, entries.len) != null;
 }
 
-/// The index of the call right before `cut`, past only the output and
-/// hidden entries between them, when core grouped that call; null when
-/// another entry or no call comes first.
+/// The index of the last call core grouped before `cut`, when only entries
+/// that leave its group open come between them (`entryAfterCall`); null when
+/// one that closes it or none comes first.
 fn groupedCallRightBefore(entries: []const TranscriptEntry, details: []const ToolDetailRecord, cut: usize) ?usize {
     var index = cut;
     while (index > 0) {
         index -= 1;
         const entry = entries[index];
-        if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry) or isAttachedEntry(entry)) continue;
-        const id = toolStatusEntryId(entry) orelse {
-            if (isTransparentCompactEntry(entry)) continue;
-            return null;
-        };
-        const detail = sortedDetailForEntry(details, id) orelse return null;
-        if (detail.presentation_group_id == null or statusNamesAsk(entry, detail)) return null;
-        return index;
+        const detail = if (toolStatusEntryId(entry)) |id| sortedDetailForEntry(details, id) else null;
+        switch (entryAfterCall(entry, detail)) {
+            .passes => {},
+            .grouped_call => return index,
+            .moved_on => return null,
+        }
     }
     return null;
 }
@@ -14884,6 +14903,99 @@ test "a live group with several rows holds its header's check mark until the mod
     defer alloc.free(closed_text);
     try std.testing.expect(std.mem.find(u8, firstLineForTest(closed_text), "✓") != null);
     try std.testing.expect(std.mem.find(u8, closed_text, "└ Ran printf · 2 calls") != null);
+}
+
+test "a call core did not group, between a live group and what follows, leaves the group to rebuild" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Both checks passed.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 4;
+    // A subagent's report, which core never groups, and a call core has not
+    // grouped yet, which has no detail.
+    const report = ToolDetailRecord{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{}"), .outcome = .completed, .subagent_report = true };
+    const Case = struct { name: []const u8, details: []const ToolDetailRecord };
+    const cases = [_]Case{
+        .{ .name = "a subagent's report", .details = &.{ liveCommandDetailForTest(1, "printf one", 0), report } },
+        .{ .name = "a call with no detail yet", .details = &.{liveCommandDetailForTest(1, "printf one", 0)} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf one\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "one\n", .class = .command_output } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● reviewer completed · Reviewed.\n", .class = .tool_status } },
+            reply,
+        };
+        // The group stays open past the loose call, and the reply closes it.
+        const open_text = try groupTextForTest(alloc, entries[0..3], case.details);
+        defer alloc.free(open_text);
+        try std.testing.expectEqualStrings("● Running printf one", firstLineForTest(open_text));
+        const closed_text = try groupTextForTest(alloc, &entries, case.details);
+        defer alloc.free(closed_text);
+        try std.testing.expectEqualStrings("● Ran printf one ✓", firstLineForTest(closed_text));
+
+        // So the reply's rebuild starts at the group, and a reply shown from
+        // the assistant tail notes the group too.
+        try std.testing.expectEqual(@as(usize, 0), (try incrementalRebuildStart(alloc, &entries, case.details, 3, null)).?);
+        try std.testing.expect(endsInGroupedCall(entries[0..3], case.details));
+    }
+}
+
+test "an open group's command row that ends in a session check, a stop, or input says so with no check mark" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Done.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 9;
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 1, .anchor_step_id = 1 };
+
+    // Two commands, then a check that found the second one ended: one row.
+    var first = storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"printf a\"}", 0, null);
+    first.command_display = @constCast("printf a");
+    var run = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"sh loop.sh\"}", 0, null);
+    run.command_process_presentation = null;
+    run.command_display = @constCast("sh loop.sh");
+    var observe = storyCommandDetail(3, "{\"action\":\"interact\",\"session_id\":\"shell-9\"}", 0, null);
+    observe.command_process_presentation = null;
+    observe.command_display = @constCast("sh loop.sh");
+    observe.check_found_command_ended = true;
+    var checked = [_]ToolDetailRecord{ first, run, observe };
+    for (&checked) |*detail| detail.presentation_group_id = group;
+    const checked_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf a\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Still running sh loop.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Observed sh loop.sh\n", .class = .tool_status } },
+        reply,
+    };
+    const open_checked = try groupTextForTest(alloc, checked_entries[0..3], &checked);
+    defer alloc.free(open_checked);
+    try std.testing.expectEqualStrings("● Running printf, sh loop.sh · 3 calls", firstLineForTest(open_checked));
+    const closed_checked = try groupTextForTest(alloc, &checked_entries, &checked);
+    defer alloc.free(closed_checked);
+    try std.testing.expectEqualStrings("● Ran printf, sh loop.sh · 3 calls ✓", firstLineForTest(closed_checked));
+
+    // A lone stop, or input sent to a session, says what it did, and its ✓
+    // waits for the model to move on too.
+    const Case = struct { name: []const u8, arguments: []const u8, status: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "stop", .arguments = "{\"action\":\"stop\",\"session_id\":\"shell-9\"}", .status = "Stopped sh loop.sh" },
+        .{ .name = "input", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-9\",\"chars\":\"q\"}", .status = "Sent input to sh loop.sh" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var call = storyCommandDetail(1, case.arguments, 0, null);
+        call.command_display = @constCast("sh loop.sh");
+        call.presentation_group_id = group;
+        const status = try std.mem.concat(alloc, u8, &.{ "● ", case.status, "\n" });
+        defer alloc.free(status);
+        const entries = [_]TranscriptEntry{ .{ .raw_bytes = .{ .id = 1, .bytes = status, .class = .tool_status } }, reply };
+        const open_text = try groupTextForTest(alloc, entries[0..1], &.{call});
+        defer alloc.free(open_text);
+        try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(open_text), status[0 .. status.len - 1]));
+        try std.testing.expect(std.mem.find(u8, open_text, "✓") == null);
+        const closed_text = try groupTextForTest(alloc, &entries, &.{call});
+        defer alloc.free(closed_text);
+        try std.testing.expect(std.mem.endsWith(u8, firstLineForTest(closed_text), " ✓"));
+    }
 }
 
 fn storyCommandDetail(

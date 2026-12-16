@@ -1801,6 +1801,7 @@ pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(
     // so it keeps its own frozen prefix.
     if (comptime @hasField(@TypeOf(self.*), "frozen_prefix_source")) detached.frozen_prefix_source = null;
     if (comptime @hasField(@TypeOf(self.*), "derived_source")) detached.derived_source = null;
+    if (comptime @hasField(@TypeOf(self.*), "tail_kept_up_to")) detached.tail_kept_up_to = null;
     return detached;
 }
 
@@ -1830,6 +1831,9 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     }
     if (comptime @hasDecl(Runtime, "borrowedDerived")) {
         shadow.derived_source = self.borrowedDerived();
+    }
+    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
+        shadow.tail_kept_up_to = tailKeptUpTo(self);
     }
 
     shadow.notebook.entries = try cloneEntries(alloc, self.notebook.entries.items);
@@ -1941,7 +1945,7 @@ fn commitMutationStateWithReconciliationSource(
         shadow.transcript_band_dirty;
     // A shadow commit swaps only the notebook, so the shown tail is dropped
     // here when the commit appends an entry. Replacements keep it.
-    if (shadow.notebook.entries.items.len > self.notebook.entries.items.len) clearAssistantTail(self, alloc);
+    if (!commitKeepsTail(self.notebook.entries.items.len, shadow.notebook.entries.items.len)) clearAssistantTail(self, alloc);
     if (comptime hasNotebookField(Runtime, "derived")) {
         self.notebook.derived.takeNotes(&shadow.notebook.derived);
         if (!preserves_entry_prefix) derived.noteAt(&self.notebook, 0);
@@ -3077,6 +3081,39 @@ fn noteTailShownChange(self: anytype, was_shown: bool) void {
     const entries = self.notebook.entries.items;
     if (!tool_group_projection.endsInGroupedCall(entries, self.notebook.tool_details.items)) return;
     derived.noteAt(&self.notebook, entries.len - 1);
+}
+
+/// Whether the screen shows the model's reply after the notebook's entries,
+/// from the assistant tail, which closes the tool group they end with
+/// (`tool_group_projection.zig` `groupStaysOpen`). A mutation shadow carries
+/// no tail, so it answers for the tail its commit leaves on screen
+/// (`tail_kept_up_to`), as every projection of it must
+/// (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
+/// ShadowMatchesFull).
+pub fn replyFollows(self: anytype) bool {
+    const Runtime = @TypeOf(self.*);
+    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
+        if (self.tail_kept_up_to) |source_entry_count| {
+            return commitKeepsTail(source_entry_count, self.notebook.entries.items.len);
+        }
+    }
+    if (comptime !@hasField(Runtime, "assistant_tail")) return false;
+    return self.assistant_tail.items.len > 0;
+}
+
+/// Whether a mutation shadow's commit keeps the assistant tail its source
+/// shows: a commit that appends an entry drops it.
+fn commitKeepsTail(source_entry_count: usize, shadow_entry_count: usize) bool {
+    return shadow_entry_count <= source_entry_count;
+}
+
+/// For a mutation shadow of `self`: how many entries `self` holds while it
+/// shows its assistant tail, or null when it shows none. A shadow's shadow
+/// commits through it, so it takes the same count.
+fn tailKeptUpTo(self: anytype) ?usize {
+    if (self.tail_kept_up_to) |source_entry_count| return source_entry_count;
+    if (self.assistant_tail.items.len == 0) return null;
+    return self.notebook.entries.items.len;
 }
 
 /// Frees the assistant tail without a paint request.
