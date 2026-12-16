@@ -12,5 +12,12 @@
     "old": "fault' = firstCause",
     "new": "fault' = e",
     "invariant": "FirstCauseSticky"
+  },
+  {
+    "module": "PR1076RunningTools",
+    "description": "Drop a completed provider search before the reply ends",
+    "old": "                     /\\ results' = [results EXCEPT ![t] = \"real\"]",
+    "new": "                     /\\ results' = results",
+    "invariant": "RealResultsKept"
   }
 ]

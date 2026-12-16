@@ -88,7 +88,7 @@
     "verify-tui-host-switch": 473,
     "verify-tui-input-line-delete": 31,
     "verify-tui-input-navigation": 116,
-    "verify-tui-intercom": 15,
+    "verify-tui-intercom": 30,
     "verify-tui-mcp-deny-rules": 8,
     "verify-tui-mcp-http-many-servers": 4,
     "verify-tui-monitor": 173,

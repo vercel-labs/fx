@@ -113,5 +113,5 @@
   { "file": "trace-report.test.ts", "weight": 1 },
   { "file": "pty-hangup.test.ts", "weight": 2 },
   { "file": "process-alive.test.ts", "weight": 2 },
-  { "file": "tui-intercom.test.ts", "weight": 15 }
+  { "file": "tui-intercom.test.ts", "weight": 30 }
 ]

@@ -5,6 +5,7 @@ const hand_off = @import("hand_off.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
+const compactor = @import("../compactor/compactor.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -140,6 +141,7 @@ pub fn sanitizeGeneratedTitle(alloc: Allocator, raw: []const u8) !?[]u8 {
 /// text, so there is nothing to name yet. Caller owns the result.
 pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTurn) !?[]u8 {
     if (!hasRecentMessages(history)) return null;
+    const context_start = compactor.contextStart(history);
     var pieces: [max_recent_messages]Piece = undefined;
     var count: usize = 0;
     var used: usize = 0;
@@ -155,6 +157,9 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
                 turn_pieces = .{ userPiece(entry.user), if (entry.assistant) |text| textPiece("Assistant", text) else null };
             },
             .compacted_summary => |entry| {
+                // A note beside the summary where the context starts, as an
+                // open that cut a cycle adds, names nothing.
+                if (!startsContext(context_start, index)) continue;
                 // The oldest the history holds: older turns live only in it.
                 turn_pieces = .{ null, textPiece("Summary of earlier messages", entry.summary) };
             },
@@ -171,7 +176,7 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
             count += 1;
             used += cost;
         }
-        if (history[index] == .compacted_summary) break;
+        if (startsContext(context_start, index)) break;
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -189,10 +194,12 @@ pub fn recentMessagesExcerpt(alloc: Allocator, history: []const types.HistoryTur
 }
 
 /// Whether `history` holds a message a bare `/rename` can name the session
-/// from: one with text since the newest compaction summary, other than a
-/// slash command alone. `recentMessagesExcerpt` is null exactly when it is
-/// not, and ACP checks it before reading a sign-in. Allocates nothing.
+/// from: one with text since the summary where the context starts
+/// (`compactor.contextStart`), other than a slash command alone.
+/// `recentMessagesExcerpt` is null exactly when it is not, and ACP checks it
+/// before reading a sign-in. Allocates nothing.
 pub fn hasRecentMessages(history: []const types.HistoryTurn) bool {
+    const context_start = compactor.contextStart(history);
     var index = history.len;
     while (index > 0) {
         index -= 1;
@@ -202,10 +209,15 @@ pub fn hasRecentMessages(history: []const types.HistoryTurn) bool {
                 if (userPiece(entry.user) != null) return true;
                 if (entry.assistant) |text| if (textPiece("Assistant", text) != null) return true;
             },
-            .compacted_summary => return false,
+            .compacted_summary => if (startsContext(context_start, index)) return false,
         }
     }
     return false;
+}
+
+fn startsContext(context_start: ?usize, index: usize) bool {
+    const start = context_start orelse return false;
+    return start == index;
 }
 
 const Piece = struct {
@@ -1039,6 +1051,19 @@ test "recentMessagesExcerpt stops at a compaction summary and names its author" 
     const excerpt = (try recentMessagesExcerpt(alloc, &history)).?;
     defer alloc.free(excerpt);
     try std.testing.expectEqualStrings("Summary of earlier messages: worked on the parser\n\nSubagent: report: tests pass", excerpt);
+}
+
+test "recentMessagesExcerpt reads past an open's cut note to the summary where the context starts" {
+    const alloc = std.testing.allocator;
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("worked on the parser"), .removed_turn_count = 1, .compaction_count = 1 } };
+    const note: types.HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("Older turns of this conversation were not loaded because they are too large. Ask the person if you need them."), .removed_turn_count = 0, .compaction_count = 0 } };
+    const history = [_]types.HistoryTurn{ testAssistantTurn("before the summary", "gone"), summary, note, testAssistantTurn("next step", "done") };
+    const excerpt = (try recentMessagesExcerpt(alloc, &history)).?;
+    defer alloc.free(excerpt);
+    try std.testing.expectEqualStrings("Summary of earlier messages: worked on the parser\n\nUser: next step\n\nAssistant: done", excerpt);
+    // The note names nothing to call the session, as the summary does not.
+    try std.testing.expect(!hasRecentMessages(&.{ summary, note }));
+    try std.testing.expect(try recentMessagesExcerpt(alloc, &.{ summary, note }) == null);
 }
 
 test "recentMessagesExcerpt stays within its bounds on a long chat" {
