@@ -2128,6 +2128,7 @@ const App = struct {
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
+                self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
@@ -2174,9 +2175,13 @@ const App = struct {
     /// a sleep that a key or the timeout ended gives the next event one byte,
     /// and no more (OneWakePerArm).
     fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
-        if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
+        const picker_load = &self.screenAgent().session_persistence.session_picker_load;
+        // A `/resume` first page wakes the loop as soon as it is read, so it
+        // shows within S4.10's 5 ms however long the loop would sleep
+        // (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
+        if (timeout_ms <= loop_timeout.active_ms and !picker_load.firstPagePending()) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasNewWork()) {
+        if (self.anyAgentHasNewWork() or picker_load.firstPageReady()) {
             loop_wake.disarm();
             return 0;
         }
