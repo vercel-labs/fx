@@ -54,6 +54,9 @@ pub const interactive_drain_budget_ns: i128 = 32 * std.time.ns_per_ms;
 pub const DrainAllowance = union(enum) {
     /// Events until this many nanoseconds pass; the first is always applied.
     budget_ns: i128,
+    /// Only events whose cost estimate fits in this many nanoseconds, the
+    /// first one too: an agent the pass does not guarantee an event.
+    fitting_ns: i128,
     /// No event this pass; the queue waits for a later one.
     none,
 };
@@ -62,6 +65,8 @@ pub const DrainAllowance = union(enum) {
 /// busy subagents cannot hold keys N times longer than one. The agent on
 /// screen and one hidden agent, which the caller rotates from pass to pass,
 /// still apply one event after it is spent, so no agent's queue stalls.
+/// Every other agent applies only events that fit in what is left, so N
+/// hidden agents cannot each start a costly event just before the deadline.
 pub const DrainPass = struct {
     deadline_ns: i128,
     screen_key: usize,
@@ -73,11 +78,60 @@ pub const DrainPass = struct {
 
     pub fn allowanceFor(self: DrainPass, now_ns: i128, agent_key: usize) DrainAllowance {
         const left_ns = self.deadline_ns - now_ns;
-        if (left_ns > 0) return .{ .budget_ns = left_ns };
-        if (agent_key == self.screen_key or agent_key == self.guaranteed_key) return .{ .budget_ns = 0 };
+        const guaranteed = agent_key == self.screen_key or agent_key == self.guaranteed_key;
+        if (guaranteed) return .{ .budget_ns = @max(left_ns, 0) };
+        if (left_ns > 0) return .{ .fitting_ns = left_ns };
         return .none;
     }
 };
+
+/// What each kind of worker event recently cost a drain, so a drain starts
+/// an event only when the budget it has left covers it. A tool's end or a
+/// command's end can take tens of milliseconds, and one that starts just
+/// before the deadline holds the keys that much past it. Each estimate is a
+/// decaying maximum: a higher cost replaces it at once, and each lower one
+/// takes an eighth off, so a rare spike stops counting after a few events.
+pub const EventCosts = struct {
+    ns: [kind_count]i128 = @splat(0),
+
+    const Kind = std.meta.Tag(WorkerEvent);
+    const kind_count = @typeInfo(Kind).@"enum".field_names.len;
+
+    pub fn estimate(self: *const EventCosts, kind: Kind) i128 {
+        return self.ns[@backingInt(kind)];
+    }
+
+    pub fn observe(self: *EventCosts, kind: Kind, cost_ns: i128) void {
+        const slot = &self.ns[@backingInt(kind)];
+        slot.* = @max(cost_ns, slot.* - @divTrunc(slot.*, 8));
+    }
+};
+
+/// Whether a drain with `deadline_ns` starts, at `now_ns`, an event expected
+/// to cost `estimate_ns`. A drain with no deadline starts every event.
+fn eventFitsBudget(now_ns: i128, deadline_ns: ?i128, estimate_ns: i128) bool {
+    const deadline = deadline_ns orelse return true;
+    return now_ns + estimate_ns < deadline;
+}
+
+test "an event starts only while the budget left covers its estimate" {
+    try std.testing.expect(eventFitsBudget(0, null, std.math.maxInt(i64)));
+    try std.testing.expect(eventFitsBudget(100, 200, 99));
+    try std.testing.expect(!eventFitsBudget(100, 200, 100));
+    try std.testing.expect(!eventFitsBudget(200, 200, 0));
+}
+
+test "an event cost estimate takes a new high at once and decays by an eighth" {
+    var costs: EventCosts = .{};
+    const kind: EventCosts.Kind = .command_output_complete;
+    costs.observe(kind, 800);
+    try std.testing.expectEqual(@as(i128, 800), costs.estimate(kind));
+    costs.observe(kind, 10);
+    try std.testing.expectEqual(@as(i128, 700), costs.estimate(kind));
+    costs.observe(kind, 900);
+    try std.testing.expectEqual(@as(i128, 900), costs.estimate(kind));
+    try std.testing.expectEqual(@as(i128, 0), costs.estimate(.command_output));
+}
 
 /// The hidden agent whose drain a pass guarantees: one of the `waiting_count`
 /// hidden agents with queued events, a different one each pass in turn.
@@ -89,7 +143,7 @@ pub fn guaranteedDrainIndex(waiting_count: usize, pass_number: u64) ?usize {
 test "a drain pass shares one budget and still lets the screen and one hidden agent apply an event" {
     const pass = DrainPass.begin(1_000, 32, 7, 9);
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 7));
-    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 8));
+    try std.testing.expectEqual(DrainAllowance{ .fitting_ns = 22 }, pass.allowanceFor(1_010, 8));
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_032, 7));
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_040, 9));
     try std.testing.expectEqual(DrainAllowance.none, pass.allowanceFor(1_032, 8));
@@ -537,11 +591,6 @@ fn startsSegment(event: WorkerEvent) bool {
 
 /// Whether a time-bounded drain has passed its deadline; never for an
 /// unbounded one.
-fn budgetSpent(deadline_ns: ?i128) bool {
-    const deadline = deadline_ns orelse return false;
-    return io_mod.nanoTimestamp() >= deadline;
-}
-
 /// Events a segment scan has read, in test builds, so a test can check that
 /// a drain reads each event of a long turn a fixed number of times.
 var segment_scan_steps_for_test: usize = 0;
@@ -1421,6 +1470,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
+                .fitting_ns => |budget_ns| try tickWithDrain(app, agent, event_handlers, .{ .fitting = budget_ns }),
                 .none => try tickWithDrain(app, agent, event_handlers, .none),
             }
         }
@@ -1437,6 +1487,8 @@ pub fn Runtime(comptime App: type) type {
         const Drain = union(enum) {
             /// Apply events, until the budget when there is one.
             events: ?i128,
+            /// Apply only events that fit in the budget, the first one too.
+            fitting: i128,
             none,
         };
 
@@ -1448,7 +1500,8 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             switch (drain) {
-                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
+                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, true),
+                .fitting => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, false),
                 // The loop must come back for the events at once.
                 .none => agent.worker.noteDrainDeferred(),
             }
@@ -1719,7 +1772,8 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128) !void {
+        /// `first_always`: the first event runs whatever its cost estimate.
+        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128, first_always: bool) !void {
             errdefer if (comptime @hasDecl(@TypeOf(agent.worker), "failPendingHistoryPublication")) {
                 agent.worker.failPendingHistoryPublication(error.HistoryPublicationDeliveryFailed);
             };
@@ -1752,12 +1806,19 @@ pub fn Runtime(comptime App: type) type {
             var interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
             var first_event = true;
 
+            var local_costs: EventCosts = .{};
+            const costs: *EventCosts = if (comptime @hasField(App, "drain_costs")) &app.drain_costs else &local_costs;
+
             events: while (batch.claim()) |event| {
+                const event_kind = std.meta.activeTag(event);
+                const event_start_ns = io_mod.nanoTimestamp();
+                if ((!first_event or !first_always) and
+                    !eventFitsBudget(event_start_ns, deadline_ns, costs.estimate(event_kind)))
+                {
+                    try retainClaimedEventAndSuffixForBudget(agent, &batch);
+                    break :events;
+                }
                 if (!first_event) {
-                    if (budgetSpent(deadline_ns)) {
-                        try retainClaimedEventAndSuffixForBudget(agent, &batch);
-                        break :events;
-                    }
                     if (startsSegment(event)) {
                         batch.startSegmentAtClaimed();
                         interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
@@ -1765,6 +1826,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 first_event = false;
                 loop_trace.noteEvent(@tagName(event));
+                defer costs.observe(event_kind, io_mod.nanoTimestamp() - event_start_ns);
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
@@ -2460,7 +2522,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
-            agent.stream.phase = update.phase;
+            agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
@@ -3134,6 +3196,7 @@ const FakeSubagents = struct {
 
 const FakeApp = struct {
     alloc: std.mem.Allocator,
+    drain_costs: EventCosts = .{},
     main_agent: struct {
         approval_prompt: FakeApprovalPrompt = .{},
         question_prompt: FakeQuestionPrompt = .{},
@@ -4160,6 +4223,25 @@ test "core.app_worker_runtime next admitted model step returns running to thinki
 
     try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
     try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+}
+
+test "core.app_worker_runtime the next step after tools keeps Running until it shows what it does" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 7;
+    app.agent().stream = .{ .active = true, .phase = .running, .phase_step_id = 12 };
+    // The step after the tools begins, and its model has done nothing yet.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .working } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.running, app.agent().stream.phase);
+    try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+
+    // It writes: the row says so.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .generating } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.generating, app.agent().stream.phase);
 }
 
 test "manual compaction schedules initial repaint animation and terminal expiry without a stream" {
@@ -7205,6 +7287,51 @@ test "a time-bounded drain with a large budget applies the whole batch" {
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
     try std.testing.expectEqual(@as(usize, 3), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
+}
+
+test "a drain leaves an event whose cost estimate the budget left cannot cover for the next pass" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" }, .{ .text = "c" } });
+    const kind = std.meta.activeTag(app.main_agent.worker.events.pending()[0]);
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    // After the first event's cheap cost takes an eighth off, the estimate
+    // still passes the whole budget.
+    app.drain_costs.observe(kind, 10 * budget_ns);
+
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
+
+    // The first event of a pass always runs, so the queue still empties.
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    const shown = try capture.joined();
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings("a,b,c", shown);
+}
+
+test "an agent the pass does not guarantee starts no event that its share cannot cover" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" } });
+    const kind = std.meta.activeTag(app.main_agent.worker.events.pending()[0]);
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    app.drain_costs.observe(kind, 10 * budget_ns);
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .fitting_ns = budget_ns });
+    try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
+
+    // A guaranteed allowance still applies the first event.
+    try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .budget_ns = budget_ns });
+    try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
 }
 
 test "a time-bounded split keeps an earlier turn's tail when a later turn is cancelled" {

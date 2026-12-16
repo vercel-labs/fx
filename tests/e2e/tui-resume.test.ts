@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -513,6 +513,61 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
     TIMEOUT * 2,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "resume at the bottom keeps the shell still until first paint and the transcript still on exit",
+  async () => {
+    const home = createIsolatedTestHome();
+    const tape = join(home, "resume.fxtape");
+    const stderrPath = join(home, "stderr.log");
+    const size = { cols: 100, rows: 24 };
+    const prior = "LAST_SHELL_LINE";
+    const last = "LAST_REPLY_LINE";
+    const gateway = startFakeGateway([fakeGatewayFinalText("filler\n".repeat(40) + last)]);
+    const env = gatewayEnv(home, gateway);
+    let active: TmuxSession | undefined;
+    try {
+      const seed = await runFx(["ask", "--json", "Fill the screen."], { cwd: home, env, timeoutMs: TIMEOUT });
+      expect(seed.code).toBe(0);
+      const id = sessionIdFromHome(home);
+      const shell = `\x1b[${size.rows - 1};1H${prior}\r\n`;
+      const launch = `printf '%s' ${shellQuote(shell)}; ${shellQuote(FX_BIN)} --resume ${shellQuote(id)}; printf 'SHELL_STATUS_%s' "$?"; read -r line`;
+      active = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: home,
+        env: { ...env, FX_RECORD: tape },
+        width: size.cols, height: size.rows, stderrPath,
+      });
+      await active.waitForText(last, TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      const before = await active.capturePaneGrid();
+      const lastRow = before.findIndex(row => row.includes(last));
+      expect(lastRow).toBeGreaterThan(0);
+      await active.sendKeys("C-c");
+      await active.waitForText("again to exit", TIMEOUT);
+      await active.sendKeys("C-c");
+      await active.waitForText("SHELL_STATUS_0", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const after = await active.capturePaneGrid();
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, prior)).toBe(1);
+      expect(scrollback).toContain(`${RESUME_LABEL}\n${RESUME_COMMAND} ${id}`);
+
+      // Replay up to the cursor hide that starts the first paint, even on a fast resume.
+      const bytes = writtenBytesAfterExit(tape);
+      const paint = bytes.indexOf("\x1b[?25l");
+      expect(paint).toBeGreaterThan(0);
+      const gap = replayPaneBytes(home, home, "gap", size, Buffer.concat([Buffer.from(shell), bytes.subarray(0, paint)]));
+      expect({ shell: gap.indexOf(prior), reply: after.findIndex(row => row.includes(last)) })
+        .toEqual({ shell: size.rows - 2, reply: lastRow });
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  },
+  TIMEOUT * 2,
+);
 
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",

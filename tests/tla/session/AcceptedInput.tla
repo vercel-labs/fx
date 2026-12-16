@@ -28,6 +28,19 @@
 (* Models process crashes (all written log lines and atomic file renames   *)
 (* survive a kill -9). Power loss before fsync is omitted here and         *)
 (* modeled separately in tests/tla/session_manager/SessionLog.tla.         *)
+(*                                                                         *)
+(* FailedWrite adds a delivery batch whose one write fails partway, as on  *)
+(* a full disk, a file-size limit, or an I/O error (`FailDelivery`). The   *)
+(* batch is atomic only if the session cuts the file back to where it      *)
+(* began (`src/core/session_manager/session.zig` `writeBodies`), as D114   *)
+(* does for a snapshot:                                                    *)
+(*   - "off": no write fails.                                              *)
+(*   - "lines_stay": fx before the cut back: the batch's complete lines    *)
+(*     stay, and the next open cuts only its torn last line.               *)
+(*   - "cut_back": every failed batch is cut back.                         *)
+(*   - "cut_back_full_only": planted bug: only a full disk is cut back.    *)
+(* A cut that fails too leaves the lines, as "lines_stay" does; this model *)
+(* leaves that case out (D123).                                            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -36,7 +49,8 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer"
+    Mutant,       \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer"
+    FailedWrite   \* "off" | "lines_stay" | "cut_back" | "cut_back_full_only"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -51,6 +65,8 @@ ASSUME Mutant \in {
     "a2_marker_later",
     "a2_withdraw_before_composer"
 }
+ASSUME FailedWrite \in {"off", "lines_stay", "cut_back", "cut_back_full_only"}
+ASSUME FailedWrite # "off" => Design = "a2"
 
 Prompts == 1..MaxPrompts
 None == 0
@@ -600,6 +616,49 @@ Crash ==
                    restoredToComposer, failedAccept, inSession, submitted,
                    acceptedOrder, switches, ambientTurns>>
 
+(* Design A2: the one write of the batch that delivers the head of          *)
+(* memQueue (TurnStarts' or Boundary's) fails partway, with a cause of      *)
+(* `kind`. The session fails, so nothing more reaches the log, and the      *)
+(* process ends, as at /quit; RAM is lost as in Crash. Whatever lines the   *)
+(* batch leaves decide what the next launch sees: a user or steering item   *)
+(* that stays is in the conversation, and the turn's continuation sends it. *)
+FailDelivery(kind) ==
+    /\ FailedWrite # "off"
+    /\ ~crashed
+    /\ inSession
+    /\ inFlight.kind = "none"
+    /\ RestoreIdle
+    /\ crashes < MaxCrashes
+    /\ memQueue # <<>>
+    /\ LET id == Head(memQueue)
+           marker == IF id \in failedAccept THEN <<>> ELSE <<LogRec("delivered", "none", id)>>
+           batch == IF turnOpen
+                      THEN <<LogRec("item", "steering", None)>> \o marker
+                      ELSE <<LogRec("start", "none", None), LogRec("item", "user", None)>> \o marker
+           cutBack == \/ FailedWrite = "cut_back"
+                      \/ (FailedWrite = "cut_back_full_only" /\ kind = "full")
+       IN /\ id \notin inFlightAccept
+          /\ \E kept \in 0..(Len(batch) - 1) :
+               LET left == IF cutBack THEN <<>> ELSE SubSeq(batch, 1, kept)
+               IN /\ log' = log \o left
+                  /\ delivered' = IF \E i \in 1..Len(left) : left[i].kind = "item"
+                                    THEN [delivered EXCEPT ![id] = @ + 1]
+                                    ELSE delivered
+    /\ crashed' = TRUE
+    /\ afterRestart' = FALSE
+    /\ crashes' = crashes + 1
+    /\ memQueue' = <<>>
+    /\ composer' = <<>>
+    /\ screen' = {}
+    /\ notices' = {}
+    /\ turnOpen' = FALSE
+    /\ inFlightAccept' = {}
+    /\ inFlightWithdraw' = {}
+    /\ UNCHANGED <<pendingFile, everShown, withdrawn, restoredToComposer,
+                   failedAccept, inSession, submitted, acceptedOrder, switches,
+                   ambientTurns, inFlight, pendingRestoreWithdraw,
+                   pendingRestoreComposer>>
+
 (* Restart after a crash (or resume of the modeled session).                *)
 Reopen(isRestart) ==
     LET repaired == IF LogTurnOpen(log)
@@ -697,6 +756,7 @@ Next ==
     \/ \E id \in Prompts : FinishWithdrawWrite(id)
     \/ SessionSwitch
     \/ Crash
+    \/ \E kind \in {"full", "other"} : FailDelivery(kind)
     \/ Restart
     \/ ResumeSession
     \/ FinishRestoreWithdraw

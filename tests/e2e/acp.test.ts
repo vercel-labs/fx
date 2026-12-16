@@ -2132,7 +2132,8 @@ describe("ACP session pair rule, row by row against fx ask", () => {
           const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
           writeFileSync(join(root.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [identity]: "has_pass" } }));
         }
-        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env };
+        const tracePath = join(root.root, "trace.log");
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env, ...(testCase.saved ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "credits" } : {}) };
         const acp = await AcpClient.create({ cwd: root.workspace, env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
@@ -2143,15 +2144,7 @@ describe("ACP session pair rule, row by row against fx ask", () => {
             const first = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
             expect(option(first.result.configOptions, "model")).toBe("deepseek/deepseek-v4.1-flash");
             credits.resolve();
-            // ACP takes the new answer when it handles a request. Wait for the saved change, not a timer.
-            const deadline = Date.now() + TIMEOUT;
-            while (true) {
-              const listed = await acp.request("session/list", { cwd: root.workspace }) as any;
-              expect(listed.error).toBeUndefined();
-              const saved = JSON.parse(readFileSync(join(root.home, ".fx", "token-pass.json"), "utf8"));
-              if (Object.values(saved.teams).includes("no_pass")) break;
-              if (Date.now() >= deadline) throw new Error("ACP did not save the updated Token Pass answer");
-            }
+            await waitForCondition("the credits check to finish", () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("lookup finished"));
           }
           const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
           if (created.error) throw new Error(JSON.stringify(created));

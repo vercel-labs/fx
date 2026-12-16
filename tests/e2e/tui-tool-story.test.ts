@@ -30,7 +30,8 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { writtenBytesHolding } from "./tape-writes";
+import { replayGrids } from "./info-panel";
+import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 
 const TIMEOUT = 90_000;
 
@@ -1906,6 +1907,82 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "commands that come one model step at a time never draw a check mark that goes away, and the row keeps Running",
+  async () => {
+    // Each command is its own model step, as a fast model sends them. The
+    // second step's reply waits until the test has seen the screen between
+    // the two steps, when the first command has ended and fx waits for the
+    // model: the row's group is still open there.
+    let modelAsked = () => {};
+    const asked = new Promise<void>((resolve) => { modelAsked = resolve; });
+    let releaseReply = () => {};
+    const released = new Promise<void>((resolve) => { releaseReply = resolve; });
+    const encoder = new TextEncoder();
+    const heldStep = (): Response => {
+      modelAsked();
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+          await released;
+          clearInterval(keepAlive);
+          controller.enqueue(new Uint8Array(await storyReply({ calls: [sh("printf two")] }).arrayBuffer()));
+          controller.close();
+        },
+        cancel() {
+          if (keepAlive) clearInterval(keepAlive);
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    };
+    const steps: StoryStep[] = [
+      { at: 0, calls: [sh("printf one")] },
+      { at: 1, response: heldStep },
+      { at: 2, calls: [sh("printf three")] },
+      { at: 3, text: "The three checks passed." },
+    ];
+    const root = createStoryRoot();
+    roots.push(root);
+    const gateway = startStoryGateway(steps);
+    gateways.push(gateway);
+    const tape = join(root.root, "live.fxtape");
+    const session = await TmuxSession.create({ cwd: root.workspace, env: { ...storyEnv(root, gateway), FX_RECORD: tape }, width: 100, height: 30 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("run the three checks");
+
+    // The first command ended and its result went to the model. Once the
+    // tape holds the echo of a marker typed after that, it holds the screen
+    // fx drew for the ended command too.
+    await asked;
+    await writtenBytesThroughEcho(session, tape, "tapebarrier", TIMEOUT);
+    const between = paneLines(await session.capturePane());
+    expect(between).toContain("● Running printf one");
+    expect(between.some((line) => line.includes("✓"))).toBe(false);
+    expect(between.some((line) => /^[• ] ?Running \(/.test(line))).toBe(true);
+    expect(between.some((line) => /^[• ] ?Working \(/.test(line))).toBe(false);
+
+    releaseReply();
+    await session.waitForReplyAndTurnEnd("The three checks passed.", TIMEOUT);
+    expect(paneLines(await session.waitForComposer(TIMEOUT))).toContain("● Ran printf · 3 calls ✓");
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+
+    // On every frame fx drew: once the row showed a check mark, it never went
+    // back to Running, and once a command ran, the row above the composer
+    // never said Working.
+    const grids = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
+    const rowOf = (grid: string[]) => grid.map((line) => line.trimEnd()).find((line) => /^● (Ran|Running) printf/.test(line));
+    const firstMark = grids.findIndex((grid) => rowOf(grid)?.endsWith("✓"));
+    expect(firstMark).toBeGreaterThan(0);
+    expect(grids.slice(firstMark).map(rowOf).filter((row) => row?.startsWith("● Running"))).toEqual([]);
+    const firstRow = grids.findIndex((grid) => rowOf(grid) !== undefined);
+    const working = grids.slice(firstRow).filter((grid) => grid.some((line) => /^[• ] ?Working \(/.test(line.trimEnd())));
+    expect(working).toEqual([]);
+  },
+  TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
