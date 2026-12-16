@@ -6,6 +6,7 @@ const mem_utils = @import("../shared/mem_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
@@ -560,7 +561,7 @@ fn render_owned_protocol_error(
     const status_detail: ?[]const u8 = if (full.len > max_tool_result_bytes) blk: {
         const detail = try invalidParamsCause(scratch, full) orelse
             try protocolErrorWithoutData(full);
-        const masked = try text_utils.maskSecretsCutShort(scratch, detail);
+        const masked = try url_reader.maskForDisplay(scratch, detail);
         const encoded = try text_utils.encodeTerminalSafeInline(scratch, masked, 256);
         break :blk if (encoded.bytes.len == 0) null else try alloc.dupe(u8, encoded.bytes);
     } else null;
@@ -623,7 +624,7 @@ fn invalidParamsCauseIn(scratch: Allocator, arena: Allocator, text: []const u8) 
         try writeZodRejectionsIn(scratch, &line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
     // Mask before the length cut, which could leave a token too short to match.
-    const masked = text_utils.maskSecretsCutShort(arena, line.written()) catch return error.OutOfMemory;
+    const masked = url_reader.maskForDisplay(arena, line.written()) catch return error.OutOfMemory;
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, max_cause_bytes);
     return encoded.bytes;
 }

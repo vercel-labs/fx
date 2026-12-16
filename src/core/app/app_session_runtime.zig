@@ -2195,7 +2195,9 @@ pub fn Runtime(comptime App: type) type {
             // A draft a menu set aside, such as the session picker's, goes
             // with the composer and the images it named.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
-            app.terminal_input_runtime.resetEscapeDecoder();
+            // The terminal's input belongs to the terminal, not the session:
+            // what waits in it, such as the start of a paste's marker, goes
+            // on in the session that follows.
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
