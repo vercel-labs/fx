@@ -695,8 +695,8 @@ test "short response style keeps live and restored steering identical and leaves
     try std.testing.expectEqualStrings("Résumé", off[0].content.?);
     try std.testing.expectEqualStrings(live, off[2].content.?);
     const on = try projectUserMessages(arena, &original, true);
-    try std.testing.expectEqualStrings("Résumé\n\nrespond simply", on[0].content.?);
-    try std.testing.expectEqualStrings(try steeringMessage(arena, "show me\n\nrespond simply"), on[1].content.?);
+    try std.testing.expectEqualStrings("Résumé\n\nsimple", on[0].content.?);
+    try std.testing.expectEqualStrings(try steeringMessage(arena, "show me\n\nsimple"), on[1].content.?);
     try std.testing.expectEqualStrings(on[1].content.?, on[2].content.?);
     try std.testing.expectEqualDeep(@as([]const ChatMessage, original[3..]), on[3..]);
     try std.testing.expectEqualStrings("Résumé", original[0].content.?);
@@ -708,7 +708,7 @@ test "short response style keeps live and restored steering identical and leaves
 /// keep the same cache prefix. Only the request arena owns the added text.
 pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short: bool) Allocator.Error![]const ChatMessage {
     var result: ?[]ChatMessage = null;
-    const suffix = "\n\nrespond simply";
+    const suffix = "\n\nsimple";
     for (messages, 0..) |message, index| {
         if (message.role != .user) continue;
         const text = message.content orelse continue;
