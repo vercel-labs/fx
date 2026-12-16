@@ -217,8 +217,21 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.internal_error,
             .message = manualCompactFailureMessage(err),
         } },
+        // The turn's Google account signed out and no account is active.
+        // Choosing one is a sign-in, so the client can offer it, as every
+        // missing sign-in is answered (`server.missingSignInError`).
+        error.GoogleNoActiveAccount => .{ .rpc_error = .{
+            .code = ErrorCode.authentication_required,
+            .message = credentials.no_active_google_account_message,
+        } },
         else => err,
     };
+}
+
+test "a turn whose Google account signed out with no account active ends with that message" {
+    const outcome = try promptExecutionFailure(error.GoogleNoActiveAccount);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, outcome.rpc_error.message);
 }
 
 /// A yielded turn stays open in the journal for its host to resume; ending
@@ -2871,8 +2884,8 @@ pub fn handlePromptWithInputId(
     const renames = classified == .command and classified.command.renames();
     if (!renames) {
         const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-            return turnSignInFailure(err, session.provider);
-        if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
+            return turnSignInFailure(alloc, err, session.provider);
+        if (!selected) return .{ .rpc_error = server.missingSignInError(alloc, session.provider) };
         if (!ultrafastPromptAllowed(state, session)) {
             return .{ .rpc_error = .{
                 .code = ErrorCode.invalid_request,
@@ -3450,9 +3463,9 @@ pub fn promptAsksModel(
 /// read is the person's cancel, not a failure (`auth_runtime.prepareCredential`),
 /// so the turn ends cancelled; a missing sign-in is the client's error; any
 /// other error is the caller's.
-fn turnSignInFailure(err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
+fn turnSignInFailure(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
     if (err == error.Cancelled) return .{ .stop_reason = .cancelled };
-    return .{ .rpc_error = server.signInRequiredError(err, provider) orelse return err };
+    return .{ .rpc_error = server.signInRequiredError(alloc, err, provider) orelse return err };
 }
 
 /// Whether the session's provider has a model that writes titles, and a
@@ -12884,11 +12897,11 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
 }
 
 test "a turn ends cancelled on a cancelled sign-in read, and fails on a missing one" {
-    const cancelled = try turnSignInFailure(error.Cancelled, .gateway);
+    const cancelled = try turnSignInFailure(std.testing.allocator, error.Cancelled, .gateway);
     try std.testing.expectEqual(acp_types.StopReason.cancelled, cancelled.stop_reason);
-    const missing = try turnSignInFailure(error.StartupCredentialMissing, .gateway);
+    const missing = try turnSignInFailure(std.testing.allocator, error.StartupCredentialMissing, .gateway);
     try std.testing.expect(missing == .rpc_error);
-    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(error.OutOfMemory, .gateway));
+    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(std.testing.allocator, error.OutOfMemory, .gateway));
 }
 
 test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the title on any other failure" {

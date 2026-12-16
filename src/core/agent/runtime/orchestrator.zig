@@ -6920,6 +6920,10 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
+fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
+    return error.GoogleNoActiveAccount;
+}
+
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -9225,8 +9229,13 @@ fn refreshGatewayCredentialForJob(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
+    no_active_google_account: *bool,
 ) !bool {
-    const refreshed = (try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+    no_active_google_account.* = false;
+    const refreshed = (if (rejected_token == null)
+        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
+    else
+        try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
 }
@@ -9324,7 +9333,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
-    google_sign_in_required: *bool,
+    google_sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -9333,7 +9342,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
-    google_sign_in_required.* = renewal.google_sign_in_required;
+    google_sign_in_detail.* = renewal.google_sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -13173,7 +13182,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
-        var google_sign_in_required = false;
+        var google_sign_in_detail: ?[]const u8 = null;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -13181,6 +13190,8 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
+        // The last credential check found no Google account active.
+        var preflight_no_active_google_account = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         // Its size becomes the model's learned context window once a request
         // after the compaction is accepted, which proves the length was the cause.
@@ -13288,7 +13299,7 @@ fn processQueuedPromptLoop(
                 },
                 .interrupted => return,
             };
-            google_sign_in_required = false;
+            google_sign_in_detail = null;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -13319,6 +13330,7 @@ fn processQueuedPromptLoop(
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
+                    &preflight_no_active_google_account,
                 );
                 credential_reload_pending = false;
             }
@@ -14181,7 +14193,13 @@ fn processQueuedPromptLoop(
             // Each send's trace record names its try, so a trace links a
             // failed try to the one that answered.
             model_request.trace_ctx.try_number = request_recovery.tryNumber();
-            const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+            // The step's credential check found that the Google account this
+            // turn holds signed out and no account is active: nothing goes out
+            // with its token, and the turn ends with that error.
+            const streamed = if (preflight_no_active_google_account)
+                refusedSignedOutGoogleRequest()
+            else
+                streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
                 runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
@@ -14466,7 +14484,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
-                    &google_sign_in_required,
+                    &google_sign_in_detail,
                     step_ctx,
                 );
                 if (renewed) {
@@ -14960,7 +14978,7 @@ fn processQueuedPromptLoop(
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
-                            google_sign_in_required = false;
+                            google_sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -14985,7 +15003,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
-                                google_sign_in_required = false;
+                                google_sign_in_detail = null;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -15561,8 +15579,8 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = if (google_sign_in_required)
-                    credentials.google_sign_in_required_message
+                const http_detail = if (google_sign_in_detail) |detail|
+                    detail
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
