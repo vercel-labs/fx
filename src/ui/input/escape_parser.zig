@@ -271,7 +271,7 @@ pub fn controlByteFeatureAction(byte: u8) ?InputEscapeAction {
         15 => .toggle_full_transcript,
         16 => .open_model_catalog,
         20 => .cycle_effort,
-        24 => .open_agent_list,
+        24 => .open_activity,
         else => null,
     };
 }

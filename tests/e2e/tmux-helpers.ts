@@ -2330,3 +2330,24 @@ export function lastComposerLine(pane: string): string | undefined {
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
 }
+
+// The icon is always bold. Check the style at the name, after any icon reset.
+export function activityAgentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  const rows: Array<{ name: string; selected: boolean }> = [];
+  for (const line of paneEscapes.split("\n")) {
+    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+    const row = /^ {2}(?:(?:[│ ] )*[├└] )?∴ (fx \d+|\S+) {2,}\S/.exec(plain);
+    if (!row) continue;
+    const name = row[1]!;
+    const prefix = line.slice(0, line.indexOf(name, line.indexOf("∴")));
+    let selected = false;
+    for (const style of prefix.matchAll(/\x1b\[([0-9;]*)m/g)) {
+      for (const code of style[1]!.split(";")) {
+        if (code === "1") selected = true;
+        if (code === "" || code === "0" || code === "22") selected = false;
+      }
+    }
+    rows.push({ name, selected });
+  }
+  return rows;
+}

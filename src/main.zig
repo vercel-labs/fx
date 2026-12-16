@@ -2233,7 +2233,9 @@ const App = struct {
         const session_loading = session_picker.isLoading() or
             (session_picker.active and session_picker.loading_more) or
             self.screenAgent().session_persistence.session_picker_open.working();
+        const activity = &self.instances.agents_menu;
         return self.input_runtime.usage_menu.active or
+            (activity.open and activity.shell_stopping) or
             file_listing_in_flight or
             model_loading or
             mcp_loading or
@@ -4984,14 +4986,17 @@ const App = struct {
         try InstancesAppRuntime.closeOnScreen(self);
     }
 
-    /// ↓, Ctrl+X, and `/agents`: opens the agent list in place of any other
-    /// footer menu or panel.
+    /// Down and Ctrl+X always start on All.
     pub fn openAgentsMenu(self: *App) !void {
+        try self.openActivityTab(.all);
+    }
+
+    pub fn openActivityTab(self: *App, tab: render_input.ActivityTab) !void {
         // The list may show another instance, and a hidden one is never
         // polled, so the session picker closes too
         // (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
         app_commands.Handlers(App).closeFooterMenus(self);
-        try AgentsAppRuntime.openMenu(self);
+        try AgentsAppRuntime.openMenuTab(self, tab);
     }
 
     /// Closes the menus that hold `agent`'s composer and set its draft aside
@@ -10523,6 +10528,48 @@ const NullSinkApp = struct {
     }
 };
 
+test "Activity requests a fresh footer when a shell disappears from details" {
+    try expectShellSettlementFrame(true);
+}
+
+test "Activity requests a fresh footer when a stopped shell leaves the list" {
+    try expectShellSettlementFrame(false);
+}
+
+fn expectShellSettlementFrame(detail: bool) !void {
+    const alloc = std.testing.allocator;
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const executions = &app.main_agent.managed_executions;
+    defer executions.deinit();
+    var started = try executions.registerTty(alloc, .{
+        .execution_id = "shell-1",
+        .command = "watch",
+        .cwd = "/tmp",
+        .state = .running,
+        .output = "",
+        .max_output_bytes = 4096,
+        .published_running = true,
+    });
+    defer started.deinit(alloc);
+    try executions.commitDelivery("shell-1", started.reservation_id);
+    const menu = &app.instances.agents_menu;
+    menu.open = true;
+    menu.tab = .shells;
+    menu.detail = detail;
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    app.shell.render_requests = .{};
+    executions.observeTtyState("shell-1", if (detail) .lost else .{ .stopped = null });
+    try std.testing.expectEqual(0, executions.runningShellCount());
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    app.shell.render_requests = .{};
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+}
+
 test "a close, a switch, and fx's end stop every subagent's worker before they join any agent's commands" {
     const managed_execution = @import("core/execution/managed_execution.zig");
     const Stop = enum { close_first_instance, switch_subagents, stop_children };
@@ -16020,7 +16067,7 @@ test "the footer indicator names the agent on screen and the key that opens the 
     try std.testing.expectEqualStrings("writer · done ↓", app.footerAgentLabel());
 }
 
-test "an open_agent_list key that opens no list says why in the trace" {
+test "an open_activity key that opens no list says why in the trace" {
     const alloc = std.testing.allocator;
     const agent_test_support = @import("core/agent/runtime/tests/support.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -16053,8 +16100,8 @@ test "an open_agent_list key that opens no list says why in the trace" {
 
     const trace = try agent_test_support.readTraceFile(alloc, trace_path, 8192);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "open_agent_list refused reason=no_other_agent") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "open_agent_list refused reason=full_transcript") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_activity refused reason=no_other_agent") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_activity refused reason=full_transcript") != null);
 }
 
 /// What the tests of a subagent's end build: an app that writes its tab title

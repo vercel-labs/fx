@@ -397,7 +397,7 @@ test.skipIf(!tmuxAvailable())(
       // Instance 2 shows; the first one, never polled while hidden, keeps
       // the abandoned open.
       await active.sendHexBytes(["18"]);
-      await active.waitForPane((pane) => pane.includes("Agents 2"), TIMEOUT);
+      await active.waitForPane((pane) => pane.includes("Activities 2"), TIMEOUT);
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
@@ -459,7 +459,7 @@ test.skipIf(!tmuxAvailable())(
       // No Esc: the agents list opens over the picker, which closes and
       // drops the open, as two Esc presses do.
       await active.sendHexBytes(["18"]);
-      await active.waitForPane((pane) => pane.includes("Agents 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.waitForPane((pane) => pane.includes("Activities 2") && !stripAnsi(pane).includes("enter resume"), TIMEOUT);
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
       await active.sendKeys("Down");
       await active.sendKeys("Enter");
@@ -1660,7 +1660,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("C-x");
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter switch"), TIMEOUT);
       await active.sendKeys("BSpace");
-      await active.waitForPane((pane) => stripAnsi(pane).includes("press delete again to close this instance"), TIMEOUT);
+      await active.waitForPane((pane) => stripAnsi(pane).includes("press delete again to close this session"), TIMEOUT);
       await active.sendKeys("BSpace");
       await active.waitForPane((pane) => stripAnsi(pane).includes("the first prompt of the launch was not sent: its instance was closed"), TIMEOUT);
       await active.sendKeys("Escape");

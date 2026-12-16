@@ -894,10 +894,18 @@ pub fn call(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callWithOwner(ctx, erased, false);
+}
+
+pub fn callForMonitor(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callWithOwner(ctx, erased, true);
+}
+
+fn callWithOwner(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, monitor_owned: bool) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const owned = erased.as(OwnedInput);
     const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
+        .run => callRun(ctx, runInputFor(ctx, input), owned.runner, monitor_owned),
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -907,6 +915,7 @@ fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
     runner: ?sandbox_runner.Request,
+    monitor_owned: bool,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
         return callTtyRun(ctx, input, runner);
@@ -972,6 +981,7 @@ fn callRun(
     const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
+        .monitor_owned = monitor_owned,
         .execution_id = execution_id,
         .command = command,
         .cwd = cwd,
@@ -7392,7 +7402,7 @@ test "captured shell run exports the chat and the agent of its call, not the ses
         .action = .run,
         .command = command,
         .profile = .clean,
-    }, null);
+    }, null, false);
     defer with_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, with_session.success, "ids=chat-42/reviewer/helper") != null);
 
@@ -7408,7 +7418,7 @@ test "captured shell run exports the chat and the agent of its call, not the ses
         .action = .run,
         .command = command,
         .profile = .clean,
-    }, null);
+    }, null, false);
     defer without_session.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
 }

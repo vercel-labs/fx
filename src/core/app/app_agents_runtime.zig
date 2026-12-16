@@ -175,6 +175,26 @@ pub const ChildAgent = struct {
 /// above a closed agent: a subagent, or an instance with null for the first.
 const ListedAgent = struct { agent: ?*ChildAgent };
 
+// IDs are only unique within their owner. Keep a value copy across snapshots.
+const ActivityKey = struct {
+    agent: ?*ChildAgent,
+    kind: render_input.ActivityKind = .agent,
+    id: [64]u8 = @splat(0),
+
+    fn work(agent: ?*ChildAgent, row: render_input.AgentsMenuRow) !ActivityKey {
+        var key: ActivityKey = .{ .agent = agent, .kind = row.kind };
+        if (row.name.len > key.id.len) return error.ActivityIdTooLong;
+        @memcpy(key.id[0..row.name.len], row.name);
+        return key;
+    }
+};
+
+const ActivityItem = struct {
+    key: ActivityKey,
+    can_stop: bool = true,
+    detail: []const []const u8 = &.{},
+};
+
 /// How a subagent's last turn ended, which its row and its footer name once
 /// no turn is going. The tag names are the footer's words. A turn the user
 /// typed on its screen counts, as it does in the report to its parent.
@@ -258,7 +278,15 @@ pub const AgentsMenu = struct {
     origin: Highlight = .on_screen,
     /// The agent whose close the first Delete armed, until the second
     /// closes it or another key disarms it. Compared by address only.
-    close_armed: ?ListedAgent = null,
+    close_armed: ?ActivityKey = null,
+    tab: render_input.ActivityTab = .all,
+    work_highlight: ?ActivityKey = null,
+    detail: bool = false,
+    detail_scroll: usize = 0,
+    shell_refresh_ms: ?i64 = null,
+    shell_stopping: bool = false,
+    snapshot: ?std.heap.ArenaAllocator = null,
+    items: std.ArrayList(ActivityItem) = .empty,
     /// The close key whose presses have edited the search since a key other
     /// than it was last pressed in the list. While it is set, that key does
     /// nothing on an empty search, so one held down to clear a search never
@@ -276,7 +304,14 @@ pub const AgentsMenu = struct {
     /// as "working 12s". Owned.
     activities: std.ArrayList(u8) = .empty,
 
+    fn shellClockDue(self: *const AgentsMenu, now_ms: i64) bool {
+        const due = self.shell_refresh_ms orelse return false;
+        return self.open and now_ms >= due;
+    }
+
     pub fn deinit(self: *AgentsMenu, alloc: Allocator) void {
+        if (self.snapshot) |arena| arena.deinit();
+        self.items.deinit(alloc);
         self.rows.deinit(alloc);
         self.names.deinit(alloc);
         self.activities.deinit(alloc);
@@ -2136,6 +2171,25 @@ pub fn Runtime(comptime App: type) type {
             return openAgentCount(app) > 1;
         }
 
+        fn monitorsEnabled(app: *App) bool {
+            return @hasField(App, "monitor_enabled") and app.monitor_enabled;
+        }
+
+        fn hasBackgroundActivity(app: *App) bool {
+            const agent = agents.screenAgentOf(app);
+            if (comptime agents.hasAgentField(App, "managed_executions")) {
+                if (agent.managed_executions.runningShellCount() != 0) return true;
+            }
+            if (comptime agents.hasAgentField(App, "monitors")) {
+                if (monitorsEnabled(app) and agent.monitors.count() != 0) return true;
+            }
+            return false;
+        }
+
+        pub fn hasActivity(app: *App) bool {
+            return hasAnotherAgent(app) or hasBackgroundActivity(app);
+        }
+
         /// Puts the subagents of every instance's session in the switch
         /// list, those started before a restart too (`syncChildList`).
         pub fn listRestoredSubagents(app: *App) void {
@@ -2703,15 +2757,18 @@ pub fn Runtime(comptime App: type) type {
             return if (target) |child| &child.agent else &app.main_agent;
         }
 
-        /// Notes, after each tick, every instance one of whose turns ended
-        /// while it wasn't on screen, until it is shown. Redraws the footer
-        /// when one starts or ends a turn, for its note and the list.
+        /// A shell can outlive the turn that launched it. Its settlement
+        /// changes Activity even when no worker event redraws the transcript.
         pub fn noteFinishedTurns(app: *App) void {
-            var changed = false;
-            if (firstOpen(app)) changed = noteFinished(&app.main_agent, app.agent_on_screen == null) or changed;
+            const menu = &app.instances.agents_menu;
+            var changed = menu.shellClockDue(io_mod.milliTimestamp());
+            if (firstOpen(app)) {
+                changed = noteFinished(&app.main_agent, app.agent_on_screen == null) or changed;
+                if (menu.open or app.agent_on_screen == null) changed = app.main_agent.managed_executions.takeShellListChange() or changed;
+            }
             for (app.child_agents.items) |child| {
-                if (child.agent.role != .instance) continue;
-                changed = noteFinished(&child.agent, child == app.agent_on_screen) or changed;
+                if (menu.open or child == app.agent_on_screen) changed = child.agent.managed_executions.takeShellListChange() or changed;
+                if (child.agent.role == .instance) changed = noteFinished(&child.agent, child == app.agent_on_screen) or changed;
             }
             if (changed) app.shell.render_requests.request(.footer);
         }
@@ -3000,12 +3057,19 @@ pub fn Runtime(comptime App: type) type {
         /// Opens the agent list on the agent on screen, which Esc and Ctrl+X
         /// go back to.
         pub fn openMenu(app: *App) !void {
+            try openMenuTab(app, .all);
+        }
+
+        pub fn openMenuTab(app: *App, tab: render_input.ActivityTab) !void {
             if (comptime !@hasField(App, "instances")) return;
             listRestoredSubagents(app);
             var order: std.ArrayList(?*ChildAgent) = .empty;
             defer order.deinit(app.alloc);
             try switchList(app, &order);
             const menu = &app.instances.agents_menu;
+            menu.tab = tab;
+            menu.work_highlight = null;
+            menu.detail = false;
             menu.selected = positionIn(order.items, app.agent_on_screen) orelse 0;
             menu.window_start = 0;
             menu.highlight = .{ .agent = app.agent_on_screen };
@@ -3034,6 +3098,9 @@ pub fn Runtime(comptime App: type) type {
         fn endMenu(app: *App) void {
             const menu = &app.instances.agents_menu;
             menu.open = false;
+            if (menu.snapshot) |*arena| _ = arena.reset(.free_all);
+            menu.work_highlight = null;
+            menu.detail = false;
             menu.highlight = .on_screen;
             menu.origin = .on_screen;
             menu.close_armed = null;
@@ -3088,14 +3155,43 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/agents_menu/spec/AgentsMenu.tla` PreviewOnSearch).
         /// With no match there is no row, and the agent shown stays.
         fn previewHighlight(app: *App) !void {
-            var order: std.ArrayList(?*ChildAgent) = .empty;
-            defer order.deinit(app.alloc);
-            try switchList(app, &order);
-            if (order.items.len == 0) return;
+            try refreshActivity(app);
             const menu = &app.instances.agents_menu;
-            const target = order.items[@min(menu.selected, order.items.len - 1)];
-            menu.highlight = .{ .agent = target };
-            if (target != app.agent_on_screen) try show(app, target);
+            if (menu.items.items.len > 0) try previewItem(app, menu.items.items[menu.selected].key);
+        }
+
+        fn previewItem(app: *App, key: ActivityKey) !void {
+            const menu = &app.instances.agents_menu;
+            if (key.kind != .agent) {
+                menu.work_highlight = key;
+                return;
+            }
+            menu.work_highlight = null;
+            menu.highlight = .{ .agent = key.agent };
+            if (key.agent != app.agent_on_screen) try show(app, key.agent);
+        }
+
+        pub fn cycleActivityTab(app: *App) void {
+            const menu = &app.instances.agents_menu;
+            if (menu.detail) return;
+            menu.tab = switch (menu.tab) {
+                .all => .agents,
+                .agents => .shells,
+                .shells => if (monitorsEnabled(app)) .monitors else .all,
+                .monitors => .all,
+            };
+            searchChanged(app);
+        }
+
+        pub fn activityDetailActive(app: *App) bool {
+            return menuActive(app) and app.instances.agents_menu.detail;
+        }
+
+        pub fn backActivityDetail(app: *App) bool {
+            if (!activityDetailActive(app)) return false;
+            app.instances.agents_menu.detail = false;
+            app.shell.render_requests.request(.footer);
+            return true;
         }
 
         /// Esc, Ctrl+X, and Ctrl+C: closes the list and shows again the agent
@@ -3131,28 +3227,28 @@ pub fn Runtime(comptime App: type) type {
         pub fn moveMenu(app: *App, delta: i32, row_budget: u16) !bool {
             if (!menuActive(app)) return false;
             disarmClose(app);
-            var order: std.ArrayList(?*ChildAgent) = .empty;
-            defer order.deinit(app.alloc);
-            try switchList(app, &order);
-            if (order.items.len == 0) return true;
             const menu = &app.instances.agents_menu;
-            // The move starts from the agents the terminal draws, which
-            // differ from `window_start` after it shrinks.
-            menu.window_start = agents_menu_presentation.windowStart(menuProjection(app), row_budget);
-            const current = @min(menu.selected, order.items.len - 1);
+            const projection = menuProjection(app);
+            if (menu.detail) {
+                const last: i64 = @intCast(projection.detail.len -| row_budget);
+                menu.detail_scroll = @intCast(std.math.clamp(@as(i64, @intCast(menu.detail_scroll)) + delta, 0, last));
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
+            if (projection.rows.len == 0) return true;
+            menu.window_start = agents_menu_presentation.windowStart(projection, row_budget);
+            const current = menu.selected;
             if (delta < 0 and current == 0) {
                 endMenu(app);
                 debug_trace.eventf("host", "agents_menu_closed", .{}, "agent={s} reason=first_row", .{nameOf(app.agent_on_screen)});
                 return true;
             }
-            const last: i64 = @intCast(order.items.len - 1);
+            const last: i64 = @intCast(projection.rows.len - 1);
             menu.selected = @intCast(std.math.clamp(@as(i64, @intCast(current)) + delta, 0, last));
-            const target = order.items[menu.selected];
-            menu.highlight = .{ .agent = target };
-            if (target != app.agent_on_screen) try show(app, target);
+            try previewItem(app, menu.items.items[menu.selected].key);
             menu.window_start = agents_menu_presentation.windowStart(menuProjection(app), row_budget);
             app.shell.render_requests.request(.footer);
-            debug_trace.eventf("host", "agents_menu_previewed", .{}, "position={d} agent={s}", .{ menu.selected + 1, nameOf(target) });
+            debug_trace.eventf("host", "agents_menu_previewed", .{}, "position={d} agent={s}", .{ menu.selected + 1, nameOf(app.agent_on_screen) });
             return true;
         }
 
@@ -3161,69 +3257,204 @@ pub fn Runtime(comptime App: type) type {
         /// shows it now.
         pub fn submitMenu(app: *App) !bool {
             if (!menuActive(app)) return false;
-            var order: std.ArrayList(?*ChildAgent) = .empty;
-            defer order.deinit(app.alloc);
-            try switchList(app, &order);
-            const selected = app.instances.agents_menu.selected;
-            endMenu(app);
-            if (order.items.len > 0) {
-                const chosen = order.items[@min(selected, order.items.len - 1)];
-                if (chosen != app.agent_on_screen) try show(app, chosen);
+            const menu = &app.instances.agents_menu;
+            const was_detail = menu.detail;
+            try refreshActivity(app);
+            if (was_detail and !menu.detail) return true;
+            if (menu.items.items.len == 0) return true;
+            const chosen = menu.items.items[menu.selected].key;
+            if (chosen.kind != .agent) {
+                if (menu.detail) {
+                    try stopActivity(app, chosen);
+                } else {
+                    menu.detail = true;
+                    menu.detail_scroll = 0;
+                }
+                app.shell.render_requests.request(.footer);
+                return true;
             }
+            endMenu(app);
+            if (chosen.agent != app.agent_on_screen) try show(app, chosen.agent);
             debug_trace.eventf("host", "agents_menu_chosen", .{}, "agent={s}", .{nameOf(app.agent_on_screen)});
             return true;
         }
 
-        /// The agent list as the footer draws it now, or an inactive one.
         pub fn menuProjection(app: *App) render_input.AgentsMenuProjection {
             if (!menuActive(app)) return .{};
+            refreshActivity(app) catch |err| {
+                debug_trace.logf("host", "activity snapshot failed err={s}", .{@errorName(err)});
+                return .{};
+            };
             const menu = &app.instances.agents_menu;
-            var order: std.ArrayList(?*ChildAgent) = .empty;
-            defer order.deinit(app.alloc);
-            switchList(app, &order) catch return .{};
-            menu.rows.clearRetainingCapacity();
-            menu.rows.ensureTotalCapacity(app.alloc, order.items.len) catch return .{};
-            menu.names.clearRetainingCapacity();
-            menu.names.ensureTotalCapacity(app.alloc, order.items.len * instance_name_bytes) catch return .{};
-            menu.activities.clearRetainingCapacity();
-            menu.activities.ensureTotalCapacity(app.alloc, order.items.len * activity_bytes) catch return .{};
-            const now_ms = io_mod.milliTimestamp();
-            for (order.items) |target| {
-                const agent = targetAgent(app, target);
-                const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
-                const model = provider_runtime.modelOf(app, agent);
-                const state = stateOf(app, target);
-                const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
-                const activity_state = rowActivityState(subagent, state, now_ms, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
-                menu.rows.appendAssumeCapacity(.{
-                    .name = name,
-                    .subagent = subagent != null,
-                    // A search lists its matches flat, since their parents may not match.
-                    .nested = if (subagent) |child| searchText(app).len == 0 and parentSubagent(app, child) != null else false,
-                    .title = agent.session_title.items,
-                    .purpose = purposeOf(target),
-                    // A subagent's own agent never loads its profile; its
-                    // host's list says which one it runs in.
-                    .profile = listedProfile(if (subagent) |child| child.profile else agent.profile.profile.name),
-                    .state = activity_state orelse state.label(),
-                    .state_tone = state.tone(),
-                    .model = model,
-                    .effort = effortLabel(app, agent, model),
-                });
-            }
-            if (menu.selected >= menu.rows.items.len) menu.selected = menu.rows.items.len -| 1;
-            if (order.items.len == 0) return .{ .rows = menu.rows.items, .search = searchText(app) };
-            const chosen = order.items[@min(menu.selected, order.items.len - 1)];
-            const closable = deleteCloses(app, chosen);
-            return .{
+            var projection: render_input.AgentsMenuProjection = .{
                 .rows = menu.rows.items,
                 .selected = menu.selected,
                 .window_start = menu.window_start,
-                .selected_closable = closable,
-                .selected_instance = isInstance(chosen),
-                .close_armed = closable and armedFor(menu, chosen),
                 .search = searchText(app),
+                .tab = menu.tab,
+                .monitors_enabled = monitorsEnabled(app),
             };
+            if (menu.items.items.len == 0) return projection;
+            const item = menu.items.items[menu.selected];
+            projection.selected_closable = if (item.key.kind == .agent) deleteCloses(app, item.key.agent) else item.can_stop;
+            projection.selected_instance = item.key.kind == .agent and isInstance(item.key.agent);
+            projection.close_armed = projection.selected_closable and armedFor(menu, item.key);
+            if (menu.detail) {
+                projection.detail = item.detail;
+                projection.detail_scroll = menu.detail_scroll;
+            }
+            return projection;
+        }
+
+        fn appendWork(app: *App, owner: ?*ChildAgent, row: render_input.AgentsMenuRow, command: []const u8, detail: []const []const u8, can_stop: bool) !void {
+            const menu = &app.instances.agents_menu;
+            const search = searchText(app);
+            if (search.len != 0 and !matchesSearchText(row.name, row.title, command, search)) return;
+            var child = row;
+            child.subagent = true;
+            child.nested = !isInstance(owner);
+            try menu.items.append(app.alloc, .{ .key = try ActivityKey.work(owner, row), .detail = detail, .can_stop = can_stop });
+            try menu.rows.append(app.alloc, child);
+        }
+
+        fn activityTime(arena: Allocator, ms: i64) ![]const u8 {
+            var buf: [activity_bytes]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buf);
+            try activity_status.writeElapsed(&writer, @intCast(@divTrunc(@max(0, ms), 1000)));
+            return arena.dupe(u8, writer.buffered());
+        }
+
+        fn appendShells(app: *App, owner: ?*ChildAgent, agent: *AppAgent, arena: Allocator, now_ms: i64) !void {
+            const menu = &app.instances.agents_menu;
+            for (try agent.managed_executions.runningShells(arena)) |shell| {
+                const row: render_input.AgentsMenuRow = .{
+                    .kind = .shell,
+                    .name = shell.execution_id,
+                    .title = shell.command,
+                    .state = if (shell.stopping) "stopping" else "running",
+                    .state_tone = .active,
+                    .last = try activityTime(arena, now_ms -| shell.started_ms),
+                };
+                // A tty stop also needs the terminal host's bridge revocation and settlement.
+                const can_stop = shell.backend == .captured and !shell.stopping;
+                var lines: std.ArrayList([]const u8) = .empty;
+                if (menu.detail and menu.work_highlight != null and std.meta.eql(menu.work_highlight.?, try ActivityKey.work(owner, row))) {
+                    try lines.appendSlice(arena, &.{
+                        try arena.print("{s} · {s}", .{ row.name, row.title }),
+                        "",
+                        try arena.print("state     {s}", .{row.state}),
+                        try arena.print("ran       {s}", .{row.last}),
+                        try arena.print("quiet     {s}", .{try activityTime(arena, shell.quiet_ms)}),
+                        try arena.print("folder    {s}", .{shell.folder}),
+                        "",
+                        "command",
+                    });
+                    try lines.appendSlice(arena, try agents_menu_presentation.detailBody(arena, shell.command, app.shell.layout.cols));
+                    try lines.appendSlice(arena, &.{ "", "output" });
+                    var output = std.mem.splitScalar(u8, shell.output, '\n');
+                    while (output.next()) |line| try lines.append(arena, line);
+                    if (can_stop) try lines.appendSlice(arena, &.{ "", "Stop shell" });
+                }
+                const previous_len = menu.items.items.len;
+                try appendWork(app, owner, row, shell.command, lines.items, can_stop);
+                if (menu.items.items.len != previous_len) {
+                    menu.shell_refresh_ms = now_ms +| std.time.ms_per_s;
+                    menu.shell_stopping = menu.shell_stopping or shell.stopping;
+                }
+            }
+        }
+
+        fn refreshActivity(app: *App) !void {
+            const menu = &app.instances.agents_menu;
+            if (menu.snapshot == null) menu.snapshot = .init(app.alloc);
+            _ = menu.snapshot.?.reset(.retain_capacity);
+            const arena = menu.snapshot.?.allocator();
+            var order: std.ArrayList(?*ChildAgent) = .empty;
+            defer order.deinit(app.alloc);
+            try fullSwitchList(app, &order);
+            menu.shell_refresh_ms = null;
+            menu.shell_stopping = false;
+            menu.items.clearRetainingCapacity();
+            menu.rows.clearRetainingCapacity();
+            try menu.rows.ensureTotalCapacity(app.alloc, order.items.len);
+            menu.names.clearRetainingCapacity();
+            try menu.names.ensureTotalCapacity(app.alloc, order.items.len * instance_name_bytes);
+            menu.activities.clearRetainingCapacity();
+            try menu.activities.ensureTotalCapacity(app.alloc, order.items.len * activity_bytes);
+            const now_ms = io_mod.milliTimestamp();
+            for (order.items) |target| {
+                const agent = targetAgent(app, target);
+                if ((menu.tab == .all or menu.tab == .agents) and (searchText(app).len == 0 or matchesSearch(app, target, searchText(app)))) {
+                    const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
+                    const model = provider_runtime.modelOf(app, agent);
+                    const state = stateOf(app, target);
+                    const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
+                    const activity_state = rowActivityState(subagent, state, now_ms, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
+                    try menu.items.append(app.alloc, .{ .key = .{ .agent = target } });
+                    try menu.rows.append(app.alloc, .{
+                        .name = name,
+                        .subagent = subagent != null,
+                        // A search lists its matches flat, since their parents may not match.
+                        .nested = if (subagent) |child| searchText(app).len == 0 and parentSubagent(app, child) != null else false,
+                        .title = agent.session_title.items,
+                        .purpose = purposeOf(target),
+                        // A subagent's own agent never loads its profile; its
+                        // host's list says which one it runs in.
+                        .profile = listedProfile(if (subagent) |child| child.profile else agent.profile.profile.name),
+                        .state = activity_state orelse state.label(),
+                        .state_tone = state.tone(),
+                        .model = model,
+                        .effort = effortLabel(app, agent, model),
+                    });
+                }
+                if (comptime agents.hasAgentField(App, "managed_executions")) {
+                    if (menu.tab == .all or menu.tab == .shells) {
+                        try appendShells(app, target, agent, arena, now_ms);
+                    }
+                }
+                if (comptime agents.hasAgentField(App, "monitors")) {
+                    if (monitorsEnabled(app) and (menu.tab == .all or menu.tab == .monitors)) {
+                        for (try @import("app_monitor_runtime.zig").Runtime(App).activityRows(agent, arena, app.shell.layout.cols)) |entry| {
+                            try appendWork(app, target, entry.row, entry.command, entry.detail, true);
+                        }
+                    }
+                }
+            }
+            const wanted = menu.work_highlight orelse ActivityKey{ .agent = switch (menu.highlight) {
+                .on_screen => app.agent_on_screen,
+                .agent => |agent| agent,
+            } };
+            var fallback: usize = 0;
+            for (menu.items.items, 0..) |item, idx| {
+                if (std.meta.eql(item.key, wanted)) {
+                    menu.selected = idx;
+                    return;
+                }
+                if (item.key.kind == .agent and item.key.agent == app.agent_on_screen) fallback = idx;
+            }
+            menu.selected = fallback;
+            menu.detail = false;
+            menu.close_armed = null;
+            menu.work_highlight = null;
+            menu.highlight = .on_screen;
+            if (menu.items.items.len != 0) {
+                const key = menu.items.items[fallback].key;
+                if (key.kind == .agent) menu.highlight = .{ .agent = key.agent } else menu.work_highlight = key;
+            }
+        }
+
+        fn stopActivity(app: *App, key: ActivityKey) !void {
+            const menu = &app.instances.agents_menu;
+            if (!menu.items.items[menu.selected].can_stop) return;
+            const id = menu.rows.items[menu.selected].name;
+            const agent = targetAgent(app, key.agent);
+            switch (key.kind) {
+                .shell => if (comptime agents.hasAgentField(App, "managed_executions")) try agent.managed_executions.requestStop(id, false),
+                .monitor => if (comptime agents.hasAgentField(App, "monitors")) try @import("app_monitor_runtime.zig").Runtime(App).stopActivityMonitor(app, agent, id),
+                .agent => return,
+            }
+            menu.detail = false;
+            app.shell.render_requests.request(.footer);
         }
 
         /// The profile the agent list names: none for the main one.
@@ -3263,22 +3494,24 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=search_run", .{@tagName(key)});
                 return true;
             }
-            var order: std.ArrayList(?*ChildAgent) = .empty;
-            defer order.deinit(app.alloc);
-            try switchList(app, &order);
-            if (order.items.len == 0) return true;
+            try refreshActivity(app);
             const menu = &app.instances.agents_menu;
-            const target = order.items[@min(menu.selected, order.items.len - 1)];
-            if (!deleteCloses(app, target)) return true;
-            if (!armedFor(menu, target)) {
-                menu.close_armed = .{ .agent = target };
+            if (menu.items.items.len == 0) return true;
+            if (!menu.items.items[menu.selected].can_stop) return true;
+            const selected = menu.items.items[menu.selected].key;
+            const target = selected.agent;
+            if (selected.kind == .agent and !deleteCloses(app, target)) return true;
+            if (!armedFor(menu, selected)) {
+                menu.close_armed = selected;
                 debug_trace.eventf("host", "agents_menu_close_armed", .{}, "agent={s}", .{if (target) |child| child.id else "first"});
                 // Its warning shows now, not at the next frame something else asks for.
                 app.shell.render_requests.request(.footer);
                 return true;
             }
             menu.close_armed = null;
-            if (isInstance(target)) {
+            if (selected.kind != .agent) {
+                try stopActivity(app, selected);
+            } else if (isInstance(target)) {
                 try closeInstanceFromMenu(app, target);
             } else {
                 try closeSubagent(app, target.?);
@@ -3298,9 +3531,9 @@ pub fn Runtime(comptime App: type) type {
             return !isInstance(target) or openInstanceCount(app) > 1;
         }
 
-        fn armedFor(menu: *const AgentsMenu, target: ?*ChildAgent) bool {
+        fn armedFor(menu: *const AgentsMenu, target: ActivityKey) bool {
             const armed = menu.close_armed orelse return false;
-            return armed.agent == target;
+            return std.meta.eql(armed, target);
         }
 
         /// Closes instance `target`, null for the first, and every subagent in
@@ -3596,7 +3829,7 @@ pub fn Runtime(comptime App: type) type {
         /// shows "main". Empty with a single agent, as before instances
         /// existed. Valid until the next call.
         pub fn footerIndicator(app: *App) []const u8 {
-            if (openAgentCount(app) <= 1) return "";
+            if (openAgentCount(app) <= 1 and !hasBackgroundActivity(app)) return "";
             var name_buf: [32]u8 = undefined;
             const name = footerName(app, &name_buf);
             const key = switchKey(app);
@@ -5088,6 +5321,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "instances")) {
                 const menu = &app.instances.agents_menu;
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
+                if (menu.work_highlight) |work| if (work.agent == child) {
+                    menu.work_highlight = null;
+                    menu.detail = false;
+                };
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
             forgetAgent(app, &child.agent, screen_id);
@@ -6305,4 +6542,16 @@ test "only an approval main is to answer waits for main before the person hears 
         try std.testing.expect(!ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
         try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.app.main_agent));
     }
+}
+
+test "Activity shell clock refreshes only an open view with visible shell rows" {
+    var menu = AgentsMenu{ .open = true };
+    try std.testing.expect(!menu.shellClockDue(1000));
+    menu.shell_refresh_ms = 1000;
+    try std.testing.expect(!menu.shellClockDue(999));
+    try std.testing.expect(menu.shellClockDue(1000));
+    menu.detail = true;
+    try std.testing.expect(menu.shellClockDue(1001));
+    menu.open = false;
+    try std.testing.expect(!menu.shellClockDue(1001));
 }

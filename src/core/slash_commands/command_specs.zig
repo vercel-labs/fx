@@ -50,7 +50,9 @@ pub const SlashKind = enum {
     new_session,
     launch_instance,
     close_instance,
+    show_activity,
     show_agents,
+    show_shells,
     reset_session,
     resume_session,
     rename_session,
@@ -2885,8 +2887,8 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 46), helpCatalogCount(registry, ""));
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
+    try std.testing.expectEqual(@as(usize, 48), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 47), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
@@ -2897,8 +2899,9 @@ test "withoutMonitorInMenu hides /monitor from /help and completion while still 
     const full = testSlashRegistry();
     const hidden = full.withoutMonitorInMenu();
 
-    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(full, "monitor"));
-    try std.testing.expectEqual(@as(usize, 0), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqual(@as(usize, 2), helpCatalogCount(full, "monitor"));
+    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqualStrings("/activity", hidden.commandText(helpCatalogSpecAt(hidden, "monitor", 0).?.*));
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(hidden, "/mon"));
     try std.testing.expect(firstSlashCompletion(hidden, "/mon") == null);
     try std.testing.expect(!slashCompletionHasArgs(hidden, "/monitor"));

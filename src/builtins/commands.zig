@@ -840,7 +840,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--instances <n>",
-        .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch",
+        .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /activity lists them to switch",
     },
     .{
         .usage = "--control-dir <path>",
@@ -1023,6 +1023,7 @@ const slash_specs_src = [_]SlashSpec{
 
     .{ .kind = .launch_instance, .command = "/launch", .help_entry = "/launch [profile]", .completion_description = "start another fx instance on this host", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close the fx instance on screen", .presentation_category = .session },
+    .{ .kind = .show_activity, .command = "/activity", .help_entry = "/activity", .completion_description = "list agents with their subagents, shells, and monitors", .presentation_category = .session },
     .{ .kind = .show_agents, .command = "/agents", .help_entry = "/agents", .completion_description = "list the open agents and switch to one", .presentation_category = .session },
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = command_specs.rename_description, .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session as it is, or before a prompt", .presentation_category = .session },
@@ -1057,6 +1058,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
+    .{ .kind = .show_shells, .command = "/shells", .help_entry = "/shells", .completion_description = "list running shells", .presentation_category = .session },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
     .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "list or stop running monitors", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
@@ -1078,6 +1080,13 @@ pub fn slashRegistry() SlashRegistry {
 /// when `fx config` writes it, and again when its key is pressed.
 pub fn shortcutMayBind(command: []const u8) bool {
     return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
+}
+
+test "activity commands can be bound to personal shortcuts" {
+    try std.testing.expect(shortcutMayBind("/activity"));
+    try std.testing.expect(shortcutMayBind("/agents"));
+    try std.testing.expect(shortcutMayBind("/shells"));
+    try std.testing.expect(!shortcutMayBind("/shell reload"));
 }
 
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
@@ -1157,6 +1166,7 @@ test "built-in slash commands register exact active order" {
         "/resume",
         "/launch",
         "/close",
+        "/activity",
         "/agents",
         "/rename",
         "/fork",
@@ -1191,6 +1201,7 @@ test "built-in slash commands register exact active order" {
         "/theme",
         "/workspace",
         "/shell",
+        "/shells",
         "/sandbox",
         "/monitor",
         "/trust",

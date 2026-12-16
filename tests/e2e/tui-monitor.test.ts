@@ -205,7 +205,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   // The footer counts the running monitor on its right side, once the
   // full-access notice there has gone, not in the model line, and its start
   // row reads as a monitor's, not a shell run's.
-  const started = await shell.session.waitForPane((pane) => /^full access · gpt-5 {2,}1 monitor$/.test(footerRow(pane)), 10_000);
+  const started = await shell.session.waitForPane((pane) => /^full access · gpt-5 {2,}1 monitor · main ↓$/.test(footerRow(pane)), 10_000);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
   openGate(profile);
@@ -1314,7 +1314,7 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
 
   // The person's /monitor list shows each label.
   await shell.session.sendText("/monitor");
-  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.waitForText("Activities 2", 30_000);
   const listed = (await shell.session.capturePane()).replace(/\s+/g, " ");
   await shell.session.sendKeys("Escape");
   await shell.session.waitForText("2 monitors", 30_000);
@@ -1335,6 +1335,89 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
   expect(listed).toContain("SECRET_TOKEN=sk_live");
 });
 
+for (const exit of ["external kill in details", "confirmed Delete"] as const) {
+  scenario(`Activity removes a settled shell without further input: ${exit}`, async (profile) => {
+    const pidFile = join(profile.workspace, "shell.pid");
+    profile.script("Start a loop.", [
+      () => fakeGatewayToolCall("loop", "shell", {
+        action: "run", command: `echo $$ > '${pidFile}'; while true; do sleep 1; done`, yield_time_ms: 1,
+      }),
+      () => fakeGatewayFinalText("LOOP_RUNNING"),
+    ]);
+    const shell = await profile.launch();
+    const { session } = shell;
+    await session.sendText("Start a loop.");
+    await session.waitForReplyAndTurnEnd("LOOP_RUNNING", 30_000);
+    const pid = await pidWrittenTo(pidFile);
+    await session.sendText("/shells");
+    await session.waitForText("[Shells]", 10_000);
+    if (exit === "external kill in details") {
+      await session.sendKeys("Enter");
+      const detail = await session.waitForText("enter stop shell", 10_000);
+      const elapsed = /^  ran +\S+/m.exec(detail)?.[0];
+      expect(elapsed).toBeDefined();
+      await session.waitForPane((pane) => /^  ran +\S+/m.test(pane) && /^  ran +\S+/m.exec(pane)?.[0] !== elapsed, 10_000);
+      signalProcess(pid, "SIGKILL");
+    } else {
+      await session.sendKeys("DC");
+      await session.waitForText("press delete again to close this shell", 10_000);
+      await session.sendKeys("DC");
+    }
+    await waitFor(() => !processAlive(pid), "shell process to exit", 10_000);
+    const empty = await session.waitForText("No shells are running.", 10_000);
+    expect(empty).toContain("[Shells]");
+    expect(empty).not.toContain("enter stop shell");
+    expect(empty).not.toMatch(/^  \$ shell-/m);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("[Shells]"), 10_000);
+    await shell.quit();
+  });
+}
+
+scenario("Activity opens for a shell alone, filters by command, and stops the selected process", async (profile) => {
+  const pidFile = join(profile.workspace, "shell.pid");
+  profile.script("Start the job.", [
+    () => fakeGatewayToolCall("s1", "shell", {
+      action: "run", command: `echo activityprobe; echo $$ > '${pidFile}'; exec sleep 120`, yield_time_ms: 100,
+    }),
+    () => fakeGatewayFinalText("JOB_RUNNING"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  const { session } = shell;
+  await session.sendText("Start the job.");
+  await session.waitForReplyAndTurnEnd("JOB_RUNNING", 30_000);
+  const pid = await pidWrittenTo(pidFile);
+  await session.waitForPane((pane) => footerRow(pane).endsWith("1 shell · main ↓"), 10_000);
+  await session.sendKeys("Down");
+  const all = await session.waitForPane((pane) => pane.includes("Activities 2") && pane.includes("[All]"), 10_000);
+  expect(all).toMatch(/^  └ \$ shell-1 +echo activityprobe.*running/m);
+  await session.sendLiteral("ACTIVITYPROBE");
+  const match = await session.waitForPane((pane) => pane.includes("Activities 1") && pane.includes("esc clear"), 10_000);
+  expect(match).toMatch(/^  \$ shell-1 /m);
+  await session.sendKeys("Escape");
+  await session.waitForText("Activities 2", 10_000);
+  await session.sendKeys("C-x");
+  await session.waitForText("1 shell · main ↓", 10_000);
+  await session.sendText("/shells");
+  await session.waitForText("[Shells]", 10_000);
+  await session.sendKeys("Enter");
+  await session.waitForText("enter stop shell", 10_000);
+  for (let i = 0; i < 6; i++) await session.sendKeys("Down");
+  const detail = await session.waitForText("Stop shell", 10_000);
+  expect(detail).toContain("exec sleep 120");
+  expect(detail).toMatch(/^  output\s+activityprobe *$/m);
+  await session.sendKeys("Escape");
+  await session.waitForText("[Shells]", 10_000);
+  await session.sendKeys("DC");
+  await session.waitForText("press delete again to close this shell", 10_000);
+  expect(processAlive(pid)).toBe(true);
+  await session.sendKeys("DC");
+  await waitFor(() => !processAlive(pid), "shell process to exit after confirmation", 10_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("[Shells]"), 10_000);
+  await shell.quit();
+});
+
 scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
   const pidFile = join(profile.workspace, "mon1.pid");
   const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
@@ -1351,25 +1434,37 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   const pid = await pidWrittenTo(pidFile);
   expect(processAlive(pid)).toBe(true);
 
+  for (const entry of ["Down", "/activity"]) {
+    if (entry === "Down") await shell.session.sendKeys(entry);
+    else await shell.session.sendText(entry);
+    const all = await shell.session.waitForPane((pane) => pane.includes("Activities 3") && pane.includes("[All]"), 10_000);
+    expect(all).toMatch(/^  ├ ◎ mon-1 +fx main CI /m);
+    await shell.session.sendKeys("Tab");
+    await shell.session.waitForText("[Agents]", 10_000);
+    await shell.session.sendKeys("Escape");
+    await shell.session.waitForText("2 monitors · main ↓", 10_000);
+  }
+
   // 1. /monitor opens the inline menu at 100 columns without writing a transcript notice.
   await shell.session.sendText("/monitor");
-  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.waitForText("Activities 2", 30_000);
   const pane100 = await shell.session.capturePane();
-  expect(pane100).toContain("Monitors 2");
+  expect(pane100).toContain("Activities 2");
+  expect(pane100).toContain("[Monitors]");
   expect(pane100).toContain("mon-1");
   expect(pane100).toContain("fx main CI");
   expect(pane100).toContain("every 5m");
-  expect(pane100).toContain("schedule");
+  expect(pane100).toMatch(/^  ◎ mon-1 +fx main CI /m);
   expect(pane100).toContain("mon-2");
   expect(pane100).toContain("daily check");
-  expect(pane100).toContain("every 1d");
+  expect(pane100).toContain("reminder 1d");
   expect(pane100).toContain("reminder");
   expect(pane100).not.toContain("monitor: mon-1");
   expect(pane100).not.toContain("--paginate");
 
   // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
   await shell.session.resizeWindow(40, 24, 200);
-  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.waitForText("Activities 2", 30_000);
   const pane40 = await shell.session.capturePane();
   const lines40 = pane40.split("\n");
   const idxMon1 = lines40.findIndex((l) => l.includes("mon-1"));
@@ -1380,31 +1475,33 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
 
   // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
   await shell.session.resizeWindow(100, 24, 200);
-  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.waitForText("Activities 2", 30_000);
   await shell.session.sendKeys("Down");
   await shell.session.sendKeys("Up");
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("Stop monitor", 30_000);
+  await shell.session.waitForText("enter stop monitor", 30_000);
   const detailPane = await shell.session.capturePane();
   expect(detailPane).toContain("mon-1");
-  expect(detailPane).toContain("schedule");
+  expect(detailPane).toMatch(/kind +schedule/);
   expect(detailPane).toContain("^MAIN GREEN$");
-  expect(detailPane).toContain("--paginate");
-  expect(detailPane).toContain("Stop monitor");
+  for (let i = 0; i < 5; i++) await shell.session.sendKeys("Down");
+  const commandPane = await shell.session.waitForText("Stop monitor", 30_000);
+  expect(commandPane).toContain("--paginate");
+  expect(commandPane.replace(/\s+/g, "")).toContain(longCmd.replace(/\s+/g, ""));
 
   // 4. Esc goes back from detail to list.
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForText("Monitors 2", 30_000);
+  await shell.session.waitForText("Activities 2", 30_000);
 
   // 5. Re-open detail and press Enter to stop mon-1: process dies, row disappears, short notice prints.
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("Stop monitor", 30_000);
+  await shell.session.waitForText("enter stop monitor", 30_000);
   await shell.session.sendKeys("Enter");
   await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
-  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.waitForText("Activities 1", 30_000);
   await waitFor(() => !processAlive(pid), "mon-1 process to exit after menu stop", 30_000);
   const afterStopPane = await shell.session.capturePane();
-  const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Monitors 1"));
+  const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Activities 1"));
   expect(menuLinesAfterStop).not.toContain("mon-1");
   expect(menuLinesAfterStop).toContain("mon-2");
 
@@ -1416,8 +1513,8 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.sendText("/monitor list");
   await shell.session.waitForText("No monitors are running.", 30_000);
   const emptyPane = await shell.session.capturePane();
-  expect(emptyPane).toContain("Monitors");
-  expect(emptyPane).toContain("No monitors are running.");
+  expect(emptyPane).toContain("[Monitors]");
+  expect(emptyPane.slice(emptyPane.indexOf("Activities 0"))).not.toMatch(/◎ mon-\d+/);
   expect(emptyPane).not.toContain("monitor: No monitors are running.");
   await shell.session.sendKeys("Escape");
   await shell.quit();
@@ -1442,7 +1539,7 @@ scenario("/monitor menu refreshes event counts live in both list and detail view
 
   // Open /monitor while count is 0/100, then trigger event-one without closing the menu.
   await shell.session.sendText("/monitor");
-  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.waitForText("Activities 1", 30_000);
   await shell.session.waitForText("0/100", 30_000);
   const beforePane = await shell.session.capturePane();
   expect(beforePane).toContain("0/100");
@@ -1451,7 +1548,7 @@ scenario("/monitor menu refreshes event counts live in both list and detail view
   await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_ONE", 30_000);
   await shell.session.waitForText("1/100", 5_000);
   const afterPane = await shell.session.capturePane();
-  expect(afterPane).toContain("Monitors 1");
+  expect(afterPane).toContain("Activities 1");
   expect(afterPane).toContain("eventer");
   expect(afterPane).toContain("1/100");
 

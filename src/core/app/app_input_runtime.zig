@@ -2012,22 +2012,22 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // Ctrl+X opens the agent list whatever the composer holds. It
+            // Ctrl+X opens the activity list whatever the composer holds. It
             // works while a prompt is open: the prompt belongs to the agent
             // on screen, and comes back with it. The open list takes the key
             // first, as Esc, in `routeAgentsMenuInput`.
-            if (resolved == .open_agent_list) {
+            if (resolved == .open_activity) {
                 if (comptime @hasDecl(App, "openAgentsMenu")) {
                     const screen_agent = agents.screenAgentOf(app);
                     if (forkMenuAsking(screen_agent)) {
-                        debug_trace.logf("input", "open_agent_list refused reason=fork_question", .{});
+                        debug_trace.logf("input", "open_activity refused reason=fork_question", .{});
                         return .done;
                     }
                     if (agentsMenuRefusal(app)) |reason| {
                         // The key is gone, and the trace is the only record:
                         // the footer shows the switch key itself only once
                         // another agent exists.
-                        debug_trace.logf("input", "open_agent_list refused reason={s}", .{reason});
+                        debug_trace.logf("input", "open_activity refused reason={s}", .{reason});
                         return .done;
                     }
                     _ = cancelEffortMenu(app, "agent_list_opened");
@@ -2187,7 +2187,7 @@ pub fn Runtime(comptime App: type) type {
                 // transcript key, the agent list key, the paste bounds, a
                 // remapped byte, and Esc.
                 .toggle_full_transcript,
-                .open_agent_list,
+                .open_activity,
                 .paste_start,
                 .paste_end,
                 .remapped_byte,
@@ -3113,12 +3113,12 @@ pub fn Runtime(comptime App: type) type {
             return app_agents_runtime.Runtime(App).submitMenu(app);
         }
 
-        /// Why Ctrl+X opens no agent list as the app is now, the reason its
+        /// Why Ctrl+X opens no activity list as the app is now, the reason its
         /// trace line names, or null when it opens one: the full transcript
-        /// owns the screen, or there is no other agent to switch to.
+        /// owns the screen, or there is no other activity.
         fn agentsMenuRefusal(app: *App) ?[]const u8 {
             if (app.shell.fullTranscriptActive()) return "full_transcript";
-            if (!app_agents_runtime.Runtime(App).hasAnotherAgent(app)) return "no_other_agent";
+            if (!app_agents_runtime.Runtime(App).hasActivity(app)) return "no_other_agent";
             return null;
         }
 
@@ -3239,11 +3239,15 @@ pub fn Runtime(comptime App: type) type {
         /// Any other key does nothing, so none answers the prompt behind the
         /// list. Returns whether the list took `event`.
         fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent, named_key: bool) !bool {
+            if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
+            const activity = app_agents_runtime.Runtime(App);
             if (!agentsMenuActive(app)) return false;
             const agent = agents.screenAgentOf(app);
             // The sign-in picker covers the list, and takes the keys.
             if (composer_menus.top(app, agent) != .agents) return false;
+            const detail = activity.activityDetailActive(app);
             const close_key = agentsMenuCloseKey(event);
+            if (detail and close_key != null) return true;
             // Only a key press ends an armed close or a run: a mouse report or
             // a Kitty key release, such as the first Delete's own, is not one.
             if (agentsMenuKeyPress(event, named_key)) {
@@ -3255,6 +3259,7 @@ pub fn Runtime(comptime App: type) type {
                 .paste_byte => return false,
                 .raw => |raw| switch (raw.byte) {
                     '\r' => _ = try submitAgentsMenuSelection(app),
+                    '\t' => if (!detail) activity.cycleActivityTab(app),
                     127, 8 => if (agentsMenuSearching(app)) {
                         noteAgentsMenuSearchEdit(app, .backspace);
                         return false;
@@ -3266,10 +3271,10 @@ pub fn Runtime(comptime App: type) type {
                         _ = try backAgentsMenu(app);
                     },
                     24 => _ = try backAgentsMenu(app),
-                    ' '...'~' => return false,
+                    ' '...'~' => return detail,
                     10 => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
                     11 => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
-                    else => if (raw.byte >= 0x80) return false,
+                    else => if (raw.byte >= 0x80) return detail,
                 },
                 .action => |decoded| switch (decoded.action) {
                     .cursor_up => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
@@ -3280,12 +3285,14 @@ pub fn Runtime(comptime App: type) type {
                     } else {
                         _ = try pressAgentsMenuClose(app, .delete);
                     },
-                    .cursor_left, .cursor_right => return false,
+                    .cursor_left, .cursor_right => return detail,
                     .escape => {
-                        if (agentsMenuSearching(app)) clearAgentsMenuSearch(app) else _ = try backAgentsMenu(app);
+                        if (!activity.backActivityDetail(app)) {
+                            if (agentsMenuSearching(app)) clearAgentsMenuSearch(app) else _ = try backAgentsMenu(app);
+                        }
                         _ = disarmEscapeClear(app);
                     },
-                    .open_agent_list => {
+                    .open_activity => {
                         _ = try backAgentsMenu(app);
                         _ = disarmEscapeClear(app);
                     },
@@ -3346,7 +3353,7 @@ pub fn Runtime(comptime App: type) type {
             cancelPromptRetryAfterAuth(app, agent);
             app.auth.closePicker(app.alloc);
             // Now, not at the next tick: Ctrl+X over a prompt that covers the
-            // key field opens the agent list next, which would set the line
+            // key field opens the activity list next, which would set the line
             // aside as the draft.
             _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
             return true;
@@ -14912,7 +14919,7 @@ test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork me
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     // Ctrl+X must not open the agent list behind the fork question.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_activity, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 }
 
@@ -24194,7 +24201,7 @@ const FakeSubmitApp = struct {
     }
 
     /// The instance a notice on the subagent's screen points back to, and
-    /// the key that opens the agent list from the composer as it is now, as
+    /// the key that opens the activity list from the composer as it is now, as
     /// `app_agents_runtime.homeOfScreen` gives them: ↓ while the composer is
     /// idle, else Ctrl+X.
     pub fn subagentHome(self: *const FakeSubmitApp, _: []u8) ?struct { name: []const u8, key: []const u8 } {
@@ -24586,7 +24593,7 @@ test "Ctrl+X with no other agent to switch to leaves the draft as it is" {
     try app.input_runtime.edit_state.setText(alloc, "one two");
     app.input_runtime.edit_state.cursor = 3;
 
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, RoutingFakeApp.input_byte_limit);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_activity, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqualStrings("one two", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
 }

@@ -25,7 +25,62 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const types = @import("../shared/types.zig");
 
+const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
+const render_input = @import("../../ui/footer/render_input.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const event = monitor.event;
+
+pub const ActivityMonitor = struct {
+    row: render_input.AgentsMenuRow,
+    command: []const u8,
+    detail: []const []const u8,
+};
+
+fn activityMonitor(arena: std.mem.Allocator, item: monitor.menu.Row, next_ms: ?i64, now_ms: i64, width: u16) !ActivityMonitor {
+    const safe = text_utils.terminalSafeTextLine;
+    const title = try arena.print("{f}", .{safe(if (item.label.len > 0) item.label else item.body)});
+    const events = try arena.print("{d}/{d}", .{ item.events_emitted, monitor.max_events });
+    const timing = switch (item.kind) {
+        .stream => try arena.print("stream {s}", .{events}),
+        .scheduled_command => try arena.print("every {f}", .{safe(item.every orelse "")}),
+        .reminder => try arena.print("reminder {f}", .{safe(item.every orelse "")}),
+    };
+    const state = if (next_ms) |next| if (next > now_ms) try arena.print("next in {d}s", .{@divCeil(next -| now_ms, 1000)}) else "running" else "running";
+    var lines: std.ArrayList([]const u8) = .empty;
+    const kind = monitor.menu.kindLabel(item.kind);
+    try lines.append(arena, try arena.print("kind      {s}", .{kind}));
+    if (item.every) |every| try lines.append(arena, try arena.print("every     {f}", .{safe(every)}));
+    if (item.until) |until| try lines.append(arena, try arena.print("until     {f}", .{safe(until)}));
+    try lines.append(arena, try arena.print("events    {s}", .{events}));
+    if (item.log_path) |path| try lines.append(arena, try arena.print("log       {f}", .{safe(path)}));
+    try lines.append(arena, "");
+    try lines.append(arena, if (item.kind == .reminder) "prompt" else "command");
+    try lines.appendSlice(arena, try agents_menu_presentation.detailBody(arena, item.body, width));
+    try lines.append(arena, "");
+    try lines.append(arena, try arena.print("Stop monitor      /monitor stop {s}", .{item.id}));
+    return .{
+        .row = .{ .kind = .monitor, .name = item.id, .title = title, .state = state, .last = timing },
+        .command = item.body,
+        .detail = lines.items,
+    };
+}
+
+test "activity monitor reminder rounds up and preserves prompt lines" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const result = try activityMonitor(arena, .{
+        .kind = .reminder,
+        .id = try arena.dupe(u8, "mon-1"),
+        .label = try arena.dupe(u8, "stretch"),
+        .body = try arena.dupe(u8, "stand\nwalk"),
+        .every = try arena.dupe(u8, "1m"),
+    }, 2001, 1000, 80);
+    try std.testing.expectEqualStrings("next in 2s", result.row.state);
+    try std.testing.expectEqualStrings("reminder 1m", result.row.last);
+    try std.testing.expectEqualStrings("prompt", result.detail[4]);
+    try std.testing.expectEqualStrings("walk", result.detail[6]);
+}
 const saved = monitor.saved;
 const output_log = monitor.output_log;
 
@@ -112,6 +167,38 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// All rows and detail lines live in the caller's Activity arena.
+        pub fn activityRows(agent: *AppAgent, arena: std.mem.Allocator, width: u16) ![]const ActivityMonitor {
+            // Suppress the legacy menu's disk probe on the render path.
+            const items = try agent.monitors.snapshotMenuRows(arena, null, null);
+            if (items.len == 0) return &.{};
+            const seen = try agent.monitors.seen(arena);
+            const rows = try arena.alloc(ActivityMonitor, items.len);
+            const now = io_mod.milliTimestamp();
+            const home = io_mod.homeDir();
+            const session = Session.activeSessionId(agent);
+            for (items, rows) |*item, *row| {
+                if (item.kind != .reminder and home != null and session != null) {
+                    item.log_path = output_log.filePath(arena, home.?, session.?, item.id) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                }
+                const next = for (seen) |entry| {
+                    if (std.mem.eql(u8, entry.id, item.id)) break if (entry.exec_id.len == 0) entry.next_run_ms else null;
+                } else null;
+                row.* = try activityMonitor(arena, item.*, next, now, width);
+            }
+            return rows;
+        }
+
+        pub fn stopActivityMonitor(app: *App, agent: *AppAgent, id: []const u8) !void {
+            if (!stopFromSlash(app, agent, id)) return;
+            const msg = try fmt_rt.allocPrint(app.alloc, "Monitor {s} stopped.", .{id});
+            defer app.alloc.free(msg);
+            try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
+        }
+
         /// Whether a monitor runs on any open instance. Main loop only.
         pub fn anyRunning(app: *App) bool {
             if (Agents.firstOpen(app) and app.main_agent.monitors.count() > 0) return true;
@@ -140,6 +227,10 @@ pub fn Runtime(comptime App: type) type {
             tickMonitors(app, agent, now_ms);
             const count_changed = agent.monitors.takeCountChange();
             const menu_changed = agent.monitors.takeMenuChange();
+            // Activity projects all instances, not just the screen agent.
+            if (comptime @hasField(App, "shell") and @hasField(App, "instances")) {
+                if (menu_changed and Agents.menuActive(app)) app.shell.render_requests.request(.footer);
+            }
             if (agent == agents.screenAgentOf(app)) {
                 if (menu_changed and menuActive(app)) {
                     refreshMenuIfOpen(app);
@@ -504,6 +595,7 @@ pub fn Runtime(comptime App: type) type {
             };
             const cfg = launch.run_config.toInput();
             var prepared = runtime.startCaptured(app.alloc, .{
+                .monitor_owned = true,
                 .execution_id = exec_id,
                 .command = launch.command,
                 .cwd = cfg.cwd,

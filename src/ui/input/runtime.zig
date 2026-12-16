@@ -3377,7 +3377,7 @@ test "input escape parser admits ctrl+t, raw or reported as a key, as the effort
 }
 
 test "input escape parser admits ctrl+x, raw or reported as a key, as the agent list" {
-    try std.testing.expectEqual(@as(?InputEscapeAction, .open_agent_list), controlByteFeatureAction(24));
+    try std.testing.expectEqual(@as(?InputEscapeAction, .open_activity), controlByteFeatureAction(24));
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(25));
     // The kitty keyboard protocol reports Ctrl+X as a key, which replays as
     // the raw byte above.

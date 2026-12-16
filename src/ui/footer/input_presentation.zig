@@ -711,8 +711,8 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Room for the background note: two counts of up to 20 digits and their words.
-const max_background_note_len: usize = 96;
+/// Room for the background note: three counts of up to 20 digits and their words.
+const max_background_note_len: usize = 112;
 
 /// How the right side names the background work: whole, or without the
 /// subagents' verb when the row is short.
@@ -726,6 +726,10 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
     if (work.working_subagents > 0) {
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
+    }
+    if (work.shells > 0) {
+        if (writer.end > 0) writer.writeAll(" · ") catch return "";
+        writer.print("{d} shell{s}", .{ work.shells, if (work.shells == 1) "" else "s" }) catch return "";
     }
     if (work.monitors > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
@@ -2534,12 +2538,14 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     try std.testing.expectEqualStrings("update ready: ctrl+g to reload", hintRowRightText(short.items, &right_buf));
 }
 
-test "the background note names the working subagents and the monitors, whole and short" {
+test "the background note names working subagents, shells and monitors, whole and short" {
     var buf: [max_background_note_len]u8 = undefined;
     const cases = [_]struct { work: render_input.BackgroundWork, whole: []const u8, short: []const u8 }{
         .{ .work = .{}, .whole = "", .short = "" },
         .{ .work = .{ .working_subagents = 1 }, .whole = "1 subagent working", .short = "1 subagent" },
         .{ .work = .{ .working_subagents = 3 }, .whole = "3 subagents working", .short = "3 subagents" },
+        .{ .work = .{ .shells = 1 }, .whole = "1 shell", .short = "1 shell" },
+        .{ .work = .{ .working_subagents = 1, .shells = 2, .monitors = 1 }, .whole = "1 subagent working · 2 shells · 1 monitor", .short = "1 subagent · 2 shells · 1 monitor" },
         .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
         .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
         .{ .work = .{ .working_subagents = 2, .monitors = 1 }, .whole = "2 subagents working · 1 monitor", .short = "2 subagents · 1 monitor" },
@@ -2552,13 +2558,13 @@ test "the background note names the working subagents and the monitors, whole an
     // The largest counts still fit, whatever the width of `usize`.
     const most = std.math.maxInt(usize);
     var want_buf: [max_background_note_len]u8 = undefined;
-    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .monitors = most };
+    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .shells = most, .monitors = most };
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want_buf, "{d} subagents working · {d} monitors", .{ most, most }),
+        try std.mem.print(&want_buf, "{d} subagents working · {d} shells · {d} monitors", .{ most, most, most }),
         backgroundNote(largest, .whole, &buf),
     );
     try std.testing.expectEqualStrings(
-        try std.mem.print(&want_buf, "{d} subagents · {d} monitors", .{ most, most }),
+        try std.mem.print(&want_buf, "{d} subagents · {d} shells · {d} monitors", .{ most, most, most }),
         backgroundNote(largest, .short, &buf),
     );
 }

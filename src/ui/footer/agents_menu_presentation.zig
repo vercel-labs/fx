@@ -1,15 +1,4 @@
-//! The agent list ↓, Ctrl+X, and `/agents` open: a count, then one row per
-//! open agent, in columns. Each fx comes first, named "main", or "fx 2"
-//! while several are open, with its subagents under it on a branch, and a
-//! subagent's own subagents under that one. A profile other than main
-//! comes last:
-//!
-//!   Agents 4
-//!
-//!   main          Fix the login bug   working         opus 4-7 high
-//!   ├ reviewer    Review the parser   needs approval  opus 4-7
-//!   │ └ checker   Check one fix       working         opus 4-7
-//!   └ tester      Run the auth tests  idle            gpt-5.4-mini  tester
+//! Activity shows a tree on All and flat rows in searches and category tabs.
 
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -38,7 +27,8 @@ const agents_beside_heading: usize = 3;
 const untitled = "new session";
 
 /// The columns a subagent's row gives its branch.
-fn branchWidth(row: AgentsMenuRow) usize {
+fn branchWidth(projection: AgentsMenuProjection, row: AgentsMenuRow) usize {
+    if (projection.tab != .all or projection.search.len > 0) return 0;
     if (!row.subagent) return 0;
     return if (row.nested) 2 * branch_width else branch_width;
 }
@@ -61,6 +51,7 @@ fn parentRow(rows: []const AgentsMenuRow, index: usize) usize {
     while (at > 0 and rows[at].nested) at -= 1;
     return at;
 }
+const icon_width = 2;
 const column_gap: usize = 2;
 const branch_width: usize = 2;
 /// The widest state, "needs approval".
@@ -77,14 +68,32 @@ fn indentWidth(width: u16) usize {
     return if (width > 4) 2 else 0;
 }
 
+/// The snapshot arena owns the wrapped lines. Count them before scrolling.
+pub fn detailBody(arena: Allocator, body: []const u8, width: u16) ![]const []const u8 {
+    const cols = @max(1, width -| (indentWidth(width) + 1));
+    return @import("monitor_menu_presentation.zig").wrapTerminalSafeText(arena, body, cols);
+}
+
+fn emptyMessage(projection: AgentsMenuProjection) ?[]const u8 {
+    if (projection.rows.len != 0 or projection.search.len != 0) return null;
+    return switch (projection.tab) {
+        .shells => "No shells are running.",
+        .monitors => "No monitors are running.",
+        else => null,
+    };
+}
+
 fn headingRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
+    if (emptyMessage(projection) != null) return @min(heading_rows, row_budget -| 1);
     const beside = @min(projection.rows.len, agents_beside_heading);
     return if (row_budget >= heading_rows + beside) heading_rows else 0;
 }
 
 pub fn menuRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
     if (!projection.active()) return 0;
-    return @intCast(@min(row_budget, headingRowCount(projection, row_budget) + projection.rows.len));
+    if (projection.detail.len != 0) return @intCast(@min(row_budget, projection.detail.len));
+    const content_rows = if (emptyMessage(projection) != null) 1 else projection.rows.len;
+    return @intCast(@min(row_budget, headingRowCount(projection, row_budget) + content_rows));
 }
 
 /// The first agent shown: `projection.window_start`, moved only as far as it
@@ -109,6 +118,7 @@ fn titleOf(row: AgentsMenuRow) []const u8 {
 /// The model as the status line names it, then its effort, such as
 /// "opus 4-7 high"; empty when the model is unknown. May use `buf`.
 fn modelLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8 {
+    if (row.kind != .agent) return row.last;
     if (row.model.len == 0) return "";
     var compact_buf: [96]u8 = undefined;
     const model = ui_render.compactModelLabel(row.model, &compact_buf);
@@ -137,7 +147,7 @@ const Columns = struct {
         var profile: usize = 0;
         var model: usize = 0;
         for (projection.rows) |row| {
-            const branch = branchWidth(row);
+            const branch = branchWidth(projection, row);
             name = @max(name, branch + row_text.terminalSafeSingleLineWidth(row.name));
             title = @max(title, row_text.terminalSafeSingleLineWidth(titleOf(row)));
             state = @max(state, row_text.terminalSafeSingleLineWidth(row.state));
@@ -151,7 +161,7 @@ const Columns = struct {
         model = @min(model, max_model_width);
 
         // One column stays free at the right edge, as in the session list.
-        const fixed = indent + name + column_gap + column_gap + state;
+        const fixed = indent + icon_width + name + column_gap + column_gap + state;
         const room = (width -| 1) -| fixed;
         const title_floor = @min(title, min_title_width);
         if (room < title_floor + columnRoom(profile) + columnRoom(model)) profile = 0;
@@ -171,7 +181,7 @@ const Columns = struct {
     }
 
     fn titleStart(self: Columns, indent: usize) usize {
-        return indent + self.name + column_gap;
+        return indent + icon_width + self.name + column_gap;
     }
 
     fn stateStart(self: Columns, indent: usize) usize {
@@ -206,10 +216,78 @@ fn appendCell(
     try line.appendSlice(alloc, ui_render.reset_style);
 }
 
+const tab_labels = [_][]const u8{ "All", "Agents", "Shells", "Monitors" };
+
+/// The heading as `/help` draws its own (`help_menu_presentation.zig`
+/// composeHeaderRow): the title and count in bold, then each tab, the
+/// active one bold in brackets and the others dim. A narrow row hides
+/// trailing tabs behind `…`, then keeps only the active tab. FXC-4998 tracks
+/// moving every menu to one shared heading.
 fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: u16) !std.ArrayList(u8) {
+    const active: usize = @backingInt(projection.tab);
+    // Monitors is a tab only while experimental.monitor is on.
+    const tab_count: usize = if (projection.monitors_enabled or projection.tab == .monitors) 4 else 3;
+    const indent = indentWidth(width);
+    const budget: usize = width - indent;
+
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    var shown = tab_count;
+    while (true) : (shown -= 1) {
+        row.clearRetainingCapacity();
+        try appendHeadingTitle(alloc, &row, projection.rows.len);
+        for (0..shown) |index| {
+            try row.appendSlice(alloc, "  ");
+            try appendHeadingTab(alloc, &row, tab_labels[index], index == active);
+        }
+        if (shown < tab_count) {
+            try row.appendSlice(alloc, "  ");
+            try row.appendSlice(alloc, ui_render.dim_style);
+            try row.appendSlice(alloc, "…");
+            try row.appendSlice(alloc, ui_render.reset_style);
+            if (active >= shown) {
+                try row.appendSlice(alloc, "  ");
+                try appendHeadingTab(alloc, &row, tab_labels[active], true);
+            }
+        }
+        if (display_width.visibleWidthIgnoringAnsi(row.items) <= budget or shown == 1) break;
+    }
+    if (display_width.visibleWidthIgnoringAnsi(row.items) > budget) {
+        row.clearRetainingCapacity();
+        try appendHeadingTitle(alloc, &row, projection.rows.len);
+        try row.appendSlice(alloc, "  ");
+        try appendHeadingTab(alloc, &row, tab_labels[active], true);
+    }
+
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(alloc);
+    try line.appendNTimes(alloc, ' ', indent);
+    if (display_width.visibleWidthIgnoringAnsi(row.items) <= budget) {
+        try line.appendSlice(alloc, row.items);
+    } else {
+        // Only the active tab, clipped.
+        var label_buf: [16]u8 = undefined;
+        const label = std.mem.print(&label_buf, "[{s}]", .{tab_labels[active]}) catch tab_labels[active];
+        try line.appendSlice(alloc, ui_render.selected_completion_style);
+        try row_text.appendClipped(alloc, &line, label, @intCast(budget));
+        try line.appendSlice(alloc, ui_render.reset_style);
+    }
+    return line;
+}
+
+fn appendHeadingTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
+    try row.appendSlice(alloc, ui_render.selected_completion_style);
     var buf: [32]u8 = undefined;
-    const text = std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents";
-    return row_text.composeTextRow(alloc, text, width, ui_render.selected_completion_style, indentWidth(width));
+    try row.appendSlice(alloc, std.mem.print(&buf, "Activities {d}", .{count}) catch "Activities");
+    try row.appendSlice(alloc, ui_render.reset_style);
+}
+
+fn appendHeadingTab(alloc: Allocator, row: *std.ArrayList(u8), label: []const u8, active: bool) !void {
+    try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
+    if (active) try row.append(alloc, '[');
+    try row.appendSlice(alloc, label);
+    if (active) try row.append(alloc, ']');
+    try row.appendSlice(alloc, ui_render.reset_style);
 }
 
 fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: usize, width: u16) !std.ArrayList(u8) {
@@ -224,7 +302,7 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     // state that waits for the user bright.
     const dim = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
     const plain = if (selected) ui_render.selected_completion_style else "";
-    const name_style = if (selected) plain else shared_theme.agentStyle(shared_theme.current(), row.name);
+    const name_style = if (selected or row.kind != .agent) plain else shared_theme.agentStyle(shared_theme.current(), row.name);
     const state_style = if (selected) ui_render.selected_completion_style else switch (row.state_tone) {
         .needs_user => ui_render.hint_style,
         .active => "",
@@ -236,7 +314,7 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     try line.appendNTimes(alloc, ' ', indent);
     var name_start = indent;
     var name_width = columns.name;
-    if (row.subagent) {
+    if (branchWidth(projection, row) != 0) {
         // The branch runs down a fx's subagents and ends at the last one, and
         // a subagent's own subagents hang off it on a branch of their own. It
         // is dim on every row, the selected one too, so it reads as one line.
@@ -244,9 +322,18 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
         if (row.nested) try line.appendSlice(alloc, if (lastOnBranch(rows, parentRow(rows, index))) "  " else "│ ");
         try line.appendSlice(alloc, if (lastOnBranch(rows, index)) "└ " else "├ ");
         try line.appendSlice(alloc, ui_render.reset_style);
-        name_start += branchWidth(row);
-        name_width -|= branchWidth(row);
+        name_start += branchWidth(projection, row);
+        name_width -|= branchWidth(projection, row);
     }
+    try line.appendSlice(alloc, if (selected) plain else ui_render.dim_style);
+    if (row.kind == .agent) try line.appendSlice(alloc, ui_render.bold_style) else if (selected) try line.appendSlice(alloc, "\x1b[22m");
+    try line.appendSlice(alloc, switch (row.kind) {
+        .agent => "∴ ",
+        .shell => "$ ",
+        .monitor => "◎ ",
+    });
+    try line.appendSlice(alloc, ui_render.reset_style);
+    name_start += icon_width;
     // appendCell ends every cell with a full reset, so the name's color ends
     // there too and the title starts in its own style.
     try appendCell(alloc, &line, name_start, row.name, name_width, name_style);
@@ -274,9 +361,24 @@ pub fn composeAgentsMenuRow(
     row_budget: u16,
 ) !std.ArrayList(u8) {
     if (width == 0 or row_index >= menuRowCount(projection, row_budget)) return .empty;
+    if (projection.detail.len != 0) {
+        const start = @min(projection.detail_scroll, projection.detail.len -| row_budget);
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(alloc);
+        const indent = indentWidth(width);
+        try appendCell(alloc, &line, indent, projection.detail[start + row_index], width - indent, if (start + row_index == 0) ui_render.selected_completion_style else "");
+        return line;
+    }
     const heading = headingRowCount(projection, row_budget);
     if (row_index < heading) {
         return if (row_index == 0) composeHeadingRow(alloc, projection, width) else .empty;
+    }
+    if (emptyMessage(projection)) |message| {
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(alloc);
+        const indent = indentWidth(width);
+        try appendCell(alloc, &line, indent, message, width - indent, ui_render.dim_style);
+        return line;
     }
     const index = windowStart(projection, row_budget) + (row_index - heading);
     if (index >= projection.rows.len) return .empty;
@@ -284,14 +386,14 @@ pub fn composeAgentsMenuRow(
 }
 
 const hint_variants = [_][]const u8{
-    "↑↓ preview     enter switch     esc back",
+    "↑↓ preview     tab category     enter switch     esc back",
     "↑↓ preview  enter switch  esc back",
     "↑↓ preview  enter switch  esc",
     "enter switch  esc back",
 };
 
 const closable_hint_variants = [_][]const u8{
-    "↑↓ preview     enter switch     delete close     esc back",
+    "↑↓ preview     tab category     enter switch     delete close     esc back",
     "↑↓ preview  enter switch  delete close  esc back",
     "↑↓ preview  enter  delete close  esc",
     "enter switch  esc back",
@@ -309,13 +411,25 @@ const armed_hint_variants = [_][]const u8{
 };
 
 const armed_instance_hint_variants = [_][]const u8{
-    "press delete again to close this instance",
+    "press delete again to close this session",
 };
 
 /// Delete closes a subagent's or an instance's row after a second press
 /// confirms it; while there is a search, it erases the search instead.
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
-    if (projection.close_armed) return if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants;
+    const kind = if (projection.selected < projection.rows.len) projection.rows[projection.selected].kind else .agent;
+    if (kind == .shell and !projection.selected_closable) {
+        if (projection.detail.len != 0) return &.{ "↑↓ scroll     esc back", "esc back" };
+        if (projection.search.len == 0) return &.{ "↑↓ navigate     tab category     enter open     esc back", "enter open  esc back" };
+    }
+    if (projection.close_armed) return switch (kind) {
+        .agent => if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants,
+        .shell => &.{"press delete again to close this shell"},
+        .monitor => &.{"press delete again to close this monitor"},
+    };
+    if (projection.detail.len != 0) return if (kind == .shell) &.{ "↑↓ scroll     enter stop shell     esc back", "enter stop shell  esc back" } else &.{ "↑↓ scroll     enter stop monitor     esc back", "enter stop monitor  esc back" };
+    if (projection.rows.len == 0) return if (projection.search.len > 0) &.{"esc clear"} else &.{ "tab category     esc back", "esc back" };
+    if (kind != .agent) return if (projection.search.len > 0) &.{ "↑↓ navigate     enter open     esc clear", "enter open  esc clear" } else &.{ "↑↓ navigate     tab category     enter open     delete close     esc back", "↑↓ navigate  tab category  enter open  delete close  esc back", "enter open  delete close  esc back", "enter open  esc back" };
     if (projection.search.len > 0) return &search_hint_variants;
     if (projection.selected_closable) return &closable_hint_variants;
     return &hint_variants;
@@ -371,11 +485,11 @@ const test_team = [_]AgentsMenuRow{
 test "the agent list counts the agents, then shows each one's name, title, state, model, and a profile other than main in columns" {
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 1 };
     try expectRows(projection, 80, max_inline_rows, &.{
-        "  Agents 3",
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the login bug   working         opus 4-7 high",
-        "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
-        "  └ docs    new session         idle",
+        "  ∴ main      Fix the login bug   working         opus 4-7 high",
+        "  ├ ∴ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
+        "  └ ∴ docs    new session         idle",
     });
     for ([_]u16{ 2, 3, 4 }) |row_index| {
         const row = try testRow(projection, row_index, 80, max_inline_rows);
@@ -390,10 +504,10 @@ test "a working subagent's row keeps its title, and shows its turn's time with i
         .{ .name = "worker", .subagent = true, .title = "Run the auth tests", .state = "working 4m12s", .state_tone = .active, .model = "openai/gpt-5.4-mini" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 2",
+        "  Activities 2  [All]  Agents  Shells",
         "",
-        "  main      Fix the login bug   working        opus 4-7 high",
-        "  \u{2514} worker  Run the auth tests  working 4m12s  gpt-5.4-mini",
+        "  ∴ main      Fix the login bug   working        opus 4-7 high",
+        "  \u{2514} ∴ worker  Run the auth tests  working 4m12s  gpt-5.4-mini",
     });
 }
 
@@ -401,11 +515,11 @@ test "a search counts what it matched, and keeps the list open when nothing does
     const matched: AgentsMenuProjection = .{ .rows = test_team[1..2], .search = "TEST" };
     const heading = try testRow(matched, 0, 80, max_inline_rows);
     defer std.testing.allocator.free(heading.text);
-    try std.testing.expectEqualStrings("  Agents 1", heading.text);
+    try std.testing.expectEqualStrings("  Activities 1  [All]  Agents  Shells", heading.text);
     try std.testing.expectEqual(@as(u16, 3), menuRowCount(matched, max_inline_rows));
     try std.testing.expectEqualStrings("↑↓ preview     enter switch     esc clear", hintVariants(matched)[0]);
 
-    try expectRows(.{ .search = "nobody" }, 80, max_inline_rows, &.{ "  Agents 0", "" });
+    try expectRows(.{ .search = "nobody" }, 80, max_inline_rows, &.{ "  Activities 0  [All]  Agents  Shells", "" });
     try std.testing.expect(!(AgentsMenuProjection{}).active());
 }
 
@@ -417,7 +531,7 @@ test "the agent list draws an unselected row dim, with its name plain and a stat
     const dim = ui_render.dim_style;
     const reset = ui_render.reset_style;
     const expected_waiting = try alloc.print(
-        "  {[dim]s}├ {[reset]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
+        "  {[dim]s}├ {[reset]s}{[dim]s}\x1b[1m∴ {[reset]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
             "  {[bright]s}needs approval{[reset]s}  {[dim]s}gpt-5.4-mini{[reset]s}   {[dim]s}tester{[reset]s}",
         .{ .dim = dim, .reset = reset, .bright = ui_render.hint_style },
     );
@@ -429,7 +543,7 @@ test "the agent list draws an unselected row dim, with its name plain and a stat
     var last = try composeAgentsMenuRow(alloc, chosen, 4, 80, max_inline_rows);
     defer last.deinit(alloc);
     const expected_last = try alloc.print(
-        "  {[dim]s}└ {[reset]s}{[bold]s}docs{[reset]s}    {[bold]s}new session{[reset]s}" ++
+        "  {[dim]s}└ {[reset]s}{[bold]s}\x1b[1m∴ {[reset]s}{[bold]s}docs{[reset]s}    {[bold]s}new session{[reset]s}" ++
             "         {[bold]s}idle{[reset]s}",
         .{ .dim = dim, .reset = reset, .bold = ui_render.selected_completion_style },
     );
@@ -456,16 +570,16 @@ test "the agent list draws the model after the state, and a profile other than m
     defer text.deinit(alloc);
     // Main runs in the main profile, so nothing follows its model.
     try grid.rowTextTrimmed(3, &text);
-    try std.testing.expectEqualStrings("  main      Fix the login bug   working         opus 4-7 high", text.items);
+    try std.testing.expectEqualStrings("  ∴ main      Fix the login bug   working         opus 4-7 high", text.items);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(4, &text);
-    try std.testing.expectEqualStrings("  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester", text.items);
+    try std.testing.expectEqualStrings("  ├ ∴ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester", text.items);
     // The model and the profile after it are dim, as the title is; the
     // state waiting for the user is not.
-    const title = grid.cellAt(4, 13).?;
-    const state = grid.cellAt(4, 33).?;
-    const model = grid.cellAt(4, 49).?;
-    const profile = grid.cellAt(4, 64).?;
+    const title = grid.cellAt(4, 15).?;
+    const state = grid.cellAt(4, 35).?;
+    const model = grid.cellAt(4, 51).?;
+    const profile = grid.cellAt(4, 66).?;
     try std.testing.expectEqual(@as(u21, 'R'), title.codepoint);
     try std.testing.expectEqual(@as(u21, 'n'), state.codepoint);
     try std.testing.expectEqual(@as(u21, 'g'), model.codepoint);
@@ -485,14 +599,14 @@ test "the agent list puts each fx's subagents under it on a branch that ends at 
         .{ .name = "fx 3", .title = "", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 6",
+        "  Activities 6  [All]  Agents  Shells",
         "",
-        "  fx 1        Plan the parser work    idle",
-        "  ├ reviewer  Review the parser       working",
-        "  └ tester    Run the auth tests      idle            tester",
-        "  fx 2        Trace the resize flake  has a question",
-        "  └ scout     Map the session store   working",
-        "  fx 3        new session             idle",
+        "  ∴ fx 1        Plan the parser work    idle",
+        "  ├ ∴ reviewer  Review the parser       working",
+        "  └ ∴ tester    Run the auth tests      idle            tester",
+        "  ∴ fx 2        Trace the resize flake  has a question",
+        "  └ ∴ scout     Map the session store   working",
+        "  ∴ fx 3        new session             idle",
     });
 }
 
@@ -506,14 +620,14 @@ test "a subagent's own subagents hang off its branch, which goes on past them to
         .{ .name = "scout", .subagent = true, .nested = true, .title = "Map the store", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 6",
+        "  Activities 6  [All]  Agents  Shells",
         "",
-        "  main         Fix the login bug   working",
-        "  ├ lead       Plan the fix        idle",
-        "  │ ├ helper   Check one fix       working",
-        "  │ └ checker  Run the tests       idle",
-        "  └ tester     Run the auth tests  idle     tester",
-        "    └ scout    Map the store       idle",
+        "  ∴ main         Fix the login bug   working",
+        "  ├ ∴ lead       Plan the fix        idle",
+        "  │ ├ ∴ helper   Check one fix       working",
+        "  │ └ ∴ checker  Run the tests       idle",
+        "  └ ∴ tester     Run the auth tests  idle     tester",
+        "    └ ∴ scout    Map the store       idle",
     });
 }
 
@@ -523,10 +637,10 @@ test "the state column is as wide as the widest state shown, so the model follow
         .{ .name = "scout", .subagent = true, .title = "List the open items", .state = "idle", .model = "anthropic/claude-opus-4-7" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 2",
+        "  Activities 2  [All]  Agents  Shells",
         "",
-        "  main     Fix the login bug    idle  opus 4-7 high",
-        "  └ scout  List the open items  idle  opus 4-7",
+        "  ∴ main     Fix the login bug    idle  opus 4-7 high",
+        "  └ ∴ scout  List the open items  idle  opus 4-7",
     });
 }
 
@@ -540,29 +654,29 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
     const projection: AgentsMenuProjection = .{ .rows = &rows };
     // The column is as wide as the widest state shown, "stopped".
     try expectRows(projection, 80, max_inline_rows, &.{
-        "  Agents 4",
+        "  Activities 4  [All]  Agents  Shells",
         "",
-        "  main       Fix the login bug   working",
-        "  ├ builder  Build the parser    failed   opus 4-7",
-        "  ├ tester   Run the auth tests  stopped  gpt-5.4-mini",
-        "  └ docs     new session         idle",
+        "  ∴ main       Fix the login bug   working",
+        "  ├ ∴ builder  Build the parser    failed   opus 4-7",
+        "  ├ ∴ tester   Run the auth tests  stopped  gpt-5.4-mini",
+        "  └ ∴ docs     new session         idle",
     });
     // Narrower, the model goes first, and the state always fits.
-    try expectRows(projection, 48, max_inline_rows, &.{
-        "  Agents 4",
+    try expectRows(projection, 50, max_inline_rows, &.{
+        "  Activities 4  [All]  Agents  Shells",
         "",
-        "  main       Fix the login bug   working",
-        "  ├ builder  Build the parser    failed",
-        "  ├ tester   Run the auth tests  stopped",
-        "  └ docs     new session         idle",
+        "  ∴ main       Fix the login bug   working",
+        "  ├ ∴ builder  Build the parser    failed",
+        "  ├ ∴ tester   Run the auth tests  stopped",
+        "  └ ∴ docs     new session         idle",
     });
-    try expectRows(projection, 40, max_inline_rows, &.{
-        "  Agents 4",
+    try expectRows(projection, 42, max_inline_rows, &.{
+        "  Activities 4  [All]  Agents  Shells",
         "",
-        "  main       Fix the login bug  working",
-        "  ├ builder  Build the parser   failed",
-        "  ├ tester   Run the auth tes…  stopped",
-        "  └ docs     new session        idle",
+        "  ∴ main       Fix the login bug  working",
+        "  ├ ∴ builder  Build the parser   failed",
+        "  ├ ∴ tester   Run the auth tes…  stopped",
+        "  └ ∴ docs     new session        idle",
     });
 }
 
@@ -577,53 +691,53 @@ test "a stopped row that shows what its subagent is for keeps the state column, 
     const projection: AgentsMenuProjection = .{ .rows = &rows };
     for ([_]u16{ 80, 48 }) |width| {
         try expectRows(projection, width, max_inline_rows, &.{
-            "  Agents 3",
+            "  Activities 3  [All]  Agents  Shells",
             "",
-            "  main     Fix the login bug         idle",
-            "  ├ scout  日本語日本語日本語日本語  stopped",
-            "  └ docs   Write the docs.           idle",
+            "  ∴ main     Fix the login bug         idle",
+            "  ├ ∴ scout  日本語日本語日本語日本語  stopped",
+            "  └ ∴ docs   Write the docs.           idle",
         });
     }
     // Narrower, the title cell takes what is left: a cut keeps whole wide
     // characters, and the state column stays under one column on every row.
-    try expectRows(projection, 40, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 42, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main     Fix the login bug    idle",
-        "  ├ scout  日本語日本語日本語…  stopped",
-        "  └ docs   Write the docs.      idle",
+        "  ∴ main     Fix the login bug    idle",
+        "  ├ ∴ scout  日本語日本語日本語…  stopped",
+        "  └ ∴ docs   Write the docs.      idle",
     });
-    try expectRows(projection, 34, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 36, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  …",
         "",
-        "  main     Fix the logi…  idle",
-        "  ├ scout  日本語日本語…  stopped",
-        "  └ docs   Write the do…  idle",
+        "  ∴ main     Fix the logi…  idle",
+        "  ├ ∴ scout  日本語日本語…  stopped",
+        "  └ ∴ docs   Write the do…  idle",
     });
 }
 
 test "a narrow agent list leaves out the profile, then the model, and cuts a long title" {
     const projection: AgentsMenuProjection = .{ .rows = &test_team };
-    try expectRows(projection, 64, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 66, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the login bug   working         opus 4-7 high",
-        "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini",
-        "  └ docs    new session         idle",
+        "  ∴ main      Fix the login bug   working         opus 4-7 high",
+        "  ├ ∴ tester  Run the auth tests  needs approval  gpt-5.4-mini",
+        "  └ ∴ docs    new session         idle",
     });
-    try expectRows(projection, 48, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 50, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the login bug   working",
-        "  ├ tester  Run the auth tests  needs approval",
-        "  └ docs    new session         idle",
+        "  ∴ main      Fix the login bug   working",
+        "  ├ ∴ tester  Run the auth tests  needs approval",
+        "  └ ∴ docs    new session         idle",
     });
-    try expectRows(projection, 40, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 42, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the lo…  working",
-        "  ├ tester  Run the au…  needs approval",
-        "  └ docs    new session  idle",
+        "  ∴ main      Fix the lo…  working",
+        "  ├ ∴ tester  Run the au…  needs approval",
+        "  └ ∴ docs    new session  idle",
     });
 }
 
@@ -643,12 +757,12 @@ test "a subagent with no title shows what it is for in the title's place, and a 
         .{ .name = "scout", .subagent = true, .title = "", .purpose = "", .state = "idle" },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 4",
+        "  Activities 4  [All]  Agents  Shells",
         "",
-        "  main       new session            idle",
-        "  ├ auditor  You audit the parser.  working",
-        "  ├ writer   Write the docs         idle",
-        "  └ scout    new session            idle",
+        "  ∴ main       new session            idle",
+        "  ├ ∴ auditor  You audit the parser.  working",
+        "  ├ ∴ writer   Write the docs         idle",
+        "  └ ∴ scout    new session            idle",
     });
 }
 
@@ -662,11 +776,11 @@ test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide 
     // The state column starts under the same column on every row, so the wide
     // characters count as the columns they take.
     try expectRows(.{ .rows = &wide }, 80, max_inline_rows, &.{
-        "  Agents 3",
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main     Fix the login bug                     idle",
-        "  ├ scout  Audit \\x1b[2J\\u{202e}日本語 \u{1F642} logic  working",
-        "  └ docs   Write                                 idle",
+        "  ∴ main     Fix the login bug                     idle",
+        "  ├ ∴ scout  Audit \\x1b[2J\\u{202e}日本語 \u{1F642} logic  working",
+        "  └ ∴ docs   Write                                 idle",
     });
     for ([_]u16{ 2, 3, 4 }) |row_index| {
         const row = try testRow(.{ .rows = &wide }, row_index, 80, max_inline_rows);
@@ -676,8 +790,8 @@ test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide 
 
     // Too narrow for all of it: the cut lands between whole wide characters.
     const long = [_]AgentsMenuRow{.{ .name = "scout", .subagent = true, .title = "", .purpose = "日本語日本語日本語日本語", .state = "idle" }};
-    try expectRows(.{ .rows = &long }, 30, 1, &.{
-        "  └ scout  日本語日本…   idle",
+    try expectRows(.{ .rows = &long }, 32, 1, &.{
+        "  └ ∴ scout  日本語日本…   idle",
     });
 }
 
@@ -689,10 +803,10 @@ test "the agent list's columns count emoji sequences and flattened whitespace as
         .{ .name = "docs", .subagent = true, .title = "Fix\t\tthe\nbug", .state = "working", .state_tone = .active },
     };
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
-        "  Agents 2",
+        "  Activities 2  [All]  Agents  Shells",
         "",
-        "  main    Ship it \u{2764}\u{fe0f}   idle",
-        "  └ docs  Fix the bug  working",
+        "  ∴ main    Ship it \u{2764}\u{fe0f}   idle",
+        "  └ ∴ docs  Fix the bug  working",
     });
 }
 
@@ -705,7 +819,7 @@ test "an agent's row shows its name's and title's control bytes as escapes" {
     }};
     const row = try testRow(.{ .rows = &rows }, 0, 120, 1);
     defer std.testing.allocator.free(row.text);
-    try std.testing.expectEqualStrings("  └ re\\x1b[2Jview  task \\x1b]2;pwned\\x07 \\u{009b}2J  idle", row.text);
+    try std.testing.expectEqualStrings("  └ ∴ re\\x1b[2Jview  task \\x1b]2;pwned\\x07 \\u{009b}2J  idle", row.text);
     try std.testing.expect(text_utils.isTerminalSafe(row.text));
 }
 
@@ -717,14 +831,14 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     var projection: AgentsMenuProjection = .{ .rows = &rows, .selected = 0 };
     // Two rows hold no heading: both go to agents.
     try expectRows(projection, 80, 2, &.{
-        "  main  t  idle",
-        "  ├ b   t  idle",
+        "  ∴ main  t  idle",
+        "  ├ ∴ b   t  idle",
     });
     projection.selected = 3;
     projection.window_start = windowStart(projection, 2);
     try expectRows(projection, 80, 2, &.{
-        "  ├ c   t  idle",
-        "  ├ d   t  idle",
+        "  ├ ∴ c   t  idle",
+        "  ├ ∴ d   t  idle",
     });
     const bottom = try testRow(projection, 1, 80, 2);
     defer std.testing.allocator.free(bottom.text);
@@ -734,11 +848,11 @@ test "the agent list scrolls to keep the selected agent in view, and a branch th
     projection.selected = 5;
     projection.window_start = windowStart(projection, 5);
     try expectRows(projection, 80, 5, &.{
-        "  Agents 6",
+        "  Activities 6  [All]  Agents  Shells",
         "",
-        "  ├ d   t  idle",
-        "  ├ e   t  idle",
-        "  └ f   t  idle",
+        "  ├ ∴ d   t  idle",
+        "  ├ ∴ e   t  idle",
+        "  └ ∴ f   t  idle",
     });
 }
 
@@ -775,7 +889,7 @@ test "an unselected agent's name takes its theme color, and the selected row kee
     const dim = ui_render.dim_style;
     const reset = ui_render.reset_style;
     const expected_waiting = try alloc.print(
-        "  {[dim]s}├ {[reset]s}{[agent]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
+        "  {[dim]s}├ {[reset]s}{[dim]s}\x1b[1m∴ {[reset]s}{[agent]s}tester{[reset]s}  {[dim]s}Run the auth tests{[reset]s}" ++
             "  {[bright]s}needs approval{[reset]s}  {[dim]s}gpt-5.4-mini{[reset]s}   {[dim]s}tester{[reset]s}",
         .{ .dim = dim, .reset = reset, .bright = ui_render.hint_style, .agent = tester },
     );
@@ -785,7 +899,7 @@ test "an unselected agent's name takes its theme color, and the selected row kee
     // An unselected fx's name takes its color too.
     var main_row = try composeAgentsMenuRow(alloc, projection, 2, 80, max_inline_rows);
     defer main_row.deinit(alloc);
-    const main_name = try std.mem.concat(alloc, u8, &.{ "  ", shared_theme.agentStyle(theme, "main"), "main", reset });
+    const main_name = try std.mem.concat(alloc, u8, &.{ "  ", dim, ui_render.bold_style, "∴ ", reset, shared_theme.agentStyle(theme, "main"), "main", reset });
     defer alloc.free(main_name);
     try std.testing.expect(std.mem.startsWith(u8, main_row.items, main_name));
 
@@ -807,18 +921,18 @@ test "agent colors keep the agent list's columns at every width" {
     defer shared_theme.activate(shared_theme.fx_dark);
     const projection: AgentsMenuProjection = .{ .rows = &test_team, .selected = 1 };
     try expectRows(projection, 80, max_inline_rows, &.{
-        "  Agents 3",
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the login bug   working         opus 4-7 high",
-        "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
-        "  └ docs    new session         idle",
+        "  ∴ main      Fix the login bug   working         opus 4-7 high",
+        "  ├ ∴ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
+        "  └ ∴ docs    new session         idle",
     });
-    try expectRows(projection, 40, max_inline_rows, &.{
-        "  Agents 3",
+    try expectRows(projection, 42, max_inline_rows, &.{
+        "  Activities 3  [All]  Agents  Shells",
         "",
-        "  main      Fix the lo…  working",
-        "  ├ tester  Run the au…  needs approval",
-        "  └ docs    new session  idle",
+        "  ∴ main      Fix the lo…  working",
+        "  ├ ∴ tester  Run the au…  needs approval",
+        "  └ ∴ docs    new session  idle",
     });
     // A row too narrow even for its name and state is cut at the edge, and
     // its color ends there.
@@ -837,4 +951,115 @@ test "a builtin theme leaves agent names plain in the agent list" {
     const plain_name = try std.mem.concat(alloc, u8, &.{ ui_render.reset_style, "tester", ui_render.reset_style });
     defer alloc.free(plain_name);
     try std.testing.expect(std.mem.find(u8, row.items, plain_name) != null);
+}
+
+test "Activity search hides orphan branches" {
+    const row = try testRow(.{ .rows = test_team[1..2], .search = "tester" }, 0, 80, 1);
+    defer std.testing.allocator.free(row.text);
+    try std.testing.expect(std.mem.find(u8, row.text, "└") == null);
+}
+
+test "Activity heading styles tabs as /help does: active bold in brackets, others dim" {
+    const alloc = std.testing.allocator;
+    var line = try composeHeadingRow(alloc, .{ .rows = test_team[0..1], .tab = .shells, .monitors_enabled = true }, 80);
+    defer line.deinit(alloc);
+    const bold = ui_render.selected_completion_style;
+    const dim = ui_render.dim_style;
+    const reset = ui_render.reset_style;
+    const expected = try std.mem.concat(alloc, u8, &.{
+        "  ", bold, "Activities 1", reset,
+        "  ", dim,  "All",          reset,
+        "  ", dim,  "Agents",       reset,
+        "  ", bold, "[Shells]",     reset,
+        "  ", dim,  "Monitors",     reset,
+    });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, line.items);
+
+    // Narrow: trailing tabs fold behind a dim ellipsis, keeping the active one.
+    var narrow = try composeHeadingRow(alloc, .{ .rows = test_team[0..1], .tab = .monitors, .monitors_enabled = true }, 40);
+    defer narrow.deinit(alloc);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 40);
+    const ellipsis = try std.mem.concat(alloc, u8, &.{ dim, "…", reset });
+    defer alloc.free(ellipsis);
+    try std.testing.expect(std.mem.find(u8, narrow.items, ellipsis) != null);
+    const active = try std.mem.concat(alloc, u8, &.{ bold, "[Monitors]", reset });
+    defer alloc.free(active);
+    try std.testing.expect(std.mem.endsWith(u8, narrow.items, active));
+}
+
+test "Activity tabs flatten children and identify the selected kind" {
+    const rows = [_]AgentsMenuRow{
+        .{ .name = "worker", .subagent = true, .title = "task", .state = "idle" },
+        .{ .kind = .shell, .name = "shell-1", .subagent = true, .nested = true, .title = "top", .state = "running", .last = "4m" },
+        .{ .kind = .monitor, .name = "monitor-1", .subagent = true, .title = "check", .state = "running", .last = "every 30s" },
+    };
+    try expectRows(.{ .rows = &rows, .monitors_enabled = true }, 80, 10, &.{ "  Activities 3  [All]  Agents  Shells  Monitors", "", "  ├ ∴ worker     task   idle", "  │ └ $ shell-1  top    running  4m", "  └ ◎ monitor-1  check  running  every 30s" });
+    for ([_]render_input.ActivityTab{ .agents, .shells, .monitors }, [_][]const u8{ "All  [Agents]  Shells  Monitors", "All  Agents  [Shells]  Monitors", "All  Agents  Shells  [Monitors]" }, [_][]const u8{ "  ∴ worker  task  idle", "  $ shell-1  top  running  4m", "  ◎ monitor-1  check  running  every 30s" }, [_][]const u8{ "subagent", "shell", "monitor" }, 0..) |tab, tabs, text, kind, i| {
+        var view: AgentsMenuProjection = .{ .rows = rows[i..][0..1], .tab = tab, .monitors_enabled = true, .selected_closable = true };
+        const heading = try testRow(view, 0, 80, 10);
+        defer std.testing.allocator.free(heading.text);
+        try std.testing.expect(std.mem.endsWith(u8, heading.text, tabs));
+        try expectRows(view, 80, 1, &.{text});
+        try std.testing.expect(std.mem.find(u8, hintVariants(view)[0], if (i == 0) "enter switch" else "enter open") != null);
+        view.close_armed = true;
+        try std.testing.expect(std.mem.endsWith(u8, hintVariants(view)[0], kind));
+        for (1..42) |width| {
+            var line = try composeAgentsMenuRow(std.testing.allocator, view, 0, @intCast(width), 1);
+            defer line.deinit(std.testing.allocator);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line.items) <= width);
+        }
+    }
+}
+
+test "Activity details scroll within bounds and escape output" {
+    const view: AgentsMenuProjection = .{ .detail = &.{ "shell-1", "top\x1b[2J", "Stop shell" }, .detail_scroll = 99 };
+    try expectRows(view, 80, 2, &.{ "  top\\x1b[2J", "  Stop shell" });
+}
+
+test "Activity tty hints omit destructive actions" {
+    var view: AgentsMenuProjection = .{ .rows = &.{.{ .kind = .shell, .title = "top", .name = "tty", .state = "running" }} };
+    for (hintVariants(view)) |hint| try std.testing.expect(std.mem.find(u8, hint, "delete") == null);
+    view.detail = &.{"top"};
+    try std.testing.expectEqualStrings("↑↓ scroll     esc back", hintVariants(view)[0]);
+    view.selected_closable = true;
+    try std.testing.expectEqualStrings("↑↓ scroll     enter stop shell     esc back", hintVariants(view)[0]);
+}
+
+test "Activity detail body wraps and scrolls to the last command argument" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const body = "gh api repos/example/project --paginate";
+    for ([_]u16{ 14, 24, 100 }) |width| {
+        const lines = try detailBody(storage.allocator(), body, width);
+        const view: AgentsMenuProjection = .{ .detail = lines, .detail_scroll = 99 };
+        const last = try testRow(view, 0, width, 1);
+        defer std.testing.allocator.free(last.text);
+        try std.testing.expect(std.mem.endsWith(u8, last.text, "--paginate"));
+    }
+}
+
+test "Activity detail body preserves graphemes, prompt lines and terminal safety" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const lines = try detailBody(storage.allocator(), "界界e\u{301}界\n\x1b[2J", 8);
+    try expectRows(.{ .detail = lines }, 8, 6, &.{ "  界界e\u{301}", "  界", "  \\x1b[", "  2J" });
+}
+
+test "Activity empty tabs explain what is missing except during search" {
+    for ([_]render_input.ActivityTab{ .shells, .monitors }, [_][]const u8{ "No shells are running.", "No monitors are running." }) |tab, message| {
+        var view: AgentsMenuProjection = .{ .tab = tab, .monitors_enabled = true };
+        try std.testing.expectEqual(3, menuRowCount(view, max_inline_rows));
+        const row = try testRow(view, 2, 80, max_inline_rows);
+        defer std.testing.allocator.free(row.text);
+        try std.testing.expectEqualStrings(message, std.mem.trimStart(u8, row.text, " "));
+        for ([_]u16{ 1, 10, 40 }) |width| {
+            var line = try composeAgentsMenuRow(std.testing.allocator, view, 2, width, max_inline_rows);
+            defer line.deinit(std.testing.allocator);
+            try std.testing.expect(std.mem.find(u8, line.items, ui_render.dim_style) != null);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line.items) <= width);
+        }
+        view.search = "no match";
+        try std.testing.expectEqual(2, menuRowCount(view, max_inline_rows));
+    }
 }

@@ -134,21 +134,28 @@ fn buildDetailLines(arena: Allocator, r: menu.Row, width: u16) ![]const DetailLi
     return lines.items;
 }
 
+/// The most encoded bytes one line of a details body shows. Commands and
+/// prompts come from the model, and details redraw while they are open, so
+/// the work per frame stays bounded (RULES.md R3.7); a longer line ends in
+/// `…`.
+const detail_line_max_bytes = 64 * 1024;
+
 /// Encodes untrusted text (escaping ESC/control bytes while keeping explicit
 /// line breaks) and wraps each line strictly to `cols` terminal columns without
 /// splitting a grapheme or an escape sequence like `\x1b`.
-fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
+pub fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var raw_lines = std.mem.splitScalar(u8, text, '\n');
     while (raw_lines.next()) |raw_line| {
         const clean_line = std.mem.trimEnd(u8, raw_line, "\r");
-        const safe = try text_utils.encodeTerminalSafeInline(arena, clean_line, 8192);
+        const safe = try text_utils.encodeTerminalSafeInline(arena, clean_line, detail_line_max_bytes);
         var rest: []const u8 = safe.bytes;
         if (rest.len == 0) continue;
         while (rest.len > 0) {
             const cut = nextWrapped(&rest, cols);
             try out.append(arena, cut);
         }
+        if (safe.truncated) try out.append(arena, "…");
     }
     if (out.items.len == 0) try out.append(arena, "(empty)");
     return out.items;
@@ -483,4 +490,26 @@ test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
         // The cut label must end with an ellipsis (followed by space before summary).
         try std.testing.expect(std.mem.find(u8, plain, "aaa…  ") != null);
     }
+}
+
+test "details wrap a long line whole up to the cap and mark a longer one with an ellipsis" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+
+    const under = try arena.alloc(u8, detail_line_max_bytes - 1);
+    @memset(under, 'a');
+    const whole = try wrapTerminalSafeText(arena, under, 80);
+    var shown: usize = 0;
+    for (whole) |line| shown += line.len;
+    try std.testing.expectEqual(under.len, shown);
+    try std.testing.expect(!std.mem.eql(u8, whole[whole.len - 1], "…"));
+
+    const over = try arena.alloc(u8, detail_line_max_bytes * 4);
+    @memset(over, 'b');
+    const cut = try wrapTerminalSafeText(arena, over, 80);
+    shown = 0;
+    for (cut[0 .. cut.len - 1]) |line| shown += line.len;
+    try std.testing.expect(shown <= detail_line_max_bytes);
+    try std.testing.expectEqualStrings("…", cut[cut.len - 1]);
 }

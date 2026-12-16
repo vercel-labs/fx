@@ -1,3 +1,4 @@
+import { activityAgentRows } from "./tmux-helpers";
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
@@ -47,15 +48,15 @@ const LIST_HINT = "enter switch";
 // which sits under it behind a branch. With `state`, the row must also show
 // that state, such as "working".
 function mainRow(state = ""): RegExp {
-  return new RegExp(`^ {2}main {2,}${state ? `.* {2,}${state}(?: {2,}|$)` : ""}`, "m");
+  return new RegExp(`^ {2}∴ main {2,}${state ? `.* {2,}${state}(?: {2,}|$)` : ""}`, "m");
 }
 
 // The time a working subagent's row shows after its state, such as "3s" or "1h2m3s".
 const ROW_ELAPSED = String.raw`\d+(?:h\d+m\d+s|m\d+s|s)`;
 
-function subagentRow(name: string, state = ""): RegExp {
+function subagentRow(name: string, state = "", flat = false): RegExp {
   const shown = state === "working" ? `working(?: ${ROW_ELAPSED})?` : state;
-  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}${state ? `.* {2,}${shown}(?: {2,}|$)` : ""}`, "m");
+  return new RegExp(`^ {2}${flat ? "" : "[├└] "}∴ ${name} {2,}${state ? `.* {2,}${shown}(?: {2,}|$)` : ""}`, "m");
 }
 
 // Expects the agent list in `pane` to show `rows` in this order, top to bottom.
@@ -69,15 +70,7 @@ function expectRowOrder(pane: string, ...rows: RegExp[]) {
 // one's name, "main" or the subagent's own, and whether it is the selected
 // row, which the list draws bold and the others dim. A subagent's own
 // subagents sit one branch further in.
-function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
-  const rows: Array<{ name: string; selected: boolean }> = [];
-  for (const line of paneEscapes.split("\n")) {
-    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
-    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
-  }
-  return rows;
-}
+const agentRows = activityAgentRows;
 
 // Shows `agent`, "main" or a subagent's name, through the agent list: Ctrl+X
 // opens it whatever the composer holds, once fx has another agent to switch to
@@ -146,12 +139,12 @@ function traceText(): string {
 }
 
 // The refusal fx's trace holds after `mark`, the trace's length before a send,
-// such as "open_agent_list refused reason=no_other_agent", or "" when it holds
+// such as "open_activity refused reason=no_other_agent", or "" when it holds
 // none.
 function refusedSince(mark: number): string {
   const seen = traceText().slice(mark);
-  const line = seen.split("\n").find((value) => value.includes("open_agent_list refused"));
-  return line === undefined ? "" : line.slice(line.indexOf("open_agent_list refused"));
+  const line = seen.split("\n").find((value) => value.includes("open_activity refused"));
+  return line === undefined ? "" : line.slice(line.indexOf("open_activity refused"));
 }
 
 // Opens the agent list, which shows `LIST_HINT` while it is open. Ctrl+X opens
@@ -521,7 +514,7 @@ function releaseOpenHolds() {
 // The seconds a "worker" row in the agent list shows after "working", or -1
 // when no such row shows a time.
 function workerTurnSeconds(pane: string): number {
-  const match = /^ {2}[\u251c\u2514] worker .*working (?:(\d+)h)?(?:(\d+)m)?(\d+)s\b/m.exec(pane);
+  const match = /^ {2}[\u251c\u2514] ∴ worker .*working (?:(\d+)h)?(?:(\d+)m)?(\d+)s\b/m.exec(pane);
   if (!match) return -1;
   return Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3]);
 }
@@ -2739,8 +2732,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(mainScreen).not.toContain("waiting on");
           // The list draws lead's helper under lead, on a branch of its own.
           await session.sendKeys("Down");
-          const list = await session.waitForPane((pane) => /^ {4}\u2514 helper /m.test(pane), 10_000);
-          expect(list).toMatch(/^ {2}\u2514 lead /m);
+          const list = await session.waitForPane((pane) => /^ {4}\u2514 ∴ helper /m.test(pane), 10_000);
+          expect(list).toMatch(/^ {2}\u2514 ∴ lead /m);
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes("esc back"), 10_000);
           // Lead, the helper's parent, waits on it.
@@ -2892,8 +2885,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(over).not.toContain("Apply this change?");
         // Its row names the profile it runs in, and says it waits for the
         // approval main shows for it.
-        expect(over).toMatch(/^ {2}\u2514 writer {2,}.* {2,}\S+ {2,}writer\s*$/m);
-        expect(over).toMatch(/^ {2}\u2514 writer .*needs approval/m);
+        expect(over).toMatch(/^ {2}\u2514 ∴ writer {2,}.* {2,}\S+ {2,}writer\s*$/m);
+        expect(over).toMatch(/^ {2}\u2514 ∴ writer .*needs approval/m);
         // A digit goes in the list's search box, so it can't answer the
         // prompt under it. Esc clears the search, then closes the list.
         await session.sendKeys("1");
@@ -3839,7 +3832,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // While main answers, the list row says the writer is working.
         await session.sendKeys("C-x");
         const list = await session.waitForText(LIST_HINT, 10_000);
-        expect(list).toMatch(/^ {2}\u2514 writer .*working/m);
+        expect(list).toMatch(/^ {2}\u2514 ∴ writer .*working/m);
         expect(list).not.toContain("needs approval");
         // The writer's own Program Status record says the same.
         await until("the writer's record", () => writerRecords().length > 0, 10_000);
@@ -4168,7 +4161,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       await withFx(() => text("unused", "unused"), async (session) => {
         await session.sendKeys("C-x");
         await until("fx to trace the switch key it refused", () =>
-          traceText().includes("open_agent_list refused reason=no_other_agent"));
+          traceText().includes("open_activity refused reason=no_other_agent"));
         const pane = await session.capturePane();
         expect(pane).not.toContain(LIST_HINT);
       });
@@ -4261,7 +4254,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // From the idle composer it opens the list on main's row.
         await session.sendKeys("Down");
         const list = await session.waitForText(LIST_HINT, 10_000);
-        expect(list).toContain("Agents 2");
+        expect(list).toContain("Activities 2");
         expectRowOrder(list, mainRow(), subagentRow("reviewer"));
 
         // Down again shows the subagent above the list at once, and the list
@@ -4353,14 +4346,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("C-x");
         // The draft is set aside, so the composer is the search box.
         const opened = await session.waitForPane((pane) => pane.includes(LIST_HINT) && !composerContains(pane, "EDGE_KEEP_ME"), 10_000);
-        expect(opened).toContain("Agents 2");
+        expect(opened).toContain("Activities 2");
 
         // Case aside, only reviewer's name has it, so main's row goes, and
         // the highlight moves to reviewer, which shows at once as a move
         // would show it.
         await session.sendLiteral("VIEW");
-        const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "VIEW") && pane.includes("\u2503 EDGE_TASK"), 10_000);
-        expect(found).toMatch(subagentRow("reviewer"));
+        const found = await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "VIEW") && pane.includes("\u2503 EDGE_TASK"), 10_000);
+        expect(found).toMatch(subagentRow("reviewer", "", true));
         expect(found).toContain("esc clear");
         expect(found).not.toContain("delete close");
         expect(found).not.toContain("EDGE_MAIN_FINAL");
@@ -4368,8 +4361,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // Nothing matches: the list stays open, with no rows, and the agent
         // shown stays.
         await session.sendLiteral("q");
-        const none = await session.waitForPane((pane) => pane.includes("Agents 0") && composerContains(pane, "VIEWq"), 10_000);
-        expect(none).not.toMatch(subagentRow("reviewer"));
+        const none = await session.waitForPane((pane) => pane.includes("Activities 0") && composerContains(pane, "VIEWq"), 10_000);
+        expect(none).not.toMatch(subagentRow("reviewer", "", true));
         expect(none).toContain("\u2503 EDGE_TASK");
 
         // With no row, Up has nothing to move to and leaves the list open, so
@@ -4378,16 +4371,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // reviewer.
         await session.sendKeys("Up");
         await session.sendKeys("BSpace");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && !composerContains(pane, "VIEWq"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 1") && !composerContains(pane, "VIEWq"), 10_000);
         await session.sendKeys("Escape");
-        const cleared = await session.waitForPane((pane) => pane.includes("Agents 2") && pane.includes("esc back"), 10_000);
+        const cleared = await session.waitForPane((pane) => pane.includes("Activities 2") && pane.includes("esc back"), 10_000);
         expect(composerContains(cleared, "VIEW")).toBe(false);
         await waitForSelectedRow(session, "reviewer");
 
         // Ctrl+X, with a search typed, goes back to main, the agent the list
         // opened on, with its draft.
         await session.sendLiteral("rev");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "rev"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "rev"), 10_000);
         await session.sendKeys("C-x");
         const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("main \u00b7 ctrl+x"), 10_000);
         expect(back).toContain("EDGE_MAIN_FINAL");
@@ -4397,7 +4390,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("C-x");
         await session.waitForText(LIST_HINT, 10_000);
         await session.sendLiteral("rev");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "rev"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "rev"), 10_000);
         await session.sendKeys("Enter");
         const child = await session.waitForPane((pane) => pane.includes("reviewer \u00b7 done \u2193"), 10_000);
         expect(composerContains(child, "rev")).toBe(false);
@@ -4407,6 +4400,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendLiteral("/agents");
         await session.sendKeys("Enter");
         const listed = await session.waitForPane((pane) => pane.includes(LIST_HINT), 10_000);
+        expect(listed).toContain("[Agents]");
+        expect(listed).toMatch(subagentRow("reviewer", "", true));
         expect(composerContains(listed, "/agents")).toBe(false);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
@@ -4467,8 +4462,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expectRowOrder(list, mainRow(), subagentRow("stuck1", "waiting"), subagentRow("stuck2", "needs you"), subagentRow("busy"), subagentRow("idler"));
           // Only busy runs in a profile other than main, and its row names it
           // after its model.
-          expect(list).toMatch(/^ {2}\u251c busy {2,}.* {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+ {2,}notes\s*$/m);
-          expect(list).toMatch(/^ {2}\u2514 idler {2,}.* {2,}idle {2,}\S+\s*$/m);
+          expect(list).toMatch(/^ {2}\u251c ∴ busy {2,}.* {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+ {2,}notes\s*$/m);
+          expect(list).toMatch(/^ {2}\u2514 ∴ idler {2,}.* {2,}idle {2,}\S+\s*$/m);
           expect(list).not.toMatch(/ {2}main\s*$/m);
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
@@ -4518,12 +4513,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Down");
         // The reviewer's title is the title model's, from its task, as main's is.
         // The model follows the state; the main profile goes unnamed.
-        const list = await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+\s*$/m.test(pane), 15_000);
-        expect(list).toMatch(/^ {2}main {2,}Plan the parser work {2,}idle {2,}\S+\s*$/m);
-        expect(list).toContain("Agents 2");
+        const list = await session.waitForPane((pane) => /^ {2}\u2514 ∴ reviewer {2,}Review the parser {2,}working(?: \d+(?:h\d+m\d+s|m\d+s|s))? {2,}\S+\s*$/m.test(pane), 15_000);
+        expect(list).toMatch(/^ {2}∴ main {2,}Plan the parser work {2,}idle {2,}\S+\s*$/m);
+        expect(list).toContain("Activities 2");
         // Main's row stays first and selected, above a working child.
         expectRowOrder(list, mainRow(), subagentRow("reviewer"));
-        expect(list).toContain("\u2191\u2193 preview     enter switch     esc back");
+        expect(list).toContain("\u2191\u2193 preview     tab category     enter switch     esc back");
         expect(list).not.toContain("delete close");
         await session.sendKeys("Escape");
         reviewer.release();
@@ -4991,28 +4986,28 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
         // The title model has not answered for the auditor, so its row has
         // no title; it says what the subagent is for.
-        const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 auditor {2,}\S/m.test(pane), 15_000);
-        expect(untitled).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}working/m);
+        const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 ∴ auditor {2,}\S/m.test(pane), 15_000);
+        expect(untitled).toMatch(/^ {2}\u2514 ∴ auditor {2,}You audit the zebra crossing logic\. {2,}working/m);
         expect(untitled).not.toContain("new session");
-        expect(untitled).toContain("Agents 2");
+        expect(untitled).toContain("Activities 2");
 
         // A word only that text holds finds the row, in any case.
         await session.sendLiteral("ZEBRA");
-        const found = await session.waitForPane((pane) => composerContains(pane, "ZEBRA") && pane.includes("Agents 1"), 10_000);
-        expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
+        const found = await session.waitForPane((pane) => composerContains(pane, "ZEBRA") && pane.includes("Activities 1"), 10_000);
+        expect(found).toMatch(/^ {2}∴ auditor {2,}You audit the zebra crossing logic\./m);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "ZEBRA"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 2") && !composerContains(pane, "ZEBRA"), 10_000);
 
         // Once the title model answers, the row shows the title, as any
         // titled row does, and the search still finds it by what it is for.
         auditorTitle.release();
-        const titled = await session.waitForPane((pane) => /^ {2}\u2514 auditor {2,}Review the parser {2,}working/m.test(pane), 15_000);
+        const titled = await session.waitForPane((pane) => /^ {2}\u2514 ∴ auditor {2,}Review the parser {2,}working/m.test(pane), 15_000);
         expect(titled).not.toContain("You audit the zebra");
         await session.sendLiteral("zebra");
-        const matched = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
-        expect(matched).toMatch(/^ {2}\u2514 auditor {2,}Review the parser {2,}working/m);
+        const matched = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Activities 1"), 10_000);
+        expect(matched).toMatch(/^ {2}∴ auditor {2,}Review the parser {2,}working/m);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "zebra"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 2") && !composerContains(pane, "zebra"), 10_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
         auditor.release();
@@ -5068,16 +5063,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The restored subagent counts at once, so the footer offers the list.
         await resumed.waitForPane((pane) => pane.includes("main \u2193"), 10_000);
         await resumed.sendKeys("Down");
-        const list = await resumed.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 auditor {2,}\S/m.test(pane), 15_000);
+        const list = await resumed.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 ∴ auditor {2,}\S/m.test(pane), 15_000);
         // The quit cut the auditor's turn short, so its row says stopped.
-        expect(list).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}stopped/m);
+        expect(list).toMatch(/^ {2}\u2514 ∴ auditor {2,}You audit the zebra crossing logic\. {2,}stopped/m);
         expect(list).not.toContain("new session");
 
         await resumed.sendLiteral("zebra");
-        const found = await resumed.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
-        expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
+        const found = await resumed.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Activities 1"), 10_000);
+        expect(found).toMatch(/^ {2}∴ auditor {2,}You audit the zebra crossing logic\./m);
         await resumed.sendKeys("Escape");
-        await resumed.waitForPane((pane) => pane.includes("Agents 2") && !composerContains(pane, "zebra"), 10_000);
+        await resumed.waitForPane((pane) => pane.includes("Activities 2") && !composerContains(pane, "zebra"), 10_000);
         await resumed.sendKeys("Escape");
         await resumed.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
       });
@@ -5124,16 +5119,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // Lead's helper has no title yet, and sits under lead on a branch of
           // its own; its row says what it is for.
           await session.sendKeys("Down");
-          const list = await session.waitForPane((pane) => /^ {4}\u2514 helper /m.test(pane), 10_000);
-          expect(list).toMatch(/^ {4}\u2514 helper {2,}You check the zebra crossing logic\. {2,}working/m);
+          const list = await session.waitForPane((pane) => /^ {4}\u2514 ∴ helper /m.test(pane), 10_000);
+          expect(list).toMatch(/^ {4}\u2514 ∴ helper {2,}You check the zebra crossing logic\. {2,}working/m);
           expect(list).not.toContain("new session");
 
           // A word only that text holds finds it, listed on its own.
           await session.sendLiteral("zebra");
-          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
-          expect(found).toMatch(/^ {2}\u2514 helper {2,}You check the zebra crossing logic\./m);
+          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Activities 1"), 10_000);
+          expect(found).toMatch(/^ {2}∴ helper {2,}You check the zebra crossing logic\./m);
           await session.sendKeys("Escape");
-          await session.waitForPane((pane) => pane.includes("Agents 3") && !composerContains(pane, "zebra"), 10_000);
+          await session.waitForPane((pane) => pane.includes("Activities 3") && !composerContains(pane, "zebra"), 10_000);
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
           helper.release();
@@ -5168,7 +5163,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForReplyAndTurnEnd("TITLE_MAIN_DONE", 30_000);
         await session.waitForComposer(15_000);
         await session.sendKeys("Down");
-        await session.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
+        await session.waitForPane((pane) => /^ {2}\u2514 ∴ reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
         await session.sendKeys("Escape");
         // An Esc read together with the next key would be Alt plus it.
         await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
@@ -5183,14 +5178,14 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await resumed.waitForPane((pane) => pane.includes("main \u2193"), 10_000);
         // Its title comes from its saved session, before its conversation is opened.
         await resumed.sendKeys("Down");
-        await resumed.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
+        await resumed.waitForPane((pane) => /^ {2}\u2514 ∴ reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
         await resumed.sendKeys("Escape");
         await resumed.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
         await showAgent(resumed, "reviewer");
         await resumed.waitForPane((pane) => pane.includes("TITLE_CHILD_DONE"), 15_000);
         await resumed.sendKeys("C-x");
         const list = await resumed.waitForPane((pane) => pane.includes(LIST_HINT), 15_000);
-        expect(list).toMatch(/^ {2}\u2514 reviewer {2,}Review the parser {2,}/m);
+        expect(list).toMatch(/^ {2}\u2514 ∴ reviewer {2,}Review the parser {2,}/m);
         expect(list).not.toContain("new session");
         await resumed.sendKeys("Escape");
         await resumed.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
@@ -5207,7 +5202,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await again.waitForReplyAndTurnEnd("TITLE_MAIN_AGAIN_DONE", 30_000);
         await again.waitForComposer(15_000);
         await again.sendKeys("Down");
-        await again.waitForPane((pane) => /^ {2}\u2514 reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
+        await again.waitForPane((pane) => /^ {2}\u2514 ∴ reviewer {2,}Review the parser {2,}/m.test(pane), 15_000);
         await again.sendKeys("Escape");
       }, () => {}, false, {}, subagentTitles);
     },
@@ -5571,8 +5566,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     await session.sendKeys("C-x");
     await session.waitForText(LIST_HINT, 10_000);
     await session.sendLiteral("wor");
-    const found = await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "wor")
-      && subagentRow("worker", "working").test(pane), 10_000);
+    const found = await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "wor")
+      && subagentRow("worker", "working", true).test(pane), 10_000);
     expect(found).toContain("esc clear");
     expect(found).not.toContain("delete close");
   }
@@ -5591,7 +5586,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "wor")).toBe(false);
-        expect(after).toContain("Agents 3");
+        expect(after).toContain("Activities 3");
         expectRowOrder(after, mainRow(), subagentRow("worker", "working"), subagentRow("scribe", "idle"));
         // Nothing is armed: the hint offers the close again, not its warning.
         expect(after).not.toContain("press delete again");
@@ -5682,7 +5677,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "wor")).toBe(false);
-        expect(after).toContain("Agents 3");
+        expect(after).toContain("Activities 3");
         expectRowOrder(after, mainRow(), subagentRow("worker", "working"), subagentRow("scribe", "idle"));
         expect(after).not.toContain("press delete again");
         expect(after).toContain("delete close");
@@ -5740,11 +5735,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The title model has not answered, so the row says what the
           // auditor is for, and only that text holds "zebra".
           const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT)
-            && /^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}working/m.test(pane), 15_000);
-          expect(untitled).toContain("Agents 2");
+            && /^ {2}\u2514 ∴ auditor {2,}You audit the zebra crossing logic\. {2,}working/m.test(pane), 15_000);
+          expect(untitled).toContain("Activities 2");
           await session.sendLiteral("zebra");
-          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
-          expect(found).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\./m);
+          const found = await session.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Activities 1"), 10_000);
+          expect(found).toMatch(/^ {2}∴ auditor {2,}You audit the zebra crossing logic\./m);
 
           // Five presses empty the search and four more follow, as a held key
           // repeats, with no other key between.
@@ -5753,7 +5748,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
           const after = await paneAtRest(session);
           expect(composerContains(after, "zebra")).toBe(false);
-          expect(after).toContain("Agents 2");
+          expect(after).toContain("Activities 2");
           expectRowOrder(after, mainRow(), subagentRow("auditor", "working"));
           await waitForSelectedRow(session, "auditor");
           // Nothing is armed: the hint offers the close again, not its warning.
@@ -5867,6 +5862,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("press delete again to close this subagent", 10_000);
         // Any other key keeps it, and its warning goes at once.
         await session.sendKeys("Tab");
+        await session.waitForText("[Agents]", 10_000);
         await session.waitForText("enter switch     delete close     esc back", 10_000);
         // Kitty-encoded Backspace also preserves the two-press confirmation.
         await session.sendLiteral("\x1b[127u");
@@ -5874,16 +5870,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendLiteral("\x1b[127;1u");
         // Reviewer, the agent shown, closes, and the row above it, tester,
         // takes its place on screen and in the highlight, not main.
-        await session.waitForPane((pane) => !subagentRow("reviewer").test(pane) && pane.includes("esc back"), 15_000);
+        await session.waitForPane((pane) => !subagentRow("reviewer", "", true).test(pane) && pane.includes("esc back"), 15_000);
         await waitForSelectedRow(session, "tester");
         const above = await session.waitForPane((pane) => pane.includes("\u2503 MIDDLE_TEST") && pane.includes("delete close"), 10_000);
-        expect(above).toMatch(subagentRow("tester"));
+        expect(above).toMatch(subagentRow("tester", "", true));
         // Closing tester then shows main, the row above it.
         await session.sendKeys("BSpace");
         await session.waitForText("press delete again to close this subagent", 10_000);
         await session.sendKeys("BSpace");
-        const closed = await session.waitForPane((pane) => !subagentRow("tester").test(pane) && pane.includes("esc back"), 15_000);
-        expect(closed).toContain("\u2191\u2193 preview     enter switch     esc back");
+        const closed = await session.waitForPane((pane) => !subagentRow("tester", "", true).test(pane) && pane.includes("esc back"), 15_000);
+        expect(closed).toContain("\u2191\u2193 preview     tab category     enter switch     esc back");
         await waitForSelectedRow(session, "main");
         expect(closed).not.toContain("delete close");
         expect(await session.captureFullScrollback()).not.toContain("for good");
@@ -5935,7 +5931,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // First works, so its row is above lead's, and lead's helper sits
           // under lead.
           await session.sendKeys("Down");
-          await session.waitForPane((pane) => /[\u251c\u2514] helper /.test(pane) && subagentRow("first", "working").test(pane), 15_000);
+          await session.waitForPane((pane) => /[\u251c\u2514] ∴ helper /.test(pane) && subagentRow("first", "working").test(pane), 15_000);
           expect(agentRows(await session.capturePaneEscapes()).map((row) => row.name)).toEqual(["main", "first", "lead", "helper"]);
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes(LIST_HINT), 10_000);
@@ -5949,7 +5945,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("BSpace");
           await session.waitForText("press delete again to close this subagent", 10_000);
           await session.sendKeys("BSpace");
-          await session.waitForPane((pane) => !subagentRow("lead").test(pane) && !/[\u251c\u2514] helper /.test(pane) && pane.includes(LIST_HINT), 15_000);
+          await session.waitForPane((pane) => !subagentRow("lead").test(pane) && !/[\u251c\u2514] ∴ helper /.test(pane) && pane.includes(LIST_HINT), 15_000);
           await waitForSelectedRow(session, "first");
           await session.waitForPane((pane) => pane.includes("\u2503 BRANCH_FIRST_TASK") && pane.includes(LIST_HINT), 10_000);
           expect(agentRows(await session.capturePaneEscapes()).map((row) => row.name)).toEqual(["main", "first"]);
@@ -6485,8 +6481,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const openedOrder = await rowNames(session);
         expect(openedOrder.slice(0, 2)).toEqual(["main", "cut"]);
         await session.sendLiteral("bro");
-        const found = await session.waitForPane((pane) => composerContains(pane, "bro") && pane.includes("Agents 1")
-          && subagentRow("broken", "failed").test(pane), 10_000);
+        const found = await session.waitForPane((pane) => composerContains(pane, "bro") && pane.includes("Activities 1")
+          && subagentRow("broken", "failed", true).test(pane), 10_000);
         expect(found).not.toContain("delete close");
         // Three presses empty the search and four more follow, as a held key
         // repeats, with no other key between.
@@ -6495,7 +6491,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           eventCount(trace(), "agents_menu_close_ignored") >= 4 || trace().includes("agents_menu_close_armed"));
         const failed = await paneAtRest(session);
         expect(composerContains(failed, "bro")).toBe(false);
-        expect(failed).toContain("Agents 4");
+        expect(failed).toContain("Activities 4");
         for (const [name, state] of [["cut", "working"], ["broken", "failed"], ["fine", "idle"]] as const) expect(failed).toMatch(subagentRow(name, state));
         expect(await rowNames(session)).toEqual(openedOrder);
         expect(failed).not.toContain("press delete again");
@@ -6513,15 +6509,15 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           && subagentRow("broken", "failed").test(pane) && subagentRow("fine", "idle").test(pane), 10_000);
         const stoppedOrder = await rowNames(session);
         await session.sendLiteral("cut");
-        const stopped = await session.waitForPane((pane) => composerContains(pane, "cut") && pane.includes("Agents 1")
-          && subagentRow("cut", "stopped").test(pane), 10_000);
+        const stopped = await session.waitForPane((pane) => composerContains(pane, "cut") && pane.includes("Activities 1")
+          && subagentRow("cut", "stopped", true).test(pane), 10_000);
         expect(stopped).not.toContain("delete close");
         await session.sendKeys(held_key("BSpace", 7));
         await until("the second held Backspace to be handled", () =>
           eventCount(trace(), "agents_menu_close_ignored") >= 8 || trace().includes("agents_menu_close_armed"));
         const after = await paneAtRest(session);
         expect(composerContains(after, "cut")).toBe(false);
-        expect(after).toContain("Agents 4");
+        expect(after).toContain("Activities 4");
         for (const [name, state] of [["broken", "failed"], ["fine", "idle"], ["cut", "stopped"]] as const) expect(after).toMatch(subagentRow(name, state));
         expect(await rowNames(session)).toEqual(stoppedOrder);
         expect(after).not.toContain("press delete again");
@@ -7186,7 +7182,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText(LIST_HINT, 10_000);
         const list = await session.waitForPane((pane) => workerTurnSeconds(pane) >= 0, 15_000);
         expect(workerTurnSeconds(list)).toBeGreaterThanOrEqual(before);
-        const workerRow = list.split("\n").find((line) => /^ {2}[\u251c\u2514] worker /.test(line)) ?? "";
+        const workerRow = list.split("\n").find((line) => /^ {2}[\u251c\u2514] ∴ worker /.test(line)) ?? "";
         expect(workerRow).not.toContain("Waiting for");
         expect(workerRow).not.toContain("TUI-QUIET-READY");
         await session.sendKeys("Escape");

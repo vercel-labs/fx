@@ -23,4 +23,46 @@ MCDriveInstanceOrder == <<"i1", "i2">>
 MCDriveSubs == {"alpha", "beta"}
 MCDriveParent == [s \in MCDriveSubs |-> "i1"]
 MCDriveInitOrder == <<"i1", "alpha", "beta", "i2">>
+
+\* Activity projection. Check each possible refresh independently, including
+\* an exit between arming Delete and pressing it again. The two shells have
+\* the same local ID but different owners.
+Shells == {"i1/shell-1", "i2/shell-1"}
+Monitors == {"i1/monitor-1"}
+Tree == <<"i1", "i1/shell-1", "i1/monitor-1", "i2", "i2/shell-1">>
+Work == Shells \cup Monitors
+Categories == {Range(Tree), Instances, Shells, Monitors}
+
+ActivityInit ==
+    /\ Init
+    /\ order = Tree
+
+ActivityRefresh ==
+    /\ act = "init"
+    /\ \E tab \in Categories, matches \in SUBSET Range(Tree),
+          enabled \in BOOLEAN, previous \in Range(Tree) :
+        LET allowed == IF enabled THEN tab ELSE tab \ Monitors
+            visible == SelectSeq(Tree, LAMBDA r : r \in allowed \cap matches)
+            target == IF visible = <<>> THEN None ELSE Pick(visible, previous, onScreen)
+        IN /\ order' = visible
+           /\ sel' = target
+           /\ armed' = IF previous = target /\ previous \in Work THEN previous ELSE None
+           /\ onScreen' = IF target \in Instances \/ (Mutation = "preview_work" /\ target \in Work)
+                          THEN target ELSE onScreen
+           /\ act' = "list"
+    /\ UNCHANGED <<open, origin, searching, hidden, run, pressed>>
+
+ActivityEnter ==
+    /\ act = "list" /\ sel # None
+    /\ act' = IF sel \in Work THEN "details" ELSE "switch"
+    /\ armed' = None
+    /\ UNCHANGED <<order, onScreen, open, sel, origin, searching, hidden, run, pressed>>
+
+ActivitySpec == ActivityInit /\ [][ActivityRefresh \/ ActivityEnter]_vars
+ActivityScreen == onScreen = IF sel \in Instances THEN sel ELSE InstanceOrder[1]
+ActivitySelection == act # "init" =>
+    /\ IF order = <<>> THEN sel = None ELSE sel \in Range(order)
+    /\ armed # None => armed = sel /\ armed \in Work
+    /\ act = "details" => sel \in Work
+    /\ act = "switch" => sel = onScreen
 ====

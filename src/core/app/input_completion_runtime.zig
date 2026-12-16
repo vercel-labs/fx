@@ -399,11 +399,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         /// ↓ in an idle composer, which history has nothing past, opens the
-        /// agent list when there is another agent to switch to.
+        /// Activity list when there is work to inspect.
         fn downOpensAgentList(app: *App) bool {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
             const runtime = app_agents_runtime.Runtime(App);
-            return runtime.composerIdle(app) and runtime.hasAnotherAgent(app);
+            return runtime.composerIdle(app) and runtime.hasActivity(app);
         }
 
         /// Pulls the newest queued steering prompt the user wrote that still

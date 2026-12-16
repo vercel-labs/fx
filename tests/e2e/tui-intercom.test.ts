@@ -146,7 +146,7 @@ for (const [label, setup, notice] of [
 
       // `/agents` opens as before.
       await session.sendText("/agents");
-      await session.waitForText("Agents ", TIMEOUT);
+      await session.waitForText("Activities ", TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForStableComposer(TIMEOUT);
 

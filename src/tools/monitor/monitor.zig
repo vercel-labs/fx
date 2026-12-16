@@ -351,6 +351,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
     const exec_id = runtime.generatedId(&exec_id_buf) catch |err|
         return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) };
     var prepared = runtime.startCaptured(ctx.allocator, .{
+        .monitor_owned = true,
         .execution_id = exec_id,
         .command = input.command,
         .cwd = run_cfg.cwd,
@@ -550,7 +551,7 @@ fn runShell(ctx: tool_dispatch.DispatchContext, shell_args: []const u8) tool_dis
         .failure => |text| return .{ .failure = text },
         .input => |shell_input| {
             defer shell_input.deinit(ctx.allocator);
-            return shell_impl.call(ctx, shell_input);
+            return shell_impl.callForMonitor(ctx, shell_input);
         },
     }
 }

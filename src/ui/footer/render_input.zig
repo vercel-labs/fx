@@ -231,13 +231,15 @@ pub const AgentStateTone = enum {
     needs_user,
 };
 
-/// One row of the agent list: an open instance or one of its subagents, and
-/// how it is doing.
+pub const ActivityTab = enum { all, agents, shells, monitors };
+pub const ActivityKind = enum { agent, shell, monitor };
+
 pub const AgentsMenuRow = struct {
-    /// How fx names it: "main", "fx 3" while several instances are open, or
-    /// a subagent's own name, such as "reviewer".
+    kind: ActivityKind = .agent,
+    /// Elapsed time for a shell, or timing and events for a monitor.
+    last: []const u8 = "",
     name: []const u8,
-    /// A subagent, drawn on its instance's branch.
+    /// A child of an agent in the All tree.
     subagent: bool = false,
     /// A subagent's own subagent, drawn on its parent's branch.
     nested: bool = false,
@@ -265,6 +267,11 @@ pub const AgentsMenuRow = struct {
 /// The agent list ↓ and Ctrl+X open: every open agent in switch order, each
 /// instance followed by its own subagents.
 pub const AgentsMenuProjection = struct {
+    tab: ActivityTab = .all,
+    monitors_enabled: bool = false,
+    /// Borrowed plain-text lines replace the list when nonempty.
+    detail: []const []const u8 = &.{},
+    detail_scroll: usize = 0,
     rows: []const AgentsMenuRow = &.{},
     selected: usize = 0,
     window_start: usize = 0,
@@ -281,7 +288,7 @@ pub const AgentsMenuProjection = struct {
 
     /// A search that matches nothing still shows the list, with no rows.
     pub fn active(self: AgentsMenuProjection) bool {
-        return self.rows.len > 0 or self.search.len > 0;
+        return self.rows.len > 0 or self.search.len > 0 or self.tab != .all or self.detail.len > 0;
     }
 };
 
@@ -486,6 +493,7 @@ pub const max_static_status_activity_rows: u16 = 3;
 /// hidden subagents that work and the monitors of the agent on screen.
 pub const BackgroundWork = struct {
     working_subagents: usize = 0,
+    shells: usize = 0,
     monitors: usize = 0,
 };
 

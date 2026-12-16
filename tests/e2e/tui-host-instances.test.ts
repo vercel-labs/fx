@@ -1,3 +1,4 @@
+import { activityAgentRows } from "./tmux-helpers";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,25 +35,17 @@ const LIST_HINT = "enter switch";
 // The agent list's row for instance `number`, and for subagent `name`, which
 // sits under its instance behind a branch.
 function instanceRow(number: number): RegExp {
-  return new RegExp(`^ {2}fx ${number} {2,}`, "m");
+  return new RegExp(`^ {2}∴ fx ${number} {2,}`, "m");
 }
 
 function subagentRow(name: string): RegExp {
-  return new RegExp(`^ {2}[\u251c\u2514] ${name} {2,}`, "m");
+  return new RegExp(`^ {2}[\u251c\u2514] ∴ ${name} {2,}`, "m");
 }
 
 // The agent list's rows, top to bottom, from a capture with its escapes: each
 // one's name, such as "fx 2" or a subagent's own, and whether it is the
 // selected row, which the list draws bold and the others dim.
-function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
-  const rows: Array<{ name: string; selected: boolean }> = [];
-  for (const line of paneEscapes.split("\n")) {
-    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(fx \d+|main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
-    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
-  }
-  return rows;
-}
+const agentRows = activityAgentRows;
 
 // Waits until the agent list draws `name`'s row selected, then returns the
 // pane as text.
@@ -66,15 +59,21 @@ async function waitForSelected(session: TmuxSession, name: string, ms = 10_000):
   }
 }
 
-// Directions follow the list's order: the instances as they started, each
-// followed by its own subagents. A number selects that fx instance.
+// Arrow counts below use only agent rows. All also includes each agent's
+// running shells and monitors, which can appear or end while switching.
+async function openAgentsTab(session: TmuxSession) {
+  await session.sendKeys("C-x");
+  await session.waitForText(LIST_HINT, 10_000);
+  await session.sendKeys("Tab");
+  await session.waitForText("[Agents]", 10_000);
+}
+
 // Opens the agent list and selects `name`, an instance's or a subagent's row.
 // A subagent's row appears once its parent has started it, which can be a
 // moment after the parent's turn shows it did.
 async function showNamedAgent(session: TmuxSession, name: string) {
   const deadline = Date.now() + 30_000;
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   // The list redraws as agents come, so its pane is the signal that a row a
   // parent started a moment ago is drawn.
   await session.waitForPane(
@@ -88,7 +87,7 @@ async function showNamedAgent(session: TmuxSession, name: string) {
   if (from < 0 || to < 0) throw new Error(`no ${name} row in the agent list:\n${pane}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 // Opens the agent list and selects the row `name` that follows `anchor`, for a
@@ -98,8 +97,7 @@ async function showAgentAfter(session: TmuxSession, anchor: string, name: string
     const under = rows.findIndex((row) => row.name === anchor);
     return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
   };
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   // As in showNamedAgent, the row of a subagent the parent started a moment
   // ago is drawn when the list redraws.
   await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
@@ -109,7 +107,7 @@ async function showAgentAfter(session: TmuxSession, anchor: string, name: string
   if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 // The parent's row for its message to subagent `name` once the message is
@@ -130,8 +128,7 @@ async function typeChildTask(session: TmuxSession, agent: string, ready: string,
 }
 
 async function switchAgent(session: TmuxSession, target: "next" | "previous" | number) {
-  await session.sendKeys("C-x");
-  await session.waitForText(LIST_HINT, 10_000);
+  await openAgentsTab(session);
   const pane = await session.capturePaneEscapes();
   const rows = agentRows(pane);
   const from = rows.findIndex((row) => row.selected);
@@ -142,7 +139,7 @@ async function switchAgent(session: TmuxSession, target: "next" | "previous" | n
   if (to < 0) throw new Error(`no fx ${target} row in:\n${pane}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
+  await session.waitForPane((value) => !value.includes(LIST_HINT) && !value.includes("[Agents]"), 10_000);
 }
 
 function text(id: string, delta: string): Response {
@@ -2336,7 +2333,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // launched one, which is on screen.
         await session.sendKeys("C-x");
         const list = await session.waitForText(LIST_HINT, 10_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}reviewer(?: {2,}|$)/m);
+        expect(list).toMatch(/^ {2}∴ fx 2 {2,}.* {2,}reviewer(?: {2,}|$)/m);
         expect(agentRows(await session.capturePaneEscapes()).find((row) => row.selected)?.name).toBe("fx 2");
       });
     },
@@ -2358,7 +2355,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await waitForSelected(session, "fx 2");
         expect(await waitForAnswers(session, [])).toContain("delete close");
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         // fx 2 closes, and the row above it, the first, comes back on screen.
         // The list stays open on it, and Delete no longer offers to close it:
@@ -2390,7 +2387,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendKeys("C-x");
         await session.waitForText("delete close", 10_000);
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         const closed = await session.waitForPane((pane) => shownAnswers(pane).length === 0 && pane.includes("esc back"), 15_000);
         expect(closed).not.toContain("delete close");
@@ -4897,10 +4894,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => instanceRow(3).test(pane), 15_000);
         expect(list).not.toContain("Step limit");
-        expect(list).toContain("Agents 3");
+        expect(list).toContain("Activities 3");
         expect(list).toMatch(instanceRow(1));
-        expect(list).toMatch(/^ {2}fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
-        expect(list).toMatch(/^ {2}fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}∴ fx 2 {2,}new session {2,}idle {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}∴ fx 3 {2,}new session {2,}idle {2,}\S+\s*$/m);
         expect(list).toContain(LIST_HINT);
         // The list opens on the agent on screen.
         expect(agentRows(await session.capturePaneEscapes())).toEqual([
@@ -5075,7 +5072,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("C-x");
         await waitForSelected(session, "fx 1");
         await session.sendLiteral("f 3");
-        await session.waitForPane((pane) => pane.includes("Agents 0") && composerContains(pane, "f 3"), 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 0") && composerContains(pane, "f 3"), 10_000);
 
         // Left twice puts the cursor after the f, and an x there makes "fx 3",
         // whose one match the list shows at once. The cursor stays after the
@@ -5083,7 +5080,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Left");
         await session.sendKeys("Left");
         await session.sendLiteral("x");
-        await session.waitForPane((pane) => pane.includes("Agents 1") && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
+        await session.waitForPane((pane) => pane.includes("Activities 1") && composerContains(pane, "fx 3") && shownAnswers(pane).length === 0, 10_000);
         await session.sendLiteral("Z");
         const typed = await session.waitForPane((pane) => composerContains(pane, "fxZ 3") || composerContains(pane, "fx 3Z"), 10_000);
         expect(composerContains(typed, "fxZ 3")).toBe(true);
@@ -5151,7 +5148,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.sendKeys("Down");
           await waitForSelected(session, "fx 2");
           await session.sendKeys("BSpace");
-          await session.waitForText("press delete again to close this instance", 10_000);
+          await session.waitForText("press delete again to close this session", 10_000);
           await session.sendKeys("BSpace");
           await session.waitForPane((pane) => !instanceRow(2).test(pane) && pane.includes(LIST_HINT), 15_000);
           await session.sendKeys("Escape");
@@ -5200,7 +5197,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Down");
         await waitForSelected(session, "fx 4");
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForPane((pane) => !instanceRow(4).test(pane) && pane.includes(LIST_HINT), 15_000);
         await waitForSelected(session, "fx 3");
@@ -5208,7 +5205,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
 
         // Closing fx 3 then shows fx 2.
         await session.sendKeys("BSpace");
-        await session.waitForText("press delete again to close this instance", 10_000);
+        await session.waitForText("press delete again to close this session", 10_000);
         await session.sendKeys("BSpace");
         await session.waitForPane((pane) => !instanceRow(3).test(pane) && pane.includes(LIST_HINT), 15_000);
         await waitForSelected(session, "fx 2");
@@ -5297,9 +5294,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("helper \u00b7 "), 15_000);
         await session.sendKeys("C-x");
         const list = await session.waitForPane((pane) => subagentRow("helper").test(pane) && pane.includes(LIST_HINT), 15_000);
-        expect(list).toContain("Agents 3");
+        expect(list).toContain("Activities 3");
         // The helper's branch ends at it: fx 1 has no other subagent.
-        expect(list).toMatch(/^ {2}\u2514 helper {2,}/m);
+        expect(list).toMatch(/^ {2}\u2514 ∴ helper {2,}/m);
         expect(agentRows(await session.capturePaneEscapes())).toEqual([
           { name: "fx 1", selected: false },
           { name: "helper", selected: true },
@@ -5330,7 +5327,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("fx 2 finished · fx 1/2 \u2193"), 15_000);
         await session.sendText("/agents");
         const list = await session.waitForPane((pane) => instanceRow(2).test(pane), 15_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}finished {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}∴ fx 2 {2,}.* {2,}finished {2,}\S+\s*$/m);
         await session.sendKeys("Escape");
         // Showing it clears the note.
         await switchAgent(session, "next");
@@ -5362,7 +5359,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("fx 2 needs you · fx 1/2 \u2193"), 15_000);
         await session.sendText("/agents");
         const list = await session.waitForPane((pane) => instanceRow(2).test(pane), 15_000);
-        expect(list).toMatch(/^ {2}fx 2 {2,}.* {2,}needs you {2,}\S+\s*$/m);
+        expect(list).toMatch(/^ {2}∴ fx 2 {2,}.* {2,}needs you {2,}\S+\s*$/m);
         await session.sendKeys("Escape");
         // Esc on its own screen ends the request, and the note goes.
         await switchAgent(session, "next");

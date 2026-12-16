@@ -455,7 +455,9 @@ pub fn Handlers(comptime App: type) type {
                 .new_session = commandNewSession,
                 .launch_instance = commandLaunchInstance,
                 .close_instance = commandCloseInstance,
+                .show_activity = commandShowActivity,
                 .show_agents = commandShowAgents,
+                .show_shells = commandShowShells,
                 .reset_session = commandResetSession,
                 .resume_session = commandResumeSession,
                 .fork_session = commandForkSession,
@@ -717,12 +719,21 @@ pub fn Handlers(comptime App: type) type {
             try app.closeInstanceOnScreen();
         }
 
-        /// `/agents` lists the open instances to switch to one; with one
-        /// open it says how to start another.
+        fn commandShowActivity(ctx: *anyopaque) !void {
+            try showActivityTab(ctx, .all);
+        }
+
         fn commandShowAgents(ctx: *anyopaque) !void {
+            try showActivityTab(ctx, .agents);
+        }
+
+        fn commandShowShells(ctx: *anyopaque) !void {
+            try showActivityTab(ctx, .shells);
+        }
+
+        fn showActivityTab(ctx: *anyopaque, comptime tab: @TypeOf(.enum_literal)) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !@hasDecl(App, "openAgentsMenu")) return;
-            try app.openAgentsMenu();
+            if (comptime @hasDecl(App, "openActivityTab")) try app.openActivityTab(tab);
         }
 
         fn commandResumeSession(ctx: *anyopaque) !void {
@@ -1290,7 +1301,7 @@ pub fn Handlers(comptime App: type) type {
             }
             switch (monitor.schedule.parseSlashCommand(rest)) {
                 .list => {
-                    try openQueryMenuOverDraft(app, openMonitorMenu, .{});
+                    try showActivityTab(ctx, .monitors);
                 },
                 .stop => |id| {
                     const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
@@ -1405,10 +1416,6 @@ pub fn Handlers(comptime App: type) type {
 
         fn openMcpMenu(app: *App) !void {
             app.openMcpHostMenu();
-        }
-
-        fn openMonitorMenu(app: *App) !void {
-            try app_monitor_runtime.Runtime(App).openMenu(app);
         }
 
         fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
