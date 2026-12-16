@@ -420,6 +420,7 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 # The step gates the workflow tests check: the cache save on a push and the
 # base measurement in the workflow, and the comparison in the report action.
 # The cache save step; its push gate keeps pull requests from saving.
+BASE_STEP = "      - name: Name the base commit\n"
 SAVE_STEP = "      - name: Save head binary\n"
 KEEP_STEP = "      - name: Keep head binary for later pull requests\n"
 SAVE_USES = "        uses: actions/cache/save@v4\n"
@@ -618,11 +619,71 @@ class BinarySizeWorkflowTests(unittest.TestCase):
                 matches = re.search(job["EXPECTED_FILE"], sample) is not None
                 self.assertEqual(target == job["TARGET"], matches, (job["TARGET"], target))
 
-    def test_base_is_the_pull_request_base_or_the_previous_main_commit(self) -> None:
-        self.assertEqual(
-            "${{ github.event.pull_request.base.sha || github.event.before }}",
-            workflow_value(self.compare, "BASE_SHA"),
-        )
+    def name_base(self, event: str, push_before: str) -> subprocess.CompletedProcess[str]:
+        """Runs the compare job's "Name the base commit" step in a fixture
+        repository whose HEAD is a pull request's merge commit. Returns the
+        result, with the GITHUB_ENV text as its stdout."""
+        step = workflow_step(self.compare, BASE_STEP)
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-base-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "scripts").mkdir()
+            for name in ("ci-diff-base.sh", "clean-git.sh"):
+                shutil.copy(REPO_ROOT / "scripts" / name, root / "scripts" / name)
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                     "-c", "commit.gpgsign=false", *args],
+                    cwd=root, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "recorded base")
+            self.recorded = git("rev-parse", "HEAD")
+            git("switch", "-q", "-c", "pr")
+            git("commit", "-q", "--allow-empty", "-m", "pull request")
+            git("switch", "-q", "main")
+            git("commit", "-q", "--allow-empty", "-m", "main moved")
+            self.main = git("rev-parse", "HEAD")
+            git("switch", "-q", "--detach", "main")
+            git("merge", "-q", "--no-ff", "--no-edit", "pr")
+            env_file = root / "env"
+            env_file.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-c", run_script(step, "        ")],
+                cwd=root,
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "PUSH_BEFORE": push_before, "GITHUB_ENV": str(env_file)},
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            return subprocess.CompletedProcess(result.args, result.returncode, env_file.read_text(encoding="utf-8"), result.stderr)
+
+    def test_a_pull_request_measures_against_the_merge_commits_first_parent(self) -> None:
+        # The base the pull request recorded lags behind main once main moves,
+        # so its delta would include main's own changes (FXC-3916).
+        self.assertNotIn("pull_request.base.sha", self.workflow)
+        self.assertEqual([], re.findall(r"^      BASE_SHA:", self.compare, re.MULTILINE))
+        step = workflow_step(self.compare, BASE_STEP)
+        self.assertTrue(has_line(step, "PUSH_BEFORE: ${{ github.event.before }}"))
+        self.assertIn('base="$(scripts/ci-diff-base.sh)"', step)
+        self.assertLess(step_index(self.compare, BASE_STEP), step_index(self.compare, "      - name: Read Zig versions\n"))
+        result = self.name_base("pull_request", "a" * 40)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"BASE_SHA={self.main}\n", result.stdout)
+        self.assertNotIn(self.recorded, result.stdout)
+
+    def test_a_push_measures_against_the_main_commit_before_it(self) -> None:
+        result = self.name_base("push", "a" * 40)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"BASE_SHA={'a' * 40}\n", result.stdout)
+
+    def test_planted_base_that_is_not_a_commit_fails(self) -> None:
+        for before in ("", "main", "a" * 40 + "\nTARGET=x"):
+            with self.subTest(before=before):
+                result = self.name_base("push", before)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("", result.stdout)
+
+    def test_head_is_the_measured_commit(self) -> None:
         self.assertEqual("${{ github.sha }}", workflow_value(self.compare, "HEAD_SHA"))
         # The macos job runs only on a push to main.
         self.assertEqual("${{ github.event.before }}", workflow_value(self.macos, "BASE_SHA"))
