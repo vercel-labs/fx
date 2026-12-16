@@ -555,6 +555,7 @@ test {
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/bounded_process.zig");
     _ = @import("core/shared/cert_der_check.zig");
+    _ = @import("core/shared/chat_totals.zig");
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/cold_blob.zig");
