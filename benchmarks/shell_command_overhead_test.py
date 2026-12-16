@@ -464,5 +464,97 @@ class ShellBenchmarkFilterIsolationTests(unittest.TestCase):
             self.assertEqual(before, config.read_text(encoding="utf-8"))
 
 
+SCRIPT_TIMEOUT_S = 60
+
+# Exits before its first request, the way a crashed fx does.
+FX_THAT_EXITS = "import sys\nsys.exit(3)\n"
+
+# Keeps running until it is killed.
+FX_THAT_WAITS = "import time\ntime.sleep(600)\n"
+
+
+def fake_fx(folder: pathlib.Path, source: str) -> pathlib.Path:
+    binary = folder / "fake-fx"
+    binary.write_text(f"#!{sys.executable}\n{source}")
+    binary.chmod(0o755)
+    return binary
+
+
+def open_fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def run_script(*flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(MODULE_PATH), *flags], capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_S)
+
+
+def run_main(*flags: str) -> int:
+    from unittest import mock
+
+    with mock.patch.object(sys, "argv", [str(MODULE_PATH), *flags]), mock.patch("builtins.print"):
+        return shell_command_overhead.main()
+
+
+class ShellCommandOverheadUsageTests(unittest.TestCase):
+    def test_an_existing_output_folder_is_a_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            result = run_script("--binary", str(binary), "--output", folder)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(f"error: --output {folder} already exists", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_flags_out_of_range_are_usage_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            for flag, value in (("--calls", "0"), ("--rc-delay", "-1"), ("--rc-delay", "nan"), ("--rc-delay", "inf"), ("--timeout", "0")):
+                with self.subTest(flag=flag, value=value):
+                    result = run_script("--binary", str(binary), "--output", f"{folder}/out", flag, value)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"error: {flag} must", result.stderr)
+                    self.assertFalse((pathlib.Path(folder) / "out").exists())
+
+
+class ShellCommandOverheadCleanupTests(unittest.TestCase):
+    def test_a_failed_run_closes_the_fixture_server_and_stops_its_thread(self) -> None:
+        import http.server
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            before, threads = open_fd_count(), set(threading.enumerate())
+            real_close = http.server.ThreadingHTTPServer.server_close
+            with mock.patch.object(http.server.ThreadingHTTPServer, "server_close", autospec=True, side_effect=real_close) as server_close:
+                self.assertEqual(run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0"), 1)
+            self.assertEqual(server_close.call_count, 1)
+            self.assertEqual(open_fd_count(), before)
+            self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())["code"], 3)
+
+    def test_a_binary_that_cannot_run_stops_the_fixture(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            binary.chmod(0o644)
+            before, threads = open_fd_count(), set(threading.enumerate())
+            with self.assertRaises(PermissionError):
+                run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0")
+            self.assertEqual(set(threading.enumerate()) - threads, set())
+            self.assertEqual(open_fd_count(), before)
+
+    def test_a_timeout_survives_an_fx_group_that_is_already_gone(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
+            with mock.patch.object(os, "killpg", side_effect=ProcessLookupError):
+                code = run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0", "--timeout", "1")
+            self.assertEqual(code, 1)
+            report = json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text())
+            self.assertEqual((report["code"], report["timed_out"]), (-9, True))
+
+
 if __name__ == "__main__":
     unittest.main()

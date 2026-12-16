@@ -1112,6 +1112,28 @@ test("a prompt's signal cancels its own turn, whether it runs or waits, and neve
   await agent.close();
 });
 
+// An abort withdraws a prompt only before its send begins. After that, the
+// abort sends a cancel and the prompt can still be stored, then cancelled, as
+// "a backed cancel displaces a pending opener ..." shows.
+if (durabilityKind === "memory") {
+  test("the docs of a prompt's signal name its send, not its store, as the point an abort withdraws it before", async () => {
+    const docs = {
+      "README.md": await readFile(new URL("../README.md", import.meta.url), "utf8"),
+      "types/libfx.d.cts": await readFile(new URL("../types/libfx.d.cts", import.meta.url), "utf8"),
+      "durable.js": await readFile(new URL("../durable.js", import.meta.url), "utf8"),
+    };
+    const points = [];
+    for (const [name, text] of Object.entries(docs)) {
+      const prose = text.replace(/\n\s*(?:\*|\/\/)?\s*/g, " ");
+      for (const [, point] of prose.matchAll(/signal`? abort(?:s|ed) before ([^.,:;]+)/g)) points.push(`${name}: ${point}`);
+    }
+    assert.ok(points.length >= 5, `the docs state the rule in each place: ${JSON.stringify(points)}`);
+    assert.deepEqual(points.filter((point) => !/\bsend/.test(point)), [], "each doc names the send");
+    const [, acceptedDoc] = /\/\*\*((?:(?!\*\/)[^])*)\*\/\s*export interface FxAccepted\b/.exec(docs["types/libfx.d.cts"]);
+    assert.doesNotMatch(acceptedDoc, /stored/, "`accepted` also resolves for a prompt never stored, and for `session.resume()`");
+  });
+}
+
 if (durabilityKind === "memory") {
   test("a write that fails for a reason other than a takeover is retried", async () => {
     const durability = memory({ maxDurationMs: 1, reserveMs: 0 });
@@ -2099,6 +2121,88 @@ test("a prompt and a steer read each block once, toJSON included, so the log hol
   }
 });
 
+test("a prompt and a steer call each block's toJSON() once, as JSON.stringify does, and refuse image data JSON would drop", async () => {
+  const { agent } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const entries = async () => (await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read()).map(({ entry }) => entry);
+    const inputOf = async (id) => (await entries()).find((entry) => entry.k === "input" && entry.messageId === id)?.input;
+    const named = { type: "image", mimeType: "image/png", data: { sha256: pngName } };
+    const sends = {
+      prompt: (input, messageId) => session.prompt(input, { messageId }).result,
+      steer: (input, messageId) => session.steer(input, { messageId }),
+    };
+    for (const [kind, send] of Object.entries(sends)) {
+      const refusal = (error) => error instanceof TypeError && error.message === `a durable ${kind} carries image data as a base64 string`;
+      const refuses = async (input) => assert.rejects(async () => send(input), refusal);
+
+      // A toJSON() that returns its own block is called once; JSON leaves
+      // the function out of what it writes.
+      let selfCalls = 0;
+      const self = { ...image, toJSON() { selfCalls += 1; return selfCalls === 1 ? this : { type: "text", text: "second call" }; } };
+      await send([self], `${kind}-self`);
+      assert.equal(selfCalls, 1, "a toJSON() returning its block is called once");
+      assert.deepEqual(await inputOf(`${kind}-self`), [named]);
+
+      // The object a toJSON() returns is written as JSON writes it, so its
+      // own toJSON() is never called.
+      const nested = { type: "text", text: "t", toJSON: () => ({ type: "text", text: "outer", toJSON: () => image }) };
+      await send([nested], `${kind}-nested`);
+      assert.deepEqual(await inputOf(`${kind}-nested`), JSON.parse(JSON.stringify([nested])));
+      assert.deepEqual(await inputOf(`${kind}-nested`), [{ type: "text", text: "outer" }]);
+
+      // A toJSON getter is read once: a function a later read returns is
+      // never called.
+      let toJSONReads = 0;
+      const shifting = { type: "text", text: "t", get toJSON() { toJSONReads += 1; return toJSONReads === 1 ? undefined : () => image; } };
+      await send([shifting], `${kind}-to-json-getter`);
+      assert.equal(toJSONReads, 1, "a toJSON getter is read once");
+      assert.deepEqual(await inputOf(`${kind}-to-json-getter`), [{ type: "text", text: "t" }]);
+
+      // A function block's toJSON() is called, as JSON calls it, and the
+      // image it returns is checked.
+      await refuses([Object.assign(() => {}, { toJSON: () => ({ type: "image", mimeType: "image/png", data: () => {} }) })]);
+      // A type that JSON writes as "image" makes an image block, and data
+      // that JSON would drop is refused, not left out.
+      await refuses([{ type: { toJSON: () => "image" }, mimeType: "image/png", data: () => {} }]);
+      await refuses([{ type: "image", mimeType: "image/png", data: Symbol("bytes") }]);
+      await refuses([{ type: "image", mimeType: "image/png", data: { toJSON: () => undefined } }]);
+    }
+  } finally {
+    await agent.close();
+  }
+});
+
+test("a steer reads its input's length once, so the log holds the blocks that were checked", async () => {
+  const { agent } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    // An array whose length reads `first`, then `later` on every read after.
+    const shifting = (first, later) => {
+      const reads = { count: 0 };
+      const input = new Proxy([{ type: "text", text: "s" }], {
+        get(target, key, receiver) {
+          if (key !== "length") return Reflect.get(target, key, receiver);
+          reads.count += 1;
+          return reads.count === 1 ? first : later;
+        },
+      });
+      return { reads, input };
+    };
+    const shrinking = shifting(1, 0);
+    await session.steer(shrinking.input, { messageId: "s-shrinking" });
+    assert.equal(shrinking.reads.count, 1, "the steer's length is read once");
+    const entries = await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    const inputOf = (id) => entries.find(({ entry }) => entry.k === "input" && entry.messageId === id)?.entry.input;
+    assert.deepEqual(inputOf("s-shrinking"), [{ type: "text", text: "s" }], "the log holds the block that was checked, not an empty steer");
+    const growing = shifting(0, 1);
+    await assert.rejects(session.steer(growing.input), /^TypeError: steer input must be a non-empty string or array of content blocks$/);
+    assert.equal(growing.reads.count, 1);
+  } finally {
+    await agent.close();
+  }
+});
+
 // The durability with a faulty image store: with `fault.lose`, every image
 // reads back as missing; with `fault.corrupt`, every image reads back with
 // its last byte changed; `fault.failWrites` fails that many image writes;
@@ -2765,6 +2869,33 @@ function watchedSignal() {
   return { controller, signal, letGo };
 }
 
+// An AbortSignal whose removeEventListener throws; `removing` resolves at its
+// first call, and `abort()` aborts the signal.
+function brokenSignal() {
+  const signal = Object.assign(new EventTarget(), { aborted: false });
+  let removingNow;
+  const removing = new Promise((resolve) => { removingNow = resolve; });
+  signal.removeEventListener = () => {
+    removingNow();
+    throw new Error("the signal broke");
+  };
+  const abort = () => {
+    signal.aborted = true;
+    signal.dispatchEvent(new Event("abort"));
+  };
+  return { signal, removing, abort };
+}
+
+// Whether a prompt in this process waits to hear that turn `messageId` of
+// session `sessionId` on `durability`'s store ended. A memory() store is its
+// backend, which memory() makes once.
+function waitsForTurnEnd(durability, sessionId, messageId) {
+  const registry = globalThis[Symbol.for("libfx.turnEndWatchers")];
+  const key = JSON.stringify([sessionId, messageId]);
+  const stores = durabilityKind === "memory" ? [registry.unnamed.get(durability.create())] : [...registry.named.values()];
+  return stores.some((entries) => entries?.has(key) === true);
+}
+
 // A memory() durability whose backend a test can change, with each session
 // log it opens passed through `wrap`.
 function changedMemory(wrap = (log) => log) {
@@ -2787,8 +2918,7 @@ test("a signal whose removeEventListener throws stops no worker, and the other p
   const session = agent.session();
   const held = holdStep("kappa-1");
   try {
-    const broken = Object.assign(new EventTarget(), { aborted: false });
-    broken.removeEventListener = () => { throw new Error("the signal broke"); };
+    const { signal: broken } = brokenSignal();
     await session.prompt("kappa", { messageId: "turn-k", signal: broken }).accepted;
     await held.holding;
     // The same turn, retried with a signal that works.
@@ -2802,6 +2932,34 @@ test("a signal whose removeEventListener throws stops no worker, and the other p
     held.release();
     await agent.close();
   }
+});
+
+test("a signal whose removeEventListener throws still cancels its running turn, and its prompt waits for nothing after", async () => {
+  const durability = await durabilityFor();
+  const agent = createAgent({ durability });
+  const held = holdStep("brokenabort-1");
+  try {
+    const id = await agent.newSessionId();
+    const broken = brokenSignal();
+    const turn = agent.session(id).prompt("brokenabort", { messageId: "turn-ba", signal: broken.signal });
+    await held.holding;
+    assert.equal(waitsForTurnEnd(durability, id, "turn-ba"), true, "the running turn's prompt waits for its end");
+    broken.abort();
+    assert.equal(waitsForTurnEnd(durability, id, "turn-ba"), false, "the aborted prompt waits for nothing");
+    assert.equal((await turn.result).stopReason, "cancelled");
+  } finally {
+    held.release();
+    await agent.close();
+  }
+});
+
+test("an image prompt whose signal's removeEventListener throws is stored and runs", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  const turn = agent.session().prompt([{ type: "text", text: "look" }, imageOf(41)], { signal: brokenSignal().signal });
+  await turn.accepted;
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image"]);
+  await agent.close();
 });
 
 test("a retried prompt whose turn already ended lets its signal go, though nobody reads it", async () => {
@@ -2830,6 +2988,19 @@ if (durabilityKind === "memory") {
     await letGo;
     controller.abort();
     assert.equal(sent.length, 1, "the abort sent nothing");
+    await agent.close();
+  });
+
+  test("a prompt whose send fails waits for nothing after, though its signal's removeEventListener throws", async () => {
+    const { durability, backend } = changedMemory();
+    const agent = createAgent({ durability });
+    backend.queue.send = async () => { throw new Error("the queue is down"); };
+    const id = await agent.newSessionId();
+    const broken = brokenSignal();
+    const turn = agent.session(id).prompt("omicron", { messageId: "turn-o", signal: broken.signal });
+    await assert.rejects(turn.accepted, /the queue is down/);
+    await broken.removing;
+    assert.equal(waitsForTurnEnd(durability, id, "turn-o"), false, "the failed prompt waits for no turn's end");
     await agent.close();
   });
 

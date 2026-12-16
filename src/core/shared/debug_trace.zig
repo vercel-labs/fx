@@ -33,6 +33,10 @@ pub const TraceContext = struct {
     /// The chat whose work this is, which `/trace` attributes its records to
     /// (`diagnostics.openChat`); 0 when the caller names none.
     chat: u64 = 0,
+    /// Which send of its request a model request is, counted as the status
+    /// line counts tries (`RequestRecovery.tryNumber`); 0 for a request that
+    /// is not a turn's own.
+    try_number: u16 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
