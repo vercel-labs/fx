@@ -1045,7 +1045,12 @@ while :; do sleep 1; done
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
       await expectRowsUnchanged(session, pattern, shownRows, scrollback);
       expect(await scrollback()).not.toContain("● grep_files");
-      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const finalTrace = readTrace(tracePath);
+      expect(finalTrace).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const heldTraceLines = finalTrace
+        .split("\n")
+        .filter((line) => line.includes("retained detached worker events reason=test_authoritative_start_held"));
+      expect(heldTraceLines.length).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
