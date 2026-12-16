@@ -1301,12 +1301,12 @@ test "a path below a chain of links through files resolves up to the hop limit a
     // Each link leads through the next one and the last through `plain`, so the system
     // fails on the file, not on the loop limit, and every link costs fx one hop.
     for ([_]usize{ max_symlink_hops_below_non_folder, max_symlink_hops_below_non_folder + 1 }) |links| {
-        const prefix = try std.fmt.allocPrint(arena, "chain{d}_", .{links});
+        const prefix = try arena.print("chain{d}_", .{links});
         for (0..links) |index| {
-            const next = if (index + 1 == links) "plain/x" else try std.fmt.allocPrint(arena, "{s}{d}/x", .{ prefix, index + 1 });
-            try tmp.dir.symLink(io, next, try std.fmt.allocPrint(arena, "{s}{d}", .{ prefix, index }), .{});
+            const next = if (index + 1 == links) "plain/x" else try arena.print("{s}{d}/x", .{ prefix, index + 1 });
+            try tmp.dir.symLink(io, next, try arena.print("{s}{d}", .{ prefix, index }), .{});
         }
-        const written = try std.fmt.allocPrint(arena, "{s}/{s}0/AGENTS.md", .{ root, prefix });
+        const written = try arena.print("{s}/{s}0/AGENTS.md", .{ root, prefix });
         const resolved = resolveBelowNonFolder(arena, written);
         if (links > max_symlink_hops_below_non_folder) {
             try std.testing.expectError(error.SymLinkLoop, resolved);
