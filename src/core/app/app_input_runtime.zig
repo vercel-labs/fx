@@ -29346,3 +29346,24 @@ test "a bracketed paste that starts while a legacy mouse report waits for its by
         try std.testing.expect(app.agent().approval_prompt.isActive());
     }
 }
+
+test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {
+    const alloc = std.testing.allocator;
+    const Case = struct { bytes: []const u8, draft: []const u8 };
+    const cases = [_]Case{
+        // Column 251, then a row byte that would be Backspace or `d` after an Esc.
+        .{ .bytes = "\x1b[M \x1b\x7f", .draft = "abc def" },
+        .{ .bytes = "\x1b[M \x1bd", .draft = "abc def" },
+        // Row 251, then a typed `d`.
+        .{ .bytes = "\x1b[M !\x1bd", .draft = "abc defd" },
+    };
+    for (cases) |case| {
+        errdefer std.log.err("bytes={f}", .{std.ascii.hexEscape(case.bytes, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "abc def");
+        try feedRoutingBytes(&app, case.bytes);
+        try std.testing.expectEqualStrings(case.draft, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    }
+}

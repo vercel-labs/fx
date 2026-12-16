@@ -295,6 +295,16 @@ fn setBaseEscapeStage(stage: *u8, base: u8) void {
     stage.* = (stage.* & escape_meta_mask) | base;
 }
 
+/// Whether a legacy (X10) mouse report waits for its button byte.
+pub fn isLegacyX10ButtonStage(stage: u8) bool {
+    return baseEscapeStage(stage) == legacy_x10_button_stage;
+}
+
+/// Whether a legacy (X10) mouse report waits for its row byte, its last.
+pub fn isLegacyX10RowStage(stage: u8) bool {
+    return baseEscapeStage(stage) == legacy_x10_row_stage;
+}
+
 pub fn isLegacyX10PayloadStage(stage: u8) bool {
     return switch (baseEscapeStage(stage)) {
         legacy_x10_button_stage,

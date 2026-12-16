@@ -20,6 +20,11 @@ pub const Decoder = struct {
     started_ms: i64 = 0,
     cancel_pending: bool = false,
     late_marker: LateMarker = .{},
+    /// A legacy mouse report whose column or row byte was an Esc, which the
+    /// next byte decides (`feedAfterX10Escape`).
+    x10_escape: X10Escape = .none,
+
+    const X10Escape = enum { none, column, row };
 
     /// The rest of a bracketed paste's start marker that comes after its
     /// start ended at the escape timeout. A slow link splits the marker at
@@ -114,6 +119,9 @@ pub const Decoder = struct {
         if (self.stage == 0 and self.late_marker.next != null) {
             if (self.feedLateMarker(byte, context.now_ms, &ingress)) return ingress;
         }
+        if (self.x10_escape != .none) {
+            if (self.feedAfterX10Escape(byte, context, &ingress)) return ingress;
+        }
 
         if (byte == 0x1b and self.stage == 0) {
             self.beginEscape(context.now_ms, context.cancel_pending);
@@ -150,14 +158,25 @@ pub const Decoder = struct {
             return ingress;
         }
 
-        // A legacy mouse report's bytes are 32 or more, so an Esc in one
+        // A legacy mouse report's button byte is 32 or more, so an Esc there
         // starts a new sequence, such as a paste's start marker. A column or
-        // row of 251 wraps to 27, the Esc byte, and that report is lost: fx
-        // asks for SGR reports, and only a terminal without them sends these.
+        // row of 251 wraps to 27, the Esc byte, so there the next byte
+        // decides (`feedAfterX10Escape`).
         if (byte == 0x1b and escape_parser.isLegacyX10PayloadStage(self.stage)) {
-            debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
-            self.beginEscape(context.now_ms, context.cancel_pending);
-            ingress.discarded = .before_byte;
+            if (escape_parser.isLegacyX10ButtonStage(self.stage)) {
+                debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
+                self.beginEscape(context.now_ms, context.cancel_pending);
+                ingress.discarded = .before_byte;
+                return ingress;
+            }
+            if (escape_parser.isLegacyX10RowStage(self.stage)) {
+                self.x10_escape = .row;
+            } else {
+                var no_chord: ?shortcut_rules.Chord = null;
+                _ = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, byte, &no_chord);
+                self.x10_escape = .column;
+            }
+            self.started_ms = context.now_ms;
             return ingress;
         }
 
@@ -272,6 +291,13 @@ pub const Decoder = struct {
             return ingress;
         }
 
+        // An Esc as the row byte, with nothing after it: the report is whole.
+        if (self.x10_escape == .row) {
+            self.finishX10ReportWithEscapeRow(&ingress);
+            return ingress;
+        }
+        self.x10_escape = .none;
+
         if (escape_parser.beginMouseReportDiscard(
             &self.stage,
             &self.param,
@@ -303,6 +329,40 @@ pub const Decoder = struct {
         self.late_marker = LateMarker.open(0, now_ms);
         appendAction(&ingress, .escape, was_cancel_pending, null);
         return ingress;
+    }
+
+    /// Decides the Esc a legacy mouse report took as its column or row byte.
+    /// Followed by `[`, it starts a new sequence, such as a paste's start
+    /// marker, and the report ends. Otherwise it was the report's byte, for
+    /// a column or row of 251: an Esc column takes `byte` as the row, and an
+    /// Esc row ends the report and `byte` decodes as the next key. Returns
+    /// whether it decoded `byte`; otherwise `byte` decodes as usual.
+    fn feedAfterX10Escape(self: *Decoder, byte: u8, context: input_action.TerminalDecodeContext, ingress: *input_action.TerminalInputIngress) bool {
+        const which = self.x10_escape;
+        self.x10_escape = .none;
+        if (byte == '[') {
+            debug_trace.logf("input", "discard pending mouse report reason=escape", .{});
+            self.beginEscape(context.now_ms, context.cancel_pending);
+            ingress.discarded = .before_byte;
+            return false;
+        }
+        switch (which) {
+            .none => unreachable,
+            .column => return false,
+            .row => {
+                self.finishX10ReportWithEscapeRow(ingress);
+                ingress.replay_byte_after_routing = byte;
+                return true;
+            },
+        }
+    }
+
+    fn finishX10ReportWithEscapeRow(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        self.x10_escape = .none;
+        var no_chord: ?shortcut_rules.Chord = null;
+        const action = escape_parser.consumeKeyReport(&self.stage, &self.param, &self.param2, &self.mouse, 0x1b, &no_chord) orelse .ignore;
+        self.finishEscape();
+        appendAction(ingress, action, false, null);
     }
 
     /// Feeds `byte` to an open `LateMarker` window. Returns whether the
