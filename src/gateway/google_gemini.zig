@@ -15,6 +15,7 @@ const google_oauth = @import("../core/auth/google_oauth.zig");
 const google_plan_pause = @import("../core/auth/google_plan_pause.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
@@ -62,8 +63,14 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
-    .fixed_efforts_fn = google_gemini_models.fixedEfforts,
+    .fixed_efforts_fn = fixedEfforts,
 };
+
+/// The thinking levels Google's table fixes for `model`
+/// (`google_gemini_models.fixedEfforts`).
+fn fixedEfforts(_: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions {
+    return .fromSlice(google_gemini_models.fixedEfforts(model));
+}
 
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Gemini.

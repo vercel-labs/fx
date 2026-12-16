@@ -78,12 +78,42 @@
 #                         malformed                              Translated
 #   waits                 a steer waits for the catalog          NeverWaits
 #
+# TalkerCustom.tla models the endpoint, credential, model, and effort fields
+# of a request on a custom connection. custom-design.cfg and
+# custom-design-two.cfg are the design, where the route reads the levels the
+# connection's settings declare and the attempt checks the binding in the
+# settings file again before it sends, and must pass. custom-current.cfg and
+# custom-current-named.cfg are the route before it, which read levels only
+# from the catalog, custom-current-binding.cfg sends on a changed binding,
+# and custom-design-wait.cfg waits for the catalog; each breaks the rule it
+# names. Each custom-mutant-*.cfg plants one defect:
+#
+#   first-declared        the default is the first level the
+#                         settings name                          UnrankedOmits
+#   named-unchecked       a level the model does not declare is
+#                         asked for                              NoEffortRefusal
+#   inherits-main-effort  an unset effort sends the main
+#                         agent's                                LowestAtOnce
+#   auto-lowest           auto sends the lowest level            AutoOmits
+#   foreign-entry         the route reads the AI Gateway entry   ModelRule
+#   other-endpoint        the request goes to AI Gateway         OnBinding
+#   drops-header          the request drops the extra headers    CredentialsKept
+#   talker-probes         the route asks for the model list      NoDiscoveryWhenOff
+#   changed-silent        a changed binding gives no event       RefusalFallsBack
+#   resend                a failed request is sent again         OneWire
+#   clarify-malformed     an ask_user_question call reads as
+#                         malformed                              Translated
+#   main-takes-talker     the main request takes the Talker's
+#                         effort                                 MainKeepsOwn
+#
 # bun tests/tla/drivers/talker/driver.ts walks the real attempts and live
 # steering along the design's state graph,
 # bun tests/tla/drivers/talker/connection.ts walks the real routes and
-# attempts on the Codex and Grok serializers along TalkerConnection.tla, and
+# attempts on the Codex and Grok serializers along TalkerConnection.tla,
 # bun tests/tla/drivers/talker/google.ts walks them on the real Google
-# adapter, over loopback HTTP, along TalkerGoogle.tla.
+# adapter, over loopback HTTP, along TalkerGoogle.tla, and
+# bun tests/tla/drivers/talker/custom.ts walks them on a real custom
+# connection, over loopback HTTP, along TalkerCustom.tla.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -146,4 +176,23 @@ TalkerGoogle google-mutant-refresh TokensBySignIn
 TalkerGoogle google-mutant-clarify-malformed Translated
 TalkerGoogle google-mutant-waits NeverWaits
 TalkerGoogle google-simulate simulate -simulate num=20000 -depth 30 -seed 1
+TalkerCustom custom-design -
+TalkerCustom custom-design-two -
+TalkerCustom custom-current LowestAtOnce
+TalkerCustom custom-current-named NoEffortRefusal
+TalkerCustom custom-current-binding BindingAtSend
+TalkerCustom custom-design-wait NeverWaits
+TalkerCustom custom-mutant-first-declared UnrankedOmits
+TalkerCustom custom-mutant-named-unchecked NoEffortRefusal
+TalkerCustom custom-mutant-inherits-main-effort LowestAtOnce
+TalkerCustom custom-mutant-auto-lowest AutoOmits
+TalkerCustom custom-mutant-foreign-entry ModelRule
+TalkerCustom custom-mutant-other-endpoint OnBinding
+TalkerCustom custom-mutant-drops-header CredentialsKept
+TalkerCustom custom-mutant-talker-probes NoDiscoveryWhenOff
+TalkerCustom custom-mutant-changed-silent RefusalFallsBack
+TalkerCustom custom-mutant-resend OneWire
+TalkerCustom custom-mutant-clarify-malformed Translated
+TalkerCustom custom-mutant-main-takes-talker MainKeepsOwn
+TalkerCustom custom-simulate simulate -simulate num=20000 -depth 30 -seed 1
 VERDICTS
