@@ -1,5 +1,6 @@
 const std = @import("std");
 const text_utils = @import("../../../shared/text_utils.zig");
+const debug_trace = @import("../../../shared/debug_trace.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -1211,6 +1212,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .turn_handed_off = turnHandedOff,
             .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
@@ -1667,6 +1669,12 @@ pub const FakeAgentRuntimeDeps = struct {
         self.finalized_disposition = disposition;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
+    }
+
+    fn turnHandedOff(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.steering_worker) |worker| return worker.handedOff(turn_id);
+        return self.steering_handoff and self.steering_take_count >= self.steering_take_at;
     }
 
     fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {
@@ -2333,14 +2341,14 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
-    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.rejected_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.rejected_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("rejected:{s}", .{call.name});
     }
 
-    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.failed_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.failed_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));

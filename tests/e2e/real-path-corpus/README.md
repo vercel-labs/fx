@@ -9,6 +9,8 @@ A case runs once per split, and a case that sets `sameAcrossSplits` must draw th
 
 ## Run it
 
+The cases run only on Linux: the drivers read process state and memory peaks from `/proc`. On another system the runner says so and exits 2; use a Linux machine or container. `--list`, `--check-map`, and `--select` work everywhere.
+
 Build first, then run from the repository root:
 
 ```bash
@@ -38,7 +40,7 @@ Model replies come from a fake gateway (`lib/gateway.ts`): each part is its own 
 
 `.github/workflows/real-path-corpus.yml` runs only the cases that cover a file a pull request changes: each case lists its files in `covers`. A change to a file in `SHARED_FILES` (`lib/case.ts`), such as the corpus, its helpers, or the replay, runs every case. Every push to `main` runs every case. `--check-map` fails when a glob matches no file, so a move or a rename cannot leave a case behind.
 
-A case of a bug that is still open on `main` sets `openBug`. It fails as expected until the fix lands, and CI leaves it out. When the fix lands, remove `openBug` in the same pull request.
+A case of a bug that is still open on `main` sets `openBug`. It fails as expected until the fix lands, and CI leaves it out: `--select` and `--changed-from` never take it. Name it with `--cases` to run it. When the fix lands, remove `openBug` in the same pull request.
 
 ## Add a case
 

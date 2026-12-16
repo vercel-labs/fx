@@ -1517,14 +1517,15 @@ pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     return false;
 }
 
-/// Whether `execution` is written as schema 11, 12, 13 or 14, with context
-/// notes (D93), a saved runtime context (D94), a toolbox record (D103) or a
-/// saved turn effort (D106), which an fx from before them rejects. A journal
-/// event, checkpoint, or snapshot that holds one says so
-/// in its own version, so an older reader reports a newer format instead of
-/// a corrupt one. Matches the choice in `writeExecutionMemoryJsonFrom`.
+/// Whether `execution` is written as schema 11, 12, 13, 14 or 15, with
+/// context notes (D93), a saved runtime context (D94), a toolbox record
+/// (D103), a saved turn effort (D106) or saved rules (D93), which an fx from
+/// before them rejects. A journal event, checkpoint, or snapshot that holds
+/// one says so in its own version, so an older reader reports a newer format
+/// instead of a corrupt one. Matches the choice in
+/// `writeExecutionMemoryJsonFrom`.
 pub fn executionUsesNotesSchema(execution: session.ExecutionMemory) bool {
-    return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution);
+    return execution.runtime_context != null or execution.context_notes.len > 0 or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null;
 }
 
 pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
@@ -1533,6 +1534,15 @@ pub fn turnUsesNotesSchema(turn: session.HistoryTurn) bool {
         .interrupted => |entry| executionUsesNotesSchema(entry.execution),
         .compacted_summary => false,
     };
+}
+
+/// Whether `turn` is written with `steering_handoff`, which an fx from
+/// before handoffs rejects. A journal event or checkpoint that holds one says
+/// so in its own version, so an older reader reports a newer format instead
+/// of a corrupt one. A v2 session log keeps it in an item older fx skips
+/// instead (`session_adapter.zig` `steering_handoff_type`).
+pub fn turnHasSteeringHandoff(turn: session.HistoryTurn) bool {
+    return turn == .interrupted and turn.interrupted.steering_handoff;
 }
 
 pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) bool {
@@ -1742,6 +1752,7 @@ noinline fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn
             try writer.writeByte(']');
             try writer.writeAll(",\"terminal_reason\":");
             try writeJsonString(writer, @tagName(entry.terminal_reason));
+            if (entry.steering_handoff) try writer.writeAll(",\"steering_handoff\":true");
             if (entry.cancellation_origin == .compaction) {
                 try writer.writeAll(",\"cancellation_origin\":\"compaction\"");
             }
@@ -1921,6 +1932,7 @@ pub fn parseHistoryTurnWithImages(
             has_presentation,
             has_terminal_reason,
             has_cancellation_origin,
+            source.get("steering_handoff") != null,
         );
         const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
         errdefer session.freeUserTurn(alloc, user);
@@ -1937,6 +1949,8 @@ pub fn parseHistoryTurnWithImages(
             try parseInterruptedTerminalReason(object, "terminal_reason")
         else
             types.InterruptedTerminalReason.cancelled;
+        const steering_handoff = object.get("steering_handoff") != null and try requireBool(object, "steering_handoff");
+        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return error.InvalidSessionFormat;
         const cancellation_origin: types.CancellationOrigin = if (has_cancellation_origin)
             std.meta.stringToEnum(types.CancellationOrigin, try requireString(object, "cancellation_origin")) orelse
                 return error.InvalidSessionFormat
@@ -1973,6 +1987,7 @@ pub fn parseHistoryTurnWithImages(
             .cancelled_command = cancelled_command,
             .terminal_reason = terminal_reason,
             .cancellation_origin = cancellation_origin,
+            .steering_handoff = steering_handoff,
         } };
     }
     return error.InvalidSessionFormat;
@@ -2801,18 +2816,22 @@ noinline fn writeExecutionMemoryJsonFrom(
 ) !void {
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
     // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
-    // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103) and
-    // version 14 `turn_effort` and `effort_update` (D106). Only an execution
-    // that has them uses them, so one without keeps version 10 and its exact
-    // bytes; an older fx rejects each version as it rejects every newer
-    // version.
-    const with_effort = format == .durable and executionHasEffort(execution);
+    // (D94), version 13 `toolbox_menu` and `toolbox_noted` (D103), version
+    // 14 `turn_effort` and `effort_update` (D106) and version 15
+    // `sent_rules` (D93). Only an execution that has them uses them, so one
+    // without keeps version 10 and its exact bytes; an older fx rejects each
+    // version as it rejects every newer version.
+    const with_rules = format == .durable and execution.sent_rules != null;
+    // Whether the effort keys are written: version 15 names them too.
+    const with_effort = format == .durable and (executionHasEffort(execution) or with_rules);
     // Whether the toolbox keys are written: version 14 names them too.
     const with_toolbox = format == .durable and (executionHasToolbox(execution) or with_effort);
     // Whether the `runtime_context` key is written: versions 13 and 14 name
     // it too.
     const with_runtime_context = format == .durable and (execution.runtime_context != null or with_toolbox);
-    try writer.writeAll(if (with_effort)
+    try writer.writeAll(if (with_rules)
+        "{\"schema_version\":15,\"tool_steps\":["
+    else if (with_effort)
         "{\"schema_version\":14,\"tool_steps\":["
     else if (with_toolbox)
         "{\"schema_version\":13,\"tool_steps\":["
@@ -2864,6 +2883,7 @@ noinline fn writeExecutionMemoryJsonFrom(
         try writeToolboxRecords(writer, execution, format);
     }
     if (with_effort) try writeTurnEffort(writer, execution);
+    if (with_rules) try writeSentRules(writer, execution.sent_rules.?, format);
     if (format == .durable) {
         try writer.writeAll(if (with_runtime_context) ",\"turn_summary\":" else "],\"turn_summary\":");
         if (execution.turn_summary) |summary| {
@@ -2894,6 +2914,24 @@ fn writeTurnEffort(writer: *std.Io.Writer, execution: session.ExecutionMemory) !
     if (execution.turn_effort) |*effort| try text_utils.writeJsonCompact(effort.label(), writer) else try writer.writeAll("null");
     try writer.writeAll(",\"effort_update\":");
     if (execution.effort_update) |*update| try text_utils.writeJsonCompact(update.label(), writer) else try writer.writeAll("null");
+}
+
+/// Whole in every delta too, like the toolbox records.
+fn writeSentRules(writer: *std.Io.Writer, saved: types.SavedSentRules, format: ExecutionMemoryJsonFormat) !void {
+    try writer.writeAll(",\"sent_rules\":{\"workspace_root\":");
+    try writeExecutionBytes(writer, saved.workspace_root, format);
+    try writer.writeAll(",\"instructions\":");
+    try writeExecutionBytes(writer, saved.instructions, format);
+    try writer.writeAll(",\"copies\":[");
+    for (saved.copies, 0..) |copy, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"path\":");
+        try writeExecutionBytes(writer, copy.path, format);
+        try writer.print(",\"stamp\":{d},\"text\":", .{copy.stamp});
+        try writeOptionalExecutionBytes(writer, copy.text, format);
+        try writer.print(",\"seeded\":{}}}", .{copy.seeded});
+    }
+    try writer.print("],\"compaction_count\":{d}}}", .{saved.compaction_count});
 }
 
 fn writeOptionalRuntimeContext(writer: *std.Io.Writer, texts: ?[]const []u8, format: ExecutionMemoryJsonFormat) !void {
@@ -3035,7 +3073,7 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
 }
 
 fn hasDurableExecutionMemory(execution: session.ExecutionMemory) bool {
-    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null or executionHasToolbox(execution) or executionHasEffort(execution);
+    return !execution.isEmpty() or execution.turn_summary != null or execution.runtime_context != null or executionHasToolbox(execution) or executionHasEffort(execution) or execution.sent_rules != null;
 }
 
 fn writeTurnSummary(writer: *std.Io.Writer, summary: types.TurnSummary) !void {
@@ -3572,6 +3610,7 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         12 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "turn_summary" }),
         13 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_summary" }),
         14 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "turn_summary" }),
+        15 => try exactObject(value, &.{ "schema_version", "tool_steps", "files", "steering", "context_notes", "runtime_context", "toolbox_menu", "toolbox_noted", "turn_effort", "effort_update", "sent_rules", "turn_summary" }),
         else => return error.InvalidSessionFormat,
     };
     const tool_steps = try parseToolSteps(
@@ -3610,6 +3649,9 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
     const effort_update: ?types.ReasoningEffort = if (object.get("effort_update")) |label| try parseOptionalTurnEffort(label) else null;
     // Version 14 is written only for a turn that saved an effort.
     if (schema_version == 14 and turn_effort == null and effort_update == null) return error.InvalidSessionFormat;
+    // Version 15 is written only for a turn that saved its rules.
+    const sent_rules: ?types.SavedSentRules = if (object.get("sent_rules")) |saved| try parseSentRules(alloc, saved) else null;
+    errdefer if (sent_rules) |saved| types.freeSavedSentRules(alloc, saved);
     const turn_summary = if (schema_version >= 5)
         try parseOptionalTurnSummary(object.get("turn_summary").?)
     else
@@ -3624,8 +3666,40 @@ fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: Im
         .toolbox_noted = toolbox_noted,
         .turn_effort = turn_effort,
         .effort_update = effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = turn_summary,
     };
+}
+
+/// Caller owns the result; free it with `types.freeSavedSentRules` (D93).
+fn parseSentRules(alloc: Allocator, value: std.json.Value) !types.SavedSentRules {
+    const object = try exactObject(value, &.{ "workspace_root", "instructions", "copies", "compaction_count" });
+    const workspace_root = try parseRequiredDurableBytes(alloc, object, "workspace_root");
+    errdefer alloc.free(workspace_root);
+    const instructions = try parseRequiredDurableBytes(alloc, object, "instructions");
+    errdefer alloc.free(instructions);
+    const list = object.get("copies").?;
+    if (list != .array) return error.InvalidSessionFormat;
+    const copies = try alloc.alloc(types.SavedRuleCopy, list.array.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |copy| {
+            alloc.free(copy.path);
+            if (copy.text) |text| alloc.free(text);
+        }
+        alloc.free(copies);
+    }
+    for (list.array.items, copies) |entry, *copy| {
+        const fields = try exactObject(entry, &.{ "path", "stamp", "text", "seeded" });
+        const path = try parseRequiredDurableBytes(alloc, fields, "path");
+        errdefer alloc.free(path);
+        const stamp = try requireU64(fields, "stamp");
+        const seeded = try requireBool(fields, "seeded");
+        const text = try parseOptionalDurableBytes(alloc, fields.get("text").?);
+        copy.* = .{ .path = path, .stamp = stamp, .text = text, .seeded = seeded };
+        initialized += 1;
+    }
+    return .{ .workspace_root = workspace_root, .instructions = instructions, .copies = copies, .compaction_count = try requireUsize(object, "compaction_count") };
 }
 
 /// A saved turn effort or update is one effort label, `auto` included, or
@@ -5049,8 +5123,9 @@ fn exactInterruptedHistoryObject(
     has_presentation: bool,
     has_terminal_reason: bool,
     has_cancellation_origin: bool,
+    has_steering_handoff: bool,
 ) !std.json.ObjectMap {
-    var keys: [9][]const u8 = undefined;
+    var keys: [10][]const u8 = undefined;
     keys[0] = "kind";
     keys[1] = "user";
     keys[2] = "assistant";
@@ -5067,6 +5142,10 @@ fn exactInterruptedHistoryObject(
     }
     if (has_terminal_reason) {
         keys[len] = "terminal_reason";
+        len += 1;
+    }
+    if (has_steering_handoff) {
+        keys[len] = "steering_handoff";
         len += 1;
     }
     if (has_cancellation_origin) {
@@ -6374,6 +6453,75 @@ test "execution memory codec writes a turn's effort only when the turn saved one
     }
 }
 
+test "a turn's sent rules round-trip at version 15, and a turn without them keeps its version (D93)" {
+    const alloc = std.testing.allocator;
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 9, .text = @constCast("sub \"rules\"\n") },
+    };
+    const rules: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("<project-rules>\nUse tabs.\n"), .copies = &copies, .compaction_count = 2 };
+    for ([_]?types.SavedSentRules{ rules, null }) |sent| {
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = @constCast("prompt") },
+            .assistant = @constCast("done"),
+            .execution = .{ .sent_rules = sent },
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        const version = if (sent != null) "\"schema_version\":15" else "\"schema_version\":10";
+        try std.testing.expect(std.mem.find(u8, encoded.written(), version) != null);
+        try std.testing.expectEqual(sent != null, std.mem.find(u8, encoded.written(), "\"sent_rules\"") != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        const kept = decoded.assistant.execution.sent_rules orelse {
+            try std.testing.expect(sent == null);
+            continue;
+        };
+        try std.testing.expectEqualStrings(rules.instructions, kept.instructions);
+        try std.testing.expectEqualStrings("/w", kept.workspace_root);
+        try std.testing.expectEqual(@as(usize, 2), kept.compaction_count);
+        try std.testing.expectEqual(@as(usize, 2), kept.copies.len);
+        try std.testing.expect(kept.copies[0].seeded and kept.copies[0].text == null);
+        try std.testing.expectEqualStrings("sub \"rules\"\n", kept.copies[1].text.?);
+        // A journal event or checkpoint that holds the turn says so in its own
+        // version.
+        try std.testing.expect(turnUsesNotesSchema(turn));
+    }
+
+    // An interrupted turn with nothing else saves its rules too.
+    const interrupted: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("prompt") },
+        .execution = .{ .sent_rules = rules },
+    } };
+    var interrupted_encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer interrupted_encoded.deinit();
+    try writeHistoryTurn(&interrupted_encoded.writer, interrupted);
+    try std.testing.expect(std.mem.find(u8, interrupted_encoded.written(), "\"sent_rules\":{\"workspace_root\":\"/w\"") != null);
+
+    // Only version 15 names them, with every key version 14 names.
+    const keys14 = "\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":null,\"effort_update\":null,";
+    const saved = "\"sent_rules\":{\"workspace_root\":\"/w\",\"instructions\":\"\",\"copies\":[],\"compaction_count\":0},";
+    for ([_]struct { json: []const u8, valid: bool }{
+        .{ .json = "{\"schema_version\":15," ++ keys14 ++ saved ++ "\"turn_summary\":null}", .valid = true },
+        .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"sent_rules\":null,\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":15," ++ keys14 ++ "\"turn_summary\":null}", .valid = false },
+        .{ .json = "{\"schema_version\":14,\"tool_steps\":[],\"files\":[],\"steering\":[],\"context_notes\":[],\"runtime_context\":null,\"toolbox_menu\":null,\"toolbox_noted\":null,\"turn_effort\":\"low\",\"effort_update\":null," ++ saved ++ "\"turn_summary\":null}", .valid = false },
+    }) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
+        defer parsed.deinit();
+        if (!case.valid) {
+            try std.testing.expectError(error.InvalidSessionFormat, parseExecutionMemory(alloc, parsed.value));
+            continue;
+        }
+        const execution = try parseExecutionMemory(alloc, parsed.value);
+        defer session.freeExecutionMemory(alloc, execution);
+        try std.testing.expectEqualStrings("", execution.sent_rules.?.instructions);
+    }
+}
+
 test "a turn with toolbox records and an effort round-trips at version 14; toolbox alone stays 13 (D103, D106)" {
     const alloc = std.testing.allocator;
     const effort = types.ReasoningEffort.literal;
@@ -6778,6 +6926,59 @@ test "durable cancellation provenance defaults old records and preserves ordinar
     defer out.deinit();
     try writeHistoryTurn(&out.writer, turn);
     try std.testing.expectEqualStrings(old[0 .. old.len - 1] ++ ",\"terminal_reason\":\"cancelled\"}", out.written());
+}
+
+test "journal and checkpoint history preserve a steering handoff" {
+    const alloc = std.testing.allocator;
+    const turn: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .assistant = @constCast("partial"),
+        .steering_handoff = true,
+    } };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeHistoryTurn(&out.writer, turn);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const decoded = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, decoded);
+    try std.testing.expect(decoded.interrupted.steering_handoff);
+    try std.testing.expectEqualStrings("partial", decoded.interrupted.assistant.?);
+}
+
+// From #6780's deep review (FXC-5049): only a cancelled turn with no tool in
+// flight can be a handoff, and the field is a boolean.
+test "a saved steering handoff that is not a boolean, ends a failed turn, or keeps a tool call is refused" {
+    const alloc = std.testing.allocator;
+    const handoff: session.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true };
+    var failed = handoff;
+    failed.terminal_reason = .failed;
+    var with_call = handoff;
+    with_call.tool_call = .{ .id = "call-1", .name = "read_file", .arguments_json = "{}" };
+    var not_bool: std.Io.Writer.Allocating = .init(alloc);
+    defer not_bool.deinit();
+    try writeHistoryTurn(&not_bool.writer, .{ .interrupted = handoff });
+    const written = not_bool.written();
+    const at = std.mem.find(u8, written, "\"steering_handoff\":true") orelse return error.TestExpectedField;
+    const text_value = try std.mem.concat(alloc, u8, &.{ written[0..at], "\"steering_handoff\":\"true\"", written[at + "\"steering_handoff\":true".len ..] });
+    defer alloc.free(text_value);
+
+    var cases: [3][]const u8 = undefined;
+    cases[0] = text_value;
+    var failed_out: std.Io.Writer.Allocating = .init(alloc);
+    defer failed_out.deinit();
+    try writeHistoryTurn(&failed_out.writer, .{ .interrupted = failed });
+    cases[1] = failed_out.written();
+    var call_out: std.Io.Writer.Allocating = .init(alloc);
+    defer call_out.deinit();
+    try writeHistoryTurn(&call_out.writer, .{ .interrupted = with_call });
+    cases[2] = call_out.written();
+    for (cases, 0..) |json, index| {
+        errdefer std.debug.print("case {d}: {s}\n", .{ index, json });
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, parsed.value));
+    }
 }
 
 test "durable cancellation provenance roundtrips and cleans allocation failures" {

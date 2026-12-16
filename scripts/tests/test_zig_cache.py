@@ -49,9 +49,9 @@ def runs_on_main(workflow: str) -> bool:
     workflow ends. GitHub runs a scheduled workflow and a workflow_run workflow
     on the default branch, so their github.ref is main. The triggers are read
     with trigger_blocks, so a trigger that YAML does not read as one, such as
-    `  push:#note`, raises instead of counting. A workflow with no on: line
-    does not run on main."""
-    if header_line("", "on").search(workflow) is None:
+    `  push:#note`, raises instead of counting, and so does a one-line value,
+    such as `on: push`. A workflow with no on: line does not run on main."""
+    if re.search(r"(?m)^on:", workflow) is None:
         return False
     return not {"push", "schedule", "workflow_run"}.isdisjoint(trigger_blocks(workflow))
 
@@ -456,6 +456,16 @@ class ZigCacheTests(unittest.TestCase):
         self.assertEqual([], macos_fill_problems(f"{on.replace('on:', 'on: # c', 1)}jobs:\n  unit:\n{job_text}"))
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             macos_fill_problems(f"{on}  'pull_request':\njobs:\n  unit:\n{job_text}")
+
+    def test_a_one_line_on_value_raises_instead_of_not_running_on_main(self) -> None:
+        # The deep review of #6760: once header_line refused a one-line
+        # value, `on: push` read as no on: line, so its workflow dropped out
+        # of the workflows main runs.
+        saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        for on in ("on: push", "on: [push, pull_request]", "on: push # main"):
+            with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "on: must be a block mapping"):
+                runs_on_main(f"{on}\n{saver}")
+        self.assertFalse(runs_on_main(saver))
 
     def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
         # The deep review of #6030: a `steps:` line in an env block scalar
