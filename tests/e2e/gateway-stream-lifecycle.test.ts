@@ -19938,7 +19938,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+  test("[dev-experiment:provider_usage] a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
     const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
     const tracePath = join(root.root, "trace.log");
     // The finish arrives and the body stays open, so fx is still draining it
@@ -19977,7 +19977,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+  test("[dev-experiment:provider_usage] a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
     const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
     try {
       setReplies([
