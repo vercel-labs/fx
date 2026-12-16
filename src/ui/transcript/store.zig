@@ -26,6 +26,7 @@ const shared_theme = @import("../../core/shared/theme.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
+const full_transcript_metadata = @import("../../core/output/full_transcript_metadata.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
@@ -1071,6 +1072,12 @@ fn appendFullOnlyNoticeAtomic(
     if (notice.of_stopped_turn) {
         if (stoppedTurnEnd(entries[0 .. entries.len - 1])) |end| {
             std.mem.rotate(TranscriptEntry, entries[end..], entries.len - 1 - end);
+            derived.noteMoved(&shadow.notebook, end);
+        }
+    } else if (std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) {
+        if (pendingLocalToolStart(self, entries[0 .. entries.len - 1])) |start| {
+            std.mem.rotate(TranscriptEntry, entries[start..], entries.len - 1 - start);
+            derived.noteMoved(&shadow.notebook, start);
         }
     }
     try pruneOrphanedCommandState(&shadow, alloc);
@@ -1108,6 +1115,42 @@ fn stoppedTurnEnd(entries: []const TranscriptEntry) ?usize {
 
 fn isTurnCancellation(entry: TranscriptEntry) bool {
     return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
+}
+
+/// The index of the first trailing unstarted local provisional `.tool_status`
+/// entry. A step's model-call notice sits immediately after its prose and
+/// before any pending tool headers that streamed during the same step.
+fn pendingLocalToolStart(
+    self: anytype,
+    entries: []const TranscriptEntry,
+) ?usize {
+    var first_pending: ?usize = null;
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        const raw = switch (entries[index]) {
+            .raw_bytes => |value| value,
+            else => break,
+        };
+        if (raw.class != .tool_status) break;
+        const detail = toolDetailForEntry(self, raw.id) orelse break;
+        if (!detail.streaming or detail.outcome != null or detail.provider_executed) break;
+        first_pending = index;
+    }
+    return first_pending;
+}
+
+fn toolDetailForEntry(self: anytype, entry_id: u32) ?*const ToolDetailRecord {
+    if (comptime @hasDecl(@TypeOf(self.*), "toolDetailForEntry")) {
+        return self.toolDetailForEntry(entry_id);
+    }
+    const details = self.notebook.tool_details.items;
+    var index = details.len;
+    while (index > 0) {
+        index -= 1;
+        if (details[index].entry_id == entry_id) return &details[index];
+    }
+    return null;
 }
 
 fn appendSemanticNoticeAtomicPinned(
@@ -1484,6 +1527,12 @@ fn rebuildCommandOutputTranscriptCache(
     try rebuildTranscriptFromRendered(self, alloc, rendered, label);
 }
 
+const StatusReposition = enum {
+    none,
+    end,
+    before_trailing_pending_tools,
+};
+
 pub fn replacePinnedToolStatusAtomic(
     self: anytype,
     alloc: Allocator,
@@ -1495,7 +1544,7 @@ pub fn replacePinnedToolStatusAtomic(
         alloc,
         entry_id,
         new_bytes,
-        false,
+        .none,
         .strict,
         .{},
     );
@@ -1512,7 +1561,27 @@ pub fn replacePinnedToolStatusAtEndAtomic(
         alloc,
         entry_id,
         new_bytes,
-        true,
+        .end,
+        .preserve_same_epoch,
+        .{},
+    );
+}
+
+/// Moves a provisional tool status emitted before streamed prose to sit after
+/// that prose (and its model-call line) while staying ahead of any later
+/// trailing pending local tools from the same step.
+pub fn replacePinnedToolStatusAfterProseAtomic(
+    self: anytype,
+    alloc: Allocator,
+    entry_id: u32,
+    new_bytes: []const u8,
+) !bool {
+    return replacePinnedToolStatusAtomicInternal(
+        self,
+        alloc,
+        entry_id,
+        new_bytes,
+        .before_trailing_pending_tools,
         .preserve_same_epoch,
         .{},
     );
@@ -1532,7 +1601,7 @@ pub fn replacePinnedToolStatusForTerminalAtomic(
         alloc,
         entry_id,
         new_bytes,
-        false,
+        .none,
         .preserve_same_epoch,
         .{
             .tool_details = additional_tool_detail_capacity,
@@ -1559,7 +1628,7 @@ fn replacePinnedToolStatusAtomicInternal(
     alloc: Allocator,
     entry_id: u32,
     new_bytes: []const u8,
-    place_at_end: bool,
+    reposition_mode: StatusReposition,
     rewrite_mode: TranscriptSourceRewriteMode,
     reservations: LifecycleStatusReservations,
 ) !bool {
@@ -1568,7 +1637,18 @@ fn replacePinnedToolStatusAtomicInternal(
     if (!self.notebook.entries.items[entry_index].raw_bytes.lifecycle_pinned) {
         return error.MissingLifecycleTranscriptPin;
     }
-    const reposition = place_at_end and entry_index + 1 < self.notebook.entries.items.len;
+    const target_index: usize = switch (reposition_mode) {
+        .none => entry_index,
+        .end => self.notebook.entries.items.len - 1,
+        .before_trailing_pending_tools => blk: {
+            const pending_start = pendingLocalToolStart(
+                self,
+                self.notebook.entries.items,
+            ) orelse self.notebook.entries.items.len;
+            break :blk if (pending_start > entry_index + 1) pending_start - 1 else entry_index;
+        },
+    };
+    const reposition = target_index > entry_index;
 
     const published_identity = if (comptime @hasDecl(@TypeOf(self.*), "committedRetentionIdentity")) self.committedRetentionIdentity() else null;
     const published_rewrite = if (published_identity) |identity|
@@ -1610,7 +1690,8 @@ fn replacePinnedToolStatusAtomicInternal(
     shadow.notebook.entries.items[shadow_index].raw_bytes.class = .tool_status;
     if (reposition) {
         const entry = shadow.notebook.entries.orderedRemove(shadow_index);
-        shadow.notebook.entries.appendAssumeCapacity(entry);
+        const dest_index = @min(target_index, shadow.notebook.entries.items.len);
+        shadow.notebook.entries.insertAssumeCapacity(dest_index, entry);
         replaceable_line.end(&shadow.notebook);
     }
     var retention_anchor = entry_id;
@@ -2465,6 +2546,9 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_process_presentation = source.command_process_presentation,
         .outcome = source.outcome,
         .streaming = source.streaming,
+        .provider_executed = source.provider_executed,
+        .step_order = source.step_order,
+        .superseded_by_question_prompt = source.superseded_by_question_prompt,
         .compact_row_shown = source.compact_row_shown,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,
@@ -3245,6 +3329,19 @@ pub fn appendQuestionAnswers(self: anytype, alloc: Allocator, answers: []const t
         .answers = owned,
     } };
     return appendAssistantBlockAtomic(self, alloc, entry, "question_answers_append", "append_question_answers");
+}
+
+/// Marks open provisional `ask_user_question` rows as superseded once the
+/// interactive question prompt opens on screen, so `● Pending question`
+/// clears when the prompt takes over instead of displacing rows above it.
+pub fn supersedePendingAskStatuses(self: anytype) void {
+    for (self.notebook.tool_details.items) |*detail| {
+        if (!detail.streaming or detail.outcome != null or detail.superseded_by_question_prompt) continue;
+        if (detail.activity_kind != .ask and !std.mem.eql(u8, detail.tool_name, "ask_user_question")) continue;
+        detail.superseded_by_question_prompt = true;
+        derived.noteEntryId(&self.notebook, detail.entry_id);
+        self.markTranscriptContentDirtyFrom(detail.entry_id);
+    }
 }
 
 /// The text of the reply with `id`, for its caller to change: it notes the

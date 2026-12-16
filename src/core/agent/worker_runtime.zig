@@ -8001,6 +8001,8 @@ pub fn dupeToolLifecycleEvent(
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .provider_executed = started.provider_executed,
+                .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
             } };
         },
@@ -8045,6 +8047,7 @@ pub fn dupeToolLifecycleEvent(
                 .mcp_server_hint = hint,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
             } };
         },

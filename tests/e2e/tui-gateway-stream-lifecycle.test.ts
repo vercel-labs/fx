@@ -4502,21 +4502,21 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
   for (const scenario of [
     {
-      name: "a streaming read shows its file as soon as the path arrives",
+      name: "a streaming read shows its pending file as soon as the path arrives",
       tool: "read_file",
       held: '{"path":"a.md"',
       rest: "}",
       input: { path: "a.md" },
-      whileHeld: "● Reading a.md",
+      whileHeld: "● Pending read a.md",
       done: "● Read a.md",
     },
     {
-      name: "a streaming search shows no row until its pattern arrives",
+      name: "a streaming search shows a pending row before its pattern arrives",
       tool: "grep_files",
       held: '{"pat',
       rest: 'tern":"alpha"}',
       input: { pattern: "alpha" },
-      whileHeld: null,
+      whileHeld: "● Pending search",
       done: "● Searched alpha",
     },
   ]) {
@@ -4636,10 +4636,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
 
-      // The control's row names the file once its path is complete.
+      // The control's pending row names the file once its path is complete.
       await session!.sendText("Read the notes again.");
       await waitForCondition(() => control.started, "the held control read");
-      await session!.waitForText("● Reading notes.txt", TIMEOUT);
+      await session!.waitForText("● Pending read notes.txt", TIMEOUT);
       control.release?.();
       await session!.waitForReplyAndTurnEnd(controlSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
@@ -4695,15 +4695,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Find the markdown files.");
       // The tool's name and its pattern are in and the rest of the
-      // arguments are not, so the row reads as a direct glob_files call
-      // does instead of a bare "Using".
+      // arguments are not, so the pending row reads as a direct glob_files
+      // call without claiming execution before finish.
       const streaming = await waitForScrollback(
         session!,
-        (value) => value.includes("● Matching *.md"),
-        "the toolbox row reading as its tool while its arguments stream in",
+        (value) => value.includes("● Pending match *.md"),
+        "the toolbox row reading as its pending tool while its arguments stream in",
       );
       expect(streaming).not.toContain("Running glob_files");
       expect(streaming).not.toContain("Using");
+      expect(streaming).not.toContain("Matching *.md");
       expect(queuedGateway.requests).toHaveLength(1);
 
       sendRest?.();
@@ -4777,25 +4778,25 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "notes.txt"), "toolbox run notes\n");
 
       await session!.sendText("Fetch the page, search the web, and read the notes.");
-      // Only the run's tool is in, and a direct web_fetch call names no
-      // target yet, so the row stays hidden instead of reading as a bare
-      // verb or as toolbox's own.
+      // Only the run's tool is in, so the pending row names the builtin tool
+      // without claiming execution before finish.
       const unnamed = await waitForScrollback(
         session!,
-        (value) => /• Running \((?:[1-9]\d*s|\d+m\d+s)\)/.test(value),
-        "the turn running for a second while the run names only its tool",
+        (value) => value.includes("● Pending fetch"),
+        "the pending fetch row while the run names only its tool",
       );
       expect(unnamed).not.toContain("Running web_fetch");
       expect(unnamed).not.toContain("Fetching");
-      // Its url is in and the rest of its arguments are not, so the row
-      // reads as a direct web_fetch call does, by the page and its host.
+      // Its url is in and the rest of its arguments are not, so the pending
+      // row names web_fetch's page and host without claiming execution.
       sendTarget?.();
       const named = await waitForScrollback(
         session!,
-        (value) => value.includes("● Fetching page · 127.0.0.1"),
-        "the toolbox run's row naming web_fetch's page while its arguments stream in",
+        (value) => value.includes("● Pending fetch page · 127.0.0.1"),
+        "the toolbox run's pending row naming web_fetch's page while its arguments stream in",
       );
       expect(named).not.toContain("Running web_fetch");
+      expect(named).not.toContain("Fetching");
       expect(queuedGateway.requests).toHaveLength(1);
 
       sendRest?.();
@@ -4931,6 +4932,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
+      expect(frames.some((frame) => frame.some((row) => row === "└ Pending subagent"))).toBe(true);
       const last = frames[frames.length - 1];
       expect(last).toHaveLength(1);
       expect(last[0]).toStartWith("● Checked subagents");
@@ -10532,25 +10534,31 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
-      const running = '● Searching reference-notes.md output for "alpha", "beta", "gamma"';
+      const pendingRows = [
+        '├ Pending search of reference-notes.md output for "alpha"',
+        '├ Pending search of reference-notes.md output for "beta"',
+        '└ Pending search of reference-notes.md output for "gamma"',
+      ];
       const done = '● Searched reference-notes.md output for "alpha", "beta", "gamma"';
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText(running, TIMEOUT);
-      // While the calls wait, one row has the finished row's words: never the
-      // handle, and never one row for each search. The stream holds until
-      // sendRest, so each capture below is a frame of the wait.
+      await session.waitForText(pendingRows[2], TIMEOUT);
+      // While the calls wait before finish, each pending call keeps its own
+      // row naming the file and its query: never the handle, and never claiming
+      // execution before finish.
       for (let frame = 0; frame < 30; frame += 1) {
         const rows = toolRows(await session.capturePane());
         expect(rows.filter((row) => row.includes("result-"))).toEqual([]);
-        expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([running]);
+        expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([]);
+        for (const pendingRow of pendingRows) expect(rows).toContain(pendingRow);
       }
       sendRest?.();
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const live = toolRows(await session.captureFullScrollback());
       expect(live).toContain(done);
-      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching"))).toEqual([]);
+      expect(live.filter((row) => row.includes("output for "))).toEqual([done]);
+      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching") || row.includes("Pending"))).toEqual([]);
 
       // Ctrl+O keeps core's row for each search, by the file's path.
       await session.sendKeys("C-o");
@@ -10896,7 +10904,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText('Searching reference-notes.md output for "alpha", "beta"', TIMEOUT);
+      await session.waitForText('Pending search of reference-notes.md output for "beta"', TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);

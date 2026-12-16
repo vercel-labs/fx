@@ -2079,6 +2079,11 @@ pub fn Runtime(comptime App: type) type {
                                 return err;
                             };
                             if (!was_active and agent.question_prompt.isActive()) {
+                                if (question_snapshot.source == .agent_question and agents.screenAgentOf(app) == agent) {
+                                    if (comptime @hasDecl(@TypeOf(app.shell), "supersedePendingAskStatuses")) {
+                                        app.shell.supersedePendingAskStatuses();
+                                    }
+                                }
                                 if (comptime @hasDecl(App, "notePromptAsked")) {
                                     if (isSubagent(app, agent)) app.notePromptAsked(agent, .question);
                                 }

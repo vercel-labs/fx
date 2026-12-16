@@ -16781,7 +16781,19 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try endReply(deps);
+            // `onStreamToolStart` already closed pre-tool prose with "\n" and
+            // `.answer_break` before showing the early pending tool row. Do not
+            // emit another "\n" after that tool row when no text followed it,
+            // or the transcript opens an empty reply before command output.
+            if (deps.pending_tool_headers and
+                stream_ctx.provisional_statuses.hasAnyShown() and
+                stream_ctx.saw_visible_text and
+                !stream_ctx.saw_visible_text_after_tool_start)
+            {
+                try deps.push_text(deps.ctx, .answer_break);
+            } else {
+                try endReply(deps);
+            }
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16801,6 +16813,11 @@ fn processQueuedPromptLoop(
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
         }
+        for (effective_tool_calls, 0..) |*call, call_index| {
+            const order: types.ToolStepOrder = .{ .step_id = step_ctx.step_id, .ordinal = @intCast(call_index) };
+            call.step_order = order;
+            if (toolbox_subjects[call_index]) |*subject| subject.step_order = order;
+        }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
@@ -16811,6 +16828,7 @@ fn processQueuedPromptLoop(
             const identity_call = prepared_tool_call.call();
             var tool_call = toolbox_subjects[tool_call_index] orelse identity_call;
             tool_call.resolved_display_target = effective_tool_calls[tool_call_index].resolved_display_target;
+            tool_call.step_order = effective_tool_calls[tool_call_index].step_order;
             const root_live_permission_mode = snapshotRootPermissionMode(deps);
             const root_action_permission_mode = permissionModeForAction(
                 job.permission_mode,
@@ -18887,19 +18905,36 @@ fn processQueuedPromptLoop(
                 tool_call,
                 execution,
             );
-            try runtime_tool_presentation.finishExecutedToolStatus(
-                deps,
-                call_allocator,
-                turn_id,
-                execution_call,
-                status_started,
-                tool_display_target,
-                execution,
-                safe_tool_output,
-                prepared.memory,
-                execution.diff_entry,
-                advertised_dynamic_tool_names,
-            );
+            if (status_started) {
+                try runtime_tool_presentation.finishExecutedToolStatus(
+                    deps,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            } else if (stream_ctx.provisional_statuses.visibleId(execution_call) != null) {
+                _ = try stream_ctx.provisional_statuses.finishExecutedCall(
+                    deps,
+                    stream_ctx.alloc,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            }
             if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
