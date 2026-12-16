@@ -6712,7 +6712,7 @@ test "a sign-in counts a saved fx login, also one it cannot read, and starts on 
     defer alloc.free(entry_bytes);
     const entry = try std.json.parseFromSlice(std.json.Value, alloc, entry_bytes, .{});
     defer entry.deinit();
-    const credential_path = try std.fmt.allocPrint(alloc, ".fx/credentials/{s}.json", .{entry.value.object.get("credential").?.string});
+    const credential_path = try alloc.print(".fx/credentials/{s}.json", .{entry.value.object.get("credential").?.string});
     defer alloc.free(credential_path);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = credential_path, .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
     const unreadable = savedLogin(alloc, &teams);
