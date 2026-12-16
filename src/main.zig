@@ -148,6 +148,7 @@ const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
 const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
+const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_runtime.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
@@ -903,6 +904,9 @@ const App = struct {
     /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
     /// input loop (composer_clipboard.zig).
     composer_clipboard: app_composer_clipboard.State = .{},
+    /// The `/skills install` jobs: their clone and copy run off the terminal's thread
+    /// (app_skills_install_job_runtime.zig).
+    skills_install_job: app_skills_install_job_runtime.State = .{},
     /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -1694,6 +1698,11 @@ const App = struct {
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
+        // A `/skills install` gets until the handover too, then is left: its
+        // clone stops with every other child below, and the close latch holds
+        // its copy.
+        shutdown_trace.begin("skills_install_wait");
+        self.skills_install_job.leaveForExit(handover_ms);
         // No turn runs now, so only a handed-off finalize left past the
         // handover can read the named theme, which keeps it; otherwise the
         // resume line the exit prints next takes fx's own dim style.
@@ -1864,6 +1873,8 @@ const App = struct {
         // which leaves a call still running at the handover.
         self.host_calls.deinit();
         self.composer_clipboard.deinit();
+        shutdown_trace.begin("skills_install_join");
+        self.skills_install_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -4707,6 +4718,7 @@ const App = struct {
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
         try app_commands.Handlers(App).collectTraceFacts(self);
+        try app_commands.Handlers(App).collectSkillsInstallFacts(self);
         try app_commands.Handlers(App).collectFeedbackFacts(self);
         try app_commands.Handlers(App).collectCopyFacts(self);
         AuthAppRuntime.collectSignInBrowserFacts(self);
@@ -7567,18 +7579,19 @@ test "app teardown names each step that can wait when it starts" {
     defer alloc.free(trace);
 
     try expectEachStageBegins(trace, &.{
-        "stream_stop",   "background_stops", "worker_join",            "session_close",
-        "hook_job_join", "trace_job_join",   "mcp_children_terminate", "credentials_save",
+        "stream_stop",      "background_stops", "worker_join",         "session_close",
+        "hook_job_join",    "trace_job_join",   "skills_install_join", "mcp_children_terminate",
+        "credentials_save",
     });
     // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
     // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
     try expectStageBeginsInOrder(alloc, trace, &.{
-        "stream_stop",        "background_stops",        "children_stop",           "worker_join",
-        "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
-        "hook_job_join",      "trace_job_join",          "folder_trust_stop",       "mcp_children_terminate",
-        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
-        "workspace_stop",
+        "stream_stop",            "background_stops",        "children_stop",           "worker_join",
+        "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
+        "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
+        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
+        "credentials_save",       "workspace_stop",
     });
 }
 
@@ -8815,6 +8828,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_trace_job_runtime.zig");
+    _ = @import("core/app/app_skills_install_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");

@@ -40,6 +40,7 @@
   { "file": "prompt-history.test.ts", "weight": 13 },
   { "file": "provider-compaction.test.ts", "weight": 57 },
   { "file": "pty-hangup.test.ts", "weight": 2 },
+  { "file": "real-path-corpus.test.ts", "weight": 1 },
   { "file": "review-model-override.test.ts", "weight": 3 },
   { "file": "runner.test.ts", "weight": 186 },
   { "file": "sandbox-provider.test.ts", "weight": 4 },
