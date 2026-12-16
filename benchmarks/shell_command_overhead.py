@@ -228,6 +228,7 @@ def main():
     timed_out = False
     serving = threading.Thread(target=server.serve_forever, daemon=True)
     serving.start()
+    proc = None
     try:
         with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
             started = time.monotonic()
@@ -240,6 +241,8 @@ def main():
                 code = proc.wait()
             finished = time.monotonic()
     finally:
+        if proc is not None:
+            first_frame.stop_process_group(proc)
         server.shutdown()
         serving.join()
         server.server_close()
