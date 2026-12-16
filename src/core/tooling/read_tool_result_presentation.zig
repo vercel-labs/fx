@@ -307,8 +307,8 @@ fn recordKind(letter: u8) OpenedRecordId.Kind {
 fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
     return switch (kind) {
         .turn => "turn",
-        .tool_call => "tool call",
-        .compaction => "compaction",
+        .tool_call => "tool output",
+        .compaction => "summary",
     };
 }
 
@@ -351,7 +351,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         .range => readPresentation("Reading", "Read", outputNoun(request.handle, "more command output", "more output")),
         .query => readPresentation("Searching", "Searched", outputNoun(request.handle, "command output", "saved output")),
         .images => readPresentation("Reloading", "Reloaded", "saved images"),
-        .record => readPresentation("Opening", "Opened", "earlier conversation"),
+        .record => readPresentation("Reading", "Read", "earlier conversation"),
         .history_search => readPresentation("Searching", "Searched", "earlier conversation"),
     };
 }
@@ -612,7 +612,7 @@ test "read_tool_result rows name what each request reads" {
     // An empty query reads a range, as `decode` treats it.
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"\"}", "Reading", "Read", "more output");
     try expectPresentation("{\"request\":{\"handle\":\"image-result-abc\"}}", "Reloading", "Reloaded", "saved images");
-    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":{\"search\":[\"retry budget\"]}}", "Searching", "Searched", "earlier conversation");
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"request\":\"handle\"}", .{});
@@ -631,9 +631,9 @@ test "read_tool_result display targets name the source, query, and record" {
     );
     try expectDisplayTarget("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
     try expectDisplayTarget("{\"handle\":\"result-x\",\"query\":\"needle\"}", null, "saved output for \"needle\"");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool call");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool output");
     try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier compaction");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier summary");
     try expectDisplayTarget("{\"request\":{\"handle\":\"image-result-abc\"}}", "vision", null);
     try expectDisplayTarget("{\"request\":{\"search\":\"retry\"}}", null, null);
     try expectDisplayTarget("not json", "zig build test", null);
@@ -676,10 +676,10 @@ test "read_tool_result rows read a request sent as JSON text as they read an obj
     const query_text = "{\"request\":\"{\\\"handle\\\":\\\"" ++ replay ++ "\\\",\\\"query\\\":\\\"error:\\\"}\"}";
     try expectPresentation(query_text, "Searching", "Searched", "command output");
     try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\"result-x\\\"}\"}", "Reading", "Read", "more output");
-    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":\"{\\\"search\\\":[\\\"retry budget\\\"]}\"}", "Searching", "Searched", "earlier conversation");
     try expectDisplayTarget(query_text, "zig build test", "zig build test output for \"error:\"");
-    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool call");
+    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool output");
     const restored = (try requestedHandle(alloc, "{\"request\":\"{\\\"handle\\\":\\\" result-shell-abc \\\"}\"}")).?;
     defer alloc.free(restored);
     try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
@@ -764,8 +764,8 @@ test "read_tool_result rows name what a request text longer than 4 KiB reads" {
             },
             .{
                 .request = try std.json.Stringify.valueAlloc(arena, .{ .handle = "t5", .note = padding }, .{}),
-                .action = "Opening",
-                .completed = "Opened",
+                .action = "Reading",
+                .completed = "Read",
                 .noun = "earlier conversation",
             },
             .{
@@ -918,7 +918,7 @@ test "read_tool_result rows name a text that repeats a field they do not read" {
         "{\"handle\":\"t5\",\"x\":{\"a\":1,\"a\":2}}",
     }) |text| {
         const arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
-        try expectPresentation(arguments_json, "Opening", "Opened", "earlier conversation");
+        try expectPresentation(arguments_json, "Reading", "Read", "earlier conversation");
         const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{})).object;
         try std.testing.expect(try tool_args.unwrapRequest(arena, args) == null);
     }
