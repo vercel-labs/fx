@@ -9,7 +9,7 @@ import re
 import subprocess
 import pathlib
 
-from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS, CaseArm, MoveError, arm_matches, case_arms, first_arms
+from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS, CaseArm, MoveError, arm_matches, case_arms, first_arms_in, is_safe_path
 from scripts.unit_test_shards import group_of
 
 TICKET = re.compile(r"FXC-[0-9]+")
@@ -116,7 +116,7 @@ def without_paths(line: str) -> str:
     return BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
 
 
-def same_but_paths(removed: str, added: str) -> bool:
+def _same_but_paths(removed: str, added: str) -> bool:
     return without_paths(removed) == without_paths(added)
 
 
@@ -126,24 +126,27 @@ class ArmAddition:
     arm: CaseArm  # the arm in the detector's new text
 
 
-def arm_additions(old_text: str, new_text: str, moved: dict[str, str]) -> dict[int, ArmAddition]:
+def _arm_additions(old_text: str, new_text: str, moved: dict[str, str]) -> dict[int, ArmAddition]:
     """For each line, from 0, of a detector's old text that ends a case arm's
     patterns, what scripts/arch-move.py may add to it: the new paths of the
     moved files that the arm took first in its `case` block. Any other line,
     such as a pipe stage in `$(cat a/b.txt | scripts/f.sh)`, gets none, and
     so does a detector whose arms the move script cannot read, or whose
-    arms changed in number, which the move script refuses."""
+    arms changed in number, or a new path with shell or glob syntax, all of
+    which the move script refuses."""
     try:
         old_arms, new_arms = case_arms(old_text), case_arms(new_text)
-        if len(old_arms) != len(new_arms):
-            return {}
-        found: dict[int, set[str]] = {}
-        for old, new in moved.items():
-            for first in first_arms(old_text, old):
-                if first is not None:
-                    found.setdefault(first, set()).add(new)
     except MoveError:
         return {}
+    if len(old_arms) != len(new_arms):
+        return {}
+    found: dict[int, set[str]] = {}
+    for old, new in moved.items():
+        if not is_safe_path(new):
+            continue
+        for first in first_arms_in(old_arms, old):
+            if first is not None:
+                found.setdefault(first, set()).add(new)
     return {old_arms[i].last_line: ArmAddition(frozenset(paths), new_arms[i]) for i, paths in found.items()}
 
 
@@ -153,7 +156,7 @@ def same_but_arm_paths(removed: str, added: str, addition: ArmAddition | None) -
     them: each one of `addition.paths`, at most once, and only when the
     arm's other patterns miss it. The removed line keeps all its patterns,
     so a move cannot drop one."""
-    if same_but_paths(removed, added):
+    if _same_but_paths(removed, added):
         return True
     line = added.rstrip()
     count = line.count(" | ") - removed.count(" | ")
@@ -166,13 +169,13 @@ def same_but_arm_paths(removed: str, added: str, addition: ArmAddition | None) -
     others = CaseArm(addition.arm.block, addition.arm.last_line, addition.arm.patterns[:-count])
     if any(arm_matches(others, path) for path in paths):
         return False
-    return same_but_paths(removed, " | ".join(parts[:-count]) + ")")
+    return _same_but_paths(removed, " | ".join(parts[:-count]) + ")")
 
 
-def same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
+def _same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
     """`added` is `removed` with only its paths changed, or with its unit test
     group renamed as a moved file's group changed."""
-    if same_but_paths(removed, added):
+    if _same_but_paths(removed, added):
         return True
     old, new = GROUP_LINE.fullmatch(removed), GROUP_LINE.fullmatch(added)
     return (
@@ -183,7 +186,7 @@ def same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]
     )
 
 
-def group_renames(moved: dict[str, str]) -> frozenset[tuple[str, str]]:
+def _group_renames(moved: dict[str, str]) -> frozenset[tuple[str, str]]:
     """Each (old group, new group) of a moved Zig file in src/, as
     scripts/unit_test_shards.py names groups."""
     renames = set()
@@ -203,21 +206,21 @@ def only_paths_changed(change: FileChange, moved: dict[str, str]) -> bool:
     if change.opaque or len(change.hunk_starts) != len(change.hunks):
         return False
     if change.new_path in ARM_FILES:
-        additions = arm_additions(change.old_text, change.new_text, moved)
+        additions = _arm_additions(change.old_text, change.new_text, moved)
 
         def same(line: int, removed: str, added: str) -> bool:
             return same_but_arm_paths(removed, added, additions.get(line))
 
     elif change.new_path in GROUP_FILES:
-        renames = group_renames(moved)
+        renames = _group_renames(moved)
 
         def same(line: int, removed: str, added: str) -> bool:
-            return same_but_group(removed, added, renames)
+            return _same_but_group(removed, added, renames)
 
     else:
 
         def same(line: int, removed: str, added: str) -> bool:
-            return same_but_paths(removed, added)
+            return _same_but_paths(removed, added)
 
     for start, (removed, added) in zip(change.hunk_starts, change.hunks):
         if len(removed) != len(added):

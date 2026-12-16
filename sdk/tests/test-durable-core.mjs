@@ -3004,6 +3004,45 @@ if (durabilityKind === "memory") {
     await agent.close();
   });
 
+  // A memory() agent whose queue records the type of each message sent to it
+  // in `sent`, and fails the sends whose index `failing` returns true for.
+  function queueRecordingAgent(failing = () => false) {
+    const { durability, backend } = changedMemory();
+    const queueSend = backend.queue.send.bind(backend.queue);
+    const sent = [];
+    backend.queue.send = async (message, ...rest) => {
+      sent.push(message.type);
+      if (failing(sent.length - 1)) throw new Error("the queue is down");
+      return queueSend(message, ...rest);
+    };
+    return { agent: createAgent({ durability }), sent };
+  }
+
+  test("a prompt whose send failed sends no cancel when its signal aborts later, though its removeEventListener throws, and its retry runs", async () => {
+    const { agent, sent } = queueRecordingAgent((index) => index === 0);
+    const session = agent.session(await agent.newSessionId());
+    const broken = brokenSignal();
+    await assert.rejects(session.prompt("omicron", { messageId: "turn-o", signal: broken.signal }).accepted, /the queue is down/);
+    await broken.removing;
+    broken.abort();
+    assert.equal((await session.prompt("omicron", { messageId: "turn-o" }).result).stopReason, "end_turn");
+    assert.deepEqual(sent, ["prompt", "prompt"]);
+    await agent.close();
+  });
+
+  test("a finished prompt sends no cancel when its signal aborts later, though its removeEventListener throws", async () => {
+    const { agent, sent } = queueRecordingAgent();
+    const session = agent.session();
+    const broken = brokenSignal();
+    assert.equal((await session.prompt("pi", { signal: broken.signal }).result).stopReason, "end_turn");
+    await broken.removing;
+    broken.abort();
+    // A cancel the abort sent would reach the queue before this prompt does.
+    assert.equal((await session.prompt("rho").result).stopReason, "end_turn");
+    assert.deepEqual(sent, ["prompt", "prompt"]);
+    await agent.close();
+  });
+
   test("a turn whose end line fails to reach the stream still lets its prompt's signal go", async () => {
     const { durability } = changedMemory((log) => ({
       ...log,

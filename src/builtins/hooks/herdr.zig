@@ -524,6 +524,37 @@ test "a full Herdr queue preserves earlier reports and admits the latest state o
     try std.testing.expect(std.mem.find(u8, last.bytes, "idle") != null);
 }
 
+test "a Herdr report one byte past the line limit is dropped once and not retried on later passes" {
+    if (comptime host_target.is_wasm) return;
+    const sender = try Sender.start(std.testing.allocator, "unused");
+    defer std.testing.allocator.destroy(sender);
+    defer sender.stop(0);
+    var empty_pane_line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer empty_pane_line.deinit();
+    try writeReportAgent(&empty_pane_line.writer, 1, "", .working, null);
+    const fitting_pane_len = max_line_bytes - empty_pane_line.written().len;
+    var pane: [max_line_bytes]u8 = @splat('p');
+
+    var client = Client{ .enabled = true, .sender = sender, .pane_id = pane[0 .. fitting_pane_len + 1] };
+    client.reportStateIfChanged(.working, null);
+    try std.testing.expectEqual(@as(usize, 0), sender.queue.items.len);
+    try std.testing.expectEqual(@as(?State, .working), client.last_report.state);
+    const id_after_drop = client.next_id;
+    client.reportStateIfChanged(.working, null);
+    try std.testing.expectEqual(id_after_drop, client.next_id);
+
+    client.pane_id = pane[0..fitting_pane_len];
+    client.reportState(.working, null);
+    try std.testing.expectEqual(@as(usize, 1), sender.queue.items.len);
+    try std.testing.expectEqual(@as(usize, max_line_bytes), sender.queue.items[0].bytes.len);
+
+    client.pane_id = pane[0..1];
+    client.reportSession(&pane);
+    try std.testing.expectEqual(@as(usize, 1), sender.queue.items.len);
+    client.reportStateIfChanged(.idle, null);
+    try std.testing.expectEqual(@as(usize, 2), sender.queue.items.len);
+}
+
 test "shouldEnable requires both socket path and pane id" {
     try std.testing.expect(Client.shouldEnable(null, "/tmp/herdr.sock", "w1:p1"));
     try std.testing.expect(!Client.shouldEnable(null, null, "w1:p1"));

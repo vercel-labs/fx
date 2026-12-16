@@ -32,6 +32,7 @@
 #   trust-conflict   a conflicting frame's debit is trusted           SoundPrice
 #   sum-finishes     a second finish frame adds its debit again       SessionSum
 #   no-dedupe        the same generation again is a new entry         CountedOnce
+#   conflict-id      a conflicting request takes an earlier one's id  ConfirmedUsed
 #   reject-reply     bad cost metadata fails the stream               ReplyKept
 #
 # simulate-ideal and simulate-nonideal run random walks with three requests.
@@ -67,6 +68,7 @@ GatewayCharge mutant-drop-id PendingKeepsId
 GatewayCharge mutant-trust-conflict SoundPrice
 GatewayCharge mutant-sum-finishes SessionSum
 GatewayCharge mutant-no-dedupe CountedOnce
+GatewayCharge mutant-conflict-id ConfirmedUsed
 GatewayCharge mutant-reject-reply ReplyKept
 GatewayCharge simulate-ideal simulate $sim
 GatewayCharge simulate-nonideal simulate $sim
