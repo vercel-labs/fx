@@ -514,6 +514,20 @@ pub const MarkdownProcessor = struct {
         alloc: Allocator,
         tail: *std.ArrayList(Event),
     ) !ProvisionalResult {
+        return self.renderProvisionalWithPolicy(alloc, tail, .decided);
+    }
+
+    /// Renders what the held text would show under `open_line_preview`, without
+    /// changing this processor. `.decided` holds unfinished marks and the open
+    /// line's last word (`fx ask`); `.live` shows safe partial words and
+    /// open-end formatted Markdown for the interactive TUI. The caller owns the
+    /// events appended to `tail`.
+    pub fn renderProvisionalWithPolicy(
+        self: *const MarkdownProcessor,
+        alloc: Allocator,
+        tail: *std.ArrayList(Event),
+        open_line_preview: OpenLinePreview,
+    ) !ProvisionalResult {
         const first = tail.items.len;
         errdefer deinitEventsFrom(alloc, tail, first);
         var preview_link_id = self.link_ids.*;
@@ -525,7 +539,14 @@ pub const MarkdownProcessor = struct {
         const completions = collector.completions();
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
-        if (!preview.in_code_block) {
+        if (preview.in_code_block) {
+            if (open_line_preview == .live) {
+                const held_bytes = preview.line_buf.items.len;
+                dropTrailingCarriageReturn(&preview.line_buf);
+                dropIncompleteUtf8(&preview.line_buf);
+                if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
+            }
+        } else {
             const held_bytes = preview.line_buf.items.len;
             // Held pipe rows decide from the whole open line whether a
             // delimiter row may still follow them, so they look before the cut.
@@ -537,6 +558,7 @@ pub const MarkdownProcessor = struct {
                 // `| :` may not fit under the cap.
                 try completeOpenTableHeader(alloc, &preview, &result);
             }
+            if (open_line_preview == .live) dropTrailingCarriageReturn(&preview.line_buf);
             dropIncompleteUtf8(&preview.line_buf);
             if (held_pipe_rows) hideBlockMarkersOnlyLine(&preview, &result);
             const table_row = try opensTableRowSafe(alloc, &preview);
@@ -546,19 +568,27 @@ pub const MarkdownProcessor = struct {
             // buffer cap and join them.
             if (preview.in_pipe_block and !table_row) try preview.finalizePipeBlock(alloc, &out, completions.table);
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
-            // The open line shows only what later bytes cannot change, so no
-            // shown word changes its style or kind (FXC-2779). Table rows keep
-            // their own preview.
-            if (!table_row) {
-                // The cut reads the line as it shows. A control byte in the
-                // raw line can turn a link off that its escaped form turns on.
-                try preview.makeOpenLineTerminalSafe(alloc);
-                const shown_bytes = preview.line_buf.items.len;
-                preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
-                if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
-                // What is left is decided, so it renders as committed text does.
-                preview.open_line_mode = .committed;
-            }
+            if (!table_row) switch (open_line_preview) {
+                .decided => {
+                    // The open line shows only what later bytes cannot change, so no
+                    // shown word changes its style or kind (FXC-2779). Table rows keep
+                    // their own preview.
+                    // The cut reads the line as it shows. A control byte in the
+                    // raw line can turn a link off that its escaped form turns on.
+                    try preview.makeOpenLineTerminalSafe(alloc);
+                    const shown_bytes = preview.line_buf.items.len;
+                    preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                    if (preview.line_buf.items.len != shown_bytes) result.open_end_applied = true;
+                    // What is left is decided, so it renders as committed text does.
+                    preview.open_line_mode = .committed;
+                },
+                .live => {
+                    // Keep all safe complete characters and render unfinished
+                    // Markdown through `open_end` rules so partial words and
+                    // formatted runs show without waiting for a space or finish.
+                    hideOpenCodeFenceLine(&preview, &result);
+                },
+            };
             hideBlockMarkersOnlyLine(&preview, &result);
             // Only a line that can be a table header gets the guessed
             // delimiter row. A cut line is prose, though its decided part
@@ -1145,11 +1175,40 @@ fn hideBlockMarkersOnlyLine(preview: *MarkdownProcessor, result: *ProvisionalRes
     result.open_end_applied = true;
 }
 
+/// An opening code fence line that has not ended with a newline yet is still
+/// receiving its info string, so hiding it avoids flashing an empty code block.
+fn hideOpenCodeFenceLine(preview: *MarkdownProcessor, result: *ProvisionalResult) void {
+    const line = preview.line_buf.items;
+    if (line.len == 0 or preview.active_blockquote != null or preview.continuesFootnote(line)) return;
+    if (preview.previous_line_was_blank and bp.hasIndentedCodePrefix(line)) return;
+    if (bp.parseCodeFence(line) == null) return;
+    preview.line_buf.clearRetainingCapacity();
+    result.open_end_applied = true;
+}
+
+/// Drops a lone trailing CR that may belong to a CRLF split across chunks, so
+/// the live preview does not flash `\r` before `\n` arrives.
+fn dropTrailingCarriageReturn(held: *std.ArrayList(u8)) void {
+    if (held.items.len > 0 and held.items[held.items.len - 1] == '\r') {
+        held.items.len -= 1;
+    }
+}
+
 fn digitPrefixLength(text: []const u8) usize {
     var length: usize = 0;
     while (length < text.len and std.ascii.isDigit(text[length])) length += 1;
     return length;
 }
+
+/// How a provisional preview renders the unfinished last line.
+pub const OpenLinePreview = enum {
+    /// Holds unfinished marks and the open line's last word (`fx ask`,
+    /// `tests/tla/assistant_stream/StreamTail.tla` `design_a`).
+    decided,
+    /// Shows all safe complete characters and open-end formatted Markdown
+    /// (interactive TUI).
+    live,
+};
 
 /// What a provisional render found on the held text.
 pub const ProvisionalResult = struct {
@@ -6591,4 +6650,190 @@ test "a row that does not start with a pipe never previews as a table" {
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "a | b |\n"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "Use `a || b` here.\nThen `c || d"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "> quote `x | y`\n> and `y | z"));
+}
+
+fn renderLivePreviewDisplay(alloc: Allocator, processor: *const MarkdownProcessor, out: *std.ArrayList(u8)) !void {
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+    for (tail.items) |event| try appendEventDisplay(alloc, event, out);
+}
+
+const live_open_cases = [_]OpenCase{
+    .{ .input = "", .visible = "", .source = "empty input produces no text" },
+    .{ .input = "read", .visible = "read", .source = "partial word shows immediately" },
+    .{ .input = "reading", .visible = "reading", .source = "completed word replaces partial word" },
+    .{
+        .input = "I will check the project files before running the tests.",
+        .visible = "I will check the project files before running the tests.",
+        .source = "ten plain words show together",
+    },
+    .{
+        .input = "I will check the project files before running **the tests.**",
+        .visible = "I will check the project files before running the tests.",
+        .styled = ansi.bold_open ++ "the tests." ++ ansi.bold_close,
+        .source = "ten words with final two bold show styled together",
+    },
+    .{ .input = "Text with **bold", .visible = "Text with bold", .styled = ansi.bold_open ++ "bold", .source = "unclosed bold previews styled" },
+    .{ .input = "**incomplete", .visible = "incomplete", .styled = ansi.bold_open ++ "incomplete", .source = "leading unclosed bold previews styled" },
+    .{ .input = "**bold1** and **bold2**", .visible = "bold1 and bold2", .styled = ansi.bold_open ++ "bold2", .source = "trailing closed bold shows" },
+    .{ .input = "**first** and **second", .visible = "first and second", .styled = ansi.bold_open ++ "second", .source = "closed and unclosed bold both show" },
+    .{ .input = "**bold text*", .visible = "bold text", .source = "half-closed bold hides raw mark" },
+    .{ .input = "Text with `code", .visible = "Text with code", .code = "code", .source = "unclosed code span previews as code" },
+    .{ .input = "Text with `inline code`", .visible = "Text with inline code", .code = "inline code", .source = "trailing closed code span shows" },
+    .{ .input = "Text with __strong", .visible = "Text with strong", .styled = ansi.bold_open ++ "strong", .source = "unclosed strong previews bold" },
+    .{ .input = "Text with *italic", .visible = "Text with italic", .styled = ansi.italic_open ++ "italic", .source = "unclosed italic previews italic" },
+    .{ .input = "~~strikethrough~~", .visible = "strikethrough", .styled = ansi.strike_open ++ "strikethrough", .source = "closed strike shows" },
+    .{ .input = "Text with ~~strike", .visible = "Text with strike", .styled = ansi.strike_open ++ "strike", .source = "unclosed strike previews struck" },
+    .{ .input = "~~strike text~", .visible = "strike text", .styled = ansi.strike_open ++ "strike text", .source = "half-closed strike hides trailing tilde" },
+    .{ .input = "***first*** and ***second", .visible = "first and second", .styled = ansi.bold_open ++ "second", .source = "triple mark previews styled" },
+    .{ .input = "Check out [this lin", .visible = "Check out this lin", .source = "unfinished link shows label text only" },
+    .{ .input = "![alt", .visible = "alt", .source = "unfinished image shows alt text only" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "w", .source = "unfinished destination shows link label only" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "w", .source = "complete link at line end shows" },
+    .{ .input = "snake_case_name", .visible = "snake_case_name", .source = "intraword underscores stay literal" },
+    .{ .input = "* Single item", .visible = "\u{2022} Single item", .source = "bullet shows with its partial text" },
+    .{ .input = "# **Head", .visible = "Head", .source = "heading with unclosed bold shows without markers" },
+    .{ .input = "> **quote", .visible = "\u{2502} quote", .styled = ansi.bold_open ++ "quote", .source = "blockquote with unclosed bold shows" },
+    .{ .input = "-", .visible = "", .source = "block markers only stay hidden" },
+    .{ .input = "1.", .visible = "", .source = "ordered marker only stays hidden" },
+    .{ .input = "|", .visible = "", .source = "pipe only stays hidden" },
+    .{ .input = "```", .visible = "", .source = "fence marker only stays hidden" },
+    .{ .input = "```sh", .visible = "", .source = "unfinished opening code fence stays hidden" },
+    .{ .input = "```code```", .visible = "", .source = "fence line stays hidden while open" },
+    .{ .input = "hello~", .visible = "hello", .source = "trailing tilde stays hidden" },
+    .{ .input = "trailing mark *", .visible = "trailing mark ", .source = "lone trailing mark stays hidden" },
+    .{ .input = "Price is 5 _", .visible = "Price is 5 ", .source = "lone trailing underscore stays hidden" },
+    .{ .input = "Text with **", .visible = "Text with ", .source = "open mark with no text stays hidden" },
+    .{ .input = "**bold \\", .visible = "bold ", .styled = ansi.bold_open ++ "bold ", .source = "lone trailing backslash stays hidden" },
+};
+
+test "named open lines preview as live open-end text" {
+    const alloc = std.testing.allocator;
+    for (live_open_cases) |case| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, case.input, &committed);
+        try std.testing.expectEqualStrings("", committed.items);
+
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        const plain = try stripEscapes(alloc, preview.items);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(case.visible, plain);
+        if (case.styled.len > 0) try expectPreviewHas(preview.items, case.styled);
+        if (case.code.len > 0) {
+            const needle = try alloc.print("{s}{s}", .{ ansi.inline_code_open, case.code });
+            defer alloc.free(needle);
+            try expectPreviewHas(preview.items, needle);
+        }
+    }
+}
+
+test "live open line handles split UTF-8, combining marks, invalid bytes, CR, and control escapes safely" {
+    const alloc = std.testing.allocator;
+
+    // Split UTF-8 drops only the trailing incomplete sequence and never flashes byte escapes.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, "Caf\xc3", &committed);
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expectEqualStrings("Caf", preview.items);
+
+        try processor.push(alloc, "\xa9", &committed);
+        preview.clearRetainingCapacity();
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expectEqualStrings("Caf\u{e9}", preview.items);
+    }
+
+    // Combining marks and split combining marks update in place cleanly.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, "e\xcc", &committed);
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expectEqualStrings("e", preview.items);
+
+        try processor.push(alloc, "\x81", &committed);
+        preview.clearRetainingCapacity();
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expectEqualStrings("e\u{0301}", preview.items);
+    }
+
+    // Invalid bytes and raw control sequences are rendered terminal-safe, never raw.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, "safe \xff \x1b[31mred\x1b[0m \x1b]0;title\x07\r", &committed);
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderLivePreviewDisplay(alloc, &processor, &preview);
+        try std.testing.expect(std.mem.findScalar(u8, preview.items, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, preview.items, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, preview.items, "\\xff") != null);
+        try std.testing.expect(std.mem.find(u8, preview.items, "\\x1b[31mred\\x1b[0m") != null);
+        try std.testing.expect(std.mem.find(u8, preview.items, "\\r") == null);
+    }
+
+    // Split UTF-8 inside an open fenced code block drops the incomplete sequence cleanly.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, "```zig\nconst s = \"Caf\xc3", &committed);
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        const shown = try displayOf(alloc, tail.items);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "\\xc3") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "Caf") != null);
+    }
+
+    // Live previews over preview_docs never mutate processor state, never leak raw marks,
+    // and never change committed output.
+    for (preview_docs) |doc| {
+        var whole_tally = PreviewTally{};
+        var whole = try runPreviewDocument(alloc, doc.source, .whole, .none, &whole_tally);
+        defer deinitEvents(alloc, &whole);
+
+        link_id_counter = 1;
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var events: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &events);
+        for (0..doc.source.len) |idx| {
+            try commitCollect(alloc, &processor, doc.source[idx .. idx + 1], &events);
+            const before = try heldState(alloc, &processor);
+            defer alloc.free(before);
+            const counter_before = link_id_counter;
+            var tail: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+            const after = try heldState(alloc, &processor);
+            defer alloc.free(after);
+            try std.testing.expectEqualSlices(u8, before, after);
+            try std.testing.expectEqual(counter_before, link_id_counter);
+            const shown = try plainOf(alloc, tail.items, false);
+            defer alloc.free(shown);
+            try expectNoRawMarks(shown);
+        }
+        try commitCollect(alloc, &processor, null, &events);
+        try expectSameEvents(alloc, whole.items, events.items);
+    }
 }

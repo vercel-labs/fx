@@ -6341,6 +6341,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "screen_paint_cut",
     "detached_commit_alloc",
     "ui_observer",
+    "tail_last_line",
 };
 
 // A new `TranscriptRuntime` field fails to compile until it is placed in
@@ -6393,6 +6394,10 @@ pub const TranscriptRuntime = struct {
     staged_assistant_tail_id: u64 = 0,
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    /// How the unfinished last line of `assistant_tail` wraps. The interactive
+    /// TUI uses `.closed` so partial words and live rewrapping show immediately;
+    /// `fx ask` uses `.open` to preserve its decided wrap hold.
+    tail_last_line: render_engine.transcript_blocks.LastLine = .closed,
     stdout_file: std.Io.File = std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
     /// Plants the bug the resumed fill's busy-frame law must catch: every
@@ -7020,6 +7025,7 @@ pub const TranscriptRuntime = struct {
         self.replaceable_row = source.replaceable_row;
         self.command_output_render = source.command_output_render;
         self.collapse_tool_calls = source.collapse_tool_calls;
+        self.tail_last_line = source.tail_last_line;
         self.file_link_root = source.file_link_root;
         self.saved_calls_root = source.saved_calls_root;
         self.full_transcript = source.full_transcript;

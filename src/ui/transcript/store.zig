@@ -3291,6 +3291,44 @@ test "assistant tail replaces the old entries, requests a paint, and clears" {
     freeAssistantTail(&shell, alloc);
 }
 
+test "detached and mutation shadows preserve tail_last_line wrapping policy" {
+    const alloc = std.testing.allocator;
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    const layout: types.Layout = .{
+        .cols = 48,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    };
+
+    for ([_]transcript_blocks.LastLine{ .open, .closed }) |policy| {
+        var runtime = Runtime{ .layout = layout, .tail_last_line = policy };
+        defer runtime.deinit(alloc);
+
+        var shadow = try cloneRecordedMutationState(&runtime, alloc);
+        defer shadow.deinit(alloc);
+        try std.testing.expectEqual(policy, shadow.tail_last_line);
+
+        var detached = try cloneDetachedPresentationState(&runtime, alloc);
+        defer detached.deinit(alloc);
+        try std.testing.expectEqual(policy, detached.tail_last_line);
+
+        var events = [_]assistant_presentation.Event{.{ .text = @constCast("Streaming bold words here") }};
+        setAssistantTail(&shadow, alloc, try tailEntriesFromEvents(alloc, &events));
+        var prepared = try source_preparation.prepareTranscriptSource(&shadow, alloc, null);
+        defer prepared.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, prepared.bytes, "Streaming bold") != null);
+        if (policy == .open) {
+            try std.testing.expect(std.mem.find(u8, prepared.bytes, "words") == null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, prepared.bytes, "Streaming bold words here") != null);
+        }
+    }
+}
+
 const AssistantStreamAdmission = struct {
     entry_id: u32,
     opened_new_turn: bool,

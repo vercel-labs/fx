@@ -4089,6 +4089,7 @@ const RenderEntriesOptions = struct {
     entry_overrides: []const EntryRenderOverride = &.{},
     /// Rendered after the committed entries, and never captured in a prefix.
     tail: []const TranscriptEntry = &.{},
+    tail_last_line: assistant_wrap.LastLine = .open,
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
@@ -4476,7 +4477,7 @@ fn appendTailEntries(
         // The tail's last text ends on the line that is still streaming.
         const open_text = index + 1 == tail.len and entry == .assistant_turn;
         const block = if (open_text)
-            try renderAssistantTurnBlock(alloc, entry.assistant_turn.segments.text.items, cols, checkpoint, .open)
+            try renderAssistantTurnBlock(alloc, entry.assistant_turn.segments.text.items, cols, checkpoint, options.tail_last_line)
         else
             try renderEntryToBlockForPresentationInterruptible(
                 alloc,
@@ -4677,6 +4678,8 @@ pub const TranscriptPreparationBytes = struct {
     }
 };
 
+pub const LastLine = assistant_wrap.LastLine;
+
 pub const TranscriptPreparationOptions = struct {
     target_entry_id: ?u32 = null,
     target_byte_entry_id: ?u32 = null,
@@ -4690,6 +4693,7 @@ pub const TranscriptPreparationOptions = struct {
     capture_provenance: bool = false,
     entry_overrides: []const EntryRenderOverride = &.{},
     tail: []const TranscriptEntry = &.{},
+    tail_last_line: assistant_wrap.LastLine = .open,
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -4744,6 +4748,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .line_provenance = if (options.capture_provenance) &line_provenance else null,
             .entry_overrides = options.entry_overrides,
             .tail = options.tail,
+            .tail_last_line = options.tail_last_line,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,

@@ -280,3 +280,40 @@ test "an equal open line after a committed paragraph is sent again" {
 test "an equal open line after a committed rule is sent again" {
     try expectTailSentAgainAfterCommit("\n\n---\n\nREPEAT ", 1);
 }
+
+test "a live tail sink shows partial words and unfinished bold across staged and resolved paths" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var sink = capture_state.sink();
+    sink.open_line_preview = .live;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = sink,
+        .response_language_expected = .latin,
+    };
+    defer stream_ctx.deinit();
+
+    // Four bytes stays under the 5-byte language probe threshold and goes through
+    // the staged tail preview path.
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "read");
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
+    try std.testing.expectEqualStrings("read", capture_state.last_text.items);
+
+    // Completing the word resolves the language gate and updates the live tail in place.
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "ing");
+    try std.testing.expectEqualStrings("reading", capture_state.last_text.items);
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, " **bo");
+    try std.testing.expectEqualStrings("reading \x1b[1mbo\x1b[22m", capture_state.last_text.items);
+    try std.testing.expect(std.mem.find(u8, capture_state.last_text.items, "**") == null);
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "ld**");
+    try std.testing.expectEqualStrings("reading \x1b[1mbold\x1b[22m", capture_state.last_text.items);
+}

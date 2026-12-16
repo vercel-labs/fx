@@ -60,6 +60,8 @@ pub const SemanticPresentationSink = struct {
     /// is the allocator that made them. Null when the sink shows no tail, so
     /// the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
+    /// How provisional previews render the unfinished last line.
+    open_line_preview: assistant_presentation.OpenLinePreview = .decided,
 };
 
 /// The tool calls a reply started, every tool alike, kept without allocation
@@ -841,7 +843,7 @@ fn deliverStagedTailSnapshot(
         try tail.append(alloc, .{ .text = text });
     }
     stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
+    _ = try stream_ctx.staged_markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
@@ -953,7 +955,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
     defer deinitEventList(alloc, &tail);
     stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
+    _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
