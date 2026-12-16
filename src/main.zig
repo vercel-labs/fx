@@ -26868,6 +26868,11 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expect(disabled_out.execution_authority == null);
     app.monitor_enabled = true;
 
+    const missing_hooks = try app.monitorStartReadmissionOutcome(&app.main_agent, arena, benign_stream, null);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, missing_hooks.decision);
+    try std.testing.expect(missing_hooks.execution_authority == null);
+    app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
+
     // 2. Transient instance grants do not authorize readmission; auto mode fails closed without a covering rule.
     const grant_tool = try tool_admission.sessionGrantToolNameForCall(app.toolRegistry(&app.main_agent), arena, sched_5m);
     const key_input: tool_admission.Input = .{
@@ -26932,9 +26937,24 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expect(denied_out.execution_authority == null);
     app.permission_engine.replaceRules(alloc, .{});
 
-    // 4. Enabled user_hooks never refresh on the input/render path: unrefreshed hooks fail closed
-    //    without touching disk; a refreshed matching PreToolUse hook holds; a refreshed non-matching
-    //    hook set allows the exact remembered monitor.
+    // A cached hook list cannot authorize a new unattended start, even if it
+    // was empty when a worker last refreshed it.
+    app.user_hooks.?.deinit();
+    app.user_hooks = null;
+    app.user_hooks = try hooks_host.Runtime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = home,
+    });
+    app.user_hooks.?.refresh();
+    try std.testing.expect(app.user_hooks.?.current != null);
+    try std.testing.expect(!app.user_hooks.?.wants(.pre_tool_use, "monitor", true));
+    const cached = try app.monitorStartReadmissionOutcome(&app.main_agent, arena, sched_5m, null);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, cached.decision);
+    try std.testing.expect(cached.execution_authority == null);
+    app.user_hooks.?.deinit();
+    app.user_hooks = null;
+
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_path);
@@ -26962,6 +26982,7 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expect(matched_hook_out.execution_authority == null);
 
     app.user_hooks.?.deinit();
+    app.user_hooks = null;
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{
         .enabled = false,
         .home = home,

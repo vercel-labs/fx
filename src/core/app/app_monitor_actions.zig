@@ -169,7 +169,12 @@ pub fn Runtime(comptime App: type) type {
             else
                 .allowed;
             switch (saved.planPostAdmission(verdict)) {
-                .keep_paused => |reason| return Admission.refuse(reason, permissionDenialMessage(outcome)),
+                .keep_paused => |reason| {
+                    if (reason == .permission_required and app_agent_runtime.Runtime(App).monitorNeedsHookCheck(app)) {
+                        return Admission.refuse(.hooks_required, "Ask the agent to start a new monitor so fx can check hooks.");
+                    }
+                    return Admission.refuse(reason, permissionDenialMessage(outcome));
+                },
                 .restore_active => {},
             }
             const mismatch = Admission.refuse(.permission_required, "Permission check did not match this monitor.");

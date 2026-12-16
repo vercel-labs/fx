@@ -2453,6 +2453,58 @@ scenario("a full session restores all 16 long reminders twice and rejects the 17
   }
 });
 
+scenario("monitor recovery: enabled hooks require a new agent start even after a turn loads an empty hook list", async (profile) => {
+  profile.settings({ experimental: { monitor: true, hooks: true } });
+  profile.script("Schedule a status check.", [
+    () => fakeGatewayToolCall("watch", "monitor", { action: "start", command: "echo checked >> checks", every: "5m", label: "Status" }),
+    () => fakeGatewayFinalText("STATUS_READY"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Schedule a status check.");
+  await first.session.waitForReplyAndTurnEnd("STATUS_READY", 30_000);
+  const id = first.current()!;
+  const file = recordPath(profile, id);
+  const snapshot = () => JSON.parse(readFileSync(file, "utf8"));
+  await waitFor(() => existsSync(file) && snapshot().monitors[0]?.first_run_done, "first check to settle");
+  await first.quit();
+
+  const reopened = await profile.launch({ args: ["-r", id], env: TRACED });
+  const t = reopened.session;
+  await t.waitForText("paused 1 saved monitor (only an agent tool call can check hooks)", 15_000);
+  profile.answer("What is two plus two?", "FOUR");
+  await t.sendText("What is two plus two?");
+  await t.waitForReplyAndTurnEnd("FOUR", 30_000);
+  const turns = profile.gateway.requests.length;
+  await t.sendText("/monitor");
+  await t.waitForText("Monitors 1", 10_000);
+  await t.sendKeys("Enter");
+  await t.waitForText("Resume monitor", 10_000);
+  await t.sendKeys("Enter");
+  const detail = await t.waitForPane(pane => pane.includes("Ask the agent to start a new monitor"), 10_000);
+  expect(detail).toContain("schedule · paused");
+  expect(monitorTrace(profile, "event=resume id=mon-1")).toHaveLength(0);
+  expect(snapshot().monitors[0].paused).toBe(true);
+
+  await t.sendKeys("Down");
+  await t.sendKeys("Enter");
+  await t.waitForText("Type new interval", 10_000);
+  await t.sendText("10m");
+  await waitFor(() => monitorTrace(profile, "event=control_denied action=change_interval id=mon-1 reason=hooks_required").length === 1, "interval refusal");
+  expect(snapshot().monitors[0].every).toBe("5m");
+  await t.sendKeys("Down");
+  await t.sendKeys("Enter");
+  await t.waitForText("Monitor mon-1 stopped.", 10_000);
+  await t.sendKeys("Tab");
+  await t.waitForText("Recent monitors 1", 10_000);
+  await t.sendKeys("Enter");
+  await t.waitForText("Restart schedule", 10_000);
+  await t.sendKeys("Enter");
+  await waitFor(() => monitorTrace(profile, "event=control_denied action=restart id=mon-1 reason=hooks_required").length === 1, "restart refusal");
+  expectRecentOnly(file, ["mon-1"]);
+  expect(readFileSync(join(profile.workspace, "checks"), "utf8")).toBe("checked\n");
+  expect(profile.gateway.requests).toHaveLength(turns);
+});
+
 scenario("monitor recovery: a schedule reopened while paused stops on its first matching check", async (profile) => {
   const status = join(profile.workspace, "status.txt");
   writeFileSync(status, "building\n");

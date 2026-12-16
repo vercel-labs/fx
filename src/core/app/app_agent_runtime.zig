@@ -1100,13 +1100,8 @@ pub fn Runtime(comptime App: type) type {
         /// starting `call` as a monitor, without invoking an agent, review model,
         /// prompt, transient session grants, or bypassing PreToolUse hooks.
         ///
-        /// Threading (R2.1): safe on the main/input/render thread because it
-        /// performs no hook file refresh (`user_hooks.refresh()`), prompt,
-        /// network, or subprocess I/O. It reads only the already-loaded
-        /// `user_hooks` snapshot and fails closed when hooks are enabled but
-        /// unrefreshed or dirty; callers that need newly edited hook files from
-        /// disk must call `user_hooks.refresh()` on a worker/background thread
-        /// before calling here.
+        /// A cached hook list cannot prove which hooks apply now. Only an
+        /// ordinary tool call can refresh and run them off the UI thread.
         ///
         /// Memory: all slices returned inside `PermissionOutcome` live in the
         /// caller's `arena` (or borrow `call` / static literals) and never point
@@ -1160,33 +1155,20 @@ pub fn Runtime(comptime App: type) type {
                 .expected_placement = expected_placement,
             }, arena, call);
 
-            if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
-                if (monitorPreToolUseHooksActive(app)) {
-                    return tool_admission.monitorReadmissionHold();
-                }
+            if (!outcome.decision.isDenied() and outcome.tool_failure == null and monitorNeedsHookCheck(app)) {
+                return tool_admission.monitorReadmissionHold();
             }
             return outcome;
         }
 
-        fn monitorPreToolUseHooksActive(app: *App) bool {
+        pub fn monitorNeedsHookCheck(app: *App) bool {
             if (comptime @hasField(App, "lifecycle_view")) {
                 if (app.lifecycle_view.hasPreToolUse()) return true;
             }
-            if (comptime !host_target.is_wasm) {
-                if (userHooks(app)) |rt| {
-                    // Never call `rt.refresh()` here (R2.1: no disk I/O on the
-                    // input/render thread). Fail closed while enabled user hooks
-                    // have no loaded clean snapshot so disk hooks cannot be
-                    // bypassed before a worker refreshes them.
-                    if (rt.enabled) {
-                        const io = io_mod.getIo();
-                        rt.mutex.lockUncancelable(io);
-                        const snapshot_ready = rt.current != null and !rt.dirty;
-                        rt.mutex.unlock(io);
-                        if (!snapshot_ready) return true;
-                    }
-                    if (rt.wants(.pre_tool_use, "monitor", true)) return true;
-                }
+            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                // A missing native runtime means setup failed, not that hooks are off.
+                const rt = userHooks(app) orelse return true;
+                return rt.enabled or rt.wants(.pre_tool_use, "monitor", true);
             }
             return false;
         }

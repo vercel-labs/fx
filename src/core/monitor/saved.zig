@@ -174,6 +174,7 @@ pub const PauseKind = enum {
     placement_missing,
     policy_denied,
     permission_required,
+    hooks_required,
     uncertain,
 };
 
@@ -284,6 +285,7 @@ pub fn defaultPauseReason(kind: PauseKind, entry_kind: ?EntryKind) []const u8 {
         .placement_missing => "saved sandbox placement unavailable",
         .policy_denied => "permission policy denies this monitor",
         .permission_required => "permission requires approval or review",
+        .hooks_required => "only an agent tool call can check hooks",
         .uncertain => "saved monitor data could not be verified",
     };
 }
