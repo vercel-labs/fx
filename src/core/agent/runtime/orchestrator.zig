@@ -7921,6 +7921,24 @@ test "an HTTP error detail clipped inside a key leaves out the key's start, for 
             try std.testing.expect(detail.len <= http_error_detail_max_bytes);
         }
     }
+    // A key the provider cut short with `…`, three bytes, whose marker the
+    // clip splits or drops: it starts 2, 1, or 0 bytes before the clip.
+    const key = "vck_LeakEllip";
+    for ([_]usize{ 2, 1, 0 }) |marker_before_clip| {
+        const marker_start = http_error_detail_max_bytes - marker_before_clip;
+        const lead = try arena.alloc(u8, marker_start - key.len - 1);
+        @memset(lead, 'a');
+        const body = try std.mem.concat(arena, u8, &.{ lead, " ", key, "\u{2026} and more of the provider's text" });
+        const failure = agent_stream_provider.Failure{
+            .kind = agent_stream_provider.FailureKind.fromHttpStatus(.forbidden),
+            .http_status = .forbidden,
+            .detail = body,
+        };
+        const detail = try httpFailureDetail(arena, failure, job, .{}, false);
+        const masked = try text_utils.maskSecretsCutShort(arena, detail);
+        try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        try std.testing.expect(std.mem.startsWith(u8, detail, lead));
+    }
 }
 
 /// Shows the provider's reason in the transcript while a request waits for

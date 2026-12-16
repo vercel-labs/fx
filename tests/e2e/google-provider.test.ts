@@ -675,7 +675,8 @@ describe("Google provider (Gemini API key)", () => {
 
   test("a plain-text refusal that quotes the API key across its 8 KiB parse bound shows none of the key's bytes", async () => {
     // fx parses the first 8192 bytes of a refusal. The key starts at byte
-    // 8185, so the bound splits it, and the spaces before it trim away.
+    // 8185, so the bound splits it and leaves all of it out, and only spaces
+    // are left.
     const keyStart = 8192 - 7;
     const f = createGeminiFixture(() =>
       new Response(`${" ".repeat(keyStart)}${TEST_API_KEY}`, {
@@ -692,8 +693,33 @@ describe("Google provider (Gemini API key)", () => {
     const combined = `${result.stdout}\n${result.stderr}`;
     expect(result.code, combined).not.toBe(0);
     expect(f.requests).toHaveLength(1);
-    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403).\n`);
+    expect(combined).not.toContain("*");
     expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
+  test("a plain-text refusal that quotes a key fx does not hold across its 8 KiB parse bound shows none of that key's bytes", async () => {
+    // The key starts at byte 8185, so the bound keeps its first 7 bytes: too
+    // few for a mask to find it whole, and the bound adds no cut marker.
+    const keyStart = 8192 - 7;
+    const other = "AIzaE2eOther0123456789abcdefghijklmnopq";
+    const f = createGeminiFixture(() =>
+      new Response(`${" ".repeat(keyStart)}${other}`, {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403).\n`);
+    expect(combined).not.toContain("AIzaE2e");
   }, TIMEOUT);
 
   test("a refusal that quotes a key with a trailing space JSON-escaped shows none of the key's bytes", async () => {
