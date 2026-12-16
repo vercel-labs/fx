@@ -116,6 +116,7 @@ for (const { text, source } of leftOutOfLibfx) {
 }
 const withLeftOut = [];
 const nativeFeatureTexts = [
+  { text: "fx-edit-range-v1", source: "src/core/tooling/edit_range.zig" },
   { text: "the login shell could not start", source: "src/core/terminal/shell_snapshot.zig" },
   { text: "UnsupportedTerminalSchema", source: "src/core/terminal/store.zig" },
   { text: "Runtime context: your subagents. Each keeps its own conversation until you close it.", source: "src/core/subagent/tool_host.zig" },

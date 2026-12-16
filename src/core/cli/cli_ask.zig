@@ -4876,6 +4876,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         .progress => |progress| if (!ctx.output_mode.isTerminal()) {
             try publishPendingToolProgress(ctx, progress.id.call_id, progress.text);
         },
+        // The other modes show a status from `onCommandStatus`.
+        .command_status => {},
         .turn_finished => {
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
@@ -5555,20 +5557,26 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
 /// stderr, so a command that sets its status in a loop cannot flood it.
 const command_status_min_interval_ms: i64 = 1000;
 
-/// A command's status line (`fx session status`), from a bridge task. Plain
-/// text output shows it on stderr, at most once a second for each command;
+/// A command's status line (`fx session status`), from a bridge task. The
+/// terminal view shows it on the call's row, as the TUI does; plain text
+/// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing, and the terminal view shows none yet. A status that is not
-/// shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (R3.8).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
         .raw => writeCommandStatusLine(ctx, lifecycle_id.call_id, text),
         .stream_events => emitCommandStatusEvent(ctx, lifecycle_id.call_id, text),
-        .terminal, .terminal_no_color => error.TerminalViewShowsNoStatus,
+        .terminal, .terminal_no_color => showCommandStatusOnRow(ctx, lifecycle_id, text),
         .quiet, .json => return,
     };
     shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+}
+
+/// The terminal view's row of the call shows the status after its own line.
+fn showCommandStatusOnRow(ctx: *AskContext, lifecycle_id: types.ToolLifecycleId, text: []const u8) !void {
+    const presenter = ctx.presenter orelse return error.NoTerminalView;
+    try presenter.pushToolLifecycle(.{ .command_status = .{ .id = lifecycle_id, .text = text } });
 }
 
 /// The status line of the command that the call `call_id` runs or follows,

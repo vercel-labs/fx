@@ -595,6 +595,7 @@ pub fn Bindings(comptime App: type) type {
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
                 .record_tool_call_failed = agentRecordToolCallFailed,
+                .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
                 .diff_marker_styles = .{
@@ -852,7 +853,7 @@ pub fn Bindings(comptime App: type) type {
                 .applied_activity_kind = applied_activity_kind,
                 .terminal_record = switch (event) {
                     .terminal => |terminal| app.shell.toolActivityRecord(terminal.id),
-                    .provisional, .authoritative_started, .progress, .turn_finished => null,
+                    .provisional, .authoritative_started, .progress, .command_status, .turn_finished => null,
                 },
             };
         }
@@ -890,6 +891,19 @@ pub fn Bindings(comptime App: type) type {
                 return;
             };
             debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
+        }
+
+        /// A command's status line (`fx session status`), from a bridge
+        /// task: the row of its shell call shows it after its own line.
+        pub fn onCommandStatus(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .command_status = .{
+                .id = lifecycle_id,
+                .text = text,
+            } }) catch |err| {
+                debug_trace.logf("mcp-call", "command status not queued err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+            };
         }
 
         pub fn onToolProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -1328,11 +1342,16 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        fn agentNoteSteeringReplacedRequest(_: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void {
+            diagnostics.markNetworkCallReplacedBySteering(turn_id, step_id, subagent_id);
         }
 
         fn agentRecordToolCallFailed(
@@ -1350,6 +1369,7 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
@@ -3307,6 +3327,41 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
     try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
     try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
+}
+
+test "agent deps record a subagent's rejected and failed tool calls as its own" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    const rejected = deps.record_tool_call_rejected orelse return error.TestExpectedEqual;
+    const failed = deps.record_tool_call_failed orelse return error.TestExpectedEqual;
+    const trace: debug_trace.TraceContext = .{ .subagent_id = 3, .turn_id = 7, .step_id = 12 };
+    try rejected(deps.ctx, std.testing.allocator, .{
+        .id = "denied",
+        .name = "run_command",
+        .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, trace);
+    try failed(deps.ctx, std.testing.allocator, .{
+        .id = "missing",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    }, "{\"error\":{\"type\":\"old_string_not_found\"}}", null, null, trace);
+
+    var window: [2]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotToolCalls(&window));
+    var kept: [2]diagnostics.FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotFailedToolCalls(&kept));
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.rejected, window[0].outcome);
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.tool_failed, window[1].outcome);
+    for (window) |row| {
+        try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
+        try std.testing.expectEqual(@as(u64, 7), row.turn_id);
+        try std.testing.expectEqual(@as(u64, 12), row.step_id);
+    }
+    for (kept) |row| try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {
