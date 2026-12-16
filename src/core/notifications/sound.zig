@@ -222,11 +222,9 @@ const ChildWaiter = struct {
 
     fn reap(raw: *anyopaque) void {
         const self: *ChildWaiter = @ptrCast(@alignCast(raw));
-        const waited = self.child.wait(io_mod.getIo());
-        // Reaped, or its wait failed and nothing else will reap it: the
-        // listing ends either way.
-        process_group.release(self.slot);
-        const term = waited catch |err| {
+        // The listing ends before the child is reaped, or once its wait
+        // failed and nothing else will reap it.
+        const term = process_group.waitAndReapBlocking(io_mod.getIo(), &self.child, self.slot) catch |err| {
             debug_trace.logf(
                 "notifications",
                 "sound child wait failed err={s}",
@@ -555,4 +553,23 @@ test "a sound's player holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Play.run, .{}));
+}
+
+test "a sound's player leaves the process door's list before it is reaped" {
+    const Seen = struct {
+        var reaped: std.atomic.Value(bool) = .init(false);
+        var listed_at_reap: std.atomic.Value(bool) = .init(true);
+
+        fn atReap(pid: std.posix.pid_t) void {
+            listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+            reaped.store(true, .seq_cst);
+        }
+    };
+    process_group.test_before_reap = &Seen.atReap;
+    defer process_group.test_before_reap = null;
+    // A plain shell stands in for the player, so nothing plays.
+    const process = try spawnSoundProcess(null, &.{ "/bin/sh", "-c", "exit 0" });
+    process.reap();
+    try std.testing.expect(Seen.reaped.load(.seq_cst));
+    try std.testing.expect(!Seen.listed_at_reap.load(.seq_cst));
 }

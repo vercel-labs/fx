@@ -424,8 +424,9 @@ fn runDirectReadOnly(
 
     var final_term: std.process.Child.Term = .{ .unknown = 0 };
     for (children[0..child_count], slots[0..child_count], 0..) |*child, slot, index| {
-        process_group.release(slot);
-        const term = child.wait(io_mod.getIo()) catch |err| {
+        // Every stage's output ended, but a stage may still run: it stays
+        // listed until it exits, so a close's pass meanwhile finds it.
+        const term = process_group.waitAndReapBlocking(io_mod.getIo(), child, slot) catch |err| {
             shared.commit(.output_failure, err);
             continue;
         };
@@ -897,12 +898,11 @@ fn notifyProcessExited(process_notified: *bool, cfg: command_runner.Config) void
     if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
 }
 
-/// Reaps each stage, after it leaves the process door's list, so no stop
-/// reaches its id once it is free.
+/// Waits for each stage to exit while it is listed, then ends its listing
+/// and reaps it, so no stop reaches its id once it is free.
 fn waitChildren(children: []std.process.Child, slots: []const process_group.Slot) void {
     for (children, slots) |*child, slot| {
-        process_group.release(slot);
-        _ = child.wait(io_mod.getIo()) catch |err| {
+        _ = process_group.waitAndReapBlocking(io_mod.getIo(), child, slot) catch |err| {
             debug_trace.logf("core", "direct command cleanup wait failed err={s}", .{@errorName(err)});
         };
     }
@@ -1110,6 +1110,35 @@ test "direct executor runs fixed argv with sanitized environment and no artifact
     try std.testing.expect(std.mem.find(u8, result.output, "LANG=C") != null);
     try std.testing.expect(std.mem.find(u8, result.output, "HOME=") == null);
     try std.testing.expectEqual(@as(?[]const u8, null), result.command_result.?.output_file);
+}
+
+test "direct executor ends each stage's listing at the process door only once the stage exited, before it reaps it" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const Seen = struct {
+        var reaps: std.atomic.Value(usize) = .init(0);
+        var listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+        fn atReap(pid: std.posix.pid_t) void {
+            if (process_group.stopOfListedForTest(pid) != null) listed_at_reap.store(true, .seq_cst);
+            _ = reaps.fetchAdd(1, .seq_cst);
+        }
+    };
+    process_group.test_before_reap = &Seen.atReap;
+    defer process_group.test_before_reap = null;
+
+    const first_argv = [_][]const u8{ "/bin/sh", "-c", "printf x" };
+    const last_argv = [_][]const u8{"/bin/cat"};
+    const stages = [_]command_effect.DirectStage{
+        .{ .executable = "/bin/sh", .argv = &first_argv, .environment_profile = .basic_read_only },
+        .{ .executable = "/bin/cat", .argv = &last_argv, .environment_profile = .basic_read_only },
+    };
+    const result = try executeDirectReadOnly(.{
+        .max_command_output_bytes = 1,
+    }, std.testing.allocator, injectedPlan("/tmp", &stages));
+    defer std.testing.allocator.free(result.output);
+    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), Seen.reaps.load(.seq_cst));
+    try std.testing.expect(!Seen.listed_at_reap.load(.seq_cst));
 }
 
 test "git direct profile uses the safe-git environment" {

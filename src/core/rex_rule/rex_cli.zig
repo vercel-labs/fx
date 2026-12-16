@@ -2,7 +2,7 @@
 //! deadline and a cancel flag. Each child leads its own process group, and every
 //! exit path kills that group and reaps the child before the call returns. While
 //! the kernel collects fx's children itself, it reaps the child, and the group is
-//! killed only while the child runs (`killGroup`).
+//! killed only while the child's pid still names it (`killGroup`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -119,15 +119,14 @@ pub const Cli = struct {
 
         killGroup(pid);
         const captured = bytes orelse return null;
-        if (process_tree.kernelCollectsExitedChildren()) {
+        // Not std's wait: the child's listing ends before it is collected.
+        const reaped = process_group.reapIfExited(&child, spawned.slot) catch {
             // The kernel collected the child, and its exit code with it.
-            debug_trace.logf(trace_scope, "rex call failed step=exit reason=kernel_collects_children", .{});
-            return null;
-        }
-        const term = child.wait(io) catch |err| {
-            traceFailure("wait", err);
+            debug_trace.logf(trace_scope, "rex call failed step=exit reason=kernel_collected", .{});
             return null;
         };
+        // Still running after the wait gave up: the deferred reap kills it.
+        const term = reaped orelse return null;
         return switch (term) {
             .exited => |code| if (code == 0) captured else null,
             .signal, .stopped, .unknown => null,
@@ -231,45 +230,22 @@ fn killGroup(pid: std.process.Child.Id) void {
     };
 }
 
-/// Ends the call's process group, ends the child's listing at the process door,
-/// then reaps the child. The group goes first, so a close that waits for the
-/// door to empty finds no process of the call left
-/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop). A child that was already
-/// waited for has no id, so the group is not signalled after its pid is free.
-/// While the kernel collects fx's children, std's `kill` and `wait` find no
-/// child, and `kill` sends SIGTERM to a pid that may be free, so the child is
-/// only given up.
+/// Ends the call's process group while the child is listed, then ends the
+/// child's listing and reaps it (`process_group.killAndReap`). The group goes
+/// first, so a close that waits for the door to empty finds no process of the
+/// call left (`tests/tla/recovery/HeadlessClose.tla` CloseStop). A child that
+/// was already collected has no id, and one the kernel collected itself is
+/// only given up, so no pid is signalled once it is free.
 fn reap(io: std.Io, child: *std.process.Child, slot: process_group.Slot) void {
-    const pid = child.id orelse {
-        process_group.release(slot);
-        return;
-    };
-    killGroup(pid);
-    process_group.release(slot);
-    if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
-    if (builtin.is_test) if (test_signal_sent) |hook| hook(.leader, pid);
-    child.kill(io);
-}
-
-/// Gives up a child that the kernel collects itself: closes its pipes and drops
-/// its id, so nothing waits for its pid or signals it later.
-fn forget(io: std.Io, child: *std.process.Child) void {
-    debug_trace.logf(trace_scope, "rex child given up pid={d} reason=kernel_collects_children", .{child.id.?});
-    if (child.stdin) |file| file.close(io);
-    if (child.stdout) |file| file.close(io);
-    if (child.stderr) |file| file.close(io);
-    child.stdin = null;
-    child.stdout = null;
-    child.stderr = null;
-    child.id = null;
+    if (child.id) |pid| killGroup(pid);
+    process_group.killAndReap(child, slot, trace_scope);
+    process_group.closePipes(io, child);
 }
 
 /// What `test_signal_sent` reports.
 const Sent = enum {
     /// SIGKILL to the child's process group.
     group,
-    /// std's `Child.kill`, which sends SIGTERM to the child's pid.
-    leader,
 };
 
 /// Test builds only: a test sets it to see each signal a call sends, with the
@@ -419,6 +395,46 @@ test "rex resume cli records returns the block answer" {
     try testing.expectEqualStrings(block_answer, got);
 }
 
+/// Whether the door still listed the call's child when it was about to
+/// collect it, and whether that collect came.
+const ReapAfterListing = struct {
+    var reaped: std.atomic.Value(bool) = .init(false);
+    var listed_at_reap: std.atomic.Value(bool) = .init(true);
+
+    fn arm() void {
+        reaped.store(false, .seq_cst);
+        listed_at_reap.store(true, .seq_cst);
+        process_group.test_before_reap = &record;
+    }
+
+    fn disarm() void {
+        process_group.test_before_reap = null;
+    }
+
+    fn record(pid: std.posix.pid_t) void {
+        listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+        reaped.store(true, .seq_cst);
+    }
+
+    fn expectReapedAfterListing() !void {
+        try testing.expect(reaped.load(.seq_cst));
+        try testing.expect(!listed_at_reap.load(.seq_cst));
+    }
+};
+
+test "rex resume cli ends its child's listing at the process door before it collects the child" {
+    var fake = try Fake.create(answer_script);
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    ReapAfterListing.arm();
+    defer ReapAfterListing.disarm();
+    try testing.expectEqualStrings(block_answer, r.records(r.ctx, &buf) orelse return error.TestUnexpectedNull);
+    try ReapAfterListing.expectReapedAfterListing();
+}
+
 test "rex resume cli check is true for a good file and false for a broken one" {
     var fake = try Fake.create(check_script);
     defer fake.deinit();
@@ -497,22 +513,7 @@ test "rex resume cli kills background children of the call at its deadline" {
     try expectGone(try fake.readPid("bg.pid"));
 }
 
-/// Ignores SIGCHLD, as a parent that ignores it leaves fx, until `restore`. The
-/// kernel then collects each exited child itself.
-const IgnoredChildSignal = struct {
-    previous: std.posix.Sigaction,
-
-    fn begin() IgnoredChildSignal {
-        const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        var previous: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.CHLD, &ignore, &previous);
-        return .{ .previous = previous };
-    }
-
-    fn restore(self: *const IgnoredChildSignal) void {
-        std.posix.sigaction(std.posix.SIG.CHLD, &self.previous, null);
-    }
-};
+const IgnoredChildSignal = @import("../shared/testing_child_signal.zig").IgnoredChildSignal;
 
 /// Counts the signals that calls send, by kind, while armed.
 const SentSignals = struct {
@@ -523,17 +524,24 @@ const SentSignals = struct {
         group.store(0, .seq_cst);
         leader.store(0, .seq_cst);
         test_signal_sent = &record;
+        process_group.test_before_kill = &recordLeader;
     }
 
     fn disarm() void {
         test_signal_sent = null;
+        process_group.test_before_kill = null;
     }
 
     fn record(sent: Sent, _: std.process.Child.Id) void {
         switch (sent) {
             .group => _ = group.fetchAdd(1, .seq_cst),
-            .leader => _ = leader.fetchAdd(1, .seq_cst),
         }
+    }
+
+    /// The door's kill of the leader's pid, which comes only while the pid
+    /// still names the leader.
+    fn recordLeader(_: std.posix.pid_t) void {
+        _ = leader.fetchAdd(1, .seq_cst);
     }
 };
 

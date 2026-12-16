@@ -6,6 +6,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const process_tree = @import("../execution/process_tree.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const select_watch = @import("../shared/select_watch.zig");
@@ -561,8 +562,8 @@ fn runInteractiveStore(argv: [8][]const u8) Error!void {
         .stderr = .inherit,
     }) catch |err| return writeFailed("interactive_spawn", err);
     var child = spawned.child;
-    defer process_group.release(spawned.slot);
-    const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("interactive_wait", err);
+    defer process_group.killAndReap(&child, spawned.slot, "keychain interactive store");
+    const term = process_group.waitAndReap(io_mod.getIo(), &child, spawned.slot) catch |err| return writeFailed("interactive_wait", err);
     if (term != .exited or term.exited != 0) return writeFailedTerm("interactive_exit", term);
 }
 
@@ -737,7 +738,7 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     input.close(io_mod.getIo());
     input_open = false;
 
-    const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("wait", err);
+    const term = process_group.waitAndReap(io_mod.getIo(), &child, spawned.slot) catch |err| return writeFailed("wait", err);
     if (term != .exited or term.exited != 0) return writeFailedTerm("exit", term);
 }
 
@@ -918,7 +919,7 @@ pub fn runMcpKeychainProcess(
 }
 
 const McpStoreEvent = union(enum) {
-    wait: anyerror!std.process.Child.Term,
+    wait: std.Io.Cancelable!void,
     watch: std.Io.Cancelable!select_watch.Outcome,
 };
 
@@ -988,36 +989,28 @@ fn stopMcpStoreInput(
     while (select.cancel()) |_| {}
 }
 
-fn waitForMcpStoreChild(child: *std.process.Child) anyerror!std.process.Child.Term {
-    return child.wait(io_mod.getIo());
+/// Waits until the store child exits and collects nothing, so the child
+/// keeps its id and its listing until the store collects it.
+fn waitForMcpStoreExit(pid: std.posix.pid_t) std.Io.Cancelable!void {
+    return process_tree.waitWhileRunning(io_mod.getIo(), pid);
 }
 
-/// Cancels the store's wait, then kills and reaps the child unless that wait
-/// already reaped it. A cancelled `child.wait` clears `child.id` without
-/// reaping, so the caller's deferred `killAndReap` would leave it running. The
-/// pid cannot have been reused, because nothing has reaped it.
+/// Ends the store's wait. It collected nothing, so the child is still
+/// listed with its id, and the caller's deferred `killAndReap` kills it
+/// while it is listed, then collects it.
 fn abandonMcpStore(
     select: *std.Io.Select(McpStoreEvent),
     watch: *KeychainWatch,
-    pid: std.posix.pid_t,
 ) void {
     watch.stop(select.io);
-    var reaped = false;
-    while (select.cancel()) |item| switch (item) {
-        .wait => |result| reaped = if (result) |_| true else |_| false,
-        .watch => {},
-    };
-    if (reaped) return;
-    std.posix.kill(pid, .KILL) catch |err| {
-        debug_trace.logf("keychain", "store abandon kill failed err={s}", .{@errorName(err)});
-    };
-    while (std.c.waitpid(pid, null, 0) == -1) {
-        if (std.posix.errno(-1) != .INTR) break;
-    }
+    while (select.cancel()) |_| {}
 }
 
+/// Waits for the store child under the call's cancel flag and deadline, then
+/// collects it once its listing ended (`process_group.reapIfExited`).
 fn waitForMcpStore(
     child: *std.process.Child,
+    slot: process_group.Slot,
     cancel_flag: ?*const std.atomic.Value(bool),
     deadline: std.Io.Clock.Timestamp,
 ) Error!std.process.Child.Term {
@@ -1031,21 +1024,23 @@ fn waitForMcpStore(
         select.io,
         KeychainCondition{ .cancel_flag = cancel_flag, .deadline = deadline },
     }) catch |err| return writeFailed("native_timeout_start", err);
-    select.concurrent(.wait, waitForMcpStoreChild, .{child}) catch |err| {
+    select.concurrent(.wait, waitForMcpStoreExit, .{pid}) catch |err| {
         watch.finish(&select);
         return writeFailed("native_wait_start", err);
     };
     const event = select.await() catch |err| {
-        abandonMcpStore(&select, &watch, pid);
+        abandonMcpStore(&select, &watch);
         return writeFailed("native_wait", err);
     };
     switch (event) {
         .wait => |result| {
             watch.finish(&select);
-            return result catch |err| writeFailed("native_wait", err);
+            result catch |err| return writeFailed("native_wait", err);
+            const reaped = process_group.reapIfExited(child, slot) catch |err| return writeFailed("native_wait", err);
+            return reaped orelse return writeFailed("native_wait", error.WaitFailed);
         },
         .watch => |result| {
-            abandonMcpStore(&select, &watch, pid);
+            abandonMcpStore(&select, &watch);
             const outcome = result catch |err| return writeFailed("native_timeout", err);
             if (outcome == .deadline) return writeFailed("native_wait", error.Timeout);
             return error.Cancelled;
@@ -1088,7 +1083,7 @@ fn storeMcpValueMacControlled(
     input.close(io_mod.getIo());
     input_open = false;
 
-    const term = try waitForMcpStore(&child, cancel_flag, deadline);
+    const term = try waitForMcpStore(&child, spawned.slot, cancel_flag, deadline);
     if (term != .exited or term.exited != 0) {
         return writeFailedTerm("native_exit", term);
     }
@@ -1454,40 +1449,115 @@ test "default Keychain availability probe is cancellable" {
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
 }
 
-test "cancellable MCP Keychain store wait interrupts a stalled child" {
+/// What the process door's test hooks saw for a Keychain child: whether the
+/// kill and the collect came, and whether the door still listed the child
+/// at each.
+const DoorSeen = struct {
+    var kill_seen: std.atomic.Value(bool) = .init(false);
+    var listed_at_kill: std.atomic.Value(bool) = .init(false);
+    var reap_seen: std.atomic.Value(bool) = .init(false);
+    var listed_at_reap: std.atomic.Value(bool) = .init(true);
+    var exit_wait_begun: std.Io.Event = .unset;
+    var exit_wait_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+
+    fn arm() void {
+        kill_seen.store(false, .seq_cst);
+        listed_at_kill.store(false, .seq_cst);
+        reap_seen.store(false, .seq_cst);
+        listed_at_reap.store(true, .seq_cst);
+        exit_wait_begun = .unset;
+        process_group.test_before_kill = &atKill;
+        process_group.test_before_reap = &atReap;
+        process_group.test_before_exit_wait = &atExitWait;
+    }
+
+    fn disarm() void {
+        process_group.test_before_kill = null;
+        process_group.test_before_reap = null;
+        process_group.test_before_exit_wait = null;
+    }
+
+    fn atKill(pid: std.posix.pid_t) void {
+        listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+        kill_seen.store(true, .seq_cst);
+    }
+
+    fn atReap(pid: std.posix.pid_t) void {
+        listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+        reap_seen.store(true, .seq_cst);
+    }
+
+    fn atExitWait(pid: std.posix.pid_t) void {
+        exit_wait_pid.store(pid, .seq_cst);
+        exit_wait_begun.set(std.testing.io);
+    }
+
+    fn expectReapedAfterListing() !void {
+        try std.testing.expect(reap_seen.load(.seq_cst));
+        try std.testing.expect(!listed_at_reap.load(.seq_cst));
+    }
+
+    fn expectKilledWhileListed() !void {
+        try std.testing.expect(kill_seen.load(.seq_cst));
+        try std.testing.expect(listed_at_kill.load(.seq_cst));
+    }
+};
+
+/// Runs every Keychain call with `argv` in place of the real Keychain, and a
+/// user name, until `restore`.
+const FakeKeychain = struct {
+    env: std.process.Environ.Map,
+
+    fn begin(argv: []const []const u8) !FakeKeychain {
+        var env = std.process.Environ.Map.init(std.testing.allocator);
+        errdefer env.deinit();
+        try env.put("USER", "fx-keychain-test");
+        test_child_argv = argv;
+        return .{ .env = env };
+    }
+
+    fn use(self: *FakeKeychain) void {
+        io_mod.setEnvironMap(&self.env);
+    }
+
+    fn restore(self: *FakeKeychain) void {
+        test_child_argv = null;
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+    }
+};
+
+test "the MCP Keychain store's wait collects nothing when it gives up, so the store kills its child while it is listed" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
-    const Canceller = struct {
-        flag: *std.atomic.Value(bool),
-
-        fn run(self: *@This()) void {
-            io_mod.sleep(25 * std.time.ns_per_ms);
-            self.flag.store(true, .release);
-        }
-    };
-
-    var child = try std.process.spawn(std.testing.io, .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = try keychain.spawn(.{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 60" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     });
-    defer child.kill(std.testing.io);
+    var child = spawned.child;
+    defer process_group.killAndReap(&child, spawned.slot, "test child");
     const pid = child.id orelse return error.TestUnexpectedResult;
-    var cancel = std.atomic.Value(bool).init(false);
-    var canceller = Canceller{ .flag = &cancel };
-    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
-    const started_ms = io_mod.milliTimestamp();
+    // Already set, so the wait gives up at once.
+    var cancel = std.atomic.Value(bool).init(true);
     try std.testing.expectError(
         error.Cancelled,
-        waitForMcpStore(&child, &cancel, std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration)),
+        waitForMcpStore(&child, spawned.slot, &cancel, std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration)),
     );
-    thread.join();
-    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
-    // The cancelled wait clears child.id, so the deferred kill does nothing.
-    // The store must have killed and reaped the child itself.
-    try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(pid, null, std.c.W.NOHANG));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, pid), child.id);
+    try std.testing.expect(process_group.stopOfListedForTest(pid) != null);
+    try std.testing.expect(process_tree.childIsRunning(pid));
+
+    DoorSeen.arm();
+    defer DoorSeen.disarm();
+    process_group.killAndReap(&child, spawned.slot, "test child");
+    try DoorSeen.expectKilledWhileListed();
+    try DoorSeen.expectReapedAfterListing();
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(pid));
 }
 
 test "a store value written to a child that doesn't read it ends at the deadline" {
@@ -1574,17 +1644,64 @@ test "every Keychain child starts through KeychainChild" {
     }
 }
 
-test "a Keychain store kills a child it left running while the child is still listed" {
-    const source = @embedFile("native_keychain.zig");
-    // Split, so these words are not themselves calls in this file. A
-    // deferred `child.kill` runs after a deferred `release` written below
-    // it, so a close's pass that came between them would miss the child.
-    for ([_][]const u8{ "fn storeValueMac(", "fn storeMcpValueMacControlled(" }) |name| {
-        const start = std.mem.find(u8, source, name).?;
-        const end = start + std.mem.find(u8, source[start..], "\n}\n").?;
-        try std.testing.expect(std.mem.find(u8, source[start..end], "defer child" ++ ".kill(") == null);
-        try std.testing.expect(std.mem.find(u8, source[start..end], "defer process_group" ++ ".killAndReap(&child, spawned.slot, ") != null);
-    }
+test "each Keychain store ends its child's listing before it collects the child" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    // Takes the value, then exits as a store that worked does.
+    var fake = try FakeKeychain.begin(&.{ "/bin/sh", "-c", "cat >/dev/null" });
+    defer fake.restore();
+    fake.use();
+    DoorSeen.arm();
+    defer DoorSeen.disarm();
+
+    try storeValueMac(test_service_name, "fxsentinel-store-reap");
+    try DoorSeen.expectReapedAfterListing();
+    DoorSeen.arm();
+    try storeMcpValueMac(test_mcp_service, "fxsentinel-mcp-store-reap");
+    try DoorSeen.expectReapedAfterListing();
+    // The interactive store shares the terminal, which in a test is the test
+    // runner's own channel, so its child reads nothing.
+    test_child_argv = null;
+    DoorSeen.arm();
+    try runInteractiveStore(.{ "/bin/sh", "-c", "exit 0", "sh", "", "", "", "" });
+    try DoorSeen.expectReapedAfterListing();
+}
+
+test "a Keychain store that writes to a child that stopped reading kills the child while it is listed" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    // Closes its input, so the store's write fails, and goes on running.
+    var fake = try FakeKeychain.begin(&.{ "/bin/sh", "-c", "exec 0<&-; exec sleep 30" });
+    defer fake.restore();
+    fake.use();
+    DoorSeen.arm();
+    defer DoorSeen.disarm();
+
+    // Larger than any pipe's buffer, so the write cannot end before the child
+    // closes its input, whichever runs first.
+    const value = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(value);
+    @memset(value, 'v');
+    try std.testing.expectError(error.KeychainWriteFailed, storeMcpValueMac(test_mcp_service, value));
+    try DoorSeen.expectKilledWhileListed();
+}
+
+test "a cancel of a Keychain value store's wait kills its child while it is listed" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Takes the value, then goes on running, so the store waits for its exit.
+    var fake = try FakeKeychain.begin(&.{ "/bin/sh", "-c", "cat >/dev/null; exec sleep 30" });
+    defer fake.restore();
+    fake.use();
+    DoorSeen.arm();
+    defer DoorSeen.disarm();
+
+    var future = try io.concurrent(storeValueMac, .{ test_service_name, "fxsentinel-store-cancel" });
+    DoorSeen.exit_wait_begun.waitUncancelable(io);
+    try std.testing.expectError(error.KeychainWriteFailed, future.cancel(io));
+    const pid = DoorSeen.exit_wait_pid.load(.seq_cst);
+    // Cleanup on failure only: a child left running keeps its pid.
+    defer if (process_tree.childIsRunning(pid)) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try DoorSeen.expectKilledWhileListed();
+    try std.testing.expect(!process_tree.childIsRunning(pid));
 }
 
 test "Keychain store, read, and delete on the input loop stay inside the listed wait for a Keychain child" {

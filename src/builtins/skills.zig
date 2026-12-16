@@ -5,6 +5,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const process_group = @import("../core/shared/process_group.zig");
+const process_tree = @import("../core/execution/process_tree.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
@@ -548,19 +549,15 @@ fn runClone(alloc: Allocator, argv: []const []const u8) !std.process.Child.Term 
         .stdout = .pipe,
     }, .{});
     var child = spawned.child;
-    // A clone left running is killed while it is listed; one the wait
-    // reaped only loses its listing.
-    errdefer {
+    // A clone left running, or one a cancel left, is killed while it is
+    // listed; one the wait reaped has no id left.
+    defer {
         process_group.killAndReap(&child, spawned.slot, "skill clone");
-        if (child.stdout) |file| file.close(io_mod.getIo());
-        if (child.stderr) |file| file.close(io_mod.getIo());
+        process_group.closePipes(io_mod.getIo(), &child);
     }
 
     try drainCloneOutput(alloc, &child);
-    const term = try child.wait(io_mod.getIo());
-    // Reaped, so its id is free.
-    process_group.release(spawned.slot);
-    return term;
+    return process_group.waitAndReap(io_mod.getIo(), &child, spawned.slot);
 }
 
 fn drainCloneOutput(alloc: Allocator, child: *std.process.Child) !void {
@@ -1765,6 +1762,59 @@ test "a clone whose output fails to read is killed while it is still listed at t
     try std.testing.expectError(error.OutOfMemory, runClone(failing.allocator(), &.{ "/bin/sh", "-c", "printf x; exec sleep 30" }));
     try std.testing.expect(clone_kill_seen.load(.seq_cst));
     try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
+}
+
+/// What `process_group.test_before_reap` saw: whether it ran, and whether
+/// the process door still listed the child it was about to collect.
+var clone_reap_seen: std.atomic.Value(bool) = .init(false);
+var clone_listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordCloneListedAtReap(pid: std.posix.pid_t) void {
+    clone_listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    clone_reap_seen.store(true, .seq_cst);
+}
+
+test "a clone's listing at the process door ends before the clone is collected" {
+    clone_reap_seen.store(false, .seq_cst);
+    clone_listed_at_reap.store(true, .seq_cst);
+    process_group.test_before_reap = recordCloneListedAtReap;
+    defer process_group.test_before_reap = null;
+    const term = try runClone(std.testing.allocator, &.{ "/bin/sh", "-c", "printf x; exit 0" });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    try std.testing.expect(clone_reap_seen.load(.seq_cst));
+    try std.testing.expect(!clone_listed_at_reap.load(.seq_cst));
+}
+
+/// Set once the clone's wait for its exit begins, with the clone's pid.
+var clone_exit_wait_begun: std.Io.Event = .unset;
+var clone_exit_wait_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+
+fn noteCloneExitWait(pid: std.posix.pid_t) void {
+    clone_exit_wait_pid.store(pid, .seq_cst);
+    clone_exit_wait_begun.set(std.testing.io);
+}
+
+test "a cancel of the wait for a clone kills the clone while it is listed" {
+    const io = std.testing.io;
+    clone_exit_wait_begun = .unset;
+    process_group.test_before_exit_wait = noteCloneExitWait;
+    defer process_group.test_before_exit_wait = null;
+    clone_kill_seen.store(false, .seq_cst);
+    clone_listed_at_kill.store(false, .seq_cst);
+    process_group.test_before_kill = recordCloneListedAtKill;
+    defer process_group.test_before_kill = null;
+
+    // The clone closes its output and goes on, so the install waits for its exit.
+    const argv: []const []const u8 = &.{ "/bin/sh", "-c", "exec >&- 2>&-; exec sleep 30" };
+    var future = try io.concurrent(runClone, .{ std.testing.allocator, argv });
+    clone_exit_wait_begun.waitUncancelable(io);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    const pid = clone_exit_wait_pid.load(.seq_cst);
+    // Cleanup on failure only: a clone left running keeps its pid.
+    defer if (process_tree.childIsRunning(pid)) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try std.testing.expect(clone_kill_seen.load(.seq_cst));
+    try std.testing.expect(clone_listed_at_kill.load(.seq_cst));
+    try std.testing.expect(!process_tree.childIsRunning(pid));
 }
 
 test "normalizeInstallRequest rejects blank input" {

@@ -289,16 +289,14 @@ pub const ProcessProbe = struct {
         if (builtin.is_test) if (test_before_group_kill) |hook| hook(self.pid);
         // Only a child that exited and is not collected: one that the kernel
         // collected itself, under an inherited ignored SIGCHLD, leaves a pid
-        // that may name another program's group, and one that still runs is
-        // `wait`'s to stop and stays listed until it is reaped. An empty group
-        // fails with no such process, which leaves nothing to do.
-        if (process_tree.exitedChildIsUncollected(self.pid)) {
-            std.posix.kill(-self.pid, .KILL) catch {};
-            process_group.release(self.slot);
-        }
-        self.term = self.child.wait(io) catch null;
+        // that may name another program's group. An empty group fails with no
+        // such process, which leaves nothing to do.
+        if (process_tree.exitedChildIsUncollected(self.pid)) std.posix.kill(-self.pid, .KILL) catch {};
+        // Not std's wait, which finds no child the kernel collected and stops
+        // a Debug build. The listing ends before the collect, and a child the
+        // kernel collected has no exit status.
+        self.term = process_group.reapIfExited(&self.child, self.slot) catch null;
         _ = io.swapCancelProtection(protection);
-        process_group.release(self.slot);
         self.done.store(true, .release);
     }
 };
@@ -2893,6 +2891,22 @@ test "a check's waiter kills what is left in its group while the check's pid is 
     try std.testing.expect(group_kill_seen.load(.seq_cst));
     try std.testing.expect(held_at_group_kill.load(.seq_cst));
     try std.testing.expect(listed_at_group_kill.load(.seq_cst));
+}
+
+test "a check the kernel collected under an ignored SIGCHLD ends with no exit status, and its listing ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const ignored = @import("../shared/testing_child_signal.zig").IgnoredChildSignal.begin();
+    defer ignored.restore();
+    var waiters: std.Io.Group = .init;
+    const probe = try ProcessProbe.create(alloc, "collected", &.{ "/bin/sh", "-c", "exit 0" }, null);
+    defer alloc.destroy(probe);
+    probe.spawn(&waiters, null);
+    _ = wait(io_mod.milliTimestamp() + 10_000, null, &.{probe}, &waiters, null, &terminal_open);
+
+    try std.testing.expect(probe.done.load(.acquire));
+    try std.testing.expect(probe.term == null);
+    try std.testing.expect(process_group.stopOfListedForTest(probe.pid) == null);
 }
 
 test "a check that has already exited does not hold up the stop of the others" {

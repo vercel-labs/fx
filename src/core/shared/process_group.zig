@@ -3,9 +3,11 @@
 //! its connections to the shared MCP owner.
 //!
 //! Each entry is listed with its owner and with how it stops, until its
-//! caller calls `release`: once it reaped the child, or after it killed a
-//! child it stops and before it reaps it (`killAndReap`), or once it closed
-//! the connection:
+//! caller calls `release`: once the child exited and before it is reaped
+//! (`reapIfExited`, `waitAndReap`), or after it killed a child it stops and
+//! before it reaps it (`killAndReap`), or once it closed the connection. A
+//! child is never reaped while listed, so no stop reaches its pid once the
+//! pid is free:
 //! - `group`: a child that leads a process group of its own is killed with
 //!   its group; `process`: one in another's group, fx's own included, is
 //!   killed alone, never by group;
@@ -112,7 +114,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     var child = spawned.child;
     const pid = child.id.?;
     const slot = spawned.slot;
-    defer if (child.id != null) stopUncollected(io, &child, slot);
+    // A child the run did not collect is killed with its group while it is
+    // listed, then collected; one the kernel collected only loses its listing.
+    defer {
+        killAndReap(&child, slot, "run");
+        closePipes(io, &child);
+    }
     if (builtin.is_test) if (test_after_listing) |hook| hook(pid);
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -149,8 +156,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         return error.Unexpected;
     }
     killGroup(pid);
-    release(slot);
-    const term = try child.wait(io);
+    // Not std's wait: a cancel there drops the child's id without collecting it.
+    const term = (reapIfExited(&child, slot) catch return error.Unexpected) orelse return error.Unexpected;
     const stdout_slice = try multi_reader.toOwnedSlice(0);
     errdefer gpa.free(stdout_slice);
     const stderr_slice = try multi_reader.toOwnedSlice(1);
@@ -312,43 +319,119 @@ pub fn release(slot: Slot) void {
 /// SIGKILL while it is listed, so a pass that came first still finds it,
 /// then its listing ends, then it is reaped, and until then its pid names
 /// only it (`tests/tla/recovery/HeadlessClose.tla` `CloseStop`). SIGKILL
-/// cannot be ignored, so the blocking reap returns. A child that leads a
-/// group of its own takes its group with it. A child its caller reaped
-/// already (`child.id` null) only loses its listing. The child's pipes stay
-/// its caller's to close.
+/// cannot be ignored, so the wait for its exit returns. A child that leads a
+/// group of its own takes its group with it. No signal goes to a pid that no
+/// longer names the child: a child its caller reaped already (`child.id`
+/// null), or one the kernel collected itself under an inherited ignored
+/// SIGCHLD, only loses its listing and its id. The child's pipes stay its
+/// caller's to close.
 pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) void {
     if (comptime !can_start) return release(slot);
     const pid = child.id orelse return release(slot);
+    child.id = null;
+    if (!namesChild(pid)) {
+        release(slot);
+        debug_trace.logf("process", "{s} child given up pid={d} reason=kernel_collected", .{ label, pid });
+        return;
+    }
     if (builtin.is_test) if (test_before_kill) |hook| hook(pid);
-    switch (stopOf(slot.value)) {
-        .process => {},
-        .group => killGroup(pid),
+    const killed = switch (stopOf(slot.value)) {
+        .process => killChild(pid, label),
+        .group => group: {
+            killGroup(pid);
+            // A leader that moved to another group is not in its own. Its pid
+            // is signalled only while the kernel keeps it for fx: once the
+            // group kill ended it, a kernel that collects children may have
+            // freed the pid.
+            break :group if (process_tree.childHeldUntilCollected(pid)) killChild(pid, label) else true;
+        },
         // Each of these stops its own way (`Stop`), never by SIGKILL to it.
         .supervisor, .terminal, .connection => unreachable,
+    };
+    release(slot);
+    // A failed kill could leave the wait blocked forever.
+    if (!killed) return;
+    awaitExit(pid);
+    // A child the kernel collected meanwhile leaves nothing to reap.
+    if (!process_tree.exitedChildIsUncollected(pid)) return;
+    if (builtin.is_test) if (test_before_reap) |hook| hook(pid);
+    var status: c_int = undefined;
+    var system: child_wait.SystemWaitpid = .{};
+    _ = child_wait.pollExit(pid, &status, &system);
+}
+
+/// Waits, without a cancel, until `pid`, a child of fx, no longer runs, and
+/// collects nothing. While the kernel collects fx's children, macOS answers
+/// a blocking wait for one child only once every child of fx has ended, so
+/// the child is looked at in steps then; otherwise one blocking wait wakes
+/// the moment it exits.
+fn awaitExit(pid: std.posix.pid_t) void {
+    if (process_tree.kernelCollectsExitedChildren()) {
+        while (process_tree.childIsRunning(pid)) pause();
+        return;
     }
+    // A wait that cannot run finds a child that is gone, which the caller gives up.
+    _ = process_tree.waitUntilExitedUncollected(pid) catch {};
+}
+
+/// Sends SIGKILL to `pid` alone. False when the kill failed for a reason
+/// other than a child that is gone already.
+fn killChild(pid: std.posix.pid_t, label: []const u8) bool {
+    if (builtin.is_test) if (test_child_kill) |hook| hook(pid);
     std.posix.kill(pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // ESRCH: no such process, so nothing is left to kill and the reap returns at once.
         error.ProcessNotFound => {},
-        // Any other failure could leave the reap blocked forever, so the child is not waited for.
         else => {
-            release(slot);
             debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, pid, @errorName(err) });
-            return;
+            return false;
         },
     };
-    release(slot);
-    child_wait.reapBlocking(pid);
-    child.id = null;
+    return true;
+}
+
+/// Whether `pid` still names fx's child: it runs, or it exited and the
+/// kernel keeps it until fx collects it.
+fn namesChild(pid: std.posix.pid_t) bool {
+    return process_tree.childIsRunning(pid) or process_tree.childHeldUntilCollected(pid);
+}
+
+/// Stops a listed child that may still run, the way that lets it clean up
+/// first, then as `killAndReap` does: SIGTERM and then SIGCONT go to its
+/// group, or to it alone, while its pid still names it, so a program that
+/// cleans up on SIGTERM, such as git with its lock files, can; SIGCONT wakes
+/// a member that reading the terminal stopped. Then a wait, without a cancel,
+/// until it exits, while it is still listed, so a close's pass that comes
+/// meanwhile kills it; then `killAndReap` kills what it left in its group
+/// and collects it.
+pub fn terminateAndReap(child: *std.process.Child, slot: Slot, label: []const u8) void {
+    if (comptime !can_start) return release(slot);
+    const pid = child.id orelse return release(slot);
+    if (namesChild(pid)) {
+        const target = if (stopOf(slot.value) == .group) -pid else pid;
+        for ([_]std.posix.SIG{ .TERM, .CONT }) |signal| {
+            // ESRCH: the child and its group are gone, which the wait below finds.
+            std.posix.kill(target, signal) catch |err| debug_trace.logf("process", "{s} child signal failed sig={t} err={s}", .{ label, signal, @errorName(err) });
+        }
+        awaitExit(pid);
+    }
+    killAndReap(child, slot, label);
 }
 
 /// Collects a listed child that exited, and ends its listing first, so no
 /// stop reaches its pid once the pid is free
 /// (`tests/tla/recovery/HeadlessClose.tla` `CloseStop`). It is null, and
 /// collects nothing, while the child runs. A child that is gone, as one the
-/// kernel collected itself under an inherited ignored SIGCHLD, loses its
-/// listing and its id, and fails with `error.WaitFailed`.
+/// kernel collected itself under an inherited ignored SIGCHLD, or one with no
+/// id, loses its listing and its id, and fails with `error.WaitFailed`.
 pub fn reapIfExited(child: *std.process.Child, slot: Slot) error{WaitFailed}!?std.process.Child.Term {
-    const pid = child.id orelse return error.WaitFailed;
+    if (comptime !can_start) {
+        release(slot);
+        return error.WaitFailed;
+    }
+    const pid = child.id orelse {
+        release(slot);
+        return error.WaitFailed;
+    };
     if (process_tree.childIsRunning(pid)) return null;
     release(slot);
     if (!process_tree.exitedChildIsUncollected(pid)) {
@@ -356,8 +439,41 @@ pub fn reapIfExited(child: *std.process.Child, slot: Slot) error{WaitFailed}!?st
         return error.WaitFailed;
     }
     if (builtin.is_test) if (test_before_reap) |hook| hook(pid);
-    const reaped = child_wait.reapExited(child) catch return error.WaitFailed;
+    const reaped = child_wait.reapExited(child) catch {
+        child.id = null;
+        return error.WaitFailed;
+    };
     return reaped orelse error.WaitFailed;
+}
+
+/// Waits until a listed child exits, then collects it as `reapIfExited`
+/// does, and closes its pipes, as `std.process.Child.wait` does. A cancel
+/// ends the wait with `error.Canceled` and leaves the child running, listed,
+/// and with its id and pipes, for its caller's `killAndReap`: std's wait
+/// drops the id of a child it did not collect when it is canceled, which
+/// would leave the child running.
+pub fn waitAndReap(io: std.Io, child: *std.process.Child, slot: Slot) (error{WaitFailed} || std.Io.Cancelable)!std.process.Child.Term {
+    if (comptime !can_start) return reapAndClose(io, child, slot);
+    const pid = child.id orelse return reapAndClose(io, child, slot);
+    if (builtin.is_test) if (test_before_exit_wait) |hook| hook(pid);
+    try process_tree.waitWhileRunning(io, pid);
+    return reapAndClose(io, child, slot);
+}
+
+/// `waitAndReap` with no cancel, in one blocking wait that wakes the moment
+/// the child exits (`awaitExit`): for a thread of its own that may wait as
+/// long as the child runs. A stop of the child, or a close's pass that finds
+/// it listed, ends the wait.
+pub fn waitAndReapBlocking(io: std.Io, child: *std.process.Child, slot: Slot) error{WaitFailed}!std.process.Child.Term {
+    if (comptime !can_start) return reapAndClose(io, child, slot);
+    const pid = child.id orelse return reapAndClose(io, child, slot);
+    awaitExit(pid);
+    return reapAndClose(io, child, slot);
+}
+
+fn reapAndClose(io: std.Io, child: *std.process.Child, slot: Slot) error{WaitFailed}!std.process.Child.Term {
+    defer closePipes(io, child);
+    return (try reapIfExited(child, slot)) orelse error.WaitFailed;
 }
 
 /// How often `waitWithDeadline` looks at the child.
@@ -574,7 +690,7 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
     }, .{});
     var child = spawned.child;
     // A child left running is killed while it is listed; a child the wait
-    // reaped only loses its listing.
+    // reaped has no id left.
     defer {
         killAndReap(&child, spawned.slot, "run child");
         closePipes(io, &child);
@@ -599,8 +715,10 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
     }
     try multi_reader.checkAnyError();
 
-    const term = try child.wait(io);
-    release(spawned.slot);
+    const term = waitAndReap(io, &child, spawned.slot) catch |err| return switch (err) {
+        error.WaitFailed => error.Unexpected,
+        error.Canceled => error.Canceled,
+    };
     const stdout_slice = try multi_reader.toOwnedSlice(0);
     errdefer gpa.free(stdout_slice);
     const stderr_slice = try multi_reader.toOwnedSlice(1);
@@ -874,6 +992,14 @@ pub var test_before_reap: if (builtin.is_test) ?*const fn (std.posix.pid_t) void
 /// child's group.
 var test_group_kill: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void =
     if (builtin.is_test) null else {};
+/// Runs with the child's pid right before `killAndReap` sends SIGKILL to the
+/// child alone.
+var test_child_kill: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void =
+    if (builtin.is_test) null else {};
+/// Runs with the child's pid right before `waitAndReap` waits for the child
+/// to exit.
+pub var test_before_exit_wait: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void =
+    if (builtin.is_test) null else {};
 
 const forward_handler: ?std.posix.Sigaction.handler_fn = forwardSignal;
 
@@ -962,12 +1088,12 @@ fn stopAllAtExit() callconv(.c) void {
 extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
 
 /// Kills every process in the group that `pid`, a child spawned with
-/// `pgid = 0`, leads. Its pid is the group's id only while the kernel holds
-/// the child for fx or the child still runs: once the kernel collected an
-/// exited child itself, under an inherited ignored SIGCHLD, the pid may name
-/// another program's group, so the group is left alone.
+/// `pgid = 0`, leads. Its pid is the group's id only while it names the
+/// child (`namesChild`): once the kernel collected an exited child itself,
+/// under an inherited ignored SIGCHLD, the pid may name another program's
+/// group, so the group is left alone.
 fn killGroup(pid: std.posix.pid_t) void {
-    if (!process_tree.childHeldUntilCollected(pid) and !process_tree.childIsRunning(pid)) {
+    if (!namesChild(pid)) {
         debug_trace.logf("process_group", "group kill skipped pid={d} reason=leader_not_held", .{pid});
         return;
     }
@@ -976,27 +1102,8 @@ fn killGroup(pid: std.posix.pid_t) void {
     std.posix.kill(-pid, .KILL) catch {};
 }
 
-/// Ends a run that did not collect its child: the child's group is killed
-/// while the child is listed, then its listing ends, then it is reaped.
-/// While the kernel collects fx's children, std's `kill` and `wait` find no
-/// child, and `kill` would send SIGTERM to a pid that may be free, so the
-/// child is only given up.
-fn stopUncollected(io: std.Io, child: *std.process.Child, slot: Slot) void {
-    killGroup(child.id.?);
-    release(slot);
-    if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
-    child.kill(io);
-}
-
-/// Gives up a child that the kernel collects itself: closes its pipes and
-/// drops its id, so nothing waits for its pid or signals it later.
-fn forget(io: std.Io, child: *std.process.Child) void {
-    debug_trace.logf("process_group", "child given up pid={d} reason=kernel_collects_children", .{child.id.?});
-    closePipes(io, child);
-    child.id = null;
-}
-
-fn closePipes(io: std.Io, child: *std.process.Child) void {
+/// Closes the pipes fx holds to `child` and clears them, as std's wait does.
+pub fn closePipes(io: std.Io, child: *std.process.Child) void {
     if (child.stdin) |file| file.close(io);
     if (child.stdout) |file| file.close(io);
     if (child.stderr) |file| file.close(io);
@@ -1412,22 +1519,7 @@ test "a run kills what its child left running in the group once the child exits"
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(fds[0], &byte));
 }
 
-/// Ignores SIGCHLD, as a parent that ignores it leaves fx, until `restore`.
-/// The kernel then collects each exited child itself.
-const IgnoredChildSignal = struct {
-    previous: std.posix.Sigaction,
-
-    fn begin() IgnoredChildSignal {
-        const ignore = actionOf(std.posix.SIG.IGN);
-        var previous: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.CHLD, &ignore, &previous);
-        return .{ .previous = previous };
-    }
-
-    fn restore(self: *const IgnoredChildSignal) void {
-        std.posix.sigaction(std.posix.SIG.CHLD, &self.previous, null);
-    }
-};
+const IgnoredChildSignal = @import("testing_child_signal.zig").IgnoredChildSignal;
 
 /// The group kills the door sent while `test_group_kill` is `countGroupKill`.
 var group_kills: std.atomic.Value(usize) = .init(0);
@@ -1493,6 +1585,273 @@ test "a run that times out after the kernel collected its child under an ignored
     }));
     try std.testing.expectEqual(@as(usize, 0), group_kills.load(.seq_cst));
     try std.testing.expect(!isListed(seen_pid.load(.seq_cst)));
+}
+
+/// The ignore of SIGCHLD a hook began in the middle of a run, which the test
+/// restores.
+var ignored_mid_run: ?IgnoredChildSignal = null;
+
+fn ignoreChildSignal(_: std.posix.pid_t) void {
+    ignored_mid_run = IgnoredChildSignal.begin();
+}
+
+fn restoreChildSignal() void {
+    const ignored = ignored_mid_run orelse return;
+    ignored.restore();
+    ignored_mid_run = null;
+}
+
+/// Holds a run, right after it listed its child, until the child exited,
+/// then ignores SIGCHLD: the kernel still keeps the exited child, as macOS
+/// keeps each child of an fx that inherited an ignored SIGCHLD.
+fn awaitChildExitThenIgnore(pid: std.posix.pid_t) void {
+    awaitChildExit(pid);
+    ignoreChildSignal(pid);
+}
+
+/// A pipe whose write end each child a test starts inherits, so the read end
+/// ends once every process that holds it died.
+const MemberPipe = struct {
+    fds: [2]std.c.fd_t,
+    write_open: bool = true,
+
+    fn open() !MemberPipe {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        return .{ .fds = fds };
+    }
+
+    fn close(self: *MemberPipe) void {
+        _ = std.c.close(self.fds[0]);
+        if (self.write_open) _ = std.c.close(self.fds[1]);
+    }
+
+    /// Closes the test's own write end and waits, for at most 10 seconds,
+    /// until the read end ends.
+    fn expectEveryHolderGone(self: *MemberPipe) !void {
+        _ = std.c.close(self.fds[1]);
+        self.write_open = false;
+        const poll_once = @import("poll_once.zig");
+        var poll_fds = [_]std.posix.pollfd{.{ .fd = self.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        const ended = while (true) switch (try poll_once.pollOnce(&poll_fds, 10_000)) {
+            .ready => break true,
+            .timed_out => break false,
+            .interrupted => {},
+        };
+        try std.testing.expect(ended);
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), try std.posix.read(self.fds[0], &byte));
+    }
+};
+
+test "a run kills what its child left in the group though SIGCHLD is ignored, while the kernel keeps the exited child" {
+    var members = try MemberPipe.open();
+    defer members.close();
+    test_before_group_kill = ignoreChildSignal;
+    defer test_before_group_kill = null;
+    defer restoreChildSignal();
+
+    const result = try run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 &" },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    restoreChildSignal();
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    try members.expectEveryHolderGone();
+}
+
+test "a run that times out kills its group and collects its child though SIGCHLD is ignored, while the kernel keeps the exited child" {
+    var members = try MemberPipe.open();
+    defer members.close();
+    group_kills.store(0, .seq_cst);
+    test_group_kill = countGroupKill;
+    defer test_group_kill = null;
+    test_after_listing = awaitChildExitThenIgnore;
+    defer test_after_listing = null;
+    defer restoreChildSignal();
+
+    // The sleep keeps the output open once the child exits, so only the time
+    // limit ends the run.
+    try std.testing.expectError(error.Timeout, run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 &" },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } },
+    }));
+    const pid = seen_pid.load(.seq_cst);
+    const left_uncollected = process_tree.exitedChildIsUncollected(pid);
+    restoreChildSignal();
+    try std.testing.expectEqual(@as(usize, 1), group_kills.load(.seq_cst));
+    try std.testing.expect(!left_uncollected);
+    try std.testing.expect(!isListed(pid));
+    try members.expectEveryHolderGone();
+}
+
+/// The kills of a child alone the door sent while `test_child_kill` is
+/// `countChildKill`.
+var child_kills: std.atomic.Value(usize) = .init(0);
+
+fn countChildKill(_: std.posix.pid_t) void {
+    _ = child_kills.fetchAdd(1, .seq_cst);
+}
+
+test "killAndReap sends no signal to a child the kernel collected under an ignored SIGCHLD" {
+    const io = std.testing.io;
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    const spawned = try spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }, .{});
+    var child = spawned.child;
+    const pid = child.id.?;
+    defer release(spawned.slot);
+    // The kernel collects it as it exits.
+    try process_tree.waitWhileRunning(io, pid);
+
+    kill_seen.store(false, .seq_cst);
+    test_before_kill = recordListedAtKill;
+    defer test_before_kill = null;
+    killAndReap(&child, spawned.slot, "test child");
+    try std.testing.expect(!kill_seen.load(.seq_cst));
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(!isListed(pid));
+}
+
+test "killAndReap ends a running group leader under an ignored SIGCHLD by its group, never by its pid the kernel may free" {
+    const io = std.testing.io;
+    // Another child of fx that runs until the test ends it, as fx's terminals
+    // and servers do: while the kernel collects fx's children, macOS answers
+    // a blocking wait for one child only once this one has ended too.
+    const sibling = try spawn(io, .{ .argv = &.{"cat"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }, .{});
+    var sibling_child = sibling.child;
+    defer {
+        killAndReap(&sibling_child, sibling.slot, "test sibling");
+        closePipes(io, &sibling_child);
+    }
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    const spawned = try spawn(io, sleeperOptions(0), .{});
+    var child = spawned.child;
+    const pid = child.id.?;
+    defer killAndReap(&child, spawned.slot, "test child");
+
+    group_kills.store(0, .seq_cst);
+    test_group_kill = countGroupKill;
+    defer test_group_kill = null;
+    child_kills.store(0, .seq_cst);
+    test_child_kill = countChildKill;
+    defer test_child_kill = null;
+    killAndReap(&child, spawned.slot, "test child");
+    try std.testing.expectEqual(@as(usize, 1), group_kills.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), child_kills.load(.seq_cst));
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(!isListed(pid));
+}
+
+fn collectFirst(pid: std.posix.pid_t) void {
+    _ = std.c.waitpid(pid, null, 0);
+}
+
+test "reapIfExited drops the id of a child another wait collected first" {
+    const io = std.testing.io;
+    const spawned = try spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }, .{});
+    var child = spawned.child;
+    const pid = child.id.?;
+    defer release(spawned.slot);
+    try process_tree.waitWhileRunning(io, pid);
+
+    test_before_reap = collectFirst;
+    defer test_before_reap = null;
+    try std.testing.expectError(error.WaitFailed, reapIfExited(&child, spawned.slot));
+    // A later killAndReap must not signal the pid, which is free now.
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(!isListed(pid));
+}
+
+/// What `test_before_reap` saw: whether it ran, and whether the door still
+/// listed the child it was about to collect.
+var reap_seen: std.atomic.Value(bool) = .init(false);
+var listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordListedAtReap(pid: std.posix.pid_t) void {
+    listed_at_reap.store(isListed(pid), .seq_cst);
+    reap_seen.store(true, .seq_cst);
+}
+
+test "runChild ends its child's listing before it collects the child" {
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+    test_before_reap = recordListedAtReap;
+    defer test_before_reap = null;
+    const result = try runChild(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "printf ok" } });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqualStrings("ok", result.stdout);
+    try std.testing.expect(reap_seen.load(.seq_cst));
+    try std.testing.expect(!listed_at_reap.load(.seq_cst));
+}
+
+/// Set once a wait for a child's exit begins, with the child's pid.
+var exit_wait_begun: std.Io.Event = .unset;
+var exit_wait_pid: std.atomic.Value(std.posix.pid_t) = .init(0);
+
+fn noteExitWait(pid: std.posix.pid_t) void {
+    exit_wait_pid.store(pid, .seq_cst);
+    exit_wait_begun.set(std.testing.io);
+}
+
+test "a cancel of runChild's wait for its child kills the child while it is listed" {
+    const io = std.testing.io;
+    exit_wait_begun = .unset;
+    test_before_exit_wait = noteExitWait;
+    defer test_before_exit_wait = null;
+    kill_seen.store(false, .seq_cst);
+    listed_at_kill.store(false, .seq_cst);
+    test_before_kill = recordListedAtKill;
+    defer test_before_kill = null;
+
+    // The child closes its output and goes on, so the run waits for its exit.
+    var future = try io.concurrent(runChild, .{ std.testing.allocator, io, std.process.RunOptions{
+        .argv = &.{ "/bin/sh", "-c", "exec >&- 2>&-; exec sleep 30" },
+    } });
+    exit_wait_begun.waitUncancelable(io);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    const pid = exit_wait_pid.load(.seq_cst);
+    // Cleanup on failure only: a child left running keeps its pid.
+    defer if (process_tree.childIsRunning(pid)) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    try std.testing.expect(kill_seen.load(.seq_cst));
+    try std.testing.expect(listed_at_kill.load(.seq_cst));
+    try std.testing.expect(!process_tree.childIsRunning(pid));
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(pid));
+}
+
+test "waitAndReapBlocking ends a child's listing before it collects the child, and closes its pipes" {
+    const io = std.testing.io;
+    const spawned = try spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 4" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }, .{});
+    var child = spawned.child;
+    defer killAndReap(&child, spawned.slot, "test child");
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+    test_before_reap = recordListedAtReap;
+    defer test_before_reap = null;
+
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 4 }, try waitAndReapBlocking(io, &child, spawned.slot));
+    try std.testing.expect(reap_seen.load(.seq_cst));
+    try std.testing.expect(!listed_at_reap.load(.seq_cst));
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(child.stdout == null);
 }
 
 test "killAndReap stops a listed child that ignores SIGTERM, and ends its listing" {
