@@ -663,6 +663,35 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  test("a FX_GATEWAY_BASE_URL whose host holds a key, whole or ended by a cut marker, shows none of the URL", async () => {
+    for (const base of [
+      "https://sk-proj-abc.../v1",
+      "https://ghp_SplitSecret123456\u2026/v1?q=zig",
+      "https://api.sk-proj-abc.../v1",
+      "https://AKIAIOSFODNN7EXAMPLE.example.com/v1",
+      "https://aizasydfake0fake1fake2fake3fake4fake56.example.com/v1",
+      "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1",
+      "https://ya29.a0AfBfake....example.com/v1",
+    ]) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(["ask", "--json", "--no-save", "--no-color", "Say hello."], {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, base),
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, base).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, base).toHaveLength(1);
+      expect(warnings[0], base).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
+      for (const secret of ["sk-proj", "SplitSecret", "IOSFODNN7", "fake0fake1", "fakeAccess", "a0AfBfake"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }
+  }, TIMEOUT * 2);
+
   // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
   test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
     const root = createRoot();
@@ -4111,6 +4140,73 @@ describe("fx ask web_fetch URLs", () => {
     }
   }, TIMEOUT * 2);
 
+  // A key that a cut marker (`...` or `…`) ends, or that a terminal escape sequence styles, shows masked as a whole
+  // key does, in a fetch's URL and in a tool's arguments (vercel-labs/fx#6588).
+  const cutShortCalls = [
+    { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
+    { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
+    { id: "cut_args", toolName: "grep_files", input: { pattern: "ghp_SplitSecret123456... \u001b(0sk-proj-abc..." } },
+    // A key in a later label of a host, or one that a `.` ends.
+    { id: "host_label", toolName: "web_fetch", input: { url: "https://api.sk-proj-abc.../x" } },
+    { id: "host_aws", toolName: "web_fetch", input: { url: "https://AKIAIOSFODNN7EXAMPLE.example.com/x" } },
+    { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    // A Google access token's body holds dots, so it runs across labels.
+    { id: "host_google", toolName: "web_fetch", input: { url: "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x" } },
+    // A URL in another URL's path, and a path's `//` authority, in a tool's free-text arguments.
+    { id: "nested_args", toolName: "grep_files", input: { pattern: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    { id: "netpath_args", toolName: "grep_files", input: { pattern: "https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x" } },
+    // A host name that only starts like a key still shows.
+    { id: "host_benign", toolName: "web_fetch", input: { url: "https://sk-docs.example.com/v1" } },
+  ];
+
+  function denyAllFetchRoot() {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:*": "deny" } } }));
+    return root;
+  }
+
+  test("fx ask --json and --stream-events name no key that a cut marker ends in a fetch's URL or a tool's arguments", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = denyAllFetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...cutShortCalls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.toolName, input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FX6588_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
+      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7", "fakeAccessToken"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of cutShortCalls) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          if (call.id === "host_benign") {
+            expect(record?.arguments, call.id).toEqual({ url: "https://sk-docs.example.com/v1" });
+            continue;
+          }
+          expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of cutShortCalls) {
+        expect(events.find((event) => event.type === "tool_end" && event.call_id === call.id), call.id).toBeDefined();
+      }
+    }
+  }, TIMEOUT * 2);
+
   // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
   // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
   // toolbox keeps, and a run of toolbox that carries the fetch.
@@ -4726,6 +4822,33 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const scrollback = await ask.session.captureFullScrollback();
     expect(scrollback).toContain("Approve? [y/N] y");
     expect(rowsShown(scrollback)).toEqual(Array.from({ length: 600 }, (_, i) => i + 1));
+  }, TIMEOUT * 4);
+
+  test("a terminal opened through /dev/tty that hangs up while fx ask waits for room ends fx ask at once", async () => {
+    // stdout opens /dev/tty again, which macOS's poll cannot watch.
+    const ask = await startBusyAsk({ prompt: true, rows: 600, held: true, ownStdout: true });
+    const reply = ask.held!;
+    const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+    writeFileSync(ask.files.go, "");
+    await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
+    await ask.session.sendText("y");
+    expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
+    stoppedServers.push(ask.serverPid);
+    await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+    fillStoppedTerminal(tty);
+    reply.send(rowChunks(1, 600).join(""));
+    reply.end();
+    expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+    const pid = await ask.fxPid();
+    expect(await waitForCondition(() => ask.trace().includes("[ask] room wait started"), TIMEOUT)).toBe(true);
+    // fx ask sleeps in the wait until the terminal takes bytes: a wait that
+    // ended at once traces its end first, and a wait that spins never sleeps.
+    const roomWaitEnded = () => ask.trace().includes("[ask] room wait ended");
+    expect(await waitForCondition(() => processState(pid).startsWith("S") && !roomWaitEnded(), TIMEOUT)).toBe(true);
+    expect(roomWaitEnded()).toBe(false);
+    // The terminal's reader dies: its pty goes away, as a closed window's does.
+    process.kill(ask.serverPid, "SIGKILL");
+    expect(await waitForCondition(() => ended(pid), 5_000)).toBe(true);
   }, TIMEOUT * 4);
 });
 

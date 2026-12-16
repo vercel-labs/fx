@@ -1319,6 +1319,7 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
@@ -1326,6 +1327,8 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
@@ -1338,6 +1341,7 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
@@ -1345,6 +1349,8 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
@@ -3282,7 +3288,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null, .{ .turn_id = 7, .step_id = 12 });
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
@@ -3292,6 +3298,8 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expect(std.mem.find(u8, buf[0].args(), "touch /tmp/denied") != null);
     try std.testing.expect(std.mem.find(u8, buf[0].result(), "tool_permission_denied") != null);
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
+    try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
+    try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {
