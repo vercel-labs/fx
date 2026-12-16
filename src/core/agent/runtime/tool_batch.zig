@@ -229,6 +229,7 @@ pub fn prepareParallelResult(
     max_tool_result_bytes: usize,
     call: ToolCall,
     execution: ToolExecutionResult,
+    tool_registry: tool_dispatch.Registry,
 ) !result_store.PreparedResult {
     var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     runtime_execution_memory.applyToolResultMemory(
@@ -241,7 +242,7 @@ pub fn prepareParallelResult(
     // attempt-owned slices must be transferred into the history arena
     // before that deinit runs.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
+    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared, tool_registry);
     return prepared;
 }
 
@@ -253,12 +254,13 @@ pub fn prepareParallelPrecomputed(
     arena: Allocator,
     config: runtime_config.Config,
     max_tool_result_bytes: usize,
+    tool_registry: tool_dispatch.Registry,
     parallel_calls: []const ToolCall,
     precomputed_results: []const ?ToolExecutionResult,
 ) ![]?result_store.PreparedResult {
     const prepared = try arena.alloc(?result_store.PreparedResult, parallel_calls.len);
     for (parallel_calls, precomputed_results, prepared) |call, precomputed, *slot| {
-        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, max_tool_result_bytes, call, execution) else null;
+        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, max_tool_result_bytes, call, execution, tool_registry) else null;
     }
     return prepared;
 }
@@ -311,7 +313,7 @@ pub fn assembleParallelToolResults(
         const prepared = if (precomputed_prepared[original_index]) |ready|
             ready
         else
-            try prepareParallelResult(arena, config, max_tool_result_bytes, original_call, execution);
+            try prepareParallelResult(arena, config, max_tool_result_bytes, original_call, execution, hooks.tool_registry);
         const safe_tool_output = prepared.model_output;
         if (precomputed == null) {
             runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, execution);

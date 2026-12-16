@@ -126,6 +126,10 @@ pub const Operation = union(enum) {
     web_fetch: capability_mod.WebFetchRequest,
     /// `fx tool search QUERY`: search the web.
     web_search: capability_mod.WebSearchRequest,
+    /// `fx tool view PATH`: attach one image file.
+    view: capability_mod.ViewRequest,
+    /// `fx tool ask QUESTION --option=LABEL...`: ask the person and wait for the answer.
+    ask: capability_mod.AskRequest,
     /// The protocol, this fx's version, and the operations and limits of
     /// the token (`mcp_call.ContextOp.hello`).
     hello,
@@ -136,7 +140,7 @@ pub const Operation = union(enum) {
     /// The lookup this operation is, or null for a change, a call, or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => null,
+            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
@@ -150,7 +154,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
-            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .list, .search, .help => null,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .list, .search, .help => null,
         };
     }
 
@@ -170,6 +174,8 @@ pub const Operation = union(enum) {
             .agent_close => |agent| agent,
             .web_fetch => |value| value.url,
             .web_search => |value| value.query,
+            .view => |value| value.path,
+            .ask => |value| value.question,
             .list, .search, .help => |text| text,
             .hello, .info => "",
         };
@@ -246,6 +252,8 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .agent_close => .{ .agent_close = try nonEmptyString(object, "agent") },
         .web_fetch => .{ .web_fetch = .{ .url = try nonEmptyString(object, "url") } },
         .web_search => .{ .web_search = try parseWebSearch(arena, object) },
+        .view => .{ .view = .{ .path = try nonEmptyString(object, "path") } },
+        .ask => .{ .ask = .{ .question = try nonEmptyString(object, "question"), .options = try askOptions(arena, object) } },
         .hello => .hello,
         .info => .info,
     };
@@ -273,6 +281,21 @@ fn optionalNonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestEr
     if (value == .null) return null;
     if (value != .string or value.string.len == 0) return error.MalformedRequest;
     return value.string;
+}
+
+/// An ask request's options: between `capability_mod.min_ask_options` and
+/// `max_ask_options` non-empty strings, one answer each.
+fn askOptions(arena: Allocator, object: std.json.ObjectMap) RequestError![]const []const u8 {
+    const value = object.get("options") orelse return error.MalformedRequest;
+    if (value != .array) return error.MalformedRequest;
+    const items = value.array.items;
+    if (items.len < capability_mod.min_ask_options or items.len > capability_mod.max_ask_options) return error.MalformedRequest;
+    const options = try arena.alloc([]const u8, items.len);
+    for (items, options) |item, *option| {
+        if (item != .string or item.string.len == 0) return error.MalformedRequest;
+        option.* = item.string;
+    }
+    return options;
 }
 
 /// A web search's query and its domain filters. Only one filter kind may be
@@ -376,10 +399,15 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
         },
         .agent_stop, .agent_close => |agent| try writeField(writer, "agent", agent),
         .web_fetch => |value| try writeField(writer, "url", value.url),
+        .view => |value| try writeField(writer, "path", value.path),
+        .ask => |value| {
+            try writeField(writer, "question", value.question);
+            try writeStringList(writer, "options", value.options);
+        },
         .web_search => |value| {
             try writeField(writer, "query", value.query);
-            if (value.allowed_domains.len > 0) try writeDomainList(writer, "allowed_domains", value.allowed_domains);
-            if (value.blocked_domains.len > 0) try writeDomainList(writer, "blocked_domains", value.blocked_domains);
+            if (value.allowed_domains.len > 0) try writeStringList(writer, "allowed_domains", value.allowed_domains);
+            if (value.blocked_domains.len > 0) try writeStringList(writer, "blocked_domains", value.blocked_domains);
         },
         .hello, .info => {},
     }
@@ -391,7 +419,7 @@ fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8
     try text_utils.writeJsonCompact(text, writer);
 }
 
-fn writeDomainList(writer: *std.Io.Writer, comptime key: []const u8, domains: []const []const u8) std.Io.Writer.Error!void {
+fn writeStringList(writer: *std.Io.Writer, comptime key: []const u8, domains: []const []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":[");
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
@@ -690,6 +718,71 @@ test "a web request that is not one well-formed url or query is malformed" {
         "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"allowed_domains\":[\"\"]}",
         "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"blocked_domains\":[7]}",
         "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"allowed_domains\":[\"a.com\"],\"blocked_domains\":[\"b.com\"]}",
+    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+}
+
+test "a view request round-trips with its path, and is not a lookup" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x04);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeRequest(&out.writer, token, .{ .view = .{ .path = "/w/shots/a b.png" } });
+    const line = out.written();
+    try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+    const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+    try std.testing.expectEqual(Operation.view, std.meta.activeTag(parsed.operation));
+    try std.testing.expectEqualStrings("/w/shots/a b.png", parsed.operation.view.path);
+    try std.testing.expect(parsed.operation.lookup() == null);
+}
+
+test "a view request without one non-empty string path is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"token\":\"\",\"op\":\"view\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"view\",\"path\":\"\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"view\",\"path\":3}",
+    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+}
+
+test "an ask request round-trips with its question and its options, and is not a lookup" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x05);
+    const two = [_][]const u8{ "Yes", "No" };
+    const six = [_][]const u8{ "1", "2", "3", "4", "5", "6" };
+    for ([_]Operation{
+        .{ .ask = .{ .question = "Ship \"now\"?\nreally", .options = &two } },
+        .{ .ask = .{ .question = "Pick", .options = &six } },
+    }) |operation| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, operation);
+        const line = out.written();
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqual(Operation.ask, std.meta.activeTag(parsed.operation));
+        try expectSameOperation(operation, parsed.operation);
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+}
+
+test "an ask request with a wrong shape is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"options\":[\"A\",\"B\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"\",\"options\":[\"A\",\"B\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":[]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":[\"A\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":[\"A\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":[\"A\",3]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":[\"A\",\"\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"ask\",\"question\":\"Q\",\"options\":\"A\"}",
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
 }
 
@@ -1021,6 +1114,11 @@ fn expectSameOperation(want: Operation, got: Operation) !void {
         .agent_stop => |w| try std.testing.expectEqualStrings(w, got.agent_stop),
         .agent_close => |w| try std.testing.expectEqualStrings(w, got.agent_close),
         .web_fetch => |w| try std.testing.expectEqualStrings(w.url, got.web_fetch.url),
+        .ask => |w| {
+            try std.testing.expectEqualStrings(w.question, got.ask.question);
+            try expectStringLists(w.options, got.ask.options);
+        },
+        .view => |w| try std.testing.expectEqualStrings(w.path, got.view.path),
         .web_search => |w| {
             try std.testing.expectEqualStrings(w.query, got.web_search.query);
             try expectStringLists(w.allowed_domains, got.web_search.allowed_domains);

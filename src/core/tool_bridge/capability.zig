@@ -122,6 +122,21 @@ pub const WebSearchRequest = struct {
     blocked_domains: []const []const u8 = &.{},
 };
 
+/// The fewest and the most options an `fx tool ask` question offers, as the question tool takes them.
+pub const min_ask_options: usize = 2;
+pub const max_ask_options: usize = 6;
+
+/// `fx tool ask QUESTION --option=LABEL...`: one question with its answers, as the ask_user_question tool asks it.
+pub const AskRequest = struct {
+    question: []const u8,
+    options: []const []const u8,
+};
+
+/// `fx tool view PATH`: attach one image file, as the read_file tool attaches it.
+pub const ViewRequest = struct {
+    path: []const u8,
+};
+
 pub const BashToolRequest = union(enum) {
     skill_list,
     skill_open: SkillOpenRequest,
@@ -132,6 +147,8 @@ pub const BashToolRequest = union(enum) {
     agent_close: []const u8,
     web_fetch: WebFetchRequest,
     web_search: WebSearchRequest,
+    view: ViewRequest,
+    ask: AskRequest,
 };
 
 /// How a call ended. `busy`: its MCP server already ran as many calls as it
@@ -218,6 +235,40 @@ pub const AgentCapability = struct {
     }
 };
 
+/// Where a bash program's `fx tool view` images go: the bridge adds each one as
+/// its request reads it, on the request's own thread, while the program waits.
+/// The bash tool's call implements it and takes the images when the program ends.
+pub const ImageSink = struct {
+    context: *anyopaque,
+    add_fn: *const fn (context: *anyopaque, data: []const u8, mime_type: []const u8) anyerror!void,
+
+    pub fn add(self: ImageSink, data: []const u8, mime_type: []const u8) anyerror!void {
+        return self.add_fn(self.context, data, mime_type);
+    }
+};
+
+/// The images a bash program's `fx tool view` requests add. The bridge's registration of the
+/// program owns them, so they outlive the bash call that started the program: a shell call that
+/// follows the program takes them when it returns (`take_fn`). The bridge only holds the owner;
+/// the bash tool implements it, and `destroy_fn` runs when the registration ends.
+pub const ImageOwner = struct {
+    context: *anyopaque,
+    sink: ImageSink,
+    take_fn: *const fn (context: *anyopaque, alloc: std.mem.Allocator) anyerror![]types.ToolImage,
+    pending_fn: *const fn (context: *anyopaque) usize,
+    destroy_fn: *const fn (context: *anyopaque) void,
+};
+
+/// Makes the owner of one bash program's images, when the program registers with the bridge.
+pub const ImageOwnerFactory = struct {
+    context: *anyopaque,
+    create_fn: *const fn (context: *anyopaque) anyerror!ImageOwner,
+
+    pub fn create(self: ImageOwnerFactory) anyerror!ImageOwner {
+        return self.create_fn(self.context);
+    }
+};
+
 /// What one request's open is given besides the agent.
 pub const Opening = struct {
     /// The agent's id, so an agent that serves several in turn, such as an
@@ -238,6 +289,9 @@ pub const Opening = struct {
     /// The total of the command's bridged searches, which the bash call reads
     /// when its program ends. Null when no bash call takes the usage.
     usage: ?*UsageTotal = null,
+    /// Where the request's `fx tool view` images go, for a bash tool program
+    /// (`Facts.images`). Null for every other command.
+    images: ?ImageSink = null,
 };
 
 /// The usage a bash program's bridged searches spent, summed as each one

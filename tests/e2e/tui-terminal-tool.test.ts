@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import {
@@ -2459,6 +2459,389 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+describe("TUI bash ask", () => {
+  // Esc must end the question, and its fx tool ask process must exit, within this bound.
+  const ASK_CANCEL_MS = 5_000;
+  const ASK_TRACE_SCOPES = "shell,terminal,terminal_client,terminal_host,tool,agent,mcp-call,subagent";
+  const ASK_WITHDRAW_LINE = "a question shown for a canceled bash call was withdrawn";
+
+  function askCommand(question: string, labels: string[]): string {
+    const options = labels.map((label) => ` --option=${label}`).join("");
+    return `${JSON.stringify(FX_BIN)} tool ask "${question}"${options}`;
+  }
+
+  function optionRow(ordinal: number, label: string) {
+    return (pane: string) => pane.includes(`${ordinal}) ${label}`);
+  }
+
+  function countOf(text: string, needle: string): number {
+    return text.split(needle).length - 1;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: choosing option 1 ends the question and its label is the bash output",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-choose-", { experimental: { bash_tool: true } });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_choose", "bash", {
+          command: `${askCommand("Pick a path for choose?", ["ALPHA_PATH", "BETA_PATH"])}; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("ASK_CHOOSE_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask me which path.");
+      await active.waitForPane(optionRow(1, "ALPHA_PATH"), TIMEOUT);
+      await active.sendLiteralText("1");
+      await active.waitForText("ASK_CHOOSE_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_choose");
+      expect(output).toContain("ALPHA_PATH");
+      expect(output).not.toContain("BETA_PATH");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: the Other row takes a typed answer, and that text is the bash output",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-other-", { experimental: { bash_tool: true } });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_other", "bash", {
+          command: `${askCommand("Pick a path for other?", ["ALPHA_PATH", "BETA_PATH"])}; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("ASK_OTHER_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask me which path, typed.");
+      await active.waitForPane(optionRow(3, "Other"), TIMEOUT);
+      await active.sendLiteralText("3");
+      await active.waitForText("type answer", TIMEOUT);
+      await active.sendLiteralText("typed answer from the person");
+      await active.sendKeys("Enter");
+      await active.waitForText("ASK_OTHER_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_other");
+      expect(output).toContain("typed answer from the person");
+      expect(output).not.toContain("ALPHA_PATH");
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: Esc during the question cancels the turn, and the question and its ask process end within 5 s",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-esc-", { experimental: { bash_tool: true } });
+      const pidFile = join(fixture.root, "ask.pid");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_esc", "bash", {
+          command: `${askCommand("Pick a path for esc?", ["ALPHA_PATH", "BETA_PATH"])} & echo $! > "${pidFile}"; wait $!; echo "exit=$?"`,
+        }),
+        fakeGatewayFinalText("ASK_ESC_SHOULD_NOT_RUN"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask me which path, then cancel.");
+      await active.waitForPane(optionRow(1, "ALPHA_PATH"), TIMEOUT);
+      await active.waitForPane(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", TIMEOUT);
+      const askPids = [Number(readFileSync(pidFile, "utf8").trim())];
+      expect(askPids[0]).toBeGreaterThan(0);
+
+      await active.sendKeys("Escape");
+      await active.waitForPane(
+        (pane) => pane.includes("▪ Cancelled") && !pane.includes("1) ALPHA_PATH"),
+        ASK_CANCEL_MS,
+      );
+      await waitUntilGone(askPids, ASK_CANCEL_MS);
+      await active.waitForComposer(ASK_CANCEL_MS);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: a killed ask leaves the question with no key, returns without an answer, and logs the withdrawal",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-kill-", { experimental: { bash_tool: true } });
+      const pidFile = join(fixture.root, "ask.pid");
+      const ansFile = join(fixture.root, "ask.ans");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_kill", "bash", {
+          command: `${askCommand("Pick a path for kill?", ["ALPHA_PATH", "BETA_PATH"])} > "${ansFile}" & echo $! > "${pidFile}"; wait $!; echo "exit=$?"; printf 'ans=[%s]\\n' "$(cat "${ansFile}")"`,
+        }),
+        fakeGatewayFinalText("ASK_KILL_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask me which path, then get killed.");
+      await active.waitForPane(optionRow(1, "ALPHA_PATH"), TIMEOUT);
+      await active.waitForPane(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", TIMEOUT);
+      const askPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(askPid).toBeGreaterThan(0);
+      process.kill(askPid, "SIGTERM");
+
+      await active.waitForPane((pane) => !pane.includes("1) ALPHA_PATH"), TIMEOUT);
+      await active.waitForText("ASK_KILL_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_kill");
+      expect(output).toContain("exit=143");
+      expect(output).toContain("ans=[]");
+      expect(readFileSync(ansFile, "utf8")).toBe("");
+      expect(readFileSync(fixture.tracePath, "utf8")).toContain(ASK_WITHDRAW_LINE);
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: two asks at once show one question at a time, and each answer comes out once",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-pair-", { experimental: { bash_tool: true } });
+      const command = [
+        `${askCommand("Pick first?", ["FIRST_A", "FIRST_B"])} &`,
+        `${askCommand("Pick second?", ["SECOND_A", "SECOND_B"])} &`,
+        `wait; echo "exit=$?"`,
+      ].join(" ");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_pair", "bash", { command }),
+        fakeGatewayFinalText("ASK_PAIR_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask me two things at once.");
+      // Arrival order at the bridge decides which question shows first; either order must hold.
+      const firstPane = await active.waitForPane(
+        (pane) => pane.includes("1) FIRST_A") || pane.includes("1) SECOND_A"),
+        TIMEOUT,
+      );
+      const firstLabel = firstPane.includes("1) FIRST_A") ? "FIRST_A" : "SECOND_A";
+      const laterLabel = firstLabel === "FIRST_A" ? "SECOND_A" : "FIRST_A";
+      expect(firstPane).not.toContain(`1) ${laterLabel}`);
+
+      await active.sendLiteralText("1");
+      const laterPane = await active.waitForPane(optionRow(1, laterLabel), TIMEOUT);
+      expect(laterPane).not.toContain(`1) ${firstLabel}`);
+
+      await active.sendLiteralText("1");
+      await active.waitForText("ASK_PAIR_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_pair");
+      expect(countOf(output, "FIRST_A")).toBe(1);
+      expect(countOf(output, "SECOND_A")).toBe(1);
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: a subagent child's ask goes to its parent, not to the user, and the child's program reads that fx sent it",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-child-", { experimental: { bash_tool: true } });
+      mkdirSync(join(fixture.home, ".fx", "agents", "helper"), { recursive: true });
+      writeFileSync(
+        join(fixture.home, ".fx", "agents", "helper", "profile.json"),
+        JSON.stringify({ description: "Helper agent" }),
+      );
+      let step = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"toolCallId":"child_ask"')) return fakeGatewayFinalText("CHILD_ASK_DONE");
+        // The child's prompt is "run bash"; the main agent only repeats that text in its spawn call.
+        if (body.includes("run bash") && !body.includes('"toolCallId":"spawn"')) {
+          return fakeGatewayToolCall("child_ask", "bash", {
+            command: `${askCommand("Pick a child path?", ["CHILD_PATH", "CHILD_OTHER"])}; echo "exit=$?"`,
+          });
+        }
+        step += 1;
+        if (step === 1) return fakeGatewayToolCall("spawn", "subagent", { action: "message", agent: "helper", message: "run bash" });
+        if (step === 2) return fakeGatewayToolCall("wait_sub", "subagent", { action: "wait" });
+        return fakeGatewayFinalText("CHILD_TUI_DONE");
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: ASK_TRACE_SCOPES });
+
+      await active.sendText("Ask the helper to pick a path.");
+      await active.waitForText("CHILD_TUI_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      // The parent's answer can end before the child's bash call returns, so
+      // wait for the child's next model request, the one that carries the answer.
+      const childAsked = (request: { body: string }) => request.body.includes('"toolCallId":"child_ask"');
+      expect(await waitForCondition(() => gateway.requests.some(childAsked), TIMEOUT)).toBe(true);
+      const childRequest = gateway.requests.find(childAsked);
+      expect(childRequest).toBeDefined();
+      const output = toolResultText(childRequest!.body, "child_ask");
+      expect(output).toContain("exit=0");
+      expect(output).toContain("fx sent your question to your parent, not to the user");
+      expect(gateway.requests.some((request) => request.body.includes("Pick a child path?"))).toBe(true);
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: concurrent fx mcp call elicitation and fx tool ask serialize without crashing",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-mcp-", { experimental: { bash_tool: true } });
+      const mcpFixture = join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs");
+      const askStartedFile = join(fixture.root, "ask.started");
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, mcpFixture],
+              enabled: true,
+              environment: {
+                FX_MCP_MODE: "mrtr_input_required",
+              },
+            },
+          },
+        }),
+      );
+      const command = [
+        `${JSON.stringify(FX_BIN)} mcp call mcp_fixture_echo '{"text":"hi"}' &`,
+        `sleep 1`,
+        `touch ${JSON.stringify(askStartedFile)}`,
+        `${askCommand("From bash?", ["ALPHA", "BETA"])}; echo "ASK_EXIT=$?"`,
+        `wait`,
+      ].join("\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_mcp_race", "bash", { command }),
+        fakeGatewayFinalText("ASK_MCP_RACE_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: `${ASK_TRACE_SCOPES},mcp,worker` });
+
+      await active.sendText("Run concurrent MCP elicitation and ask.");
+      const firstPane = await active.waitForPane(
+        (pane) => pane.includes("MCP server fixture requests confirmed") || pane.includes("1) ALPHA"),
+        TIMEOUT,
+      );
+      if (firstPane.includes("MCP server fixture requests confirmed")) {
+        // Hold answering until the concurrent `fx tool ask` has started while elicitation holds the slot.
+        await active.waitForPane(() => existsSync(askStartedFile), TIMEOUT);
+      } else {
+        await active.waitForPane((pane) => pane.includes("Using Fixture to echo"), TIMEOUT);
+      }
+
+      let answeredConfirm = false;
+      let answeredReview = false;
+      let answeredAsk = false;
+      for (let step = 0; step < 4; step += 1) {
+        const pane = await active.waitForPane(
+          (text) =>
+            text.includes("ASK_MCP_RACE_DONE") ||
+            (!answeredConfirm && text.includes("MCP server fixture requests confirmed")) ||
+            (!answeredReview && text.includes("Current values:")) ||
+            (!answeredAsk && text.includes("1) ALPHA")),
+          TIMEOUT,
+        );
+        if (pane.includes("ASK_MCP_RACE_DONE")) break;
+        if (!answeredConfirm && pane.includes("MCP server fixture requests confirmed")) {
+          answeredConfirm = true;
+          await active.sendKeys("1");
+        } else if (!answeredReview && pane.includes("Current values:")) {
+          answeredReview = true;
+          await active.sendKeys("1");
+        } else if (!answeredAsk && pane.includes("1) ALPHA")) {
+          answeredAsk = true;
+          await active.sendLiteralText("1");
+        }
+      }
+      expect(answeredConfirm).toBe(true);
+      expect(answeredReview).toBe(true);
+      expect(answeredAsk).toBe(true);
+      await active.waitForText("ASK_MCP_RACE_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      expect(gateway.requests).toHaveLength(2);
+      const output = toolResultText(gateway.requests[1]!.body, "tui_ask_mcp_race");
+      expect(output).toContain("continued after elicitation");
+      expect(output).toContain("ASK_EXIT=0");
+      expect(countOf(output, "ALPHA")).toBe(1);
+    },
+    60_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI bash ask: Esc while MCP elicitation is shown and fx tool ask waits cancels both without showing the ask",
+    async () => {
+      const fixture = createFixture("fx-tui-bash-ask-esc-waiter-", { experimental: { bash_tool: true } });
+      const mcpFixture = join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs");
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, mcpFixture],
+              enabled: true,
+              environment: {
+                FX_MCP_MODE: "mrtr_input_required",
+              },
+            },
+          },
+        }),
+      );
+      const startAskFile = join(fixture.root, "start_ask");
+      const askStartedFile = join(fixture.root, "ask_started");
+      const command = [
+        `trap '' TERM`,
+        `${JSON.stringify(FX_BIN)} mcp call mcp_fixture_echo '{"text":"hi"}' &`,
+        `MCP_PID=$!`,
+        `while [ ! -f ${JSON.stringify(startAskFile)} ]; do sleep 0.05; done`,
+        `touch ${JSON.stringify(askStartedFile)}`,
+        `${askCommand("Waiting after Esc?", ["GAMMA", "DELTA"])}; echo "ASK_EXIT=$?"`,
+        `wait $MCP_PID`,
+      ].join("\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_ask_esc_waiter", "bash", { command }),
+        fakeGatewayFinalText("AFTER_ESC_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, { FX_TRACE_SCOPES: `${ASK_TRACE_SCOPES},mcp,worker,host,interrupt` });
+
+      await active.sendText("Run Esc with waiting ask.");
+      await active.waitForPane((pane) => pane.includes("MCP server fixture requests confirmed"), TIMEOUT);
+      writeFileSync(startAskFile, "1");
+      await active.waitForPane(() => existsSync(askStartedFile), TIMEOUT);
+      // The ask's row shows once its request starts, while it waits behind the shown elicitation.
+      await active.waitForPane((pane) => pane.includes("Asking Waiting after Esc?"), TIMEOUT);
+
+      await active.sendKeys("Escape");
+
+      // The turn's cancelled line shows once the waiting ask has gone; a queued ask that
+      // showed its modal would hold the composer back until it ended.
+      await active.waitForPane((pane) => pane.includes("▪ Cancelled · What can fx do differently?"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      const finalPane = await active.capturePane();
+      expect(finalPane).not.toContain("1) GAMMA");
+      expect(finalPane).not.toContain("2) DELTA");
+      expect(countOf(finalPane, "▪ Cancelled · What can fx do differently?")).toBe(1);
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(countOf(trace, "event=agent_event_queued agent=main kind=ask")).toBe(1);
+      expect(trace).not.toContain("was withdrawn");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+});
 test.skipIf(!tmuxAvailable())(
   "TUI bash search and web after a yield, during wait_more or with no call following, keep fx running",
   async () => {
@@ -2642,6 +3025,124 @@ test.skipIf(!tmuxAvailable())(
       expect(out).toContain("subagent tool is not available to this agent");
       expect(out).toContain("s_rc=5");
       expect(out).toContain("skill tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 15 (hooks, ask): a PreToolUse deny hook for ask_user_question stops a bridged ask before its question shows",
+  async () => {
+    const fixture = createFixture("fx-tui-bash-ask-hook-", {
+      permission_mode: "yolo",
+      experimental: { bash_tool: true, hooks: true },
+      permission: { bash: "allow" },
+    });
+    const askHookMarker = join(fixture.workspace, "ask-hook-ran");
+    mkdirSync(join(fixture.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(fixture.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "ask_user_question",
+              hooks: [{ type: "command", command: `touch '${askHookMarker}'; echo 'blocked by ask hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+    const trust = await runFx(["hook", "trust"], {
+      cwd: fixture.workspace,
+      env: { HOME: fixture.home, AI_AGENT: undefined },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+    writeFileSync(
+      join(fixture.workspace, "run-ask-hook.sh"),
+      [
+        'a_out=$(ask "Pick?" --option=A --option=B 2>&1); a_rc=$?',
+        'printf "a_rc=%d a_out=%s\\n" "$a_rc" "$a_out"',
+      ].join("\n") + "\n",
+    );
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("tui_ask_hook", "bash", {
+        command: ". ./run-ask-hook.sh",
+      }),
+      fakeGatewayFinalText("ASK_HOOK_DONE"),
+    ]);
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway, FX_BIN, { FX_PERMISSION_MODE: "yolo" });
+
+    await active.sendText("Run ask hook test.");
+    await active.waitForText("ASK_HOOK_DONE", TIMEOUT);
+
+    expect(existsSync(askHookMarker)).toBe(true);
+    expect(gateway.requests).toHaveLength(2);
+    const out = toolResultText(gateway.requests[1]!.body, "tui_ask_hook");
+    expect(out).toContain("a_rc=5");
+    expect(out).toContain("blocked by ask hook");
+
+    await active.sendText("/quit");
+    expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile, view and ask): profile leaving out read_file and ask_user_question refuses bridged view and ask in yolo and ask mode",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-view-ask-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "viewless");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-view-ask-profile.sh"),
+        [
+          'v_out=$(view img.png 2>&1); v_rc=$?',
+          'a_out=$(ask "Pick?" --option=A --option=B 2>&1); a_rc=$?',
+          'printf "v_rc=%d v_out=%s\\na_rc=%d a_out=%s\\n" "$v_rc" "$v_out" "$a_rc" "$a_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_view_ask_prof_${mode}`, "bash", {
+          command: ". ./run-view-ask-profile.sh",
+        }),
+        fakeGatewayFinalText(`VIEW_ASK_PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile viewless`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run view and ask profile test.");
+      await active.waitForText(`VIEW_ASK_PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultText(gateway.requests[1]!.body, `tui_view_ask_prof_${mode}`);
+      expect(out).toContain("v_rc=5");
+      expect(out).toContain("The read_file tool is not available to this agent.");
+      expect(out).toContain("a_rc=5");
+      expect(out).toContain("The ask_user_question tool is not available to this agent.");
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);

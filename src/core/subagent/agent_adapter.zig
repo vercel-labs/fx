@@ -185,6 +185,8 @@ const Context = struct {
             result.profile_allows_write_file = profiles.allowsTool(profile, "write_file", self.config.toolbox_behind);
             result.profile_allows_web_fetch = profiles.allowsTool(profile, "web_fetch", self.config.toolbox_behind);
             result.profile_allows_web_search = profiles.allowsTool(profile, "web_search", self.config.toolbox_behind);
+            result.profile_allows_read_file = profiles.allowsTool(profile, "read_file", self.config.toolbox_behind);
+            result.profile_allows_ask_user_question = profiles.allowsTool(profile, "ask_user_question", self.config.toolbox_behind);
         }
         // Never the parent's: the child's commands act for the child.
         result.mcp_call_agent = if (self.mcp_call.id != 0)

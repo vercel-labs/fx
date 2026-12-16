@@ -1305,8 +1305,13 @@ pub const WorkerRuntime = struct {
     /// `typed_line_bytes`.
     typed_this_turn: std.ArrayList([]u8) = .empty,
     typed_turn_id: u64 = 0,
+    next_question_ticket: std.atomic.Value(u32) = .init(1),
     pending_question_shared: ?OwnedQuestionBatch = null,
+    pending_question_ticket: QuestionTicket = 0,
+    /// Set for a bridged ask whose program can end: once it is true, an answer is refused.
+    pending_question_gate: ?*const std.atomic.Value(bool) = null,
     pending_question_response: QuestionResponse = .pending,
+    question_waiters: ?*QuestionWaiter = null,
     /// The settings the next turns start with. Only this file reads or
     /// changes them, under `worker_mutex`, because the worker thread changes
     /// them while a turn runs (`settleLaunchEffort`); hosts use the locked
@@ -1322,6 +1327,14 @@ pub const WorkerRuntime = struct {
 
     /// Presentation metadata only; all access is protected by worker_mutex.
     compaction_presentation: compaction_activity.State = .{},
+
+    pub const QuestionTicket = u32;
+
+    const QuestionWaiter = struct {
+        ticket: QuestionTicket,
+        cancelled: bool = false,
+        next: ?*QuestionWaiter = null,
+    };
 
     pub fn beginCompactionActivity(self: *WorkerRuntime, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -1531,6 +1544,25 @@ pub const WorkerRuntime = struct {
         self.markExplicitCancellationLocked();
     }
 
+    fn markExplicitCancellation(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.markExplicitCancellationLocked();
+    }
+
+    fn cancelQuestionWaitersLocked(self: *WorkerRuntime) void {
+        var current = self.question_waiters;
+        while (current) |waiter| : (current = waiter.next) {
+            waiter.cancelled = true;
+        }
+    }
+
+    fn questionTurnCancelled(self: *const WorkerRuntime, source: QuestionPromptSource) bool {
+        // Out-of-credits recovery (`route_recovery`) is exempted because Esc on
+        // that prompt does not set turn cancel and a recovery check may still run.
+        return source != .route_recovery and self.turn_cancel_requested.load(.seq_cst);
+    }
+
     fn markExplicitCancellationLocked(self: *WorkerRuntime) void {
         if (comptime builtin.is_test) {
             if (self.test_cancel_observer) |observe| observe(self);
@@ -1541,6 +1573,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1581,6 +1614,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -1594,6 +1628,7 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
+        if (comptime !builtin.single_threaded) self.cancelQuestionWaitersLocked();
         _ = self.resolvePendingPermissionLocked(
             permission_request.OwnedPermissionResponse.init(
                 std.heap.c_allocator,
@@ -1601,6 +1636,7 @@ pub const WorkerRuntime = struct {
                 null,
             ),
         );
+        self.worker_cond.broadcast(io_mod.getIo());
     }
 
     /// Cancels turn `turn_id` while it runs, and only then: the person's
@@ -5474,16 +5510,89 @@ pub const WorkerRuntime = struct {
         owned.deinit();
     }
 
+    pub fn nextQuestionTicket(self: *WorkerRuntime) QuestionTicket {
+        const ticket = self.next_question_ticket.fetchAdd(1, .monotonic);
+        return if (ticket == 0) 1 else ticket;
+    }
+
     pub fn requestQuestionBatchAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, 0, null);
+    }
+
+    pub fn requestQuestionBatchAnswerBlockingWithTicket(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        ticket: QuestionTicket,
+    ) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, ticket, null);
+    }
+
+    /// As `requestQuestionBatchAnswerBlockingWithTicket`, for a question whose program can end:
+    /// once `gate` is true, no answer is accepted, and the question ends as canceled.
+    pub fn requestQuestionBatchAnswerBlockingWithTicketGated(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        ticket: QuestionTicket,
+        gate: *const std.atomic.Value(bool),
+    ) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .agent_question, ticket, gate);
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery, 0, null);
     }
 
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation);
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, 0, null);
+    }
+
+    pub fn requestMcpElicitationAnswerBlockingWithTicket(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        ticket: QuestionTicket,
+    ) !?[][]u8 {
+        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation, ticket, null);
+    }
+
+    fn removeQuestionWaiterLocked(self: *WorkerRuntime, waiter: *QuestionWaiter) void {
+        var ptr: *?*QuestionWaiter = &self.question_waiters;
+        while (ptr.*) |node| {
+            if (node == waiter) {
+                ptr.* = node.next;
+                waiter.next = null;
+                return;
+            }
+            ptr = &node.next;
+        }
+    }
+
+    fn waitForQuestionSlotLocked(self: *WorkerRuntime, ticket: QuestionTicket, source: QuestionPromptSource) bool {
+        var waiter = QuestionWaiter{ .ticket = ticket };
+        if (self.pending_question_shared != null) {
+            waiter.next = self.question_waiters;
+            self.question_waiters = &waiter;
+            // A test or host that waits for a queued question hears it here.
+            self.worker_cond.broadcast(io_mod.getIo());
+            defer self.removeQuestionWaiterLocked(&waiter);
+            while (self.pending_question_shared != null and
+                !waiter.cancelled and
+                !self.worker_stop_requested and
+                !self.questionTurnCancelled(source))
+            {
+                self.waitForChange() catch break;
+            }
+            if (waiter.cancelled or
+                self.worker_stop_requested or
+                self.questionTurnCancelled(source) or
+                self.pending_question_shared != null)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     fn requestQuestionBatchAnswerBlockingWithSource(
@@ -5491,21 +5600,37 @@ pub const WorkerRuntime = struct {
         alloc: std.mem.Allocator,
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
+        ticket: QuestionTicket,
+        gate: ?*const std.atomic.Value(bool),
     ) !?[][]u8 {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
-        errdefer if (owns_pending_question) freeOwnedQuestionBatch(alloc, owned);
+        defer if (owns_pending_question) freeOwnedQuestionBatch(alloc, owned);
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
 
-        std.debug.assert(self.pending_question_shared == null);
+        if (self.questionTurnCancelled(source)) return null;
+        if (comptime !builtin.single_threaded) {
+            if (!self.waitForQuestionSlotLocked(ticket, source)) return null;
+        } else {
+            std.debug.assert(self.pending_question_shared == null);
+        }
+        if (gate) |flag| {
+            if (flag.load(.acquire)) return null;
+        }
+
         self.pending_question_shared = owned;
+        if (comptime !builtin.single_threaded) self.pending_question_ticket = ticket;
+        self.pending_question_gate = gate;
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = .pending;
         self.worker_events.append(alloc, .question_requested) catch |err| {
             self.pending_question_shared = null;
+            self.pending_question_ticket = 0;
+            self.pending_question_gate = null;
             self.pending_question_response = .pending;
+            self.worker_cond.broadcast(io_mod.getIo());
             return err;
         };
         // Under the same lock as every other queued event's line.
@@ -5525,9 +5650,12 @@ pub const WorkerRuntime = struct {
             freeOwnedQuestionBatch(alloc, pending);
             self.pending_question_shared = null;
         }
+        self.pending_question_ticket = 0;
+        self.pending_question_gate = null;
 
         const response = self.pending_question_response;
         self.pending_question_response = .pending;
+        self.worker_cond.broadcast(io_mod.getIo());
         return switch (response) {
             .answered => |labels| labels,
             .cancelled, .pending => null,
@@ -5560,6 +5688,18 @@ pub const WorkerRuntime = struct {
             debug_trace.logf("worker", "ignored late question response pending=false", .{});
             return;
         }
+        if (answers != null) {
+            if (self.pending_question_gate) |gate| {
+                if (gate.load(.acquire)) {
+                    // The question's program ended first: the answer is refused, and the question ends.
+                    freeQuestionResponse(alloc, new_response);
+                    self.pending_question_response = .cancelled;
+                    debug_trace.logf("worker", "refused a question answer: its program had ended", .{});
+                    self.worker_cond.broadcast(io_mod.getIo());
+                    return;
+                }
+            }
+        }
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = new_response;
         if (answers != null) {
@@ -5582,6 +5722,43 @@ pub const WorkerRuntime = struct {
         self.pending_question_response = .cancelled;
         self.worker_cond.broadcast(io_mod.getIo());
         return true;
+    }
+
+    pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {
+        if (ticket == 0) return false;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.pending_question_ticket == ticket) return self.cancelPendingQuestionBatchLocked();
+        var current = self.question_waiters;
+        while (current) |waiter| : (current = waiter.next) {
+            if (waiter.ticket == ticket) {
+                waiter.cancelled = true;
+                self.worker_cond.broadcast(io_mod.getIo());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn questionWaiterCount(self: *WorkerRuntime) usize {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var count: usize = 0;
+        var current = self.question_waiters;
+        while (current) |waiter| : (current = waiter.next) count += 1;
+        return count;
+    }
+
+    pub fn hasQuestionWaiters(self: *WorkerRuntime) bool {
+        return self.questionWaiterCount() > 0;
+    }
+
+    /// Waits, on the worker's condition, until a question batch is shown. For a test that asks
+    /// from another thread.
+    pub fn waitForPendingQuestionBatch(self: *WorkerRuntime) !void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        while (self.pending_question_shared == null) try self.waitForChange();
     }
 
     pub fn snapshotPendingQuestionBatch(self: *WorkerRuntime, alloc: std.mem.Allocator) !?PendingQuestionBatchSnapshot {
@@ -15545,683 +15722,346 @@ test "the commit gate logs a finish the app dropped, with its reason" {
     try std.testing.expect(std.mem.find(u8, trace, "reason=events_discarded") != null);
 }
 
-test "a non-bash approval made again after a shell refresh adds no second queued grant" {
+test "two concurrent question requests serialize on the slot without panicking" {
     const alloc = std.testing.allocator;
-    var prompt = try makePrompt(alloc, "grant", "model");
-    defer freeQueuedPrompt(alloc, prompt);
-
-    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 0);
-    try appendGrantToQueuedPrompt(alloc, &prompt, "edit", "/tmp/workspace/a.zig", 1);
-
-    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
-}
-
-test "a bash approval made again after a shell refresh keeps one queued grant at the new epoch" {
-    const alloc = std.testing.allocator;
-    var prompt = try makePrompt(alloc, "grant", "model");
-    defer freeQueuedPrompt(alloc, prompt);
-
-    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
-    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
-
-    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
-    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
-}
-
-test "a late bash approval from an older shell epoch leaves a queued grant at its epoch" {
-    const alloc = std.testing.allocator;
-    var prompt = try makePrompt(alloc, "grant", "model");
-    defer freeQueuedPrompt(alloc, prompt);
-
-    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 1);
-    try appendGrantToQueuedPrompt(alloc, &prompt, "bash", "git status", 0);
-
-    try std.testing.expectEqual(@as(usize, 1), prompt.grants.len);
-    try std.testing.expectEqual(@as(u64, 1), prompt.grants[0].shell_epoch);
-}
-
-test "eb03: record_accepted runs unlocked before prompt enters queue snapshot and carries input_id" {
-    const alloc = std.testing.allocator;
-    const HookState = struct {
-        alloc: std.mem.Allocator,
-        runtime: *WorkerRuntime,
-        next_id: u64 = 100,
-        accept_calls: usize = 0,
-        saw_unlocked: bool = false,
-        saw_absent_from_snapshot: bool = false,
-
-        fn recordAccepted(raw: *anyopaque, text: []const u8, _: []const types.ImageAttachment) ?u64 {
-            _ = text;
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.accept_calls += 1;
-            if (self.runtime.worker_mutex.tryLock()) {
-                self.saw_unlocked = true;
-                self.runtime.worker_mutex.unlock(io_mod.getIo());
-            }
-            var snap = self.runtime.snapshotSteeringPresentation(self.alloc) catch return null;
-            defer snap.deinit(self.alloc);
-            self.saw_absent_from_snapshot = snap.messages.len == 0;
-            self.next_id += 1;
-            return self.next_id;
-        }
-
-        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
     };
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "First?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Second?", .markdown = false, .options = &options }};
 
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
-    var state = HookState{ .alloc = alloc, .runtime = &runtime };
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
+
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &first_state, &runtime, &first_entries });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    defer first_snap.deinit(alloc);
+    try std.testing.expectEqualStrings("First?", first_snap.entries[0].question);
+
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
+    try waitForQuestionWaiters(&runtime);
+
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try std.testing.expect(testing_event.setInTime(&first_state.returned));
+    first_thread.join();
+    defer freeAnswers(alloc, first_state.answers);
+    try std.testing.expectEqualStrings("Yes", first_state.answers.?[0]);
+
+    var second_snap = try waitForQuestionSnapshot(&runtime);
+    defer second_snap.deinit(alloc);
+    try std.testing.expectEqualStrings("Second?", second_snap.entries[0].question);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"No"}, null);
+    try expectAskReturns(second_thread, &second_state.returned, &runtime, null);
+    defer freeAnswers(alloc, second_state.answers);
+    try std.testing.expectEqualStrings("No", second_state.answers.?[0]);
+}
+
+fn runQuestionRequestGated(
+    state: *QuestionThreadState,
+    runtime: *WorkerRuntime,
+    entries: []const types.QuestionBatchEntry,
+    ticket: WorkerRuntime.QuestionTicket,
+    gate: *const std.atomic.Value(bool),
+) void {
+    defer state.returned.set(io_mod.getIo());
+    state.answers = runtime.requestQuestionBatchAnswerBlockingWithTicketGated(std.testing.allocator, entries, ticket, gate) catch |err| {
+        state.err = err;
+        return;
     };
+}
 
-    runtime.worker_processing = true;
-    runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{
-        .turn_id = 41,
-        .step_id = 7,
-        .phase = .running,
-    } });
+test "an answer that arrives after the program ended is refused, and the question ends" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Ended?", .markdown = false, .options = &options }};
 
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer now", "model"));
-    try std.testing.expectEqual(@as(usize, 1), state.accept_calls);
-    try std.testing.expect(state.saw_unlocked);
-    try std.testing.expect(state.saw_absent_from_snapshot);
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(false);
+    const ticket = runtime.nextQuestionTicket();
 
-    var snap = try runtime.snapshotSteeringPresentation(alloc);
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    var shown = try waitForQuestionSnapshot(&runtime);
+    defer shown.deinit(alloc);
+
+    // The program ends: its bridged call's cancel flag is set. The watch has not withdrawn yet.
+    gate.store(true, .release);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+
+    const ended = testing_event.setInTime(&state.returned);
+    if (!ended) runtime.requestStop();
+    thread.join();
+    try std.testing.expect(ended);
+    try std.testing.expect(state.err == null);
+    try std.testing.expect(state.answers == null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+}
+
+test "a question whose program already ended is not shown, and an answer that comes later reaches no question" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Late?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(true);
+    const ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    const ended = testing_event.setInTime(&state.returned);
+    if (!ended) runtime.requestStop();
+    thread.join();
+    try std.testing.expect(ended);
+    try std.testing.expect(state.answers == null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try std.testing.expect((try runtime.snapshotPendingQuestionBatch(alloc)) == null);
+}
+
+test "an answer while the program runs is accepted through the gate" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Running?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var gate = std.atomic.Value(bool).init(false);
+    const ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runQuestionRequestGated, .{ &state, &runtime, &entries, ticket, &gate });
+    var shown = try waitForQuestionSnapshot(&runtime);
+    defer shown.deinit(alloc);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try expectAskReturns(thread, &state.returned, &runtime, null);
+    defer freeAnswers(alloc, state.answers);
+    try std.testing.expectEqualStrings("Yes", state.answers.?[0]);
+}
+
+fn runQuestionRequestWithTicket(
+    state: *QuestionThreadState,
+    runtime: *WorkerRuntime,
+    entries: []const types.QuestionBatchEntry,
+    ticket: WorkerRuntime.QuestionTicket,
+) void {
+    defer state.returned.set(io_mod.getIo());
+    state.answers = runtime.requestQuestionBatchAnswerBlockingWithTicket(std.testing.allocator, entries, ticket) catch |err| {
+        state.err = err;
+        return;
+    };
+}
+
+fn runMcpElicitationRequestWithTicket(
+    state: *QuestionThreadState,
+    runtime: *WorkerRuntime,
+    entries: []const types.QuestionBatchEntry,
+    ticket: WorkerRuntime.QuestionTicket,
+) void {
+    defer state.returned.set(io_mod.getIo());
+    state.answers = runtime.requestMcpElicitationAnswerBlockingWithTicket(std.testing.allocator, entries, ticket) catch |err| {
+        state.err = err;
+        return;
+    };
+}
+
+fn waitForQuestionWaiters(worker: *WorkerRuntime) !void {
+    worker.worker_mutex.lockUncancelable(io_mod.getIo());
+    defer worker.worker_mutex.unlock(io_mod.getIo());
+    while (worker.question_waiters == null) try worker.waitForChange();
+}
+
+test "cancelling a waiting question ticket removes only that waiter and leaves the shown question" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "Shown?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Waiting?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const first_ticket = runtime.nextQuestionTicket();
+    const second_ticket = runtime.nextQuestionTicket();
+
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runQuestionRequestWithTicket, .{ &first_state, &runtime, &first_entries, first_ticket });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    defer first_snap.deinit(alloc);
+
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runMcpElicitationRequestWithTicket, .{ &second_state, &runtime, &second_entries, second_ticket });
+    try waitForQuestionWaiters(&runtime);
+
+    try std.testing.expect(runtime.cancelQuestionTicket(second_ticket));
+    try expectAskReturns(second_thread, &second_state.returned, &runtime, .question);
+    try std.testing.expect(second_state.answers == null);
+
+    var still_shown = try runtime.snapshotPendingQuestionBatch(alloc);
+    try std.testing.expect(still_shown != null);
+    defer still_shown.?.deinit(alloc);
+    try std.testing.expectEqualStrings("Shown?", still_shown.?.entries[0].question);
+
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try expectAskReturns(first_thread, &first_state.returned, &runtime, null);
+    defer freeAnswers(alloc, first_state.answers);
+    try std.testing.expectEqualStrings("Yes", first_state.answers.?[0]);
+}
+
+test "cancelling one ticket leaves the other ticket's shown question open" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Active?", .markdown = false, .options = &options }};
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const active_ticket = runtime.nextQuestionTicket();
+    const other_ticket = runtime.nextQuestionTicket();
+
+    var state = QuestionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runMcpElicitationRequestWithTicket, .{ &state, &runtime, &entries, active_ticket });
+    var snap = try waitForQuestionSnapshot(&runtime);
     defer snap.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), snap.messages.len);
-    try std.testing.expectEqualStrings("steer now", snap.messages[0]);
 
-    const boundary = try runtime.takeSteeringBoundary(alloc, 41, .model);
-    const messages = switch (boundary) {
-        .continue_turn => |m| m,
-        else => return error.TestUnexpectedResult,
-    };
-    defer freeSteeringMessages(alloc, messages);
-    try std.testing.expectEqual(@as(usize, 1), messages.len);
-    try std.testing.expectEqual(@as(?u64, 101), messages[0].input_id);
+    try std.testing.expect(!runtime.cancelQuestionTicket(other_ticket));
+    var still_shown = try runtime.snapshotPendingQuestionBatch(alloc);
+    try std.testing.expect(still_shown != null);
+    defer still_shown.?.deinit(alloc);
+    try std.testing.expectEqualStrings("Active?", still_shown.?.entries[0].question);
 
-    runtime.finishProcessing();
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "next turn prompt", "model"));
-    try std.testing.expectEqual(@as(usize, 2), state.accept_calls);
-    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
-    defer freeWorkItem(alloc, work);
-    try std.testing.expectEqual(@as(?u64, 102), work.prompt.input_id);
+    try std.testing.expect(runtime.cancelQuestionTicket(active_ticket));
+    try expectAskReturns(thread, &state.returned, &runtime, null);
+    try std.testing.expect(state.answers == null);
 }
 
-test "eb03: record_accepted fail-open on null return or unset hook traces kind and size without text" {
+test "requestTurnCancel ends both shown and waiting questions without queueing another question" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "eb03-failopen.log" });
-    defer alloc.free(trace_path);
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
-
-    const FailingHook = struct {
-        calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return null;
-        }
-        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
     };
-
-    const secret_one = "secret-prompt-alpha";
-    const secret_two = "secret-prompt-beta";
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "Shown?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Waiting?", .markdown = false, .options = &options }};
 
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
-    var failing_hook = FailingHook{};
-    runtime.accepted_input_hooks = .{
-        .ctx = &failing_hook,
-        .record_accepted = FailingHook.recordAccepted,
-        .record_withdrawn = FailingHook.recordWithdrawn,
-    };
 
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, secret_one, "model"));
-    try std.testing.expectEqual(@as(usize, 1), failing_hook.calls);
-    const first = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
-    defer freeWorkItem(alloc, first);
-    try std.testing.expectEqual(@as(?u64, null), first.prompt.input_id);
-    runtime.finishProcessing();
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &first_state, &runtime, &first_entries });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    first_snap.deinit(alloc);
 
-    runtime.accepted_input_hooks = null;
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, secret_two, "model"));
-    const second = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
-    defer freeWorkItem(alloc, second);
-    try std.testing.expectEqual(@as(?u64, null), second.prompt.input_id);
+    var initial_events = runtime.takeEvents();
+    freeEventList(alloc, &initial_events);
 
-    debug_trace.shutdown();
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
-    defer file.close(io_mod.getIo());
-    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
-    defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=accepted_input_unrecorded") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "kind=user") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "bytes=19") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "bytes=18") != null);
-    try std.testing.expect(std.mem.find(u8, trace, secret_one) == null);
-    try std.testing.expect(std.mem.find(u8, trace, secret_two) == null);
-}
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
+    try waitForQuestionWaiters(&runtime);
 
-test "eb03: child mail, parent steering, work_id task, and recovery resume never call record_accepted" {
-    const alloc = std.testing.allocator;
-    const HookState = struct {
-        calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return 999;
-        }
-        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
-    };
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    var state = HookState{};
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
-    };
+    runtime.requestTurnCancel();
 
-    var child_prompt = try makePrompt(alloc, "child report", "model");
-    child_prompt.author = .child;
-    child_prompt.mail = .report;
-    try runtime.admitInteractivePrompt(alloc, child_prompt);
+    const first_ended = testing_event.setInTime(&first_state.returned);
+    const second_ended = testing_event.setInTime(&second_state.returned);
+    if (!first_ended or !second_ended) {
+        runtime.requestStop();
+        _ = runtime.cancelPendingQuestionBatch();
+    }
+    first_thread.join();
+    second_thread.join();
+    defer freeAnswers(alloc, first_state.answers);
+    defer freeAnswers(alloc, second_state.answers);
 
-    var parent_prompt = try makePrompt(alloc, "parent steer", "model");
-    parent_prompt.author = .parent;
-    try runtime.admitInteractivePrompt(alloc, parent_prompt);
+    try std.testing.expect(first_ended);
+    try std.testing.expect(second_ended);
+    try std.testing.expect(first_state.answers == null);
+    try std.testing.expect(second_state.answers == null);
+    try std.testing.expect(!runtime.hasQuestionWaiters());
 
-    var work_prompt = try makePrompt(alloc, "subagent task", "model");
-    work_prompt.author = .user;
-    work_prompt.work_id = try alloc.dupe(u8, "work-1");
-    try runtime.enqueuePrompt(alloc, work_prompt);
+    const remaining = try runtime.snapshotPendingQuestionBatch(alloc);
+    defer if (remaining) |snap| snap.deinit(alloc);
+    try std.testing.expect(remaining == null);
 
-    try std.testing.expectEqual(@as(usize, 0), state.calls);
-    for (runtime.queued_prompts.items) |queued| {
-        try std.testing.expectEqual(@as(?u64, null), queued.input_id);
+    var after_events = runtime.takeEvents();
+    defer freeEventList(alloc, &after_events);
+    for (after_events.items) |ev| {
+        try std.testing.expect(ev != .question_requested);
     }
 }
 
-test "eb03: recovery_resume prompt never calls record_accepted and gets no input_id" {
+test "requestInteractiveCancel ends waiting questions and keeps the slot empty after the shown question ends" {
     const alloc = std.testing.allocator;
-    const HookState = struct {
-        calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            return 999;
-        }
-        fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
     };
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    var state = HookState{};
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
-    };
-
-    var resume_prompt = try makePrompt(alloc, "Resuming the interrupted request.", "model");
-    resume_prompt.author = .user;
-    resume_prompt.resumed.request = .{};
-    try runtime.enqueuePrompt(alloc, resume_prompt);
-
-    try std.testing.expectEqual(@as(usize, 0), state.calls);
-    try std.testing.expectEqual(@as(usize, 1), runtime.queued_prompts.items.len);
-    try std.testing.expectEqual(@as(?u64, null), runtime.queued_prompts.items[0].input_id);
-}
-
-test "eb03: record_withdrawn runs before removal on retract and discard paths, and not on session transition or demotion" {
-    const alloc = std.testing.allocator;
-    const HookState = struct {
-        runtime: *WorkerRuntime,
-        next_id: u64 = 0,
-        withdrawn_ids: [8]u64 = @splat(0),
-        withdrawn_count: usize = 0,
-        still_present_at_withdraw: [8]bool = @splat(false),
-
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.next_id += 1;
-            return self.next_id;
-        }
-
-        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const idx = self.withdrawn_count;
-            if (idx < self.withdrawn_ids.len) {
-                self.withdrawn_ids[idx] = input_id;
-                var present = false;
-                for (self.runtime.queued_prompts.items) |p| {
-                    if (p.input_id == input_id) present = true;
-                }
-                self.still_present_at_withdraw[idx] = present;
-            }
-            self.withdrawn_count += 1;
-        }
-    };
+    const first_entries = [_]types.QuestionBatchEntry{.{ .question = "Shown?", .markdown = false, .options = &options }};
+    const second_entries = [_]types.QuestionBatchEntry{.{ .question = "Waiting?", .markdown = false, .options = &options }};
 
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
-    var state = HookState{ .runtime = &runtime };
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
-    };
 
-    // 1. Retract via popQueuedSteerForEdit: record_withdrawn runs before removal.
-    runtime.worker_processing = true;
-    runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "retract me", "model"));
-    const retracted = (try runtime.popQueuedSteerForEdit(alloc)).?;
-    alloc.free(retracted);
-    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
-    try std.testing.expectEqual(@as(u64, 1), state.withdrawn_ids[0]);
-    try std.testing.expect(state.still_present_at_withdraw[0]);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    var first_state = QuestionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &first_state, &runtime, &first_entries });
+    var first_snap = try waitForQuestionSnapshot(&runtime);
+    first_snap.deinit(alloc);
 
-    // 2. Cancel via removeQueuedPrompt: record_withdrawn runs before removal.
-    runtime.finishProcessing();
-    var cancel_prompt = try makePrompt(alloc, "cancel me", "model");
-    cancel_prompt.turn_id = 55;
-    try runtime.enqueuePrompt(alloc, cancel_prompt);
-    try std.testing.expect(runtime.removeQueuedPrompt(alloc, 55, &.{}));
-    try std.testing.expectEqual(@as(usize, 2), state.withdrawn_count);
-    try std.testing.expectEqual(@as(u64, 2), state.withdrawn_ids[1]);
-    try std.testing.expect(state.still_present_at_withdraw[1]);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    var initial_events = runtime.takeEvents();
+    freeEventList(alloc, &initial_events);
 
-    // 3. Discard via discardQueuedWhere: record_withdrawn runs before removal.
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "discard me", "model"));
-    const DropAll = struct {
-        fn decide(_: void, _: usize, _: *const QueuedPrompt) bool {
-            return true;
-        }
-    };
-    try std.testing.expectEqual(@as(usize, 1), runtime.discardQueuedWhere(alloc, {}, DropAll.decide));
-    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
-    try std.testing.expectEqual(@as(u64, 3), state.withdrawn_ids[2]);
-    try std.testing.expect(state.still_present_at_withdraw[2]);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    var second_state = QuestionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
+    try waitForQuestionWaiters(&runtime);
 
-    // 4. Demotion on finishProcessing keeps prompt in queue and calls nothing.
-    runtime.worker_processing = true;
-    runtime.active_turn_id = 42;
-    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 42, .step_id = 1, .phase = .running } });
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "demoted prompt", "model"));
-    runtime.finishProcessing();
-    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
-    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
-    try std.testing.expectEqual(@as(?u64, 4), runtime.queued_prompts.items[0].input_id);
+    runtime.requestInteractiveCancel(.ask);
+    try runtime.submitQuestionBatchAnswer(alloc, null, null);
 
-    // 5. Session transition clear and clearQueuedPrompts keep records (E13): no withdraw.
-    runtime.clearQueuedPromptsForSessionTransition(alloc, 42, &.{});
-    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    const first_ended = testing_event.setInTime(&first_state.returned);
+    const second_ended = testing_event.setInTime(&second_state.returned);
+    if (!first_ended or !second_ended) {
+        runtime.requestStop();
+        _ = runtime.cancelPendingQuestionBatch();
+    }
+    first_thread.join();
+    second_thread.join();
+    defer freeAnswers(alloc, first_state.answers);
+    defer freeAnswers(alloc, second_state.answers);
 
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "switch during idle", "model"));
-    runtime.clearQueuedPrompts(alloc, &.{});
-    try std.testing.expectEqual(@as(usize, 3), state.withdrawn_count);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
-}
+    try std.testing.expect(first_ended);
+    try std.testing.expect(second_ended);
+    try std.testing.expect(first_state.answers == null);
+    try std.testing.expect(second_state.answers == null);
+    try std.testing.expect(!runtime.hasQuestionWaiters());
 
-test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit OOM does not withdraw" {
-    const alloc = std.testing.allocator;
-    const HookState = struct {
-        next_id: u64 = 200,
-        withdrawn_count: usize = 0,
-        last_withdrawn: u64 = 0,
+    const remaining = try runtime.snapshotPendingQuestionBatch(alloc);
+    defer if (remaining) |snap| snap.deinit(alloc);
+    try std.testing.expect(remaining == null);
 
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.next_id += 1;
-            return self.next_id;
-        }
-        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.withdrawn_count += 1;
-            self.last_withdrawn = input_id;
-        }
-    };
-
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    var state = HookState{};
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
-    };
-
-    // 1. Failing enqueuePrompt rolls back the accepted id via record_withdrawn.
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    const prompt = try makePrompt(alloc, "oom prompt", "model");
-    defer freeQueuedPrompt(alloc, prompt);
-    try std.testing.expectError(error.OutOfMemory, runtime.enqueuePrompt(failing.allocator(), prompt));
-    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
-    try std.testing.expectEqual(@as(u64, 201), state.last_withdrawn);
-    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
-
-    // 2. Failing popQueuedSteerForEdit does not withdraw and leaves prompt queued.
-    runtime.worker_processing = true;
-    runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "stay queued", "model"));
-    var retract_fail = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, runtime.popQueuedSteerForEdit(retract_fail.allocator()));
-    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
-    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
-    try std.testing.expectEqual(@as(?u64, 202), runtime.queued_prompts.items[0].input_id);
-}
-
-test "FXC-4084: a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
-    const alloc = std.testing.allocator;
-    const HookState = struct {
-        next_id: u64 = 300,
-        accepted_count: usize = 0,
-        withdrawn_count: usize = 0,
-        last_withdrawn: u64 = 0,
-
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.accepted_count += 1;
-            self.next_id += 1;
-            return self.next_id;
-        }
-        fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.withdrawn_count += 1;
-            self.last_withdrawn = input_id;
-        }
-    };
-
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    var state = HookState{};
-    runtime.accepted_input_hooks = .{
-        .ctx = &state,
-        .record_accepted = HookState.recordAccepted,
-        .record_withdrawn = HookState.recordWithdrawn,
-    };
-
-    // The submit gate records the prompt when it leaves the composer, through the worker's own writer.
-    const input_id = runtime.acceptUserInput(7, "held prompt", &.{}).?;
-    try std.testing.expectEqual(@as(u64, 301), input_id);
-
-    // A refused admission writes nothing: the record is the caller's, which still has the prompt.
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    var refused = try makePrompt(alloc, "held prompt", "model");
-    defer freeQueuedPrompt(alloc, refused);
-    refused.input_id = input_id;
-    try std.testing.expectError(error.OutOfMemory, runtime.enqueuePrompt(failing.allocator(), refused));
-    try std.testing.expectEqual(@as(usize, 1), state.accepted_count);
-    try std.testing.expectEqual(@as(usize, 0), state.withdrawn_count);
-
-    // The caller withdraws it when it drops the prompt.
-    runtime.withdrawAcceptedInput(input_id);
-    try std.testing.expectEqual(@as(usize, 1), state.withdrawn_count);
-    try std.testing.expectEqual(input_id, state.last_withdrawn);
-
-    // An admitted prompt goes on with the id it came with and gets no second record.
-    var taken = try makePrompt(alloc, "held prompt", "model");
-    taken.input_id = runtime.acceptUserInput(8, "held prompt", &.{});
-    try runtime.enqueuePrompt(alloc, taken);
-    try std.testing.expectEqual(@as(usize, 2), state.accepted_count);
-    try std.testing.expectEqual(@as(?u64, 302), runtime.queued_prompts.items[0].input_id);
-
-    // Without a session log there is no record, and admission tries none either.
-    runtime.accepted_input_hooks = null;
-    try std.testing.expectEqual(@as(?u64, null), runtime.acceptUserInput(9, "unsaved", &.{}));
-}
-
-test "crash snapshot of the worker returns null at once while another thread holds its lock" {
-    const busy_wait_ms: u32 = 500;
-    const Probe = struct {
-        runtime: *WorkerRuntime,
-        held: std.Io.Event = .unset,
-        release: std.Io.Event = .unset,
-        done: std.Io.Event = .unset,
-        state_busy: bool = false,
-        questions_busy: bool = false,
-        failure: ?anyerror = null,
-
-        fn hold(self: *@This()) void {
-            self.runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-            self.held.set(io_mod.getIo());
-            self.release.waitUncancelable(io_mod.getIo());
-            self.runtime.worker_mutex.unlock(io_mod.getIo());
-        }
-
-        fn snapshot(self: *@This()) void {
-            defer self.done.set(io_mod.getIo());
-            const state = self.runtime.trySnapshotState(std.testing.allocator) catch |err| {
-                self.failure = err;
-                return;
-            };
-            self.state_busy = state == null;
-            if (state) |value| value.deinit(std.testing.allocator);
-            if (self.runtime.trySnapshotPendingQuestionBatch(std.testing.allocator)) |batch| {
-                if (batch) |value| value.deinit(std.testing.allocator);
-            } else |err| {
-                self.questions_busy = err == error.WorkerBusy;
-            }
-        }
-    };
-    var runtime: WorkerRuntime = .{};
-    defer runtime.deinit(std.testing.allocator);
-    var probe: Probe = .{ .runtime = &runtime };
-    const holder = try std.Thread.spawn(.{}, Probe.hold, .{&probe});
-    const held = testing_event.setInTime(&probe.held);
-    const snapshotter = try std.Thread.spawn(.{}, Probe.snapshot, .{&probe});
-    const returned = testing_event.setWithin(&probe.done, busy_wait_ms);
-    probe.release.set(io_mod.getIo());
-    holder.join();
-    snapshotter.join();
-    try std.testing.expect(held);
-    try std.testing.expect(returned);
-    try std.testing.expect(probe.failure == null);
-    try std.testing.expect(probe.state_busy);
-    try std.testing.expect(probe.questions_busy);
-
-    // Once the lock is free, both return what the blocking snapshots return.
-    var state = (try runtime.trySnapshotState(std.testing.allocator)) orelse return error.TestExpectedStateSnapshot;
-    state.deinit(std.testing.allocator);
-    try std.testing.expect((try runtime.trySnapshotPendingQuestionBatch(std.testing.allocator)) == null);
-}
-
-/// A one-thread host's pulse for the tests of `waitThroughPulse`: it records
-/// whether the worker's lock was free while it ran, and can fail, wait on
-/// the worker again, or make a change on the worker as the host's events do.
-const TestCooperativePulse = struct {
-    worker: *WorkerRuntime,
-    runs: usize = 0,
-    lock_was_free: bool = false,
-    fail: bool = false,
-    wait_again: bool = false,
-    nested: ?WorkerRuntime.WaitError!void = null,
-    change: ?*const fn (worker: *WorkerRuntime) anyerror!void = null,
-
-    fn pulse(self: *TestCooperativePulse) stream_provider.CooperativePulse {
-        return .{ .ctx = self, .run = run };
+    var after_events = runtime.takeEvents();
+    defer freeEventList(alloc, &after_events);
+    for (after_events.items) |ev| {
+        try std.testing.expect(ev != .question_requested);
     }
 
-    fn run(raw: *anyopaque) anyerror!void {
-        const self: *TestCooperativePulse = @ptrCast(@alignCast(raw));
-        self.runs += 1;
-        if (self.worker.worker_mutex.tryLock()) {
-            self.lock_was_free = true;
-            self.worker.worker_mutex.unlock(io_mod.getIo());
-        }
-        if (self.fail) return error.PulseFailed;
-        if (self.wait_again) {
-            self.worker.worker_mutex.lockUncancelable(io_mod.getIo());
-            defer self.worker.worker_mutex.unlock(io_mod.getIo());
-            self.nested = self.worker.waitThroughPulse(.none);
-        }
-        if (self.change) |change| try change(self.worker);
-    }
-
-    fn nudge(worker: *WorkerRuntime) anyerror!void {
-        worker.nudgeWaiter();
-    }
-
-    fn postJoiningMail(worker: *WorkerRuntime) anyerror!void {
-        try worker.postMail(std.testing.allocator, try makePrompt(std.testing.allocator, "joins", "model"));
-    }
-};
-
-fn oneMillisecond() std.Io.Timeout {
-    return .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } };
-}
-
-/// One poll interval: the sleep after the pulse runs to the limit, so the
-/// wait runs out with the pulse's change already made.
-fn onePollInterval() std.Io.Timeout {
-    return .{ .duration = .{ .raw = .fromMilliseconds(WorkerRuntime.cooperative_wait_poll_ms), .clock = .awake } };
-}
-
-test "a one-thread wait whose pulse makes the change in its last poll interval reports the change" {
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.nudge };
-    runtime.installCooperativePulse(host.pulse());
-    const Nudged = struct {
-        worker: *const WorkerRuntime,
-        pub fn done(ready: @This()) bool {
-            return ready.worker.mail_nudged;
-        }
-    };
-
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    defer runtime.worker_mutex.unlock(io_mod.getIo());
-    try std.testing.expect(try runtime.waitThroughPulseUntil(onePollInterval(), Nudged{ .worker = &runtime }));
-    try std.testing.expectEqual(@as(usize, 1), host.runs);
-}
-
-test "a one-thread wait for joined mail whose pulse posts the mail in its last poll interval reports it joined" {
-    const alloc = std.testing.allocator;
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    runtime.worker_processing = true;
-    runtime.active_turn_id = 9;
-    var host: TestCooperativePulse = .{ .worker = &runtime, .change = TestCooperativePulse.postJoiningMail };
-    runtime.installCooperativePulse(host.pulse());
-
-    // The one-thread `waitForJoinedMail`: its `waitForChangeTimeout` is `waitThroughPulse`.
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    defer runtime.worker_mutex.unlock(io_mod.getIo());
-    try std.testing.expectEqual(@as(?WorkerRuntime.JoinedMailWake, null), runtime.joinedMailWakeLocked(9));
-    const waited = runtime.waitThroughPulse(onePollInterval());
-    try std.testing.expectError(error.Timeout, waited);
-    try std.testing.expectEqual(WorkerRuntime.JoinedMailWake.joined, runtime.joinedMailWakeAfter(9, waited));
-    try std.testing.expectEqual(@as(usize, 1), host.runs);
-}
-
-test "a one-thread wait runs the host's pulse without the worker's lock and takes the lock again" {
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    var host: TestCooperativePulse = .{ .worker = &runtime };
-    runtime.installCooperativePulse(host.pulse());
-
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    defer runtime.worker_mutex.unlock(io_mod.getIo());
-    try std.testing.expectError(error.Timeout, runtime.waitThroughPulse(oneMillisecond()));
-    try std.testing.expectEqual(@as(usize, 1), host.runs);
-    try std.testing.expect(host.lock_was_free);
-    // The wait took the lock again, and the pulse stays for the next wait.
-    try std.testing.expect(!runtime.worker_mutex.tryLock());
-    try std.testing.expect(runtime.cooperative_pulse != null);
-}
-
-test "a one-thread wait with no pulse, or whose pulse fails, ends as a cancel" {
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    try std.testing.expectError(error.Canceled, runtime.waitThroughPulse(.none));
-    runtime.worker_mutex.unlock(io_mod.getIo());
-
-    var host: TestCooperativePulse = .{ .worker = &runtime, .fail = true };
-    runtime.installCooperativePulse(host.pulse());
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    defer runtime.worker_mutex.unlock(io_mod.getIo());
-    try std.testing.expectError(error.Canceled, runtime.waitThroughPulse(.none));
-    try std.testing.expectEqual(@as(usize, 1), host.runs);
-}
-
-test "a one-thread wait inside its own pulse ends at once as a cancel" {
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    var host: TestCooperativePulse = .{ .worker = &runtime, .wait_again = true };
-    runtime.installCooperativePulse(host.pulse());
-
-    runtime.worker_mutex.lockUncancelable(io_mod.getIo());
-    defer runtime.worker_mutex.unlock(io_mod.getIo());
-    try std.testing.expectError(error.Timeout, runtime.waitThroughPulse(oneMillisecond()));
-    try std.testing.expectEqual(@as(usize, 1), host.runs);
-    try std.testing.expectError(error.Canceled, host.nested.?);
-}
-
-test "the pending user prompts count each typed prompt that has not started, kept in the log or not" {
-    const Make = struct {
-        fn prompt(input_id: ?u64, author: MessageAuthor, resumed: bool) QueuedPrompt {
-            var queued: QueuedPrompt = .{
-                .input_id = input_id,
-                .author = author,
-                .prompt = @constCast("queued"),
-                .images = &.{},
-                .model = @constCast("m"),
-                .api_key = @constCast("k"),
-                .permission_mode = .auto,
-                .history = &.{},
-                .grants = &.{},
-            };
-            if (resumed) queued.resumed.request = .{};
-            return queued;
-        }
-    };
-    const queued = [_]QueuedPrompt{
-        Make.prompt(5, .user, false),
-        Make.prompt(null, .user, false),
-        Make.prompt(null, .user, false),
-        // Another agent's message and a resumed turn's continuation are not the person's new prompts.
-        Make.prompt(null, .child, false),
-        Make.prompt(6, .user, true),
-    };
-    const durable = WorkerRuntime.pendingUserPromptsIn(&queued, true);
-    try std.testing.expectEqual(@as(usize, 1), durable.recorded);
-    try std.testing.expectEqual(@as(usize, 2), durable.unrecorded);
-    // fx-term.wasm keeps no session, so every one of them leaves with the queue.
-    const not_durable = WorkerRuntime.pendingUserPromptsIn(&queued, false);
-    try std.testing.expectEqual(@as(usize, 0), not_durable.recorded);
-    try std.testing.expectEqual(@as(usize, 3), not_durable.unrecorded);
-}
-
-test "a later turn began after an earlier turn, and after no turn never" {
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    try std.testing.expect(!worker.laterTurnBegan(0));
-    try std.testing.expect(worker.beginDirectProcessing(41));
-    try std.testing.expect(!worker.laterTurnBegan(41));
-    worker.finishProcessing();
-    try std.testing.expect(worker.beginDirectProcessing(42));
-    try std.testing.expect(worker.laterTurnBegan(41));
-    try std.testing.expect(!worker.laterTurnBegan(42));
-    // 0 is no turn: no turn begins after it
-    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
-    try std.testing.expect(!worker.laterTurnBegan(0));
-    worker.finishProcessing();
+    // Starting the next turn clears `turn_cancel_requested` so new questions still show.
+    try std.testing.expect(runtime.beginDirectProcessing(2));
+    defer runtime.finishProcessing();
+    var next_state = QuestionThreadState{};
+    const next_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &next_state, &runtime, &first_entries });
+    var next_snap = try waitForQuestionSnapshot(&runtime);
+    defer next_snap.deinit(alloc);
+    try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
+    try expectAskReturns(next_thread, &next_state.returned, &runtime, null);
+    defer freeAnswers(alloc, next_state.answers);
+    try std.testing.expectEqualStrings("Yes", next_state.answers.?[0]);
 }

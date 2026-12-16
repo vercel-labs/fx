@@ -75,6 +75,9 @@ const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
+const image_data = @import("../images/image_data.zig");
+const read_file_impl = @import("../../tools/filesystem/read_file.zig");
+const ask_user_question_tool = @import("../../tools/agent/ask_user_question.zig");
 const bash_tool_requests = @import("bash_tool_requests.zig");
 const file_mutation = @import("file_mutation.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
@@ -370,6 +373,8 @@ pub const Context = struct {
     profile_allows_write_file: bool = true,
     profile_allows_web_fetch: bool = true,
     profile_allows_web_search: bool = true,
+    profile_allows_read_file: bool = true,
+    profile_allows_ask_user_question: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1092,6 +1097,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or bash_program) {
         mcp_call_bridge.file_ops = bash_program;
         mcp_call_bridge.usage = &bridge_usage;
+        if (bash_program) dispatch_ctx.mcp_call_image_factory = bridge_image_factory;
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
     // A command reaches the bridge when the session has MCP tools, and with
@@ -1104,6 +1110,15 @@ fn executeRegisteredTool(
             .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
         else
             null;
+    }
+    // A shell call that follows a bash program holds its registration while it runs, so the images
+    // the program views during this call stay for this call's result (`attachViewedImages`).
+    var followed_program: ?*tool_bridge.bridge.Registration = null;
+    defer if (followed_program) |registration| tool_bridge.bridge.unfollow(registration);
+    if (comptime tool_bridge.supported) {
+        if (bash_program) if (dispatch_ctx.bash_session) |session| if (session.bridgeCommand()) |command| {
+            if (dispatch_ctx.mcp_call_agent) |agent| followed_program = tool_bridge.bridge.follow(command, agent.id, dispatch_ctx.mcp_call_row);
+        };
     }
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
@@ -1169,6 +1184,14 @@ fn executeRegisteredTool(
             execution.cancelled = true;
         }
     }
+    // The bash call has returned. The images its program's `fx tool view` requests added since
+    // the last shell call are its result's; a program that is still running keeps the rest in its
+    // registration for the next shell call.
+    if (comptime tool_bridge.supported) {
+        if (bash_program) if (dispatch_ctx.bash_session) |session| {
+            if (session.bridgeCommand()) |command| try attachViewedImages(arena, &execution, command);
+        };
+    }
     return execution;
 }
 
@@ -1192,6 +1215,8 @@ const McpCallBridgeState = struct {
     file_ops: bool = false,
     /// The bash call's usage total, set for the bash tool's bridge only.
     usage: ?*BridgeUsage = null,
+    /// The images the bash call's `fx tool view` requests attach to its result, set for the bash tool's bridge only.
+    images: ?mcp_call_capability.ImageSink = null,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
@@ -1209,6 +1234,116 @@ const McpCallBridgeState = struct {
 /// on its own thread while the bash call waits, so each add takes the lock. The
 /// bash call reads the total only after its bridge calls have finished.
 const BridgeUsage = mcp_call_capability.UsageTotal;
+
+/// The images a bash call's `fx tool view` requests attach to the call's result. The
+/// bridge adds them on its own thread while the bash call's thread may allocate from the
+/// call's arena, which is not thread-safe, so the images live in page_allocator and every
+/// use is under `lock`. The bash call copies them out after `unregister` returns.
+const BridgeImages = struct {
+    lock: std.Io.Mutex = .init,
+    images: image_data.ImageList = .{ .alloc = std.heap.page_allocator },
+
+    fn add(self: *BridgeImages, data: []const u8, mime_type: []const u8) image_data.Error!void {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        try self.images.append(data, mime_type);
+    }
+
+    /// Copies the images into `alloc`, the bash call's arena, which outlives this struct.
+    fn take(self: *BridgeImages, alloc: Allocator) ![]types.ToolImage {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return types.dupeToolImages(alloc, self.images.items.items);
+    }
+
+    fn deinit(self: *BridgeImages) void {
+        self.images.deinit();
+    }
+
+    /// The sink the bridge gets for this call's requests: each add goes to `self`, under its lock.
+    fn imageSink(self: *BridgeImages) mcp_call_capability.ImageSink {
+        return .{ .context = self, .add_fn = addThroughSink };
+    }
+
+    fn addThroughSink(context: *anyopaque, data: []const u8, mime_type: []const u8) anyerror!void {
+        const self: *BridgeImages = @ptrCast(@alignCast(context));
+        try self.add(data, mime_type);
+    }
+};
+
+/// Attaches the images a bash program's `fx tool view` requests added to the shell call's result,
+/// once the call has returned. A canceled call takes none: they stay in the program's registration
+/// for the next shell call, or are dropped when it ends (R3.8).
+fn attachViewedImages(alloc: Allocator, execution: *ToolExecutionResult, command: u64) !void {
+    if (execution.cancelled) {
+        if (execution.tool_result_memory) |*memory| if (memory.tool_images.len > 0) {
+            debug_trace.logf("mcp-call", "dropped {d} viewed images of a canceled bash call", .{memory.tool_images.len});
+            types.freeToolImages(alloc, memory.tool_images);
+            memory.tool_images = &.{};
+        };
+        debug_trace.logf("mcp-call", "a canceled bash call leaves its viewed images in its program's registration", .{});
+        return;
+    }
+    // The program's bash call handed its images over as it returned (bash.zig `handOffViewedImages`).
+    if (execution.tool_result_memory) |memory| if (memory.tool_images.len > 0) return;
+    try attachTakenImages(execution, try tool_bridge.bridge.takeImages(command, alloc));
+}
+
+/// Attaches `images` to the result. An empty list attaches nothing.
+fn attachTakenImages(execution: *ToolExecutionResult, images: []types.ToolImage) !void {
+    if (images.len == 0) return;
+    var memory = execution.tool_result_memory orelse types.ToolResultMemory{};
+    memory.tool_images = images;
+    execution.tool_result_memory = memory;
+}
+
+/// Makes the image owner of a bash program when it registers. The owner lives on the heap,
+/// since it outlives the bash call that starts the program.
+const bridge_image_factory: mcp_call_capability.ImageOwnerFactory = .{
+    .context = @ptrCast(&bridge_image_owner_marker),
+    .create_fn = createBridgeImageOwner,
+};
+var bridge_image_owner_marker: u8 = 0;
+
+fn createBridgeImageOwner(_: *anyopaque) anyerror!mcp_call_capability.ImageOwner {
+    const store = try std.heap.page_allocator.create(BridgeImages);
+    store.* = .{};
+    errdefer std.heap.page_allocator.destroy(store);
+    return .{
+        .context = store,
+        .sink = .{ .context = store, .add_fn = BridgeImages.addThroughSink },
+        .take_fn = takeOwnedImages,
+        .pending_fn = pendingOwnedImages,
+        .destroy_fn = destroyOwnedImages,
+    };
+}
+
+fn takeOwnedImages(context: *anyopaque, alloc: Allocator) anyerror![]types.ToolImage {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    const copied = try types.dupeToolImages(alloc, store.images.items.items);
+    store.images.deinit();
+    store.images = .{ .alloc = std.heap.page_allocator };
+    return copied;
+}
+
+fn pendingOwnedImages(context: *anyopaque) usize {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    return store.images.items.items.len;
+}
+
+fn destroyOwnedImages(context: *anyopaque) void {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    store.deinit();
+    std.heap.page_allocator.destroy(store);
+}
 
 fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
     return switch (operation) {
@@ -1228,6 +1363,14 @@ fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.Bash
             "The web_search tool is not available to this agent."
         else
             null,
+        .view => if (!ctx.profile_allows_read_file)
+            "The read_file tool is not available to this agent."
+        else
+            null,
+        .ask => if (!ctx.profile_allows_ask_user_question)
+            "The ask_user_question tool is not available to this agent."
+        else
+            null,
     };
 }
 
@@ -1241,8 +1384,8 @@ fn authorizeBridgeBashTool(
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
     const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
-    // A web request this check refuses never reaches a permission prompt, as a direct web call does not.
-    if (try bridgeWebRefusal(ctx, arena, operation, original_call)) |text| {
+    // A request this check refuses never reaches a permission prompt, as a direct call does not.
+    if (try bridgeRequestRefusal(ctx, arena, operation, original_call)) |text| {
         const refused = try arena.create(BridgeAuthority);
         refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = original_call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
@@ -1266,6 +1409,12 @@ fn authorizeBridgeBashTool(
             break :blk allowed.permission;
         },
     };
+    // A rewritten request meets the same refusals as the original, so the check runs on what will run.
+    if (try bridgeRequestRefusal(ctx, arena, effective_operation, call)) |text| {
+        const refused = try arena.create(BridgeAuthority);
+        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = effective_operation, .tool_call = call, .refusal = text } };
+        return .{ .allow = .{ .prepared = refused } };
+    }
     const checked_ctx = switch (try checkNestedCallWithHookPermission(ctx, arena, call, null, hook_permission)) {
         .allow => |allowed_ctx| allowed_ctx,
         .deny => |why| return .{ .deny = why },
@@ -1277,11 +1426,13 @@ fn authorizeBridgeBashTool(
         .operation = effective_operation,
         .tool_call = call,
         .usage = state.usage,
+        .images = state.images,
     } };
     return .{ .allow = .{ .prepared = authority } };
 }
 
 const web_search_needs_gateway_text = "web search needs the AI Gateway provider; use web to fetch a page you know.";
+const ask_rewrite_not_single_text = "fx tool ask: a hook's rewritten question must be one question with its options.";
 
 const ReconciledBridgeBashTool = union(enum) {
     ok: struct {
@@ -1331,6 +1482,38 @@ fn reconcileUpdatedBridgeBashTool(
                 .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
             } };
         },
+        .view => {
+            // A rewritten path goes through the read_file tool's own decode and validation.
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try read_file_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .invalid = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try read_file_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .invalid = reason };
+            const read = tool_input.as(read_file_impl.Input).*;
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .view = .{ .path = try arena.dupe(u8, read.path) } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
+        .ask => {
+            // The rewritten arguments must still be one question with its options, as `fx tool ask` sends.
+            const single = (try ask_user_question_tool.singleQuestionLabels(arena, updated_call.arguments_json)) orelse
+                return .{ .invalid = ask_rewrite_not_single_text };
+            const labels = try arena.alloc([]const u8, single.options.len);
+            for (single.options, labels) |option, *dst| dst.* = try arena.dupe(u8, option);
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .ask = .{
+                .question = try arena.dupe(u8, single.question),
+                .options = labels,
+            } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
         .web_search => {
             if (ctx.web_search_backend == null) return .{ .invalid = web_search_needs_gateway_text };
             const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
@@ -1355,10 +1538,13 @@ fn reconcileUpdatedBridgeBashTool(
     }
 }
 
-/// The refusal a web request gets before its permission check: what the direct
-/// web tool refuses when its decode or validation rejects the call, and a search
-/// with no backend. Null when the request may go on to its check.
-fn bridgeWebRefusal(
+/// The refusal a bridged request gets before its permission check, as the direct
+/// tool gives it: a web request its decode or validation rejects, a search with no
+/// backend, and a view whose path the read cannot find ("Path not found", the tool
+/// error a direct read_file returns). Null when the request may go on to its check.
+/// Safety holds from the permission check stay denials; this only answers what the
+/// direct tool answers before any rule or prompt.
+fn bridgeRequestRefusal(
     ctx: Context,
     arena: Allocator,
     operation: mcp_call_capability.BashToolRequest,
@@ -1385,6 +1571,41 @@ fn bridgeWebRefusal(
             };
             defer tool_input.deinit(arena);
             if (try web_search_impl.validate(dispatch_ctx, tool_input)) |reason| return reason;
+            return null;
+        },
+        .ask => {
+            // The same host rule the direct question tool applies: no question context, no question.
+            // A subagent's questions go to its parent, which needs no question box here.
+            if (!dispatch_ctx.questions_go_to_parent and dispatch_ctx.ask_question_batch == null) return ask_no_question_ui_text;
+            const decoded = try ask_user_question_tool.decode(dispatch_ctx, call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return reason,
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try ask_user_question_tool.validate(dispatch_ctx, tool_input)) |reason| return reason;
+            return ask_user_question_tool.invalidArgsText(arena, call.arguments_json);
+        },
+        .view => {
+            const decoded = try read_file_impl.decode(dispatch_ctx, call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return reason,
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try read_file_impl.validate(dispatch_ctx, tool_input)) |reason| return reason;
+            // Direct read_file resolves its target before evaluating rules so an unresolvable path
+            // gives "Path not found" (D122). Leave the regular-file check for runBridgeView after
+            // permissions so deny rules never leak whether a denied path is a folder or a FIFO.
+            const path = tool_input.as(read_file_impl.Input).path;
+            const target = pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path) catch |err| {
+                const failure = (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+                return failure.model;
+            };
+            _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}) catch |err| {
+                const failure = (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+                return failure.model;
+            };
             return null;
         },
         else => return null,
@@ -1415,6 +1636,8 @@ const BridgeAuthority = union(enum) {
         refusal: ?[]const u8 = null,
         /// The bash call's usage total, which a bridged search adds to. Null for a refused call.
         usage: ?*BridgeUsage = null,
+        /// The bash call's images, which a bridged view adds to. Null for a refused call.
+        images: ?mcp_call_capability.ImageSink = null,
     },
 };
 
@@ -1435,7 +1658,7 @@ pub const BridgeContext = struct {
 /// surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
     const state = try arena.create(McpCallBridgeState);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage, .images = opening.images };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
@@ -1861,6 +2084,7 @@ fn runBridgeBashToolCall(
     tool_call: ToolCall,
     refusal: ?[]const u8,
     usage: ?*BridgeUsage,
+    images: ?mcp_call_capability.ImageSink,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const info = try bashToolRowInfo(arena, ctx.nested_tool_registry orelse ctx.tool_registry, operation);
@@ -1880,7 +2104,7 @@ fn runBridgeBashToolCall(
         debug_trace.logf("mcp-call", "request={s} refused {s} before its permission check", .{ request_id, @tagName(operation) });
         return .{ .status = .tool_error, .bytes = text };
     }
-    const outcome = executeBridgeBashToolOperation(run_ctx, arena, operation, tool_call, usage, cancel) catch |err| {
+    const outcome = executeBridgeBashToolOperation(run_ctx, arena, operation, tool_call, usage, images, cancel) catch |err| {
         if (row) |value| value.finishAction(arena, if (err == error.Cancelled or cancel.load(.acquire)) .cancelled else .failed);
         if (err == error.Cancelled) {
             debug_trace.logf("mcp-call", "request={s} dropped {s} while it ran: canceled", .{ request_id, @tagName(operation) });
@@ -1946,7 +2170,7 @@ const BridgeWebProgress = struct {
 /// registered spec, so it reads as a direct call's row does. Its failed label is
 /// the one every non-subagent failed call uses, so the transcript writes the verb
 /// once, as "Couldn't fetch <target>".
-fn webRowAction(specs: tool_dispatch.Registry, name: []const u8, target: []const u8) !BridgeCallRow.ActionRow {
+fn toolSpecRowAction(specs: tool_dispatch.Registry, name: []const u8, target: []const u8) !BridgeCallRow.ActionRow {
     const spec = specs.lookup(name);
     return .{
         .activity_kind = .read,
@@ -2032,17 +2256,25 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
                 .target = try rowPath(arena, agent),
             },
         },
+        .ask => |req| .{
+            .tool = "ask_user_question",
+            .action = try toolSpecRowAction(specs, "ask_user_question", try inlineRowTarget(arena, req.question)),
+        },
+        .view => |req| .{
+            .tool = "read_file",
+            .action = try toolSpecRowAction(specs, "read_file", try inlineRowTarget(arena, req.path)),
+        },
         .web_fetch => |req| blk: {
             // Redact credentials and signed query values before building any row or saved summary (RULES.md R1.8, R4.8).
             const display_url = try url_reader.displayAlloc(arena, req.url);
             break :blk .{
                 .tool = "web_fetch",
-                .action = try webRowAction(specs, "web_fetch", try webRowTarget(arena, display_url)),
+                .action = try toolSpecRowAction(specs, "web_fetch", try inlineRowTarget(arena, display_url)),
             };
         },
         .web_search => |req| .{
             .tool = "web_search",
-            .action = try webRowAction(specs, "web_search", try webRowTarget(arena, req.query)),
+            .action = try toolSpecRowAction(specs, "web_search", try inlineRowTarget(arena, req.query)),
         },
     };
 }
@@ -2053,6 +2285,7 @@ fn executeBridgeBashToolOperation(
     operation: mcp_call_capability.BashToolRequest,
     tool_call: ToolCall,
     usage: ?*BridgeUsage,
+    images: ?mcp_call_capability.ImageSink,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
@@ -2061,7 +2294,200 @@ fn executeBridgeBashToolOperation(
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
         .web_fetch => runBridgeWebFetch(ctx, arena, tool_call, cancel),
         .web_search => runBridgeWebSearch(ctx, arena, tool_call, usage, cancel),
+        .ask => if (comptime tool_bridge.supported)
+            runBridgeAsk(ctx, arena, tool_call, cancel)
+        else
+            .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
+        .view => |req| if (comptime tool_bridge.supported)
+            runBridgeView(ctx, arena, tool_call, req.path, images, cancel)
+        else
+            .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text },
     };
+}
+
+const ask_no_question_ui_text = "this host has no question UI, so fx cannot ask the person here. Ask in your reply instead.";
+const question_watch_poll_ns: u64 = 10 * std.time.ns_per_ms;
+
+/// Withdraws the question a bridged ask shows once its request is canceled (AskWait.tla
+/// QuestionEndsWhenGone). It polls the request's cancel flag until `done` is set; the
+/// handler awaits it on every path, so no watch outlives its question.
+const QuestionWatch = struct {
+    worker: *WorkerRuntime,
+    ticket: WorkerRuntime.QuestionTicket,
+    cancel: *std.atomic.Value(bool),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *QuestionWatch) void {
+        while (!self.done.load(.acquire)) {
+            if (self.cancel.load(.acquire) and self.worker.cancelQuestionTicket(self.ticket)) {
+                debug_trace.logf("mcp-call", "a question shown for a canceled bash call was withdrawn", .{});
+                return;
+            }
+            io_mod.sleep(question_watch_poll_ns);
+        }
+    }
+};
+
+const TicketedQuestion = struct {
+    worker: *WorkerRuntime,
+    ticket: WorkerRuntime.QuestionTicket,
+    /// The bridged call's cancel flag: set when its program ends, so no answer is accepted after that.
+    gate: *const std.atomic.Value(bool),
+
+    fn request(
+        raw_ctx: ?*anyopaque,
+        response_alloc: Allocator,
+        entries: []const types.QuestionBatchEntry,
+    ) Allocator.Error!?[][]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+        const worker_alloc = std.heap.c_allocator;
+        const worker_answers = try self.worker.requestQuestionBatchAnswerBlockingWithTicketGated(worker_alloc, entries, self.ticket, self.gate);
+        defer freeQuestionAnswers(worker_alloc, worker_answers);
+
+        const answers = worker_answers orelse return null;
+        return try dupeQuestionAnswers(response_alloc, answers);
+    }
+};
+
+/// Runs a bridged `ask` request as the direct question tool runs it: the question goes to the
+/// session's question slot through the worker, and the first answer is the call's output. A
+/// canceled or withdrawn question ends the call with error.Cancelled, whose text is "Cancelled.".
+fn runBridgeAsk(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    const dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    // A subagent's questions go to its parent, as its native `ask_user_question` sends them.
+    if (dispatch_ctx.questions_go_to_parent) return runBridgeAskThroughParent(ctx, arena, tool_call, cancel);
+    const request = dispatch_ctx.ask_question_batch orelse return .{ .status = .tool_error, .bytes = ask_no_question_ui_text };
+    const io = io_mod.getIo();
+    const use_worker_ticket = request == requestQuestionBatchWithWorker and dispatch_ctx.ask_question_ctx == @as(?*anyopaque, ctx.worker);
+    const ticket = if (use_worker_ticket) ctx.worker.nextQuestionTicket() else 0;
+    var watch = QuestionWatch{ .worker = ctx.worker, .ticket = ticket, .cancel = cancel };
+    var watcher = std.Io.concurrent(io, QuestionWatch.run, .{&watch}) catch |err| blk: {
+        debug_trace.logf("mcp-call", "bridged ask runs without a cancel watch err={s}", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (watcher) |*task| {
+        watch.done.store(true, .release);
+        task.await(io);
+    };
+    var ticketed = TicketedQuestion{ .worker = ctx.worker, .ticket = ticket, .gate = cancel };
+    const answer = try ask_user_question_tool.requestPlainAnswer(arena, tool_call.arguments_json, .{
+        .ctx = if (use_worker_ticket) @ptrCast(&ticketed) else dispatch_ctx.ask_question_ctx,
+        .response_alloc = arena,
+        .request = if (use_worker_ticket) TicketedQuestion.request else request,
+    });
+    return switch (answer) {
+        .answered => |text| .{ .status = .ok, .bytes = text },
+        .cancelled => error.Cancelled,
+        .invalid => |text| .{ .status = .tool_error, .bytes = text },
+    };
+}
+
+const view_not_image_text = "the file is not an image fx can attach. Read text files with cat, sed, or rg.";
+
+/// Runs a bridged `view` request as the read_file tool runs it: the same decode,
+/// validation, and call. The image it reads joins the bash call's images. A result
+/// with no image is a tool error that names the next step.
+fn runBridgeView(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    path: []const u8,
+    images: ?mcp_call_capability.ImageSink,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    const sink = images orelse return .{ .status = .failed, .bytes = mcp_call_capability.file_tool_unavailable_text };
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    const decoded = try read_file_impl.decode(dispatch_ctx, tool_call.arguments_json);
+    var tool_input = switch (decoded) {
+        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
+        .input => |value| value,
+    };
+    defer tool_input.deinit(arena);
+    if (try read_file_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .status = .tool_error, .bytes = reason };
+    if (pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path)) |target| {
+        if (std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{})) |stat| {
+            // A folder or a FIFO is not an image, and a FIFO would block the read; checked here after permissions.
+            if (stat.kind != .file) return .{
+                .status = .tool_error,
+                .bytes = try arena.print("{f} is not a regular file. view takes an image file; list a folder with ls or rg --files.", .{text_utils.terminalSafe(path)}),
+            };
+        } else |err| {
+            if (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, tool_call, err)) |failure| {
+                return .{ .status = .tool_error, .bytes = failure.model };
+            }
+        }
+    } else |err| {
+        if (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, tool_call, err)) |failure| {
+            return .{ .status = .tool_error, .bytes = failure.model };
+        }
+    }
+    var result = try read_file_impl.call(dispatch_ctx, tool_input);
+    defer result.deinit(dispatch_ctx.allocator);
+    const rich = switch (result) {
+        .rich => |value| value,
+        .failure => |text| return .{ .status = .tool_error, .bytes = try arena.dupe(u8, text) },
+        // read_file answers an image it cannot attach, over the byte or pixel limit, as success text.
+        // view gives that image its own reason and no read_file markup; anything else is not an image.
+        .success => return .{
+            .status = .tool_error,
+            .bytes = (try imageNotAttachedText(ctx, arena, path)) orelse view_not_image_text,
+        },
+    };
+    if (rich.images.len == 0) return .{ .status = .tool_error, .bytes = try arena.dupe(u8, rich.text) };
+    const image = rich.images[0];
+    sink.add(image.data, image.mime_type) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ImageLimitExceeded => .{
+            .status = .tool_error,
+            .bytes = try arena.print("a bash call can show at most {d} images. Run the rest in a later bash call.", .{image_data.max_tool_images}),
+        },
+        error.InvalidImage, error.UnsupportedImageType => .{ .status = .tool_error, .bytes = view_not_image_text },
+        else => |other| return other,
+    };
+    const size = try std.base64.standard.Decoder.calcSizeForSlice(image.data);
+    return .{
+        .status = .ok,
+        .bytes = try arena.print("viewed {f} ({s}, {d} bytes)", .{ text_utils.terminalSafe(path), image.mime_type, size }),
+    };
+}
+
+/// The longest magic number the image module checks ends within this many bytes.
+const image_probe_bytes = 16;
+
+/// The reason view gives for an image that read_file would not attach: the MIME type, the
+/// size, and the one reason read_file's reason function gives. Null when the file is not an
+/// image, or when it can attach. The file is read at the path the read resolves, under the
+/// read's own open rule, and at most the read's byte limit. A file that cannot be read here
+/// gives null: read_file has already reported why, and view says it is not an image.
+fn imageNotAttachedText(ctx: Context, arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    const target = pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    const zio = io_mod.getIo();
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), target, .no_follow) catch return null;
+    defer file.close(zio);
+    const stat = file.stat(zio) catch return null;
+    var header: [image_probe_bytes]u8 = undefined;
+    const header_len = file.readPositional(zio, &.{&header}, 0) catch return null;
+    const mime_type = image_data.detectMediaTypeFromBytes(header[0..header_len]) orelse return null;
+    const read_len: usize = @intCast(@min(stat.size, read_file_impl.max_snapshot_file_bytes));
+    const bytes = try arena.alloc(u8, read_len);
+    const got = file.readPositionalAll(zio, bytes, 0) catch return null;
+    const incomplete = stat.size > read_file_impl.max_snapshot_file_bytes;
+    const reason = read_file_impl.imageNotAttachedReason("view", bytes[0..got], incomplete) orelse return null;
+    return try arena.print("{f}: image not attached ({s}, {d} bytes): {s}. Save a smaller copy with an image tool, then view the copy.", .{
+        text_utils.terminalSafe(path),
+        mime_type,
+        stat.size,
+        reason,
+    });
 }
 
 /// Runs a bridged `web` request as the direct web_fetch tool runs it: the same
@@ -2210,6 +2636,36 @@ fn runBridgeSkillOpen(
 
 /// Runs a bridged `agent` operation through `tool_dispatch`, enforcing the
 /// session's `subagent` registry entry.
+/// Runs a bridged `ask` from a subagent as its native `ask_user_question` runs there: the
+/// questions go to the parent as the child's message, and the call's output says so.
+fn runBridgeAskThroughParent(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var completion_sink: ?types.SubagentStatus = null;
+    var subagent_provider = SubagentProviderState{
+        .runtime = ctx,
+        .call = tool_call,
+        .completion_sink = &completion_sink,
+        .cancel_flag = cancel,
+        .emit_progress = false,
+    };
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    dispatch_ctx.subagent_provider = .{
+        .context = @ptrCast(&subagent_provider),
+        .execute_fn = executeSubagentProvider,
+    };
+    const registry = if (ctx.tool_registry.lookup(tool_call.name) != null) ctx.tool_registry else ctx.nested_tool_registry orelse ctx.tool_registry;
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, registry, tool_call);
+    return switch (dispatched.status) {
+        .success => .{ .status = .ok, .bytes = dispatched.body },
+        .failure => .{ .status = .tool_error, .bytes = dispatched.body },
+    };
+}
+
 fn runBridgeAgentCall(
     ctx: Context,
     arena: Allocator,
@@ -2604,7 +3060,7 @@ fn runBridgeCall(
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
                 .file => |*file_auth| runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel),
-                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel),
+                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, tool_auth.images, cancel),
             };
         }
     }
@@ -2853,8 +3309,9 @@ fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, path, max_row_path_bytes)).bytes;
 }
 
-/// A web row's target, a URL or a query: one terminal-safe line, as the row shows it.
-fn webRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+/// A row's target that holds outside text, such as a URL, a query, a path, or a question:
+/// one terminal-safe line, as the row shows it.
+fn inlineRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, text, max_row_path_bytes)).bytes;
 }
 
@@ -3354,6 +3811,547 @@ test "the bridge offers file changes only to the bash tool's programs" {
     try std.testing.expect(shell_state.capability().authorize_file_fn == null);
     var bash_state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
     try std.testing.expect(bash_state.capability().authorize_file_fn != null);
+}
+
+test "a bridged view attaches the image it reads, and answers with its type and size" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeBridgeTestFile(tmp, "workspace/img.png", &image_data.testPngHeader(4, 4));
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-70", .{ .view = .{ .path = "img.png" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-70", "read_file", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expectEqualStrings("viewed img.png (image/png, 24 bytes)", outcome.bytes);
+    try std.testing.expectEqual(@as(usize, 1), images.images.items.items.len);
+    try std.testing.expectEqualStrings("image/png", images.images.items.items[0].mime_type);
+}
+
+test "a bridged view of a text file is a tool error with the next step, and attaches nothing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeBridgeTestFile(tmp, "workspace/notes.txt", "plain text\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-71", .{ .view = .{ .path = "notes.txt" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-71", "read_file", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "cat, sed, or rg") != null);
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view past the eighth image of one bash call is a tool error, and attaches no more" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeBridgeTestFile(tmp, "workspace/img.png", &image_data.testPngHeader(4, 4));
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+    var encoded: [std.base64.standard.Encoder.calcSize(24)]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&encoded, &image_data.testPngHeader(4, 4));
+    for (0..image_data.max_tool_images) |_| try images.images.append(png, "image/png");
+
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-72", .{ .view = .{ .path = "img.png" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-72", "read_file", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "8 images") != null);
+    try std.testing.expectEqual(image_data.max_tool_images, images.images.items.items.len);
+}
+
+test "a bridged view under a read_file deny rule is refused before it reads the file" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeBridgeTestFile(tmp, "workspace/img.png", &image_data.testPngHeader(4, 4));
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("**"),
+        .action = .deny,
+    }};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .ask,
+        .cancel_flag = &cancel,
+        .permission_rules = .{ .rules = &deny_rules },
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+
+    const authorization = try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-73", .{ .view = .{ .path = "img.png" } });
+    try std.testing.expect(authorization == .deny);
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view's images are freed when the bash call never takes them" {
+    var images = BridgeImages{ .images = .{ .alloc = std.testing.allocator } };
+    var encoded: [std.base64.standard.Encoder.calcSize(24)]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&encoded, &image_data.testPngHeader(4, 4));
+    try images.images.append(png, "image/png");
+    // std.testing.allocator fails this test if deinit leaves the image behind.
+    images.deinit();
+}
+
+test "a bridged view of a missing file answers Path not found before its permission check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("**"),
+        .action = .deny,
+    }};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .ask,
+        .cancel_flag = &cancel,
+        .permission_rules = .{ .rules = &deny_rules },
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+
+    // The refusal comes before the permission check, so the call is not a deny.
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .view = .{ .path = "missing.png" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-74", "read_file", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Path not found") != null);
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+/// Runs one bridged `view` of `path` in `workspace` as the bash tool's call does, and
+/// returns its outcome. The bridge's images go to `images`; the outcome lives in `arena`.
+fn runBridgeViewOfPath(
+    alloc: Allocator,
+    arena: Allocator,
+    workspace: []const u8,
+    path: []const u8,
+    images: *BridgeImages,
+) !mcp_call_capability.CallOutcome {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true, .images = images.imageSink() };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-80", .{ .view = .{ .path = path } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    return runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-80", "read_file", "", allowed, &cancel);
+}
+
+test "a bridged view of a folder is refused before its read, with view's own text and the next step" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/folder");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "folder", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expectEqualStrings("folder is not a regular file. view takes an image file; list a folder with ls or rg --files.", outcome.bytes);
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view of a FIFO is refused before its read, and never blocks on it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const fifo_path = try alloc.printSentinel("{s}/pipe.fifo", .{workspace}, 0);
+    defer alloc.free(fifo_path);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_path.ptr, 0o600));
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "pipe.fifo", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expectEqualStrings("pipe.fifo is not a regular file. view takes an image file; list a folder with ls or rg --files.", outcome.bytes);
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view of a symlink to an image still attaches the image" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const header = image_data.testPngHeader(16, 16);
+    try writeBridgeTestFile(tmp, "workspace/photo.png", &header);
+    try tmp.dir.symLink(io_mod.getIo(), "photo.png", "workspace/link.png", .{});
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "link.png", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "viewed ") != null);
+    try std.testing.expectEqual(@as(usize, 1), images.images.items.items.len);
+}
+
+test "a bridged view of an image over the encoded cap gives read_file's own limit text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    // A PNG header followed by zeros: about 4 MiB, over the 5 MiB encoded attach limit once base64 encoded.
+    const big = try alloc.alloc(u8, 4 * 1024 * 1024);
+    defer alloc.free(big);
+    const header = image_data.testPngHeader(100, 100);
+    @memcpy(big[0..header.len], &header);
+    @memset(big[header.len..], 0);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/big.png", .data = big });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "big.png", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expectEqualStrings(
+        "big.png: image not attached (image/png, 4194304 bytes): the image exceeds the 5 MiB encoded attach limit. Save a smaller copy with an image tool, then view the copy.",
+        outcome.bytes,
+    );
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view of an image over 8000 pixels per side gives read_file's own pixel text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const header = image_data.testPngHeader(8001, 1);
+    try writeBridgeTestFile(tmp, "workspace/wide.png", &header);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "wide.png", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expectEqualStrings(
+        "wide.png: image not attached (image/png, 24 bytes): the image exceeds 8000 pixels per side. Save a smaller copy with an image tool, then view the copy.",
+        outcome.bytes,
+    );
+    try std.testing.expectEqual(@as(usize, 0), images.images.items.items.len);
+}
+
+test "a bridged view's over-limit error names the path terminal-safely, with no tool name or markup" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const header = image_data.testPngHeader(8001, 1);
+    try writeBridgeTestFile(tmp, "workspace/wi\x1bde.png", &header);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var images = BridgeImages{ .images = .{ .alloc = alloc } };
+    defer images.deinit();
+
+    const outcome = try runBridgeViewOfPath(alloc, arena, workspace, "wi\x1bde.png", &images);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "image not attached (image/png, 24 bytes)") != null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "read_file") == null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "<path>") == null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "<content>") == null);
+}
+
+test "images taken from a bridged view stay valid after its BridgeImages is deinitialized" {
+    const alloc = std.testing.allocator;
+    var images = BridgeImages{};
+    var encoded: [std.base64.standard.Encoder.calcSize(24)]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&encoded, &image_data.testPngHeader(4, 4));
+    try images.add(png, "image/png");
+
+    const taken = try images.take(alloc);
+    defer types.freeToolImages(alloc, taken);
+    images.deinit();
+
+    try std.testing.expectEqualStrings(png, taken[0].data);
+    try std.testing.expectEqualStrings("image/png", taken[0].mime_type);
+}
+
+test "a finished bash call attaches the images its views read, and a canceled one leaves them with a trace line" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "view-cancel.log" });
+    defer alloc.free(trace_path);
+    var encoded: [std.base64.standard.Encoder.calcSize(24)]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&encoded, &image_data.testPngHeader(4, 4));
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp-call");
+
+    var kept = BridgeImages{};
+    defer kept.deinit();
+    try kept.add(png, "image/png");
+    var finished = ToolExecutionResult{ .status = .success, .model_output = "" };
+    try attachTakenImages(&finished, try kept.take(alloc));
+    const attached = finished.tool_result_memory orelse return error.TestExpectedAttachedImages;
+    defer types.freeToolImages(alloc, attached.tool_images);
+    try std.testing.expectEqual(@as(usize, 1), attached.tool_images.len);
+
+    var dropped = BridgeImages{};
+    defer dropped.deinit();
+    try dropped.add(png, "image/png");
+    var canceled = ToolExecutionResult{ .status = .success, .model_output = "", .cancelled = true };
+    try attachViewedImages(alloc, &canceled, 0);
+    try std.testing.expect(canceled.tool_result_memory == null);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "a canceled bash call leaves its viewed images in its program's registration") != null);
+}
+
+/// Waits, with a deadline, until the worker shows a question. A test thread answers or cancels it then.
+fn waitUntilQuestionShown(worker: *WorkerRuntime) void {
+    worker.waitForPendingQuestionBatch() catch unreachable;
+}
+
+/// Answers the shown question with `label`. The answer is allocated with the allocator the
+/// requester frees it with (c_allocator, as requestQuestionBatchWithWorker uses).
+fn answerShownQuestion(worker: *WorkerRuntime, label: []const u8) void {
+    waitUntilQuestionShown(worker);
+    const answers = [_][]const u8{label};
+    worker.submitQuestionBatchAnswer(std.heap.c_allocator, &answers, null) catch unreachable;
+}
+
+fn cancelShownQuestion(worker: *WorkerRuntime, cancel: *std.atomic.Value(bool)) void {
+    waitUntilQuestionShown(worker);
+    cancel.store(true, .release);
+}
+
+test "a bridged ask on a host with no question UI is refused before its permission check, with the next step" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .interactive = false, .cancel_flag = &cancel, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const options = [_][]const u8{ "A", "B" };
+
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-81", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-81", "ask_user_question", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Ask in your reply instead") != null);
+}
+
+test "a bridged ask with a duplicate option label is refused with the question tool's own text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .interactive = true, .cancel_flag = &cancel, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const options = [_][]const u8{ "A", "A" };
+
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-82", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-82", "ask_user_question", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "ask_user_question") != null);
+}
+
+test "a bridged ask under an ask_user_question deny rule is refused by the check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("ask_user_question"),
+        .pattern = @constCast("**"),
+        .action = .deny,
+    }};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = true,
+        .cancel_flag = &cancel,
+        .permission_rules = .{ .rules = &deny_rules },
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const options = [_][]const u8{ "A", "B" };
+
+    const authorization = try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-83", .{ .ask = .{ .question = "Pick?", .options = &options } });
+    try std.testing.expect(authorization == .deny);
+}
+
+test "a bridged ask answers with the person's choice as plain text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .interactive = true, .cancel_flag = &cancel, .nested_tool_registry = test_builtin_tools.registry };
+    // The worker's events are allocated by c_allocator, as requestQuestionBatchWithWorker does.
+    defer rt.worker.deinit(std.heap.c_allocator);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const options = [_][]const u8{ "A", "B" };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-84", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+
+    const answerer = try std.Thread.spawn(.{}, answerShownQuestion, .{ &rt.worker, "B" });
+    defer answerer.join();
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-84", "ask_user_question", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expectEqualStrings("B", outcome.bytes);
+}
+
+test "a bridged ask whose cancel flag is set is withdrawn, and the bash call gets Cancelled" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .interactive = true, .cancel_flag = &cancel, .nested_tool_registry = test_builtin_tools.registry };
+    // The worker's events are allocated by c_allocator, as requestQuestionBatchWithWorker does.
+    defer rt.worker.deinit(std.heap.c_allocator);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const options = [_][]const u8{ "A", "B" };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-85", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+
+    const canceller = try std.Thread.spawn(.{}, cancelShownQuestion, .{ &rt.worker, &cancel });
+    defer canceller.join();
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-85", "ask_user_question", "", allowed, &cancel);
+
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, outcome.status);
+    try std.testing.expectEqualStrings("Cancelled.", outcome.bytes);
+    try std.testing.expect(!rt.worker.hasPendingQuestionBatch());
 }
 
 test "a bridge edit that a configured deny rule covers writes nothing" {
@@ -5003,6 +6001,92 @@ test "a session approval of a bridged web_fetch keeps its grant when the bash se
     try std.testing.expectEqual(@as(usize, 1), prompter.requests);
 }
 
+test "a session approval of a bridged view keeps its read grant when the bash session's registry lacks read_file, and a second view under it asks no one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    try writeBridgeTestFile(tmp, "outside/a.png", &image_data.testPngHeader(4, 4));
+    try writeBridgeTestFile(tmp, "outside/b.png", &image_data.testPngHeader(4, 4));
+    const outside = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "outside");
+    defer alloc.free(outside);
+    const first_path = try arena.print("{s}/a.png", .{outside});
+    const second_path = try arena.print("{s}/b.png", .{outside});
+    const Prompter = struct {
+        alloc: Allocator,
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        requests: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.requests += 1;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.grants.items) |grant| types.freePermissionGrant(self.alloc, grant);
+            self.grants.deinit(self.alloc);
+        }
+    };
+    var prompter = Prompter{ .alloc = alloc };
+    defer prompter.deinit();
+    // The registry a TUI or ACP bash session runs in: the advertised tools, without read_file.
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var ask_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read_file"),
+        .pattern = @constCast("**"),
+        .action = .ask,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = true,
+        .permission_rules = .{ .rules = &ask_rules },
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.permission_prompter = .{ .context = &prompter, .request_fn = Prompter.request, .retain_grant_fn = Prompter.retain };
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    // "Allow for this session" keeps the read grant the view's permission contract names.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-73", .{ .view = .{ .path = first_path } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
+    try std.testing.expectEqual(@as(usize, 1), prompter.grants.items.len);
+    try std.testing.expectEqualStrings("read", prompter.grants.items[0].tool_name);
+
+    // The kept grant covers the next view under the same directory, with no new prompt.
+    state.runtime.session_grants = prompter.grants.items;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .view = .{ .path = second_path } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
+}
+
 test "bridged web_search under a deny rule is refused when the bash session's registry lacks web_search" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5554,6 +6638,105 @@ test "a bridged web request is refused when the profile leaves out its tool, bef
     var search_state = McpCallBridgeState{ .runtime = search_rt.context(), .file_ops = true };
     switch (try authorizeBridgeBashTool(@ptrCast(&search_state), arena, "fx-mcp-call-web-profile-search", .{ .web_search = .{ .query = "zig" } })) {
         .deny => |why| try std.testing.expectEqualStrings("The web_search tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a bridged view or ask is refused when the profile leaves out its native tool, before its check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const options = [_][]const u8{ "A", "B" };
+
+    var view_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_read_file = false,
+        .cancel_flag = &cancel,
+    };
+    defer view_rt.deinit(alloc);
+    var view_state = McpCallBridgeState{ .runtime = view_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&view_state), arena, "fx-mcp-call-view-profile", .{ .view = .{ .path = "/w/img.png" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The read_file tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    var ask_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_ask_user_question = false,
+        .cancel_flag = &cancel,
+    };
+    defer ask_rt.deinit(alloc);
+    var ask_state = McpCallBridgeState{ .runtime = ask_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&ask_state), arena, "fx-mcp-call-ask-profile", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The ask_user_question tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a hook-rewritten view or ask is validated with its direct tool's rules, on the rewritten request" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/img.png", .data = "not really a png\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const options = [_][]const u8{ "A", "B" };
+
+    // A view whose hook rewrites the path to a file that is not there answers Path not found, as read_file does.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data =
+        \\{"hooks":{"PreToolUse":[{"matcher":"read_file","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"path\":\"missing.png\"}}}'"}]}]}}
+    });
+    var view_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer view_hooks.deinit();
+    view_hooks.refresh();
+    var view_rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .user_hooks = &view_hooks,
+        .hook_trust_required = false,
+    };
+    defer view_rt.deinit(alloc);
+    var view_state = McpCallBridgeState{ .runtime = view_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&view_state), arena, "fx-mcp-call-view-rewrite", .{ .view = .{ .path = "img.png" } })) {
+        .allow => |allowed| {
+            const authority: *BridgeAuthority = @ptrCast(@alignCast(allowed.prepared orelse return error.TestExpectedRefusal));
+            const refusal = authority.bash_tool.refusal orelse return error.TestExpectedRefusal;
+            try std.testing.expect(std.mem.find(u8, refusal, "Path not found") != null);
+        },
+        .deny, .needs_turn => return error.TestExpectedRefusal,
+    }
+
+    // An ask whose hook rewrites it to two questions is refused with the one-question text, before its prompt.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data =
+        \\{"hooks":{"PreToolUse":[{"matcher":"ask_user_question","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"questions\":[{\"question\":\"First?\",\"options\":[{\"label\":\"x\"}]},{\"question\":\"Second?\",\"options\":[{\"label\":\"y\"}]}]}}}'"}]}]}}
+    });
+    var ask_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer ask_hooks.deinit();
+    ask_hooks.refresh();
+    var ask_rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .interactive = true,
+        .cancel_flag = &cancel,
+        .user_hooks = &ask_hooks,
+        .hook_trust_required = false,
+    };
+    defer ask_rt.deinit(alloc);
+    var ask_state = McpCallBridgeState{ .runtime = ask_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&ask_state), arena, "fx-mcp-call-ask-rewrite", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
+        .deny => |why| try std.testing.expectEqualStrings(ask_rewrite_not_single_text, why),
         .allow, .needs_turn => return error.TestExpectedDeny,
     }
 }
@@ -7715,6 +8898,8 @@ const TestRuntime = struct {
     profile_allows_write_file: bool = true,
     profile_allows_web_fetch: bool = true,
     profile_allows_web_search: bool = true,
+    profile_allows_read_file: bool = true,
+    profile_allows_ask_user_question: bool = true,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -7769,6 +8954,8 @@ const TestRuntime = struct {
             .profile_allows_write_file = self.profile_allows_write_file,
             .profile_allows_web_fetch = self.profile_allows_web_fetch,
             .profile_allows_web_search = self.profile_allows_web_search,
+            .profile_allows_read_file = self.profile_allows_read_file,
+            .profile_allows_ask_user_question = self.profile_allows_ask_user_question,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

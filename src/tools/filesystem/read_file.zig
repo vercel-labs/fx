@@ -16,7 +16,7 @@ const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 const Allocator = std.mem.Allocator;
 
 // Allow freshness snapshots for files larger than read_file can show the model.
-const max_snapshot_file_bytes: usize = 10 * 1024 * 1024;
+pub const max_snapshot_file_bytes: usize = 10 * 1024 * 1024;
 // Keep one tool result under common model input limits without a tokenizer.
 const max_model_output_bytes: usize = 256 * 1024;
 // Bound tiny-line files so one read cannot dominate a turn.
@@ -236,6 +236,23 @@ fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
 /// Raw image bytes that fit the encoded tool-image attach limit.
 const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
+/// Why `read_tool` (read_file, or the bridged view that reads through it) cannot attach an
+/// image with these bytes, or null when it can. `incomplete_read` says the bytes stop at the
+/// read limit, short of the file's end. The tool's name is compile-time, so each tool words
+/// its own reason from this one function. Pure: no I/O and no allocation.
+pub fn imageNotAttachedReason(comptime read_tool: []const u8, bytes: []const u8, incomplete_read: bool) ?[]const u8 {
+    const dimensions = image_data.imageDimensions(bytes);
+    const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    const attachable = dimensions != null and
+        encoded_len <= image_data.max_encoded_image_bytes and
+        !dimensions.?.exceeds(image_data.max_single_image_dimension);
+    if (!incomplete_read and attachable) return null;
+    if (incomplete_read) return "the file exceeds " ++ read_tool ++ "'s 10 MiB read limit";
+    if (dimensions == null) return "the image dimensions could not be verified";
+    if (encoded_len > image_data.max_encoded_image_bytes) return "the image exceeds the 5 MiB encoded attach limit";
+    return "the image exceeds 8000 pixels per side";
+}
+
 /// Attaches supported images within the absolute pixel and encoded byte
 /// limits. An animated image attaches its first frame only, since some
 /// providers refuse an image with more than one frame, and the history
@@ -260,21 +277,10 @@ fn imageToolResult(
     const bytes = first_frame orelse file_bytes;
     // A read limit that cut the file short can still hold its whole first frame.
     const incomplete = incomplete_read and first_frame == null;
-    const dimensions = image_data.imageDimensions(bytes);
-    const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
-    if (incomplete or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
-        dimensions.?.exceeds(image_data.max_single_image_dimension))
-    {
-        const reason = if (incomplete)
-            "the file exceeds read_file's 10 MiB read limit"
-        else if (dimensions == null)
-            "the image dimensions could not be verified"
-        else if (encoded_len > image_data.max_encoded_image_bytes)
-            "the image exceeds the 5 MiB encoded attach limit"
-        else
-            "the image exceeds 8000 pixels per side";
+    if (imageNotAttachedReason("read_file", bytes, incomplete)) |reason| {
         return try imageNotAttached(ctx, rel, mime_type, file_size, reason, save_smaller_copy_advice);
     }
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
     if (first_frame != null) {
@@ -1104,6 +1110,28 @@ test "read_file keeps a byte-oversized PNG at its source path" {
     try std.testing.expect(std.mem.find(u8, result.body, "<path>") != null);
     try std.testing.expectEqual(@as(usize, 0), result.images.len);
     try std.testing.expect(!result.tool_result_memory.?.model_view_covers_full_file.?);
+}
+
+test "imageNotAttachedReason gives one reason per limit, and the reading tool names its own read limit" {
+    const alloc = std.testing.allocator;
+    const small = image_data.testPngHeader(100, 100);
+    try std.testing.expectEqual(@as(?[]const u8, null), imageNotAttachedReason("read_file", &small, false));
+    try std.testing.expectEqualStrings("the image exceeds 8000 pixels per side", imageNotAttachedReason("view", &image_data.testPngHeader(8001, 1), false).?);
+    try std.testing.expectEqualStrings("the image dimensions could not be verified", imageNotAttachedReason("view", "\x89PNG\r\n\x1a\n", false).?);
+    try std.testing.expectEqualStrings("the file exceeds read_file's 10 MiB read limit", imageNotAttachedReason("read_file", &small, true).?);
+    try std.testing.expectEqualStrings("the file exceeds view's 10 MiB read limit", imageNotAttachedReason("view", &small, true).?);
+
+    const big = try alloc.alloc(u8, max_attach_image_bytes + 1);
+    defer alloc.free(big);
+    @memset(big, 0);
+    @memcpy(big[0..small.len], &small);
+    try std.testing.expectEqualStrings("the image exceeds the 5 MiB encoded attach limit", imageNotAttachedReason("view", big, false).?);
+    for ([_]?[]const u8{
+        imageNotAttachedReason("view", &image_data.testPngHeader(8001, 1), false),
+        imageNotAttachedReason("view", big, false),
+    }) |reason| {
+        try std.testing.expect(std.mem.find(u8, reason.?, "read_file") == null);
+    }
 }
 
 test "read_file attaches an image exactly at the model pixel limit" {

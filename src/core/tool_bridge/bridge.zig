@@ -28,6 +28,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
@@ -123,6 +124,9 @@ pub const Facts = struct {
     /// Whether the command is a bash tool program, which may change files through
     /// `fx tool`. Only such a program's requests get the file handler.
     file_ops: bool = false,
+    /// The owner of a bash tool program's `fx tool view` images, set with `file_ops`. The
+    /// registration takes it over: it is destroyed when the registration ends.
+    images: ?capability_mod.ImageOwner = null,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -265,6 +269,8 @@ var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 /// returns, and `commandEnded` must follow the command's end
 /// (`managed_execution` `EndNotice`).
 pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
+    // Until the registration takes the image owner, a failed registration destroys it.
+    errdefer if (facts.images) |owner| owner.destroy_fn(owner.context);
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -289,6 +295,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .token_hex = wire.tokenHex(token),
         .facts = owned,
     };
+    registration.facts.images = facts.images;
     registration.variables = .{
         .{ .name = wire.socket_env, .value = bridge.socket_path.? },
         .{ .name = wire.token_env, .value = &registration.token_hex },
@@ -301,6 +308,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
 
 fn ownFacts(facts: Facts) !Facts {
     var owned = facts;
+    owned.images = null;
     owned.chat = null;
     owned.agent = null;
     owned.workspace_root = null;
@@ -635,6 +643,17 @@ fn stopLocked(io: std.Io) void {
     beginStopLocked(io);
 }
 
+/// Takes the images the command `id` names added since its last take, for the shell call that
+/// follows the command, copied into `alloc`. Empty when no registration names `id`.
+pub fn takeImages(id: u64, alloc: std.mem.Allocator) ![]types.ToolImage {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    const registration = findLocked(id) orelse return &.{};
+    const owner = registration.facts.images orelse return &.{};
+    return owner.take_fn(owner.context, alloc);
+}
+
 /// Takes `registration` out of the bridge and frees it. Returns whether it
 /// was the last one. Called with `bridge.mutex` held.
 fn removeLocked(registration: *Registration) bool {
@@ -645,6 +664,11 @@ fn removeLocked(registration: *Registration) bool {
         }
     }
     gpa.free(registration.root_user_intent_context);
+    if (registration.facts.images) |owner| {
+        const pending = owner.pending_fn(owner.context);
+        if (pending > 0) debug_trace.logf("mcp-call", "dropped {d} viewed images of command owner={d}: no shell call followed the command to take them", .{ pending, @backingInt(registration.owner) });
+        owner.destroy_fn(owner.context);
+    }
     freeFacts(registration.facts);
     registration.* = undefined;
     gpa.destroy(registration);
@@ -1358,7 +1382,14 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const turn_wait_limit_ms = turnWaitMs();
     // Every period the request waits for a turn counts toward its limit.
     var turn_waited_ms: i64 = 0;
-    var check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel);
+    // A question holds the prompt lock from its admission until its request ends, so the
+    // question and any permission prompt show one at a time, and the session's one question
+    // slot is never filled twice (tests/tla/tool_bridge/AskWait.tla Show). Every other
+    // request holds the lock only for its permission check, inside gatedCheck.
+    const holds_prompt = std.meta.activeTag(request.operation) == .ask;
+    if (holds_prompt) registration.prompt.lockUncancelable(io);
+    defer if (holds_prompt) registration.prompt.unlock(io);
+    var check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel, holds_prompt);
     bridge.mutex.lockUncancelable(io);
     // Each pass is one permission check, built from the agent's state now; a
     // turn of the agent that starts while the request waits for one asks for
@@ -1396,7 +1427,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             if (!live.recheck) break;
         }
         bridge.mutex.unlock(io);
-        check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel);
+        check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel, holds_prompt);
         bridge.mutex.lockUncancelable(io);
     }
     const capability = check.capability;
@@ -1535,7 +1566,7 @@ const Check = struct {
     /// metadata only, like the agent's own toolbox search, so it has no
     /// check to wait for. `cancel` is the request's, which its agent's end
     /// sets to stop the check.
-    fn run(arena: Allocator, registration: *Registration, id: mcp_call.RequestId, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool)) Check {
+    fn run(arena: Allocator, registration: *Registration, id: mcp_call.RequestId, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool), prompt_held: bool) Check {
         const io = io_mod.getIo();
         bridge.mutex.lockUncancelable(io);
         const row = registration.row;
@@ -1546,6 +1577,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
+            .images = if (registration.facts.images) |owner| owner.sink else null,
             .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,
@@ -1556,14 +1588,14 @@ const Check = struct {
         };
         const file_refused = switch (operation) {
             .edit, .write => capability.authorize_file_fn == null,
-            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => capability.authorize_bash_tool_fn == null,
+            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => capability.authorize_bash_tool_fn == null,
             .call, .list, .search, .help, .hello, .info => false,
         };
         return .{
             .capability = capability,
             .file_refused = file_refused,
             .authorization = if (file_refused) .{ .deny = capability_mod.file_tool_unavailable_text } else switch (operation) {
-                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => gatedCheck(arena, capability, registration, id, request_id, operation),
+                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => gatedCheck(arena, capability, registration, id, request_id, operation, prompt_held),
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
                 .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
@@ -1590,10 +1622,12 @@ fn gatedCheck(
     id: mcp_call.RequestId,
     request_id: []const u8,
     operation: wire.Operation,
+    /// True when the worker loop already holds the prompt lock, as a question does.
+    prompt_held: bool,
 ) capability_mod.Authorization {
     const io = io_mod.getIo();
-    registration.prompt.lockUncancelable(io);
-    defer registration.prompt.unlock(io);
+    if (!prompt_held) registration.prompt.lockUncancelable(io);
+    defer if (!prompt_held) registration.prompt.unlock(io);
     bridge.mutex.lockUncancelable(io);
     const waiting = mcp_call.stageOf(&bridge_state, id) == .authorizing;
     bridge.mutex.unlock(io);
@@ -1611,6 +1645,8 @@ fn gatedCheck(
         .agent_close => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_close = agent }),
         .web_fetch => |value| capability.authorizeBashTool(arena, request_id, .{ .web_fetch = value }),
         .web_search => |value| capability.authorizeBashTool(arena, request_id, .{ .web_search = value }),
+        .view => |value| capability.authorizeBashTool(arena, request_id, .{ .view = value }),
+        .ask => |value| capability.authorizeBashTool(arena, request_id, .{ .ask = value }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
     return checked catch |err| .{ .deny = checkFailedText(arena, operation, err) };
@@ -1684,7 +1720,7 @@ fn runOperation(
     return switch (operation) {
         .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
         // A file change's or a gated bash-tool operation's authority holds its call, so the tool and arguments are empty.
-        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
         .list, .search, .help, .hello, .info => unreachable, // answered by the lookup above, or before admission
     };
 }
@@ -1715,6 +1751,8 @@ const FakeTool = struct {
     bash_tool_authorize_calls: std.atomic.Value(u32) = .init(0),
     /// The registration offers no file handler, as a shell command's does.
     no_files: bool = false,
+    /// The `file_calls` count when the last bash-tool check began, to order requests on the prompt lock.
+    calls_at_last_bash_check: std.atomic.Value(u32) = .init(0),
     calls: std.atomic.Value(u32) = .init(0),
     /// The notice each ordinary call's reply carries.
     notice: ?[]const u8 = null,
@@ -1759,8 +1797,15 @@ const FakeTool = struct {
     fn authorizeBashTool(raw: *anyopaque, arena: Allocator, request_id: []const u8, operation: capability_mod.BashToolRequest) anyerror!capability_mod.Authorization {
         _ = .{ arena, request_id, operation };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
+        const io = io_mod.getIo();
         self.authorizing.store(true, .release);
         _ = self.bash_tool_authorize_calls.fetchAdd(1, .acq_rel);
+        self.calls_at_last_bash_check.store(self.file_calls.load(.acquire), .release);
+        // The check holds until the test opens the gate (`releaseGate` wakes it).
+        bridge.mutex.lockUncancelable(io);
+        bridge.changed.broadcast(io);
+        while (self.gate.load(.acquire)) bridge.changed.waitUncancelable(io, &bridge.mutex);
+        bridge.mutex.unlock(io);
         if (self.fail) return error.PermissionCheckFailed;
         return if (self.allow) .{ .allow = .{ .prepared = @ptrCast(self) } } else .{ .deny = "Denied by the test." };
     }
@@ -2227,6 +2272,56 @@ test "a command that leaves while its call waits for permission runs nothing" {
     tool.gate.store(false, .release);
     endCommandAndUnfollow(registration);
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "two bridged asks queue on the prompt lock, and the second is checked only after the first request ends" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    tool.gate.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    errdefer {
+        releaseGate(&tool);
+        endCommandAndUnfollow(registration);
+    }
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const token = wire.parseToken(variables[1].value).?;
+    const options = [_][]const u8{ "A", "B" };
+
+    // The first ask's check holds on the gate while its request holds the prompt lock.
+    const first = try address.connect(io);
+    defer first.close(io);
+    var first_buffer: [512]u8 = undefined;
+    var first_writer = first.writer(io, &first_buffer);
+    try wire.writeRequest(&first_writer.interface, token, .{ .ask = .{ .question = "First?", .options = &options } });
+    try first_writer.interface.flush();
+    try waitForAtLeast(&tool.bash_tool_authorize_calls, 1);
+
+    // The second ask waits for that lock while it is still authorizing, so its check cannot start before the first ends.
+    const second = try address.connect(io);
+    defer second.close(io);
+    var second_buffer: [512]u8 = undefined;
+    var second_writer = second.writer(io, &second_buffer);
+    try wire.writeRequest(&second_writer.interface, token, .{ .ask = .{ .question = "Second?", .options = &options } });
+    try second_writer.interface.flush();
+    try waitOnBridge(@as(usize, 2), struct {
+        fn done(want: usize) bool {
+            return entriesInLocked(.authorizing) == want;
+        }
+    }.done);
+
+    releaseGate(&tool);
+    try waitOnBridge(&registration.in_use, struct {
+        fn done(in_use: *u32) bool {
+            return in_use.* == 0;
+        }
+    }.done);
+    endCommandAndUnfollow(registration);
+    try std.testing.expectEqual(@as(u32, 2), tool.bash_tool_authorize_calls.load(.acquire));
+    // The second check began after the first call had run: the lock was held across it.
+    try std.testing.expectEqual(@as(u32, 1), tool.calls_at_last_bash_check.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), tool.file_calls.load(.acquire));
 }
 
 test "an edit and a write go through their permission check, then their call" {

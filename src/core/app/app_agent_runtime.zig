@@ -681,6 +681,22 @@ pub fn Runtime(comptime App: type) type {
                     )
                 else
                     true,
+                .profile_allows_read_file = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "read_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
+                .profile_allows_ask_user_question = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "ask_user_question",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
@@ -776,8 +792,10 @@ pub fn Runtime(comptime App: type) type {
             lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
         ) anyerror!?[][]u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
+            const ticket = agent.worker.nextQuestionTicket();
             var watch = DeadlineWatch{
                 .agent = agent,
+                .ticket = ticket,
                 .deadline_ms = deadline_ms,
                 .lifecycle_cancel_flag = lifecycle_cancel_flag,
             };
@@ -788,7 +806,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const c_alloc = std.heap.c_allocator;
-            const answers = try agent.worker.requestMcpElicitationAnswerBlocking(c_alloc, entries) orelse {
+            const answers = try agent.worker.requestMcpElicitationAnswerBlockingWithTicket(c_alloc, entries, ticket) orelse {
                 if (watch.timed_out.load(.acquire)) return error.McpInputTimedOut;
                 return null;
             };
@@ -821,6 +839,7 @@ pub fn Runtime(comptime App: type) type {
         /// runs on its own thread, so it holds the agent it watches.
         const DeadlineWatch = struct {
             agent: *AppAgent,
+            ticket: worker_runtime.WorkerRuntime.QuestionTicket,
             deadline_ms: i64,
             lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
             done: std.atomic.Value(bool) = .init(false),
@@ -838,7 +857,7 @@ pub fn Runtime(comptime App: type) type {
                         if (timed_out and !cancelled and !lifecycle_cancelled) {
                             self.timed_out.store(true, .release);
                         }
-                        if (self.agent.worker.cancelPendingQuestionBatch()) return;
+                        if (self.agent.worker.cancelQuestionTicket(self.ticket)) return;
                     }
                     io_mod.sleep(20 * std.time.ns_per_ms);
                 }

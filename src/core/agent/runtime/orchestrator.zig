@@ -5703,7 +5703,7 @@ fn finishPendingParallelCancelled(
     for (calls, results, status_started, status_terminalized) |call, result, started, terminalized| {
         if (terminalized) continue;
         if (result) |execution| {
-            const prepared = try runtime_tool_batch.prepareParallelResult(arena, config, max_tool_result_bytes, call, execution);
+            const prepared = try runtime_tool_batch.prepareParallelResult(arena, config, max_tool_result_bytes, call, execution, deps.tool_registry);
             _ = try provisional_statuses.finishExecutedCall(
                 deps,
                 provisional_alloc,
@@ -16353,6 +16353,7 @@ fn processQueuedPromptLoop(
                     arena,
                     config,
                     job.agent_settings.max_tool_result_bytes,
+                    deps.tool_registry,
                     admitted_parallel_calls,
                     admitted_precomputed_results,
                 );
@@ -17515,7 +17516,7 @@ fn processQueuedPromptLoop(
                     .status = .failure,
                     .model_output = denied_output,
                     .tool_result_memory = reviewFeedbackMemory(reason),
-                });
+                }, deps.tool_registry);
                 try runtime_tool_batch.appendToolResultContent(
                     arena,
                     &within_turn_suffix,
@@ -17989,7 +17990,7 @@ fn processQueuedPromptLoop(
                 &prepared.memory,
                 execution.tool_result_memory,
             );
-            try runtime_execution_memory.retainToolImages(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, &prepared);
+            try runtime_execution_memory.retainToolImages(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, &prepared, deps.tool_registry);
             runtime_execution_memory.finalizeCommandReplay(
                 arena,
                 tool_call,
