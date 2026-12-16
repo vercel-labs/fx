@@ -140,6 +140,22 @@ test "only one ask_user_question call clarifies, by the tool's own rules" {
     try expectMalformed(.{ .tool_calls = &.{thin} });
 }
 
+test "an ask_user_question call with a field the tool refuses is malformed" {
+    const refused = [_][]const u8{
+        // The legacy permission field the tool sends back to the agent.
+        "{\"permission_request_id\":\"perm_1\",\"questions\":[{\"question\":\"Which?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}",
+        // A field outside the schema, on the batch, a question, or an option.
+        "{\"multi_select\":true,\"questions\":[{\"question\":\"Which?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}",
+        "{\"questions\":[{\"question\":\"Which?\",\"multi_select\":true,\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}",
+        "{\"questions\":[{\"question\":\"Which?\",\"options\":[{\"label\":\"A\",\"value\":1},{\"label\":\"B\"}]}]}",
+    };
+    for (refused, 0..) |arguments_json, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const call: types.ToolCall = .{ .id = "call_1", .name = ask_tool_name, .arguments_json = arguments_json };
+        try expectMalformed(.{ .tool_calls = &.{call}, .finish_reason = .tool_calls });
+    }
+}
+
 test "anything else is malformed" {
     const cases = [_]types.ModelCompletion{
         .{},
