@@ -1178,6 +1178,7 @@ test("a steer with an image ends the streaming turn, and runs as the next turn",
   const imageRequest = requests.findLast((prompt) => userTexts(prompt).some((text) => text.includes("match this")));
   assert.ok(imageRequest && JSON.stringify(imageRequest).includes("image"), `the image reached the model in its own turn: ${JSON.stringify(requests.slice(-2).map((prompt) => prompt.filter((message) => message.role === "user")))}`.slice(0, 1500));
   assert.ok(JSON.stringify(requests.at(-1)).includes("and keep it small"), "the steer after the image joined its turn");
+  assert.ok(!JSON.stringify(imageRequest).includes("<turn_aborted>"), "the image did not cancel the task");
   await agent.close();
 });
 

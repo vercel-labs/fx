@@ -446,7 +446,7 @@ const InterruptedTurnEnd = enum { none, cancellation, notice };
 /// for an upgrade's restart shows none, since the turn that continues it says so
 /// (`session.continued_turn_notice`).
 fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call: bool) InterruptedTurnEnd {
-    if (entry.yielded) return .none;
+    if (entry.yielded or entry.steering_handoff) return .none;
     // fx stopped it, by a close or a quit while its request waited, and the
     // next launch goes on with it: the person cancelled nothing (D108).
     if (entry.stopped_by_exit and !wrote_cancelled_call and entry.cancelled_command == null) return .notice;
