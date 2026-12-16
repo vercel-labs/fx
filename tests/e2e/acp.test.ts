@@ -1200,6 +1200,29 @@ test("configured provider ACP names a missing first response and its setting in 
   } finally { await client.close(); fixture.close(); }
 }, 40000);
 
+test("ACP reads the current bearer token file on each prompt", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const path = join(fixture.home, ".fx", "work.key");
+  Object.assign(fixture.settings.providers.local, { auth: { type: "bearer", file: "work.key" } });
+  writeFileSync(path, "first-acp-token", { mode: 0o600 });
+  fixture.save();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    expect(created.error).toBeUndefined();
+    for (const token of ["first-acp-token", "second-acp-token"]) {
+      writeFileSync(path, token);
+      const answer = await client.request("session/prompt", { prompt: [{ type: "text", text: "Question" }] }) as any;
+      expect(answer.result.stopReason).toBe("end_turn");
+      expect(JSON.stringify(answer)).not.toContain(token);
+    }
+    expect(fixture.requests.map(r => r.authorization)).toEqual(["Bearer first-acp-token", "Bearer second-acp-token"]);
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+  } finally { await client.close(); fixture.close(); }
+}, 30000);
+
 test("configured provider ACP preserves reasoning between prompts", async () => {
   const fixture = createConfiguredProviderFixture(async body => {
     const response = configuredCompletion(body.model, "reasoned answer");

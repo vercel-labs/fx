@@ -16059,6 +16059,30 @@ function writeEndpointSettings(testHome: string, baseUrl: string, extra: Record<
 }
 
 profileStoredKeyTmuxTest(
+  "the status panel identifies the Gateway bearer token file without showing its contents",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-bearer-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const endpoint = startEndpointGateway();
+    gateway = endpoint.fake;
+    writeEndpointSettings(home, gateway.baseUrl);
+    const gateway_endpoint = { base_url: gateway.baseUrl, auth: { type: "bearer", file: "endpoint.key" } };
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ gateway_endpoint }));
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+      AI_GATEWAY_API_KEY: undefined, FX_GATEWAY_BASE_URL: undefined, FX_GATEWAY_CHAT_URL: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    const panel = await readStatusPanel(session, TIMEOUT, (text) => panelAuth(text) === "gateway endpoint");
+    expect(panelAuth(panel)).toBe("gateway endpoint");
+    expect(await session.captureFullScrollback()).not.toContain(ENDPOINT_KEY);
+    expect(readFileSync(stderrPath, "utf8")).not.toContain(ENDPOINT_KEY);
+    expect(endpoint.bearers).toContain(`Bearer ${ENDPOINT_KEY}`);
+  }, 60_000,
+);
+
+profileStoredKeyTmuxTest(
   "an API key pasted while a gateway endpoint is set is saved and kept for when the setting is removed",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-endpoint-key-paste-"));

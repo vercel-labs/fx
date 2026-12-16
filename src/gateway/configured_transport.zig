@@ -5,6 +5,7 @@
 //! and the request for the server's model list. Each protocol's adapter
 //! builds the body and reads the reply.
 const std = @import("std");
+const token_file = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
@@ -205,7 +206,7 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     }
     switch (definition.auth) {
         .none => if (token != null) return error.UnexpectedConfiguredProviderCredential,
-        .bearer => if (token == null) return error.MissingConfiguredProviderCredential,
+        .bearer, .bearer_file => if (token == null) return error.MissingConfiguredProviderCredential,
         .command => if (token != null) return error.UnexpectedConfiguredProviderCredential,
     }
     return token;
@@ -245,6 +246,17 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
     // Before anything is sent: a header that cannot be filled in fails here.
     var headers = try Headers.resolve(alloc, definition, &.{});
     defer headers.deinit(alloc);
+    if (definition.auth == .bearer_file) {
+        const name = definition.auth.bearer_file;
+        const first = try token_file.loadKeyFile(alloc, name);
+        defer secret.zeroAndFree(alloc, first);
+        var result = try postAndClassify(alloc, definition, request, first, &headers, payload, consume);
+        if (result == .failed and result.failed.http_status == .unauthorized) {
+            errdefer result.deinit(alloc);
+            result.failed.renews_credential_on_replay = try token_file.changed(alloc, name, first);
+        }
+        return result;
+    }
     return postAndClassify(alloc, definition, request, token, &headers, payload, consume);
 }
 
@@ -508,6 +520,18 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     switch (definition.auth) {
         .none => {},
+        .bearer_file => |name| {
+            const key = token_file.loadKeyFile(alloc, name) catch return .{ .failure = .credential };
+            defer secret.zeroAndFree(alloc, key);
+            const first = try secret.allocPrint(alloc, "Bearer {s}", .{key});
+            defer secret.zeroAndFree(alloc, first);
+            var status: ?std.http.Status = null;
+            const result = try fetchModelsWithAuth(alloc, definition, cancel, deadline, bound_ms, first, headers.list, &status);
+            if (status != .unauthorized or cancel.load(.seq_cst)) return result;
+            const next = (token_file.replacement(alloc, name, key) catch return .{ .failure = .credential }) orelse return result;
+            defer secret.zeroAndFree(alloc, next);
+            authorization = try secret.allocPrint(alloc, "Bearer {s}", .{next});
+        },
         .bearer => |env| {
             const token = io.getenv(env) orelse return .{ .failure = .credential };
             if (token.len == 0 or token.len > max_secret_bytes) return .{ .failure = .credential };
