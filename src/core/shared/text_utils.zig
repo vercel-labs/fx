@@ -3493,14 +3493,35 @@ const OwnClose = struct {
     at: usize,
     last_inner_quote: ?usize,
 
-    /// The closing quote of `span` in `seg`, or null when no quote closes
-    /// its value.
+    /// The closing quote of `span` in `seg`, or null when no quote of the
+    /// kind that opened its value, right before it, closes it and ends its
+    /// shell word. A quote that could open the next key's value is not taken
+    /// as the close: a bare `"` that ends an escaped `\"` value, as in
+    /// `TOKEN=\"a API_KEY="b"`, or a quote that a word follows, as in
+    /// `KEY='a TOKEN='b c'`.
     fn of(seg: Segment, span: SecretSpan) ?OwnClose {
         if (span.quote == null) return null;
         const end = span.prefix_end + span.value_len;
-        if (end >= seg.end or quoteAt(seg, end) == null) return null;
+        if (end >= seg.end) return null;
+        const close = quoteAt(seg, end) orelse return null;
+        const open = quoteEndingAt(seg, span.prefix_end) orelse return null;
+        if (open.char != close.char or open.escapes != close.escapes) return null;
+        if (close.end < seg.end) {
+            const next = seg.unitAt(close.end).byte;
+            if (!std.ascii.isWhitespace(next) and !isShellOperator(next)) return null;
+        }
         const last = std.mem.findLastAny(u8, seg.text[span.prefix_end..end], "'\"");
         return .{ .at = end, .last_inner_quote = if (last) |i| span.prefix_end + i else null };
+    }
+
+    /// The quote, with the backslashes before it, that ends right before
+    /// `at` in `seg`, or null.
+    fn quoteEndingAt(seg: Segment, at: usize) ?QuoteAt {
+        if (at <= seg.begin or (seg.text[at - 1] != '\'' and seg.text[at - 1] != '"')) return null;
+        var start = at - 1;
+        while (start > seg.begin and seg.text[start - 1] == '\\') start -= 1;
+        const quote = quoteAt(seg, start) orelse return null;
+        return if (quote.end == at) quote else null;
     }
 
     /// Whether `found`, a key or token that starts at `at` inside the value
@@ -7728,6 +7749,12 @@ test "a cover reads the fields inside a secret's value with the string and line 
         // A URL's credentials end at their `@`, not at a quote, so they run
         // on past the `'` of a shell-escaped apostrophe.
         "MY_TOKEN='https://user:opaque'\\''secret+value@example.com/api' done",
+        // The bare `"` that ends an escaped `\"` value can also open the next
+        // key's value, so that key is masked with it.
+        "TOKEN=\\\"abc API_KEY=\"opaque secret+value\" done",
+        // A word right after the closing quote can be a value that the quote
+        // opens.
+        "MY_TOKEN='abc TOKEN='opaque secret+value'",
     }) |text| {
         for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text), try maskToolSecrets(arena, text) }) |masked| {
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);

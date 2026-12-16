@@ -3038,6 +3038,14 @@ test "trace tool arguments mask a URL password that a shell-escaped apostrophe s
     try std.testing.expect(std.mem.find(u8, masked, "@example.com/api' ./deploy") != null);
 }
 
+test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "TOKEN=\\\"abc API_KEY=\"N3trcPassw0rd\" done");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
 test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
     const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
