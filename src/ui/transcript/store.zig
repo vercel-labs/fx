@@ -2250,7 +2250,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
         .stopped_question = source.stopped_question,
-        .toolbox_opened_skill = source.toolbox_opened_skill,
+        .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,
     };
 }

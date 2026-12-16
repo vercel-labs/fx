@@ -6158,6 +6158,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .arguments_json = started.arguments_json orelse "{}",
                 .argument_integrity = started.argument_integrity,
                 .resolved_display_target = started.resolved_display_target,
+                .toolbox_entry = started.toolbox_entry,
             });
         },
         .terminal => |terminal| {

@@ -13,6 +13,8 @@ const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
+const result_store = @import("../session/result_store.zig");
+const skill_invocation = @import("../skills/skill_invocation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
@@ -62,6 +64,47 @@ pub const all_searched = "skills and tools";
 pub const unnamed_server_tools = "an MCP server's tools";
 /// What an open shows when it names nothing.
 pub const unnamed_opened = "a skill or tool";
+
+pub const server_result_prefix = "Tools of MCP server ";
+
+pub fn savedEntry(call: core_types.ToolCall, result: core_types.PersistedToolResult) ?Kind {
+    if (!isCall(call.name) or result.status != .success) return null;
+    if (result.preview) |preview| if (resultKind(preview)) |kind| return kind;
+    return resultKind(result.output);
+}
+
+pub fn resultKind(saved: []const u8) ?Kind {
+    const output = result_store.storedPreview(saved) orelse saved;
+    if (skill_invocation.isSkillContent(output)) return .skill;
+    if (std.mem.startsWith(u8, output, server_result_prefix)) return .mcp_server;
+    return null;
+}
+
+pub fn entryKind(call: core_types.ToolCall) ?Kind {
+    if (call.toolbox_entry) |kind| return kind;
+    const lookup = call.toolbox_lookup orelse return null;
+    if (std.mem.eql(u8, lookup.permission, "skill")) return .skill;
+    if (std.mem.eql(u8, lookup.permission, "mcp_select_tool")) {
+        return if (core_types.isMcpToolName(lookup.target)) .tool else .mcp_server;
+    }
+    return null;
+}
+
+pub fn openKind(args: std.json.ObjectMap, known: ?Kind, registry: ?tool_dispatch.Registry) ?Kind {
+    if (tool_args.optionalStringArg(args, "kind")) |kind| return std.meta.stringToEnum(Kind, kind);
+    if (known) |kind| return kind;
+    const target = tool_args.optionalStringArg(args, "open") orelse return null;
+    if (args.get("resource") != null or args.get("offset") != null or std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target)) return .skill;
+    if (core_types.isMcpToolName(target)) return .tool;
+    if (registry) |tools| if (tools.lookup(target) != null) return .tool;
+    return null;
+}
+
+pub fn serverTools(alloc: Allocator, server: []const u8) Allocator.Error![]u8 {
+    const text = try std.mem.concat(alloc, u8, &.{ server, " tools" });
+    text[0] = std.ascii.toUpper(text[0]);
+    return text;
+}
 
 /// The server a search names, without spaces around it, or null for none
 /// or only spaces.
@@ -511,7 +554,7 @@ pub fn isReplaced(name: []const u8) bool {
     return false;
 }
 
-pub const Kind = enum { skill, mcp_server, tool };
+pub const Kind = core_types.ToolboxEntryKind;
 
 pub const Entry = struct {
     kind: Kind,

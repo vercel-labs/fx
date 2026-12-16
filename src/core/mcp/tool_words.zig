@@ -73,6 +73,49 @@ fn phrase(scratch: Allocator, server: []const u8, tool: []const u8) Allocator.Er
     return try scratch.print("{f} to {f}", .{ text_utils.terminalSafe(shown_server), text_utils.terminalSafe(tool_words) });
 }
 
+const Parts = struct { server: []const u8, tool: []const u8 };
+
+// A server or tool name can itself contain " to ". Never guess the split.
+fn partsOf(text: []const u8) ?Parts {
+    const separator = " to ";
+    const index = std.mem.find(u8, text, separator) orelse return null;
+    const tool = text[index + separator.len ..];
+    if (std.mem.find(u8, tool, separator) != null) return null;
+    return .{ .server = text[0..index], .tool = tool };
+}
+
+/// A definition is not a call. Its name must not imply that anything ran.
+pub fn definition(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const parts = partsOf(text) orelse return text;
+    if (std.mem.eql(u8, parts.tool, "search messages")) return scratch.print("{s} message search", .{parts.server});
+    return scratch.print("{s} {s} tool", .{ parts.server, parts.tool });
+}
+
+const Verb = struct { base: []const u8, active: []const u8, done: []const u8 };
+const verbs = [_]Verb{
+    .{ .base = "search", .active = "Searching", .done = "Searched" },
+    .{ .base = "list", .active = "Listing", .done = "Listed" },
+    .{ .base = "read", .active = "Reading", .done = "Read" },
+    .{ .base = "get", .active = "Getting", .done = "Got" },
+    .{ .base = "send", .active = "Sending", .done = "Sent" },
+    .{ .base = "create", .active = "Creating", .done = "Created" },
+    .{ .base = "update", .active = "Updating", .done = "Updated" },
+    .{ .base = "delete", .active = "Deleting", .done = "Deleted" },
+};
+
+pub const Action = struct { verb: Verb, target: []const u8 };
+
+/// Keep the full tool name when its first word isn't a known action.
+pub fn action(scratch: Allocator, text: []const u8) Allocator.Error!?Action {
+    const parts = partsOf(text) orelse return null;
+    const end = std.mem.findScalar(u8, parts.tool, ' ') orelse parts.tool.len;
+    for (verbs) |verb| {
+        if (!std.mem.eql(u8, parts.tool[0..end], verb.base)) continue;
+        return .{ .verb = verb, .target = try std.mem.concat(scratch, u8, &.{ parts.server, parts.tool[end..] }) };
+    }
+    return null;
+}
+
 const AliasParts = struct {
     server: []const u8,
     tool: []const u8,

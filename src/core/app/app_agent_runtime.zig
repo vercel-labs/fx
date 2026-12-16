@@ -2388,12 +2388,9 @@ fn formatToolAction(
         return formatInvalidArgsToolAction(arena, state, denied_label);
     };
 
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-    const value = display_target orelse
-        call.resolved_display_target orelse
-        try tool_presentation.shownStatusLabelValue(arena, presentation, args, call.mcp_tool) orelse
-        presentation.label_arg_default;
-    return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
+    const action = try tool_presentation.shownAction(arena, ctx.tool_registry, spec, args, call);
+    const value = display_target orelse call.resolved_display_target orelse action.value orelse action.presentation.label_arg_default;
+    return formatToolActionValue(arena, presentationLabel(action.presentation, state, denied_label), value);
 }
 
 /// The line of a call of an MCP tool, made directly or through a toolbox
@@ -3785,7 +3782,7 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     try std.testing.expectEqualStrings("● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
     // An open of an MCP tool names it the same way.
     const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
-    try std.testing.expectEqualStrings("● Opened\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
+    try std.testing.expectEqualStrings("● Loaded\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture echo tool\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
     try std.testing.expectEqualStrings("● Running\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
     try std.testing.expectEqualStrings("● Failed\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "no_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));

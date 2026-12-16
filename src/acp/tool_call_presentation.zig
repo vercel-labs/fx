@@ -283,15 +283,15 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     try std.testing.expectEqualStrings("Searching skills and tools for echo", search.title);
     const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
     try std.testing.expect(open.meta.internal);
-    try std.testing.expectEqualStrings("Opening demo-review", open.title);
+    try std.testing.expectEqualStrings("Loading demo-review", open.title);
     // An open of an MCP tool names it by the catalog's names, which only
     // they know for a server whose name has a "_" or is not ASCII.
     const open_mcp: ToolCall = .{ .id = "g", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" };
     try std.testing.expectEqualStrings("mcp___n___echo", (try mcpTarget(registry, arena, open_mcp)).?);
     var unicode_server = "\u{00fc}n\u{00ef}".*;
     var echo_tool = "echo".*;
-    try std.testing.expectEqualStrings("Opening \u{00fc}n\u{00ef} to echo", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
-    try std.testing.expectEqualStrings("Opening an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
+    try std.testing.expectEqualStrings("Loading \u{00fc}n\u{00ef} echo tool", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
+    try std.testing.expectEqualStrings("Loading an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
     try std.testing.expect(try mcpTarget(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }) == null);
     // An MCP tool the catalog does not know reads in words, never its alias.
     const unknown = try describeToolCall(registry, arena, .{ .id = "f", .name = "mcp_fixture_nosuch", .arguments_json = "{}" }, null);

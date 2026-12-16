@@ -10489,7 +10489,7 @@ describe("acp: model-independent", () => {
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
         // An open names the tool by its server and name, never its alias.
-        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
+        expect(toolCall("select_http")?.title).toBe("Loading Fixture echo tool");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -13703,6 +13703,7 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
+        fakeGatewayToolCall("open_server", "toolbox", { open: "my_srv" }),
         fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
         fakeGatewayToolCall("open_uni", "toolbox", { open: uniEcho }),
         finalText("ACP MCP opened"),
@@ -13711,7 +13712,7 @@ describe("acp: model-independent", () => {
         .map((message) => message.params?.update)
         .filter((update) => update?.sessionUpdate === "tool_call" && update.toolCallId.startsWith("open_"))
         .map((update) => [update.toolCallId, update.title]));
-      const expected = { open_us: "Opening My_srv to echo", open_uni: "Opening ünï to echo" };
+      const expected = { open_server: "Listing My_srv tools", open_us: "Loading My_srv echo tool", open_uni: "Loading ünï echo tool" };
       try {
         const env = fakeGatewayEnv(root, gateway);
         client = await AcpClient.create({ cwd: root.workspace, env });

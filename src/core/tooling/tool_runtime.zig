@@ -1547,9 +1547,10 @@ const BridgeCallRow = struct {
             .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
             .mcp_tool = self.name,
         } });
+        const line = try tool_presentation.mcpCallLine(arena, .active, self.words);
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_using_label, self.words),
+            .text = try tool_presentation.formatToolActionValue(arena, line.label, line.value),
         } });
     }
 

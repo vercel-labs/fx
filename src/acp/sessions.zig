@@ -34,6 +34,7 @@ const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const history_pages = @import("history_pages.zig");
@@ -2214,6 +2215,7 @@ pub fn planToolCallFrame(
     result: ?types.PersistedToolResult,
 ) !ReplayToolCall {
     var call = replayed_call;
+    if (result) |saved| call.toolbox_entry = toolbox.savedEntry(call, saved);
     call.resolved_display_target = try runtime_tool_presentation.readToolResultDisplayTarget(
         arena,
         registry,
