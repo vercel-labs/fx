@@ -568,7 +568,7 @@ test "suggestPermittedSiblings enforces permissions, ignore policy, symlinks, hi
 
     // Production path caps at 5 deterministic bytewise results.
     const capped = try suggestPermittedSiblings(base_ctx, arena, "many/store.rs");
-    try std.testing.expectEqual(@as(usize, max_suggestions), capped.len);
+    try std.testing.expectEqual(@as(usize, 5), capped.len);
     try std.testing.expectEqualStrings("many/a_store.rs", capped[0]);
     try std.testing.expectEqualStrings("many/e_store.rs", capped[4]);
 
@@ -614,4 +614,62 @@ test "suggestPermittedSiblings propagates out of memory cleanly without leaks" {
         checkSuggestPermittedSiblingsAllocationFailures,
         .{ws},
     );
+}
+
+test "sibling hints include 256-byte paths up to 512 bytes total and skip longer paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: Context = .{
+        .workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "."),
+        .permission_rules = .{},
+        .permission_mode = .auto,
+        .local_grants = &.{},
+        .tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.glob_files } },
+    };
+    const io = std.testing.io;
+    const long: [246]u8 = @splat('d');
+    for ([_]usize{ 245, 246 }) |length| {
+        const folder = long[0..length];
+        try tmp.dir.createDirPath(io, folder);
+        for ([_][]const u8{ "a_store.rs", "b_store.rs", "c_store.rs" }) |name| {
+            const path = try std.Io.Dir.path.join(arena, &.{ folder, name });
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+        }
+        const missing = try std.Io.Dir.path.join(arena, &.{ folder, "store.rs" });
+        const hints = try suggestPermittedSiblings(ctx, arena, missing);
+        if (length == 245) {
+            try std.testing.expectEqual(@as(usize, 2), hints.len);
+            try std.testing.expectEqual(@as(usize, 512), hints[0].len + hints[1].len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), hints.len);
+        }
+    }
+}
+
+test "sibling hints list a folder with 2048 entries but not 2049" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: Context = .{
+        .workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "."),
+        .permission_rules = .{},
+        .permission_mode = .auto,
+        .local_grants = &.{},
+        .tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.glob_files } },
+    };
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "branch_store.rs", .data = "" });
+    for (0..2047) |i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("entry{d}", .{i}), .data = "" });
+    }
+    const hints = try suggestPermittedSiblings(ctx, arena, "store.rs");
+    try std.testing.expectEqual(@as(usize, 1), hints.len);
+    try std.testing.expectEqualStrings("branch_store.rs", hints[0]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = "" });
+    try std.testing.expectEqual(@as(usize, 0), (try suggestPermittedSiblings(ctx, arena, "store.rs")).len);
 }

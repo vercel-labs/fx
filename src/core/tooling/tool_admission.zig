@@ -141,6 +141,7 @@ pub const Input = struct {
     /// sets it: a rule file's deletion is news only where its path's rules
     /// allow a read. A tool call keeps failing on a missing path.
     judge_missing_path: bool = false,
+    may_suggest_siblings: bool = true,
     /// The chat whose call is admitted, for its review's trace record
     /// (`diagnostics.openChat`).
     trace_chat: u64 = 0,
@@ -2087,7 +2088,7 @@ fn readFileMissingPathRefusal(
     local_grants: []const PermissionGrant,
 ) !?command_admission.PermissionOutcome {
     if (comptime !builtin_tools_built or host_target.is_wasm) return null;
-    if (input.judge_missing_path) return null;
+    if (input.judge_missing_path or !input.may_suggest_siblings) return null;
     if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
     if (isAvailableDynamicTool(input, call.name)) return null;
