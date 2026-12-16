@@ -3519,9 +3519,14 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     var covered = span;
     var unit = from;
     while (unit.at < span.prefix_end and unit.at < seg.end) unit.read(seg);
+    const own_end = span.prefix_end + span.value_len;
+    // The walk's context at the value's own closing quote, for the word a
+    // shell joins after it.
+    var at_close: ?UnitContext = null;
     var joined_read = false;
     while (true) {
         while (unit.at < covered.prefix_end + covered.value_len and unit.at < seg.end) {
+            if (at_close == null and unit.at >= own_end) at_close = unit;
             // Keys and tokens need no context, so they are read at each byte
             // of the unit, as the scan reads them: a key can start inside a
             // unit, as `token=` does in the `\t` of a plain `\token=`.
@@ -3542,11 +3547,14 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
             unit.read(seg);
         }
         // A word right after the value's own closing quote is part of the
-        // value, as a shell joins it, so the cover reads it too. Its secrets
-        // are found in the same walk.
-        if (joined_read or covered.value_len != span.value_len) break;
+        // value, as a shell joins it, so the cover reads it too, also when
+        // a field inside the value grew the cover to some of it. Its
+        // secrets are found in the same walk.
+        if (joined_read) break;
         joined_read = true;
-        const word = joinedWord(seg, span, unit) orelse break;
+        if (at_close == null and unit.at >= own_end) at_close = unit;
+        const word = joinedWord(seg, span, at_close orelse break) orelse break;
+        if (word.end <= covered.prefix_end + covered.value_len) break;
         covered.value_len = word.end - covered.prefix_end;
         covered.quote = word.unclosed;
         covered.inexact = true;
@@ -8190,6 +8198,9 @@ test "a cover reads the fields inside a secret's value with the string and line 
         // A key in the joined part is read at each byte, as the scan reads
         // one, also the `t` of a `\t` that the cover reads as a tab.
         .{ "MY_TOKEN='abc'\"x\\token=\"opaque|secret+value\" done", " done" },
+        // A key inside the value whose own value grows the cover to the
+        // joined part's opening quote still leaves that part to the cover.
+        .{ "MY_TOKEN='a\\token=\"b'\"opaque secret+value\" done", " done" },
         .{ "{\"cmd\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''opaque secret+value' && echo done\"}", " && echo done\"}" },
     }) |case| {
         const text = case[0];

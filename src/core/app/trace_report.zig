@@ -3056,7 +3056,9 @@ test "trace tool arguments mask a URL password that a shell-escaped apostrophe s
     const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
     try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
     try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
-    try std.testing.expect(std.mem.find(u8, masked, "@example.com/api' ./deploy") != null);
+    // A shell joins the escaped apostrophe and the reopened part to the
+    // value, so the whole URL is masked, and the command after it stays.
+    try std.testing.expect(std.mem.endsWith(u8, masked, " ./deploy\"}"));
 }
 
 test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
@@ -3083,6 +3085,7 @@ test "trace tool text masks the part a shell joins to a quoted cookie value" {
         "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
         "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
         "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
+        "MY_TOKEN='a\\token=\"b'\"N3trcPassw0rd\" done",
     }) |text| {
         const masked = try maskToolText(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
