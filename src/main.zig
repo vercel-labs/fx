@@ -9543,6 +9543,10 @@ fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.
     child.agent.worker.noteRecoveryStatusShown();
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
+    // A wait belongs to a turn no cancel stopped: a new turn clears the
+    // cancels of the turn before it (`beginPromptTurnCancelsLocked`).
+    child.agent.worker.turn_cancel_requested.store(false, .seq_cst);
+    child.agent.worker.worker_cancel_requested.store(false, .seq_cst);
     // A running turn has an id, which a cancel of it names.
     if (child.agent.worker.active_turn_id == 0) child.agent.worker.active_turn_id = 7;
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);
