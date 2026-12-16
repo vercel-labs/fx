@@ -3091,6 +3091,49 @@ test "trace tool arguments mask netrc and password fields in double and single s
     }
 }
 
+test "trace tool arguments mask a URL password that a shell-escaped apostrophe splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
+    // A shell joins the escaped apostrophe and the reopened part to the
+    // value, so the whole URL is masked, and the command after it stays.
+    try std.testing.expect(std.mem.endsWith(u8, masked, " ./deploy\"}"));
+}
+
+test "trace tool results mask a quoted key that follows a value an escaped quote opens" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "TOKEN=\\\"abc API_KEY=\"N3trcPassw0rd\" done");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool results mask a Set-Cookie header that a password value runs into" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "password: \"abc Set-Cookie: \"sid=N3trcPassw0rd\"");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+}
+
+test "trace tool text masks the part a shell joins to a quoted cookie value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
+        "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
+        "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
+        "MY_TOKEN='a\\token=\"b'\"N3trcPassw0rd\" done",
+    }) |text| {
+        const masked = try maskToolText(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
 test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
     const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
