@@ -672,6 +672,7 @@ pub fn Runtime(comptime App: type) type {
             // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
             // RunningKeepsLaunchValue); the model's driver reads this line.
             if (comptime experiment_build.included) debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
+            if (comptime experiment_build.included and @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;

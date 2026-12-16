@@ -181,6 +181,8 @@ pub fn prepare(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
+    const tool_names_dir: ?[]u8 = if (fx_home != null) try profile_paths.mcpToolNamesDir(alloc, home) else null;
+    defer if (tool_names_dir) |path| alloc.free(path);
     var cloned_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null;
     defer if (comptime mods_included) if (cloned_pins) |*p| p.deinit(alloc);
     if (comptime mods_included) {
@@ -202,6 +204,7 @@ pub fn prepare(
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
         .mod_pins = if (!mods_included) .{} else if (cloned_pins != null) &cloned_pins.? else null,
         .mods_root = if (!mods_included) .{} else configs.mods_root,
+        .tool_names_dir = tool_names_dir,
     }, builtin_tools.registry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = try alloc.print("MCP servers could not start: {s}", .{@errorName(err)}) },
@@ -796,6 +799,26 @@ test "a session with no servers and no notes has no host" {
     var preparation = try prepare(alloc, &configs, "/tmp", .{}, null);
     defer preparation.deinit(alloc);
     try std.testing.expect(preparation == .none);
+}
+
+test "an ACP session's host keeps each server's tool names in fx's folder, as the terminal app's does" {
+    const alloc = std.testing.allocator;
+    var configs = try parse(alloc,
+        \\{"mcpServers":[{"name":"own","command":"/bin/own","args":[],"env":[],"_meta":{"fx":{"shared":false}}}]}
+    );
+    defer configs.deinit(alloc);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(fx_home);
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+
+    var preparation = try prepare(alloc, &configs, fx_home, .{}, null);
+    defer preparation.deinit(alloc);
+    const expected = try std.Io.Dir.path.join(alloc, &.{ fx_home, "mcp-tools" });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, preparation.host.runtime.options.tool_names_dir orelse return error.TestExpectedToolNamesDir);
 }
 
 test "ACP MCP parser handles fuzzed request bytes" {

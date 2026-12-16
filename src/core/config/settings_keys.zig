@@ -240,7 +240,7 @@ const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
     "Intercom, still being built: link fx sessions on this computer so they can exchange messages; takes effect the next time fx starts",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
-    "Ask for shorter replies by adding \"respond simply\" to each request sent to the model",
+    "Ask for shorter replies by adding \"simple\" to each request sent to the model",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
@@ -258,7 +258,7 @@ pub fn isExperimentalOnlyKey(name: []const u8) bool {
 const all_keys = [_]Key{
     .{ .name = "$schema", .where = .editor, .kind = .string, .top_level_only = true, .description = "The JSON Schema editors use to check this file" },
     .{ .name = "additional_directories", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Directories added to this workspace; manage them with fx workspace" },
-    .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction at this percentage of usable input capacity" },
+    .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction when the conversation fills this percentage of the input capacity that instructions and tools leave" },
     .{ .name = "auto_upgrade", .where = .profile, .kind = .boolean, .description = "Download and install updates in the background" },
     .{ .name = "cache_warming", .where = .profile, .kind = .boolean, .description = "Keep a waiting Claude conversation's prompt cache alive for up to 30 minutes" },
     .{ .name = "codex_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.codex" }, .description = "Older form of models.codex" },

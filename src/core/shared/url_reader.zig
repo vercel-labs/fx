@@ -126,8 +126,8 @@ pub fn read(text: []const u8) Reading {
 
 /// Writes `text` for display: a readable URL with its user info, its
 /// credential values, and its path segments that hold a known token, whole or
-/// ended by a cut marker, shown as `[redacted]`, and anything else as
-/// `[redacted URL]`. A URL inside the
+/// ended by a cut marker, shown as `[redacted]`, and anything else, a URL
+/// whose host holds such a token too, as `[redacted URL]`. A URL inside the
 /// path, a query or a fragment shows by the same rule (`writeNestedUrl`).
 /// Writing its own output again gives the same output.
 pub fn writeDisplay(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -145,6 +145,9 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
         .url => |url| url,
         .unreadable => return writer.writeAll(unreadable_text),
     };
+    // A host that holds a key hides as a URL that does not read does: no
+    // part of it shows, as a nested URL with such a host shows none.
+    if (text_utils.hostHoldsKey(url.host_and_port)) return writer.writeAll(unreadable_text);
     try writer.writeAll(url.scheme);
     try writer.writeAll("://");
     if (url.has_user_info) try writer.writeAll(redacted_text ++ "@");
@@ -222,7 +225,7 @@ fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
     };
     const after_host = authority[host_end..];
     if (after_host.len > 0 and !isPort(after_host[1..])) return false;
-    return !text_utils.hasSecretTokenCutShort(authority);
+    return !text_utils.hostHoldsKey(authority);
 }
 
 /// Where the hidden part of a nested URL's path starts: after the `=` of a
@@ -279,7 +282,8 @@ pub fn displayAlloc(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocato
 /// `text_utils.maskSecretsCutShort` over `text`, except that each http or
 /// https URL in it that already reads as `writeDisplay` shows it stays as it
 /// is: a second mask would cut its tail after a credential key it already
-/// hides. A URL runs to whitespace, a quote, `<`, `>` or a backtick. Other
+/// hides. A URL whose host holds a key reads as `[redacted URL]`, as it
+/// shows. A URL runs to whitespace, a quote, `<`, `>` or a backtick. Other
 /// text keeps its mask. The result lives in `arena`, or is `text` itself.
 pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -292,20 +296,88 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         const span = text[start..end];
         index = end;
         const shown = try displayAlloc(arena, span);
-        if (!std.mem.eql(u8, shown, span)) continue;
+        // A URL whose host holds a key reads as it shows, since the text
+        // rules miss a key that a `.` starts or ends.
+        const host_hidden = urlHostHoldsKey(span);
+        if (!host_hidden and !std.mem.eql(u8, shown, span)) continue;
         // A URL that is the value of a sensitive assignment, such as
         // `API_KEY=https://...`, is masked with it, as `maskSecrets` masks
         // it. No secret value runs past a line break.
         const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
         if (text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
-        try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..start]));
-        try out.appendSlice(arena, span);
+        try out.appendSlice(arena, try maskForDisplay(arena, text[masked_from..start]));
+        try out.appendSlice(arena, if (host_hidden) try shownHidingKeyHosts(arena, span) else span);
         masked_from = end;
         kept_any = true;
     }
-    if (!kept_any) return text_utils.maskSecretsCutShort(arena, text);
-    try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..]));
+    if (!kept_any) return maskForDisplay(arena, text);
+    try out.appendSlice(arena, try maskForDisplay(arena, text[masked_from..]));
     return out.items;
+}
+
+/// `text` with each http or https URL that holds a host with a key
+/// (`urlHostHoldsKey`) shown as `shownHidingKeyHosts` shows it, and the rest
+/// as it is. The text rules miss a key that a `.` starts, so a mask of free
+/// text runs this first. A URL runs to whitespace, a quote, `<`, `>` or a
+/// backtick. The result lives in `arena`, or is `text` itself.
+pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const start = nextUrlStart(text, index) orelse break;
+        const end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
+        index = end;
+        if (!urlHostHoldsKey(text[start..end])) continue;
+        try out.appendSlice(arena, text[copied..start]);
+        try out.appendSlice(arena, try shownHidingKeyHosts(arena, text[start..end]));
+        copied = end;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// `maskForDisplay` in memory that the caller owns and frees with `alloc`,
+/// which need not be an arena.
+pub fn maskForDisplayOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    return alloc.dupe(u8, try maskForDisplay(arena_state.allocator(), text));
+}
+
+/// `text_utils.maskSecretsCutShort` over `text` after `hideUrlsWithKeyHosts`,
+/// for text that a display shows: a URL whose host holds a key shows as
+/// `writeDisplay` shows it, and a URL that is an assignment's value hides
+/// with it, key host or not. The result lives in `arena`, or is `text`
+/// itself.
+pub fn maskForDisplay(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text));
+}
+
+/// Whether a host in the URL `span` holds a key (`text_utils.hostHoldsKey`):
+/// the authority after each `//` in it, which is its own, that of a URL in
+/// its path, query, or fragment, and that of a path that starts with `//`.
+/// Each authority runs to the next `/`, `?`, or `#`, after its last `@`, so
+/// the text is read as it reads when it does not read as a URL too. Each
+/// authority ends at or before the next `//`, so the work stays linear.
+fn urlHostHoldsKey(span: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, span, at, "//")) |slashes| {
+        const rest = span[slashes + "//".len ..];
+        const authority = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+        const host = if (std.mem.findScalarLast(u8, authority, '@')) |user_end| authority[user_end + 1 ..] else authority;
+        if (text_utils.hostHoldsKey(host)) return true;
+        at = slashes + "//".len;
+    }
+    return false;
+}
+
+/// The URL `span`, one that holds a host with a key, as `writeDisplay` shows
+/// it when that hides every such host, and as `[redacted URL]` otherwise.
+fn shownHidingKeyHosts(arena: std.mem.Allocator, span: []const u8) std.mem.Allocator.Error![]const u8 {
+    const shown = try displayAlloc(arena, span);
+    return if (urlHostHoldsKey(shown)) unreadable_text else shown;
 }
 
 /// The bytes that end a URL in free text.
@@ -492,7 +564,7 @@ fn writeNestedUrl(writer: *std.Io.Writer, nested: []const u8, depth: usize) std.
     if (depth == max_nested_url_depth) return writer.writeAll(redacted_text);
     switch (read(nested)) {
         .unreadable => return writer.writeAll(redacted_text),
-        .url => |url| if (text_utils.hasSecretTokenCutShort(url.host_and_port)) return writer.writeAll(redacted_text),
+        .url => |url| if (text_utils.hostHoldsKey(url.host_and_port)) return writer.writeAll(redacted_text),
     }
     // `read` trims spaces at the end, which are part of the text around it.
     const url = std.mem.trimEnd(u8, nested, trimmed_bytes);
@@ -1446,6 +1518,103 @@ test "a URL shows a key that a cut marker ends as it shows a whole one, and no s
         const masked = try maskSecretsKeepingShownUrls(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
         try std.testing.expect(std.mem.startsWith(u8, masked, "web_fetch failed: https://example.com/"));
+    }
+}
+
+test "a URL whose host holds a key, whole or ended by a cut marker, shows as a redacted URL, and no surface keeps the key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { url: []const u8, secret: []const u8 }{
+        .{ .url = "https://sk-proj-abc.../x", .secret = "sk-proj" },
+        .{ .url = "https://ghp_SplitSecret123456\u{2026}/x?q=1", .secret = "SplitSecret" },
+        .{ .url = "https://ghp_" ++ text_utils.repeat("A", 36) ++ ".example.com:8443/x", .secret = "AAAAAAAA" },
+        // A key in a later label, or one that a `.` ends, is found in its own
+        // label, also when the host was lowered, as web_fetch shows it.
+        .{ .url = "https://api.sk-proj-abc.../v1", .secret = "sk-proj" },
+        .{ .url = "https://AKIAIOSFODNN7EXAMPLE.example.com/v1", .secret = "IOSFODNN7" },
+        .{ .url = "https://akiaiosfodnn7example.invalid:443/x", .secret = "iosfodnn7" },
+        .{ .url = "https://api.sk-proj-abcdefghijklmnopqrstuvwxyz0123.example.com/v1", .secret = "sk-proj" },
+        .{ .url = "https://a.b.AKIAIOSFODNN7EXAMPLE:8443/v1", .secret = "IOSFODNN7" },
+        // A Google access token's body holds dots, so it runs across labels.
+        .{ .url = "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .secret = "fakeAccess" },
+        .{ .url = "https://api.ya29.c.a0AfBfakeAccessToken0123456789/x", .secret = "fakeAccess" },
+        .{ .url = "https://api.ya29.a0AfBfake...", .secret = "a0AfB" },
+        // A host's case does not matter, and web_fetch shows it lowered.
+        .{ .url = "https://aizasydfake0fake1fake2fake3fake4fake56.invalid/x", .secret = "fake0fake1" },
+        .{ .url = "https://ya29.aafbfakeaccesstokenabcdefgh.invalid/x", .secret = "fakeaccess" },
+        .{ .url = "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1", .secret = "fakeAccess" },
+        .{ .url = "https://SK-PROJ-ABC.../v1", .secret = "PROJ-ABC" },
+        .{ .url = "https://api.akiaiosfod...:443/v1", .secret = "iosfod" },
+        .{ .url = "https://api.AIzaSyDfake.../x", .secret = "SyDfake" },
+        .{ .url = "https://YA29.a0AfBfake....example.com/v1", .secret = "a0AfBfake" },
+        // A host with `_` or a `…` does not read, and its key still hides.
+        .{ .url = "https://api.ghp_SplitValue123456.../v1", .secret = "SplitValue" },
+        .{ .url = "https://api.ghp_SplitValue123456\u{2026}/v1", .secret = "SplitValue" },
+        .{ .url = "https://api.sk-proj-abc\u{2026}/v1", .secret = "sk-proj" },
+        .{ .url = "https://api.ghp_" ++ text_utils.repeat("A", 36) ++ ".example.com/v1", .secret = "AAAAAAAA" },
+        .{ .url = "https://user@api.vck_FakeKey0123456789abcdef.example.com/v1", .secret = "FakeKey" },
+    }) |case| {
+        const shown = try displayAlloc(arena, case.url);
+        try std.testing.expectEqualStrings(unreadable_text, shown);
+        try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+
+        const text = try std.mem.concat(arena, u8, &.{ "web_fetch failed: ", case.url, " rejected" });
+        const masked = try maskSecretsKeepingShownUrls(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, "web_fetch failed: "));
+        try std.testing.expect(std.mem.endsWith(u8, masked, " rejected"));
+    }
+    // A host with no key still shows as written, labels that start like a
+    // key or end in dots included.
+    for ([_][]const u8{ "https://docs.example.com/x", "https://akamai.example.com/x", "https://sk-docs.example.com/x", "https://a.example.com.../x", "https://ya29.docs.example.com/x" }) |url| {
+        try std.testing.expectEqualStrings(url, try displayAlloc(arena, url));
+    }
+}
+
+test "a URL that is the value of a sensitive assignment is masked with it, also when it holds a key host" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "no such path: API_KEY=https://cred.example.com/abc123/https://api.sk-proj-abc.../x",
+        "no such path: PASSWORD=https://cred.example.com//AKIAIOSFODNN7EXAMPLE.example.com/x",
+        "no such path: API_KEY=https://api.sk-proj-abc.../x",
+    }) |text| {
+        const masked = try maskSecretsKeepingShownUrls(arena, text);
+        for ([_][]const u8{ "cred.example.com", "abc123", "sk-proj", "IOSFODNN7" }) |secret| {
+            if (std.mem.find(u8, masked, secret) != null) {
+                std.debug.print("\nmasked: {s}\n", .{masked});
+                return error.SecretShown;
+            }
+        }
+        try std.testing.expect(std.mem.startsWith(u8, masked, "no such path: "));
+    }
+}
+
+test "a URL in a path or after a path's `//` hides a host that holds a key, whole or ended by a cut marker" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p/https://sk-proj-abc.../x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com/p/https://ghp_SplitSecret123456\u{2026}/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//sk-proj-abc.../x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com//ghp_SplitSecret123456\u{2026}:443/x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com/p/https://api.sk-proj-abc.../x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//AKIAIOSFODNN7EXAMPLE.invalid/x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com/p/https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com/p/https://YA29.a0AfBfake....example.com/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//YA29.a0AfBfake....example.com/x?q=1", .shown = "https://example.com/[redacted]" },
+    }) |case| {
+        const shown = try displayAlloc(arena, case.url);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+    }
+    // The same paths without a key show as written.
+    for ([_][]const u8{ "https://example.com/p/https://docs.example.com/x", "https://example.com//docs.example.com/x" }) |url| {
+        try std.testing.expectEqualStrings(url, try displayAlloc(arena, url));
     }
 }
 

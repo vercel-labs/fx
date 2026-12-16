@@ -1,11 +1,13 @@
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
+const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
-const max_recovery_diagnostic_bytes: usize = 600;
+const max_recovery_diagnostic_bytes = types.provider_failure_detail_max_bytes;
 
 pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (detail.len == 0) return null;
@@ -592,6 +594,29 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     try std.testing.expectEqualStrings("Restricted.", notice.body);
 }
 
+test "an HTTP error text leaves out a link that its cut would split" {
+    const alloc = std.testing.allocator;
+    const link = "https://example.com/" ++ text_utils.repeat("a", 60);
+    // Every word is the link, so a cut that splits a word splits a link.
+    const body = "{\"error\":{\"message\":\"" ++ text_utils.repeat(link ++ " ", 20) ++ "\"}}";
+    const recovery = try formatHttpRecoveryDiagnostic(alloc, .bad_request, body);
+    defer alloc.free(recovery);
+    const message = try formatHttpErrorMessage(alloc, .bad_request, body);
+    defer alloc.free(message);
+    const notice = try formatHttpErrorNotice(alloc, .bad_request, body);
+    defer notice.deinit(alloc);
+    const Case = struct { text: []const u8, limit: usize };
+    for ([_]Case{
+        .{ .text = recovery, .limit = max_recovery_diagnostic_bytes },
+        .{ .text = message, .limit = max_published_error_bytes },
+        .{ .text = notice.body, .limit = max_published_error_bytes },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expect(case.text.len <= case.limit);
+        try std.testing.expect(std.mem.endsWith(u8, case.text, link ++ "..."));
+    }
+}
+
 fn formatFallbackBounded(
     alloc: Allocator,
     status: std.http.Status,
@@ -608,12 +633,15 @@ fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]
     // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
     // which `maskSecrets` finds only whole. A later cut that drops the `...`
     // would leave a start that no mask finds, so both forms go here (R4.8).
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const masked = try text_utils.maskSecretsCutShort(arena.allocator(), raw);
-
-    const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
-    return encoded.bytes;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try url_reader.maskForDisplay(arena, raw);
+    // Each cut keeps a link whole or leaves it out. The first one bounds the
+    // text to encode, and the second one bounds the escapes the encoding adds.
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
+    return alloc.dupe(u8, text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), encoded.bytes));
 }
 
 fn objectValue(value: std.json.Value) ?std.json.ObjectMap {

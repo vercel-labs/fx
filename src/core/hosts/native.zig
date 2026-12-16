@@ -15,7 +15,6 @@ pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
     .copy_file_fn = copy_file_to_clipboard,
     .read_text_fn = read_clipboard_text,
-    .starts_child = clipboardCommand(builtin.target.os.tag) != null and clipboardReadCommand(builtin.target.os.tag) != null,
 };
 
 pub const secret_store = native_secret_store.provider;

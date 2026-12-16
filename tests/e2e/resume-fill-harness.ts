@@ -39,8 +39,12 @@ const HISTORY_ROW = /^ {2}history line (\d{5})(?: |$)/;
 const REPLY_ROW = /^\s*reply row (\d{5})(?: |$)/;
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
+/// The kind of an `FX_RECORD` tape record that holds terminal input fx read.
+const STDIN_RECORD = 2;
 /// The kind of an `FX_RECORD` tape record that holds a resize.
 const RESIZE_RECORD = 3;
+/// The rows of the terminal the session runs in.
+const SCREEN_ROWS = 40;
 
 /// How a cut frame's cleanup starts: CAN, then the hyperlink and style reset.
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
@@ -162,6 +166,9 @@ export type Scenario = {
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
   /// for tests that assert mid-fill state before sending a prompt.
   sliceBytes?: number;
+  /// The key `duringFill` types. The run reports what the frames after fx
+  /// read it wrote (`key_frame`).
+  typedKey?: string;
   /// The fx build to run; the tape is read with this checkout's build.
   bin?: string;
   /// Starts fx on a terminal whose writes do not wait (`O_NONBLOCK`), as a
@@ -556,6 +563,39 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest, straddled };
 }
 
+/// Escape sequences, which paint no character: CSI, OSC, and two-byte ones.
+const ESCAPE_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -~]/g;
+
+/// What fx wrote after it read `key`, from its tape: the catch-up rows of
+/// the first frame after the read that paints a character, the frame that
+/// shows the key, and of the frames after it. A cursor probe paints
+/// nothing, so it is no such frame. A catch-up row is a history row older
+/// than any a screen of `screenRows` rows can show, which only the fill
+/// writes, into scrollback (`tests/tla/flow_ledger/FlowLedger.tla`
+/// KeyBeforeSlices).
+export function keyFrameFacts(tapePath: string, key: string, lines: number, screenRows: number) {
+  const records = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
+  const read = records.findIndex((record) => record.kind === STDIN_RECORD && record.payload.includes(key));
+  const written = read === -1 ? "" : records.slice(read + 1).filter((record) => record.kind === 1).map((record) => record.payload.toString("latin1")).join("");
+  const oldestOnScreen = lines - screenRows + 1;
+  const catchUpRows = (bytes: string) =>
+    [...bytes.matchAll(/history line (\d{5})/g)].filter((match) => Number(match[1]) < oldestOnScreen).length;
+  for (let start = written.indexOf(SYNC_START); start !== -1; start = written.indexOf(SYNC_START, start + 1)) {
+    const end = written.indexOf(SYNC_END, start);
+    if (end === -1) break;
+    const frame = written.slice(start, end + SYNC_END.length);
+    const painted = frame.replace(ESCAPE_SEQUENCE, "");
+    if (painted.trim() === "") continue;
+    return {
+      key_read: true,
+      key_frame_shows_key: painted.includes(key),
+      key_frame_catch_up_rows: catchUpRows(frame),
+      catch_up_rows_after: catchUpRows(written.slice(end + SYNC_END.length)),
+    };
+  }
+  return { key_read: read !== -1, key_frame_shows_key: false, key_frame_catch_up_rows: 0, catch_up_rows_after: 0 };
+}
+
 /// Where `fx replay --frames-dir` left the cursor after tape record `index`.
 function replayedCursor(framesRoot: string, index: number): string {
   const facts = JSON.parse(readFileSync(join(framesRoot, "frames", `${String(index).padStart(4, "0")}.json`), "utf8"));
@@ -654,6 +694,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
       ...(scenario.progressWhileStopped || scenario.heldRedraw?.progressReports ? { WT_SESSION: "fx-resume-fill" } : {}),
       FX_RECORD: tapePath,
+      ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
     };
     const args = scenario.send === "picker"
@@ -678,7 +719,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     const rowsPerLine = Math.ceil(history[0]!.length / Math.max(cols - 2 - (longestWord - 1), 1)) + 1;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true, socketName,
-      width: cols, height: 40, startupWaitMs: 0, minimumHistoryLines: scenario.lines * rowsPerLine + 5000, stderrPath,
+      width: cols, height: SCREEN_ROWS, startupWaitMs: 0, minimumHistoryLines: scenario.lines * rowsPerLine + 5000, stderrPath,
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
@@ -991,6 +1032,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       reset_frames: resetFrames(trace()),
       owed_tails: owedFrameTails(trace()),
       key_shown: keyShown,
+      key_frame: scenario.typedKey === undefined ? undefined : keyFrameFacts(tapePath, scenario.typedKey, scenario.lines, SCREEN_ROWS),
       held_redraw: heldRedraw,
       stop,
       native_clear: nativeClear,

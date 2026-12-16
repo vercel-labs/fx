@@ -1283,7 +1283,8 @@ fn lifecycleStartLine(
         else
             try mcp_tool_words.guess(scratch.allocator(), name, "");
         if (shown) |words| {
-            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+            const line = try tooling_presentation.mcpCallLine(scratch.allocator(), .active, words);
+            return alloc.print("● {s} {s}{s}\n", .{ line.label, line.value, ui_render.reset_style });
         }
     };
     var label_buf: [512]u8 = undefined;
@@ -5915,6 +5916,7 @@ const PendingToolDetailStart = struct {
     /// other start clears it.
     streaming: bool = false,
     command_placement: ?types.CommandPlacement = null,
+    toolbox_entry: ?types.ToolboxEntryKind = null,
 
     fn deinit(self: *PendingToolDetailStart, alloc: Allocator) void {
         const tool_name = self.tool_name;
@@ -6116,6 +6118,12 @@ pub const TranscriptNotebook = struct {
     transcript: std.ArrayList(u8) = .empty,
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+    /// What the last sync of every command block rendered for, or null
+    /// when a write left blocks whose entries do not show what they render,
+    /// as a resumed history's detached finishes do until its finish step
+    /// syncs them. When it differs from now, the next sync syncs every block
+    /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
+    command_entries_sync_key: ?u64 = null,
     full_transcript_content_revision: u64 = 0,
     compact_transcript_source_cache: CompactTranscriptSourceCache = .{},
     /// Structured-entry store used to regenerate transcript bytes at the
@@ -6202,6 +6210,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
+    "tail_kept_up_to",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -6271,6 +6280,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "history_slice_bytes",
     "footer_viewport",
     "extra_input_rows",
+    "trace_shown_surface",
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
@@ -6515,6 +6525,12 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
+    /// Set on the mutation shadows cloned from a runtime that shows its
+    /// assistant tail: how many entries the runtime held. A shadow carries
+    /// no tail, but its commit keeps the runtime's while it appends no
+    /// entry, so it projects the reply after its entries until then
+    /// (`store.zig` `replyFollows`).
+    tail_kept_up_to: ?usize = null,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,
@@ -6561,6 +6577,9 @@ pub const TranscriptRuntime = struct {
     history_slice_bytes: ?usize = null,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
+    /// The surface on top of the footer at the last committed frame, as `/trace` names it
+    /// (`surface_frame.SurfaceFooterMeasurement.shown_surface`). Static text.
+    trace_shown_surface: []const u8 = "composer",
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
@@ -7118,6 +7137,7 @@ pub const TranscriptRuntime = struct {
                 started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
+                started.toolbox_entry,
                 started.mcp_tool,
             ),
             .progress => |progress| self.applyProgressLifecycle(
@@ -7677,6 +7697,7 @@ pub const TranscriptRuntime = struct {
         arguments_json: ?[]const u8,
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
+        toolbox_entry: ?types.ToolboxEntryKind,
         mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
@@ -7718,6 +7739,7 @@ pub const TranscriptRuntime = struct {
                 );
                 defer detail_start.deinit(alloc);
                 detail_start.command_placement = command_placement;
+                detail_start.toolbox_entry = toolbox_entry;
                 const keeps_row = alias_record.cancellation_presentation == .tool_status;
                 if (keeps_row) try self.keepShownToolDetail(alloc, alias_record.entry_id, &detail_start);
                 try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
@@ -7771,6 +7793,7 @@ pub const TranscriptRuntime = struct {
             );
             defer detail_start.deinit(alloc);
             detail_start.command_placement = command_placement;
+            detail_start.toolbox_entry = toolbox_entry;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, tool_name, mcp_tool);
@@ -7810,6 +7833,7 @@ pub const TranscriptRuntime = struct {
         );
         defer detail_start.deinit(alloc);
         detail_start.command_placement = command_placement;
+        detail_start.toolbox_entry = toolbox_entry;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -8621,6 +8645,7 @@ pub const TranscriptRuntime = struct {
             defer self.noteToolDetailChange(detail, detail_before);
             detail.created_at_ms = result.created_at_ms;
             detail.origin = .recorded;
+            detail.toolbox_entry = call.toolbox_entry orelse detail.toolbox_entry;
             detail.check_found_command_ended = check_found_command_ended;
             // The saved call keeps the path as the call named it; its result
             // names the file core resolved, as live.
@@ -8877,6 +8902,7 @@ pub const TranscriptRuntime = struct {
             if (pending.activity_kind) |kind| detail.activity_kind = kind;
             if (pending.command_placement) |placement| detail.command_placement = placement;
             detail.streaming = pending.streaming;
+            detail.toolbox_entry = pending.toolbox_entry;
             if (pending.arguments_json) |arguments_json| {
                 if (detail.arguments_json) |old| alloc.free(old);
                 detail.arguments_json = arguments_json;
@@ -8900,6 +8926,7 @@ pub const TranscriptRuntime = struct {
             .lifecycle_id = pending.lifecycle_id,
             .streaming = pending.streaming,
             .command_placement = pending.command_placement,
+            .toolbox_entry = pending.toolbox_entry,
         };
         derived.noteEntryId(&self.notebook, entry_id);
         if (search.index == self.notebook.tool_details.items.len) {
@@ -13164,12 +13191,12 @@ pub const TranscriptRuntime = struct {
         save: ?*?FlowBoundary,
     ) !u16 {
         const cell = prepared.frame_proof orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         if (!cell.measured) try self.measureFrameProof(prepared, cell);
         const measured = cell.proof orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const kept_run = measured.runFor(flow, first_row, area_top, max_rows, self.layout.cols) orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const plant_wrong = @import("builtin").is_test and self.test_plant_kept == .wrong_proof;
         const run = if (plant_wrong) (if (kept_run > 0) kept_run - 1 else 1) else kept_run;
         if (save) |slot| if (measured.state) |state| {
@@ -13181,10 +13208,11 @@ pub const TranscriptRuntime = struct {
             // The proof kept for the frame is the one the shadow gives now:
             // nothing wrote to the screen since it was measured. Test builds
             // only, as `source_preparation.prefix_oracle`: the check measures
-            // again on every read.
+            // again on every read. It checks the screen alone, so a key that
+            // waits does not stop it as it stops the frame's own feed.
             var again_state: ?FlowBoundary = null;
             defer if (again_state) |*state| state.deinit(alloc);
-            const again = try self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, &again_state);
+            const again = try self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, &again_state, null);
             if (again != run) return error.FrameProofKeptStale;
             if (save) |slot| if (again_state) |state| {
                 const kept_state = slot.* orelse return error.FrameProofKeptStale;
@@ -13198,7 +13226,8 @@ pub const TranscriptRuntime = struct {
         return run;
     }
 
-    /// `screenProofRun`, measured from the shadow.
+    /// `screenProofRun`, measured from the shadow. The feed stops when
+    /// `checkpoint` finds a key waiting (`screenProofWire`).
     fn measureScreenProofRun(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -13210,9 +13239,10 @@ pub const TranscriptRuntime = struct {
         max_rows: u16,
         kept: ?ProofKeptStates,
         save: ?*?FlowBoundary,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !u16 {
         const shadow = self.shadow_vt orelse return 0;
-        var proof_wire = (try self.screenProofWire(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save)) orelse return 0;
+        var proof_wire = (try self.screenProofWire(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, checkpoint)) orelse return 0;
         defer proof_wire.deinit(alloc);
         return screen_proof.run(alloc, shadow, proof_wire.expected(self.frame_presentation), area_top, self.render_requests.shadowStaleFrom());
     }
@@ -13259,7 +13289,7 @@ pub const TranscriptRuntime = struct {
         }
         var state: ?FlowBoundary = null;
         defer if (state) |*value| value.deinit(alloc);
-        const run = try self.measureScreenProofRun(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state);
+        const run = try self.measureScreenProofRun(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state, self.frame_checkpoint);
         cell.proof = .{
             .flow = flow,
             .first_row = first,
@@ -13281,7 +13311,8 @@ pub const TranscriptRuntime = struct {
     /// The bytes an append writes for the flow's visual rows from
     /// `first_row`, at most `max_rows` and down to the screen's last row:
     /// what the screen shows there if the proof holds (`screenProofRun`).
-    /// Null when the shadow cannot be read at this frame's size.
+    /// Null when the shadow cannot be read at this frame's size, or when
+    /// `checkpoint` finds a key waiting during the feed.
     fn screenProofWire(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -13293,6 +13324,7 @@ pub const TranscriptRuntime = struct {
         max_rows: u16,
         kept: ?ProofKeptStates,
         save: ?*?FlowBoundary,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !?ScreenProofWire {
         const shadow = self.shadow_vt orelse return null;
         const cols = self.layout.cols;
@@ -13322,7 +13354,7 @@ pub const TranscriptRuntime = struct {
         else
             proof_feed_bytes;
         if (feed_bytes > feed_budget) return null;
-        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, self.frame_checkpoint) catch |err| switch (err) {
+        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, checkpoint) catch |err| switch (err) {
             error.InputPending => return null,
             else => |other| return other,
         };
@@ -13391,7 +13423,7 @@ pub const TranscriptRuntime = struct {
         var metrics: Metrics = .{};
         var prepared = try self.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, source, area);
         defer prepared.deinit(alloc);
-        var proof_wire = (try self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null)) orelse return null;
+        var proof_wire = (try self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null, self.frame_checkpoint)) orelse return null;
         defer proof_wire.deinit(alloc);
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
@@ -13468,7 +13500,7 @@ pub const TranscriptRuntime = struct {
         const cursor_row_kept = screen.cursor_col > lastCharacterCol(screen, screen.cursor_row);
         const rows_to_cursor = (screen.cursor_row + @intFromBool(cursor_row_kept)) -| start.screen_row;
         if (rows_to_cursor == 0) return @min(start.flow_row, view.written);
-        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null)) orelse
+        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null, self.frame_checkpoint)) orelse
             return @min(start.flow_row, view.written);
         defer wire.deinit(alloc);
         const run = try screen_proof.run(alloc, screen, wire.expected(self.frame_presentation), start.screen_row, stale_from);
@@ -19727,6 +19759,86 @@ fn recoveringAppendBaseForShownWith(
         row.written = try written_text.toOwnedSlice(alloc);
     };
     return base;
+}
+
+test "a key that waits between two reads of a frame's kept proof leaves the test-build check to the screen" {
+    // Test builds measure the kept proof again on each read, to check that
+    // nothing wrote to the screen since. A key that waits stops the frame's
+    // own feed, but not that check: stopped, it proved nothing and called the
+    // kept proof stale.
+    const alloc = std.testing.allocator;
+    const committed_flow = recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\n";
+    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
+    var runtime = TranscriptRuntime{
+        .layout = .{ .rows = 8, .cols = 40, .content_bottom = 4, .divider_top_row = 5, .input_row = 6, .divider_bottom_row = 7, .hint_row = 8 },
+        .owned_top_row = 1,
+        .committed_frame_layout = .{
+            .layout_id = 17,
+            .owned_top = 1,
+            .owned_band = .{ .top = 1, .bottom = 8 },
+            .body_area = area,
+            .transcript_area = area,
+            .footer_area = .{ .top = 5, .bottom = 8 },
+            .solved_frame_height = 8,
+            .terminal_rows = 8,
+            .terminal_cols = 40,
+        },
+    };
+    defer runtime.deinit(alloc);
+    try paintFlowIntoShadowForTest(&runtime, recovering_rows_5_to_8, area);
+    runtime.transcript_commit_state = .{ .recovering = .{
+        .accepted_visual_offset = 4,
+        .accepted_history_visual_offset = 4,
+        .attempt_total_visual_rows = 8,
+        .materialized_visual_offset = 4,
+        .materialized_visual_rows = 4,
+        .materialized_flow_len = committed_flow.len,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .attempt_cols = 40,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow = try alloc.dupe(u8, committed_flow),
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
+    } };
+
+    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, committed_flow));
+    defer source.deinit(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, area);
+    defer prepared.deinit(alloc);
+    prepared.frame_proof = try transcript_painter.FrameProofCell.create(alloc);
+
+    var first_save: ?FlowBoundary = null;
+    defer if (first_save) |*boundary| boundary.deinit(alloc);
+    const first = try runtime.frameProof(alloc, &prepared, source.bytes, area, &first_save);
+    try std.testing.expect(first.run > 0);
+
+    const WaitingKey = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var key: WaitingKey = .{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&key, WaitingKey.pending);
+    // The frame did almost a quota of work before, so the next fed byte polls.
+    try build_checkpoint.consume(&checkpoint, build_checkpoint.work_quota - 1);
+    runtime.frame_checkpoint = &checkpoint;
+
+    var second_save: ?FlowBoundary = null;
+    defer if (second_save) |*boundary| boundary.deinit(alloc);
+    const second = try runtime.frameProof(alloc, &prepared, source.bytes, area, &second_save);
+    try std.testing.expectEqual(first.run, second.run);
+    try std.testing.expectEqual(@as(usize, 0), key.polls);
 }
 
 const recovering_rows_1_to_4 =

@@ -5390,16 +5390,22 @@ pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan)
     };
     const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
     const saved = session_pair.finish(model, state.cfg.default_model, has_pass, savedSpeedInputs(state));
+    const saved_model: ?[]u8 = switch (plan.model) {
+        .chosen => plan.seed_model,
+        .start_model => if (plan.seed_model) |seed| try alloc.dupe(u8, session_pair.savedModel(model, seed, done)) else null,
+    };
+    errdefer if (plan.model == .start_model) if (saved_model) |owned| alloc.free(owned);
     const owned_model = switch (plan.model) {
         .chosen => |chosen| chosen,
         .start_model => try alloc.dupe(u8, done.model),
     };
+    if (plan.model == .start_model) if (plan.seed_model) |seed| alloc.free(seed);
     const pair: SessionPair = .{
         .provider = plan.provider,
         .model = owned_model,
         .speeds = done.speeds,
         .saved_fast_mode = saved.speeds.fast_mode,
-        .seed_model = plan.seed_model,
+        .seed_model = saved_model,
         .flag_provider_model = plan.flag_provider_model,
     };
     plan.* = .{ .provider = plan.provider, .model = .start_model, .seed_model = null, .flag_provider_model = null };

@@ -68,8 +68,9 @@ pub const Settings = struct {
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
-    /// Share of usable input, 10 to 80 percent, at which automatic
-    /// compaction starts. Profile-only.
+    /// Share of the usable input that the instructions and tools leave, 10
+    /// to 80 percent, that the conversation fills when automatic compaction
+    /// starts. Profile-only.
     auto_compact_percent: ?u8 = null,
     context_limits: context_limits.Overrides = .{},
     /// Where built-in tools are offered, by tool. Profile-only.
@@ -136,7 +137,7 @@ pub const Settings = struct {
     /// `experimental.intercom` held a value that isn't true or false. fx
     /// ignores it alone and loads the rest; the detailed loader reports it.
     intercom_ignored: ?IgnoredValue = null,
-    /// `experimental.respond_style_short`, profile-only: add "respond simply" to each request.
+    /// `experimental.respond_style_short`, profile-only: add "simple" to each request.
     experimental_respond_style_short: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
@@ -533,14 +534,14 @@ const max_skill_symlink_authorities: usize = 32;
 /// Upper bound on `env_allow` entries.
 const max_env_allow: usize = 64;
 
-/// Experimental isolation settings (`sandbox_execution` or `remove_env_secrets`)
-/// enabled in the profile, which stable builds refuse to silently drop.
+/// Profile safeguards that stable builds cannot enforce.
 pub const UnsupportedIsolation = struct {
+    hooks: bool = false,
     sandbox_execution: bool = false,
     remove_env_secrets: bool = false,
 
     pub fn any(self: UnsupportedIsolation) bool {
-        return self.sandbox_execution or self.remove_env_secrets;
+        return self.hooks or self.sandbox_execution or self.remove_env_secrets;
     }
 };
 
@@ -976,7 +977,7 @@ pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Erro
         return try alloc.dupe(u8, "fx hit its custom-connection limit; restart fx to clear older connections");
     }
     if (!experiment_build.included and err == error.UnsupportedIsolationSetting) {
-        return try alloc.print("Stable fx cannot apply sandbox_execution or remove_env_secrets in {s}. Use the dev build or disable those settings before running commands.", .{profile_paths.displayText("~/.fx/settings.json")});
+        return try alloc.print("Stable fx cannot apply hooks, sandbox_execution, or remove_env_secrets in {s}. Use the dev build to keep these settings active.", .{profile_paths.displayText("~/.fx/settings.json")});
     }
     if (err == error.ConfiguredCommandAuthFailed) {
         if (comptime build_options.libfx) return null;
@@ -997,6 +998,7 @@ fn detectUnsupportedIsolation(
     const workspaces: std.json.Value = root.object.get("workspaces") orelse .null;
     const local = if (workspaces == .object) workspaces.object.get(workspace_root) else null;
     return .{
+        .hooks = isolationSwitch(local, "hooks") orelse isolationSwitch(root, "hooks") orelse false,
         .sandbox_execution = isolationSwitch(local, "sandbox_execution") orelse isolationSwitch(root, "sandbox_execution") orelse false,
         .remove_env_secrets = isolationSwitch(root, "remove_env_secrets") orelse false,
     };
@@ -7867,8 +7869,29 @@ test "stable refuses isolation loss and respects the workspace sandbox override"
         try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).sandbox_execution);
     }
     {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"mods\":true,\"hooks\":true,\"monitor\":true,\"sandbox_execution\":false}}", .{});
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"mods\":true,\"hooks\":false,\"monitor\":true,\"sandbox_execution\":false}}", .{});
         defer parsed.deinit();
         try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+}
+
+test "stable refuses enabled profile hooks but dev can run them" {
+    const alloc = std.testing.allocator;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"experimental":{"hooks":true},"workspaces":{"/w":{"experimental":{"hooks":false}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", true).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"workspaces":{"/w":{"experimental":{"hooks":true}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
     }
 }

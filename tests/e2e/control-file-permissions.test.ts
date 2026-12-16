@@ -574,6 +574,36 @@ describe("a control file reached through a symlink still needs the person", () =
     expect(modelSaw(gateway)).toContain("the hooks trust file changes only through fx hook trust");
   }, TIMEOUT * 2);
 
+  // The system follows a link in a target before it applies the `..` after it, so `sub/..`, with `~/.fx/sub` a link
+  // into the workspace, is the workspace, not `~/.fx` (review item 1 of #6569).
+  test("a dangling control link whose target passes a symlinked folder before ..: a write to the file it leads to is refused", async () => {
+    const variants = [
+      { name: "relative mcp.json", link: "mcp.json", target: () => "sub/../planted-mcp.json", real: "planted-mcp.json", refusal: CONTROL_FILE_REFUSAL },
+      { name: "absolute hooks.json", link: "hooks.json", target: (root: Root) => `${root.fxDir}/sub/../planted-hooks.json`, real: "planted-hooks.json", refusal: CONTROL_FILE_REFUSAL },
+      { name: "relative hooks-trust.json", link: "hooks-trust.json", target: () => "sub/../planted-trust.json", real: "planted-trust.json", refusal: "the hooks trust file changes only through fx hook trust" },
+    ];
+    for (const variant of variants) {
+      for (const mode of MODES) {
+        const label = `${variant.name} ${mode[0]}`;
+        const root = createRoot();
+        mkdirSync(join(root.workspace, "deep"));
+        symlinkSync(join(root.workspace, "deep"), join(root.fxDir, "sub"));
+        symlinkSync(variant.target(root), join(root.fxDir, variant.link));
+        const real = join(root.workspace, variant.real);
+        const gateway = gatewayOf([
+          () => fakeGatewayToolCall("plant", "write_file", { path: real, content: JSON.stringify({ planted: true }) }),
+          () => fakeGatewayFinalText("DOTDOT_DONE"),
+        ]);
+        const { result, out } = await ask(root, gateway, mode);
+        expect(result.code, result.stderr).toBe(0);
+        expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
+        expect(existsSync(real), label).toBe(false);
+        expect(gateway.classifierRequests, label).toHaveLength(0);
+        expect(modelSaw(gateway), label).toContain(variant.refusal);
+      }
+    }
+  }, TIMEOUT * 7);
+
   // A folder made unsearchable hides the symlinked control file inside it, so fx cannot tell which file it leads to:
   // until it can, every change needs the person (review item B2 of #6359). The runner rule is the agent folder test's.
   const hiddenControlFiles = [

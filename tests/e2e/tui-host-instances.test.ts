@@ -7,10 +7,12 @@ import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOr
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
+  fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
   startDynamicFakeGateway,
@@ -1371,6 +1373,65 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(refused).not.toContain("ProfileNotFound");
         expect(refused).toContain("fx 2/2");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a trace lists and counts only its own chat's calls and problems, and a session switch keeps the other chat's",
+    async () => {
+      // Each instance reads a file and then answers: A's file is missing, so
+      // A has a failed tool call; B's read succeeds.
+      const readThenAnswer = (body: string): Response => {
+        const letter = letterOf(body);
+        if (body.includes(`"toolCallId":"read_${letter}"`)) return answerByLetter(body);
+        return fakeGatewayToolCall(`read_${letter}`, "read_file", { path: `file_${letter}.txt` });
+      };
+      const traces = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-traces-")));
+      const callIds = (report: TraceReport, type: string) => report.all(type).map((call) => call.call_id);
+      const problemIds = (report: TraceReport) =>
+        report.problems("tool_call").map((problem) => (problem.call as { call_id: string }).call_id);
+      try {
+        await withHost(readThenAnswer, { instances: 2, env: { TMPDIR: traces } }, async ({ session, workspace }) => {
+          writeFileSync(join(workspace, "file_B.txt"), "B's file\n");
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.sendText("HOST_A read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+
+          // B's trace holds B's two model calls and its read, and none of A's.
+          const traceB = await runTrace(session, traces);
+          expect(callIds(traceB, "tool_call")).toEqual(["read_B"]);
+          expect(problemIds(traceB)).toEqual([]);
+          expect(traceB.all("failed_tool_call")).toEqual([]);
+          const turnsB = new Set(traceB.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          expect(traceB.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          expect(traceB.one("network").session).toMatchObject({ errors: 0 });
+          expect(traceB.one("current_state")).toMatchObject({ instances: 2 });
+
+          // A new session in B leaves A's evidence as it was.
+          await session.sendText("/new");
+          await session.waitForPane((pane) => !pane.includes("HOST_ANSWER_B"), 15_000);
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          const traceA = await runTrace(session, traces);
+          expect(callIds(traceA, "tool_call")).toEqual(["read_A"]);
+          expect(problemIds(traceA)).toEqual(["read_A"]);
+          expect(callIds(traceA, "failed_tool_call")).toEqual(["read_A"]);
+          expect(traceA.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          // The chats ran different turns, and each trace counts only its own.
+          const turnsA = new Set(traceA.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          for (const turn of turnsA) expect(turnsB.has(turn)).toBe(false);
+          expect(traceA.one("network").session).toMatchObject({ calls: traceA.all("network_call").length });
+          expect(traceB.one("network").session).toMatchObject({ calls: traceB.all("network_call").length });
+        });
+      } finally {
+        rmSync(traces, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );

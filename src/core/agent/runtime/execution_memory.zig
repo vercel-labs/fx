@@ -696,8 +696,8 @@ test "short response style keeps live and restored steering identical and leaves
     try std.testing.expectEqualStrings("Résumé", off[0].content.?);
     try std.testing.expectEqualStrings(live, off[2].content.?);
     const on = try projectUserMessages(arena, &original, true);
-    try std.testing.expectEqualStrings("Résumé\n\nrespond simply", on[0].content.?);
-    try std.testing.expectEqualStrings(try steeringMessage(arena, "show me\n\nrespond simply"), on[1].content.?);
+    try std.testing.expectEqualStrings("Résumé\n\nsimple", on[0].content.?);
+    try std.testing.expectEqualStrings(try steeringMessage(arena, "show me\n\nsimple"), on[1].content.?);
     try std.testing.expectEqualStrings(on[1].content.?, on[2].content.?);
     try std.testing.expectEqualDeep(@as([]const ChatMessage, original[3..]), on[3..]);
     try std.testing.expectEqualStrings("Résumé", original[0].content.?);
@@ -708,7 +708,7 @@ test "short response style keeps live and restored steering identical and leaves
 /// Apply the same preference to this turn and its history so later requests
 /// keep the same cache prefix. Only the request arena owns the added text.
 pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short_requested: bool) Allocator.Error![]const ChatMessage {
-    const suffix = if (experiment_build.included) "\n\nrespond simply" else "";
+    const suffix = if (experiment_build.included) "\n\nsimple" else "";
     const short = suffix.len != 0 and short_requested;
     var result: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
@@ -1128,12 +1128,15 @@ fn prepareExecutionOutputIn(
         try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, execution.model_output, capture)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
-        const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-        errdefer arena.free(full);
+        const full = try text_utils.sanitizeModelText(arena, execution.model_output);
+        defer if (full.ptr != execution.model_output.ptr) arena.free(full);
         if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
         var skill_prepared = try prepareCapturedOutputIn(arena, storage, max_tool_result_bytes, tool_call, full, null);
-        arena.free(skill_prepared.model_output);
-        skill_prepared.model_output = full;
+        if (!std.mem.eql(u8, skill_prepared.model_output, full)) {
+            const whole = try arena.dupe(u8, full);
+            arena.free(skill_prepared.model_output);
+            skill_prepared.model_output = whole;
+        }
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
@@ -2571,6 +2574,31 @@ test "saved reads do not allocate a second full result while preparing the model
         defer alloc.free(stored);
         try std.testing.expectEqualStrings(text_utils.repeat("x", tool_result_limits.default_max_tool_result_bytes), stored);
         try std.testing.expect(std.mem.find(u8, result.model_output, "xxxxxxxx") != null);
+    }
+}
+
+test "a saved skill body is copied once while preparing its model view" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const body = try alloc.alloc(u8, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(body);
+    @memset(body, 's');
+    var turn = TurnArena.init();
+    defer turn.deinit();
+    const result = try prepareExecutionOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, body.len, toolCall("skill-body", "skill", "{}"), .{
+        .status = .success,
+        .model_output = body,
+        .model_content_kind = .complete_skill,
+    }, null);
+    try std.testing.expectEqualStrings(body, result.model_output);
+    try std.testing.expect(!result.memory.truncated);
+    if (turn.requested_bytes >= 2 * body.len) {
+        std.debug.print("{d} bytes allocated to prepare a {d}-byte skill body\n", .{ turn.requested_bytes, body.len });
+        return error.RedundantSkillCopy;
     }
 }
 

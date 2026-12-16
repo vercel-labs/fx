@@ -47,6 +47,8 @@ pub const Skill = skill_contract.Skill;
 pub const BoundedPromptSection = struct {
     text: []u8,
     notice: ?[]u8 = null,
+    /// The leading part of `notice` about shortened descriptions, before any omissions.
+    description_notice_bytes: usize = 0,
     diagnostic_notice: ?[]u8 = null,
     locations: skill_contract.Locations = .{},
 
@@ -4063,6 +4065,7 @@ fn renderSkillPrompt(
     var notices: std.Io.Writer.Allocating = .init(alloc);
     defer notices.deinit();
     if (description_shortened > 0) try writeDescriptionsShortened(&notices.writer, description_shortened, limits);
+    const description_notice_bytes = notices.written().len;
     const budget_unit = if (budget.characters) "characters" else "bytes";
     if (catalog_shortened > 0) {
         try notices.writer.print("{d} skill description{s} shortened to fit ", .{
@@ -4090,6 +4093,7 @@ fn renderSkillPrompt(
     return .{
         .text = text,
         .notice = notice,
+        .description_notice_bytes = description_notice_bytes,
         .locations = .{ .namespace = namespace, .roots = owned_roots, .skills = skills },
     };
 }

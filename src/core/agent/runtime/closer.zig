@@ -151,9 +151,9 @@ fn endsElsewhere(claim: i32) bool {
     return claim == exit_claimed or claim == exit_finishing or claim == close_taken;
 }
 
-/// How the host ends fx after its exit was cut at the deadline: with the
-/// status a finished exit gives. Set by `beginExit`.
-pub const ExitFinish = *const fn () void;
+/// Only a deadline may finish a requested restart. A signal always ends fx by that signal.
+pub const ExitCut = enum(u8) { deadline, signal };
+pub const ExitFinish = *const fn (ExitCut) u8;
 var exit_finish: std.atomic.Value(?ExitFinish) = .init(null);
 /// Set by `beginExit` before it claims the exit, so the closer runs the
 /// exit's finish on every cut: also on a close signal that claimed the end
@@ -249,9 +249,9 @@ pub fn claimExit() void {
 /// close's save share (`waitsEndFrom`), and has the closer thread watch it.
 /// The host then saves what it can before `exitHandoverMs` and ends the
 /// exit with `finishExit`. Past the cut, or on a close signal during the
-/// exit, the closer cuts it: it saves and stops, runs `finish`, which says
-/// what the exit would have said, and ends fx with status 0 for the cut, or
-/// by the signal. Past `notice.after_ms` the closer runs `notice.show` while
+/// exit, the closer cuts it: it saves and stops, then runs `finish`. At the
+/// deadline `finish` can replace fx for an upgrade or return the exit status.
+/// A signal ends fx by that signal. Past `notice.after_ms` the closer runs `notice.show` while
 /// the exit still runs. Calling it again changes nothing. When a close signal came
 /// first, it never returns, as `claimExit`.
 pub fn beginExit(finish: ExitFinish, notice: ?ExitNotice) void {
@@ -311,13 +311,17 @@ pub fn cutExit() void {
             return;
         }
         _ = saveAndStop();
-        if (exit_finish.load(.acquire)) |exit| exit();
-        if (!builtin.is_test) std.c._exit(0);
+        finishDeadlineCut();
         return;
     };
     // No exit began, or the host already took its end: nothing to cut.
     if (claimed == open or claimed == exit_claimed or claimed == exit_finishing) return;
     holdUntilEnd(exit_running, claimed);
+}
+
+fn finishDeadlineCut() void {
+    const status = if (exit_finish.load(.acquire)) |exit| exit(.deadline) else 0;
+    if (!builtin.is_test) std.c._exit(status);
 }
 
 /// The awake-clock time by which the host's exit hands over to the save and
@@ -573,8 +577,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     if (claim == deadline_cut) {
         debug_trace.logf("app", "event=exit_cut reason=deadline records_saved={d}", .{saved});
         holdBeforeFinish();
-        if (exit_finish.load(.acquire)) |exit| exit();
-        if (!builtin.is_test) std.c._exit(0);
+        finishDeadlineCut();
         return;
     }
     const sig: std.posix.SIG = @fromBackingInt(@intCast(claim));
@@ -584,7 +587,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     // the cut at the deadline does: the exit's finish says what it would have
     // said, then the signal ends fx.
     if (exit_began.load(.acquire)) {
-        if (exit_finish.load(.acquire)) |exit| exit();
+        if (exit_finish.load(.acquire)) |exit| _ = exit(.signal);
     }
     finish(sig);
     // `finish` does not return outside tests. If it ever did, fx would still
@@ -721,8 +724,12 @@ const TestFinish = struct {
 const TestExitFinish = struct {
     var calls: std.atomic.Value(u32) = .init(0);
 
-    fn finish() void {
+    var cause: std.atomic.Value(ExitCut) = .init(.signal);
+
+    fn finish(cut: ExitCut) u8 {
+        cause.store(cut, .seq_cst);
         _ = calls.fetchAdd(1, .seq_cst);
+        return 0;
     }
 };
 
@@ -881,6 +888,7 @@ test "a close signal during the host's exit cuts it: the closer saves, runs the 
     try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.INT)), TestFinish.waitForSignal());
     // The exit's last words, once, before the signal ends fx.
     try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
+    try std.testing.expectEqual(ExitCut.signal, TestExitFinish.cause.load(.seq_cst));
     // Its save waits ended soon after the signal, not at the exit's deadline.
     try std.testing.expect(close_latch.endDeadline().? <= io_mod.awakeMilliTimestamp() + signal_cut_waits_ms);
     try std.testing.expect(close_latch.isClosing());
@@ -900,6 +908,7 @@ test "the closer cuts a host's exit at its deadline: it saves, then ends fx as a
     setShortExitBudget(20);
     beginExit(TestExitFinish.finish, null);
     waitForCount(&TestExitFinish.calls, 1);
+    try std.testing.expectEqual(ExitCut.deadline, TestExitFinish.cause.load(.seq_cst));
     try std.testing.expect(close_latch.isClosing());
     try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
     var claimer = Claimer{ .claim = .exit };

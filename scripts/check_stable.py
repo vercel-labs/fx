@@ -29,7 +29,8 @@ MARKERS = (
     b"/trust yes",
     b"live steering on ",
     b"respond_style_short",
-    b"\n\nrespond simply",
+    b"\n\nsimple",
+    b"event=offered session=",
     b"Record the repository's state at each turn's start",
 )
 
@@ -69,8 +70,8 @@ def check_commands(binary: Path, home: Path) -> None:
     if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:
         raise ValueError("stable changed the dev profile's experimental settings")
 
-    # A profile that relies on isolation must not silently start a local agent.
-    for name in ("sandbox_execution", "remove_env_secrets"):
+    # Never start a turn without the safeguards the user enabled in dev.
+    for name in ("hooks", "sandbox_execution", "remove_env_secrets"):
         settings.write_text(json.dumps({"experimental": {name: True}}))
         checks = json.loads(run("doctor", "config", "--json", status=1))["checks"]
         startup = [check for check in checks if check["name"] == "startup"]

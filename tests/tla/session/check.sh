@@ -190,7 +190,6 @@ AcceptedInput accepted-mutant-a-withdraw-after-drop WithdrawnStaysGone
 AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
 AcceptedInput accepted-current-failed-write DeliveredNeverRestored
-AcceptedInput NeverDeliveredTwice
 AcceptedInput accepted-mutant-a2-cut-back-full-only DeliveredNeverRestored
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted

@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { collectFiles, ipv6LoopbackAvailable, waitForPath } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -2659,6 +2659,46 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("fx ask --resume sends the instructions the session saved and carries a rule file edited between the runs on its message", async () => {
+    const root = createFixtureRoot("closed-rule-edit");
+    const firstMarker = "CLOSED_EDIT_FIRST_SENTINEL";
+    const closedMarker = "CLOSED_EDIT_BETWEEN_RUNS_SENTINEL";
+    const rulesPath = join(root.workspace, "AGENTS.md");
+    writeFileSync(rulesPath, `${firstMarker}\n`);
+    const gateway = startGateway(() => fakeGatewayFinalText("CLOSED_EDIT_COMPLETE"));
+    try {
+      const ask = (args: string[], trace: string) => runFx(["ask", "--json", "--auto", ...args], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, trace)), FX_TRACE_SCOPES: "agent,context" },
+        timeoutMs: 30_000,
+      });
+      const first = await ask(["Run the probe before the edit."], "first.log");
+      expect(first.code).toBe(0);
+      expect(first.stderr).toBe("");
+      writeFileSync(rulesPath, `${firstMarker}\n${closedMarker}\n`);
+      const second = await ask(["--resume", parseAskJson(first.stdout).session_id, "Run the probe after the edit."], "second.log");
+      expect(second.code).toBe(0);
+      expect(second.stderr).toBe("");
+      expect(gateway.requests).toHaveLength(2);
+
+      // The resumed run sends the instructions the provider cached
+      // (PromptCache.tla closed_edit); the edit rides on its turn's message.
+      const firstPrompt = parseGatewayRequest(gateway.requests[0]!.body).prompt;
+      const secondPrompt = parseGatewayRequest(gateway.requests[1]!.body).prompt;
+      const instructions = (prompt: typeof firstPrompt) =>
+        JSON.stringify(prompt.filter((message) => message.role === "system"));
+      expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+      expect(instructions(secondPrompt)).not.toContain(closedMarker);
+      const secondTurn = JSON.stringify(secondPrompt.at(-1));
+      expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+      expect(secondTurn).toContain(closedMarker);
+      expect(readFileSync(join(root.root, "second.log"), "utf8")).toContain("saved rules restored");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("a launch ancestor's and a later folder's AGENTS.md each reach the model with fx's repository note after them", async () => {
     const root = createFixtureRoot("scoped-grant");
     const tracePath = join(root.root, "trace.log");
@@ -3710,7 +3750,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nReading skill resource references/contract-design.md\n`,
+        `Loading skill ${skillName}\nReading skill resource references/contract-design.md\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(withoutCallDetails(json.tool_calls)).toEqual([
@@ -3776,14 +3816,15 @@ describe("gateway stream lifecycle", () => {
       await tui.sendText("Read the workflow and its supporting rules.");
       await tui.waitForPane((pane) => pane.includes("SKILL_LABEL_CHECK_COMPLETE") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
       const scrollback = await tui.captureFullScrollback();
-      expect(scrollback).toContain(`Opened ${skillName}`);
+      expect(scrollback).toContain(`Loaded skill ${skillName}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
       // The group's header counts what the calls opened as skills.
-      expect(scrollback).toContain("● Opened skills");
-      expect(scrollback).not.toContain("pened tools");
+      expect(scrollback).toContain("● Loaded skills");
+      expect(scrollback).not.toContain("loaded a tool");
+      expect(scrollback).not.toContain("Opened ");
       expect(scrollback).not.toContain("Loaded skill skill");
       expect(scrollback).not.toContain("Loaded skill different-directory");
-      for (const name of additionalSkills) expect(scrollback).toContain(`Opened ${name}`);
+      for (const name of additionalSkills) expect(scrollback).toContain(`Loaded skill ${name}`);
       expect(scrollback).not.toContain("Failed");
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
@@ -3805,7 +3846,8 @@ describe("gateway stream lifecycle", () => {
       await tui.waitForComposer(15_000);
       await tui.waitForText("SKILL_LABEL_CHECK_COMPLETE", 15_000);
       const restored = await tui.captureFullScrollback();
-      expect(restored).toContain(`Opened ${skillName}`);
+      expect(restored).toContain(`Loaded skill ${skillName}`);
+      expect(restored).not.toContain("loaded a tool");
       expect(restored).toContain("Read skill resource references/rules.md");
       expect(restored).not.toContain("Loaded skill skill");
       expect(gateway.requestCount()).toBe(2);
@@ -3972,7 +4014,7 @@ describe("gateway stream lifecycle", () => {
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
             expect(completed).not.toMatch(/skill:[0-9a-f]{16}:/);
-            if (!attached) expect(completed).toContain(`Opened ${skillName}`);
+            if (!attached) expect(completed).toContain(`Loaded skill ${skillName}`);
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
@@ -4068,7 +4110,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
-        `Opening ${skillName}\nOpening ${skillName}\n`,
+        `Loading skill ${skillName}\nLoading skill ${skillName}\n`,
       );
       expect(json.exit_code).toBe(0);
       expect(json.error).toBeUndefined();
@@ -10751,6 +10793,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           // dozen tokens of the running turn, and the turn starts with main's
           // list of subagents, which rides with its step. Then the read is
           // compacted along with the cancelled turn, and the summary has it.
+          // The usage the read's request reports makes the conversation fill
+          // more than 80% of the room the instructions and tools leave, so
+          // the next request is due.
           if (trigger === "automatic" && compactions > 0 && latest.includes("Read the follow-up file") && !hasToolResult(body, "cancelled-history-wait")) {
             expect(summarizedFollowUp).toBe(true);
             readCompacted = true;
@@ -10760,7 +10805,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(toolResultOutput(body, "cancelled-history-wait")).toBe("aborted by user");
             return fakeGatewaySse([
               { type: "tool-call", toolCallId: "cancel-follow-up-read", toolName: "read_file", input: { path: "follow-up.txt" } },
-              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 124000 }, outputTokens: { total: 10 } } } : {}) },
             ]);
           }
           // The parent waits for its working child's report.
@@ -14175,7 +14220,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
 
         expect(result.code).toBe(0);
-        expect(result.stderr).toContain("Opening Fixture to echo\n");
+        expect(result.stderr).toContain("Loading Fixture echo tool\n");
         expect(json.output).toContain("MCP argument handling complete.");
         // The open, then the run. A run whose arguments don't parse never
         // reaches the tool, so it stays toolbox's; one the server refuses is
@@ -19775,7 +19820,7 @@ describe("confirmed Gateway charges", () => {
   type SavedPrice = Record<string, { unit: string; value: string } | Record<string, never>>;
   type SavedRecord = {
     input_tokens: number | null;
-    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string } }> };
+    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string | null; unavailable?: number } }> };
   };
   function savedRecord(home: string, id: string): SavedRecord | undefined {
     return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedRecord }>)
@@ -19888,6 +19933,74 @@ describe("confirmed Gateway charges", () => {
       expect(prices(savedRecord(root.home, id))).toEqual({ [generation(7)]: "reported 0.012" });
     } finally {
       releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+    const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
+    const tracePath = join(root.root, "trace.log");
+    // The finish arrives and the body stays open, so fx is still draining it
+    // for the connection pool when the stop comes.
+    let closeBody = () => {};
+    const frames = [{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(11), receipt)];
+    setReplies([new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+        closeBody = () => { try { controller.close(); } catch { /* already closed */ } };
+      },
+    }), { headers: { "content-type": "text/event-stream" } })]);
+    const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--", "Check README.md."], {
+      cwd: root.workspace,
+      env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    try {
+      // The main request's finish, not an earlier side request's.
+      await waitForFileState(tracePath, (trace) => {
+        const step = trace?.indexOf("event=step_begin") ?? -1;
+        return step >= 0 && trace!.indexOf("termination cause=valid_finish", step) >= 0;
+      }, { timeoutMs: 15_000, describe: "the main request's finish" });
+      stopped.kill("SIGINT");
+      await stopped.exited;
+      const id = onlySessionId(root.home);
+      expect(prices(savedRecord(root.home, id))).toEqual({ [generation(11)]: "reported 0.012" });
+    } finally {
+      if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      await stopped.exited;
+      closeBody();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+    const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
+    try {
+      setReplies([
+        fakeGatewaySse([shellCall("charge_conflict"), finish("tool-calls", generation(21), receipt)]),
+        // Its first frame names the earlier request's generation and its
+        // finish another one, so neither id is its own for certain.
+        fakeGatewaySse([
+          { type: "text-start", id: "a", providerMetadata: { gateway: { generationId: generation(21) } } },
+          { type: "text-delta", id: "a", delta: "The project needs pnpm 10." },
+          finish("stop", generation(22), { ...receipt, gatewayCost: "0.099" }),
+        ]),
+      ]);
+      const run = await runFx(["ask", "--yolo", "--json", "--", "Why did the install fail?"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(run.code).toBe(0);
+      expect(left()).toBe(0);
+      const result = parseAskJson(run.stdout);
+      expect(result.final_output).toBe("The project needs pnpm 10.");
+      const saved = savedRecord(root.home, result.session_id);
+      expect(prices(saved)).toEqual({ [generation(21)]: "reported 0.012" });
+      // The conflicting request counts once, with no price and no id.
+      expect(saved?.providers?.rows.map((row) => row.settled)).toMatchObject([{ requests: 1, unavailable: 1, usd: null }]);
+      expect(saved?.input_tokens).toBe(200);
+    } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }

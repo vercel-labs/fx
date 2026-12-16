@@ -139,6 +139,9 @@ pub fn renderRowsInterruptible(
         .thematic_rule = &thematic_rule_completion,
     };
     // The parser holds a line until its end, so the pieces parse as the whole.
+    // It then parses that line whole between two polls: it lives in `core/`,
+    // where no render checkpoint reaches (R1.1), and a question's line is at
+    // most one model reply long.
     var start: usize = 0;
     while (start < markdown.len) {
         const end = @min(markdown.len, start + markdown_piece_bytes);

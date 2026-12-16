@@ -317,6 +317,7 @@ fn decodeEntity(text: []const u8) ?DecodedEntity {
     else if (std.mem.eql(u8, digits, "2029"))
         "\xe2\x80\xa9"
     else if (digits.len == 2) blk: {
+        for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
         const code = std.fmt.parseInt(u8, digits, 16) catch return null;
         if (code > 0x1f and code != 0x7f) return null;
         break :blk control_bytes[code .. code + 1];
@@ -354,7 +355,9 @@ test "decodeScalarAlloc reverses writeScalar" {
 
 test "decodeScalarAlloc leaves other ampersands as they are" {
     const alloc = std.testing.allocator;
-    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &";
+    // `std.fmt.parseInt` reads `+a` as 0x0a; an entity holds hex digits and
+    // nothing else (deep review of #6470: F1).
+    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &#x+a; &";
     const decoded = try decodeScalarAlloc(alloc, text);
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings(text, decoded);
