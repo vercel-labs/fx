@@ -651,6 +651,49 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  // When the instructions and tools fill most of the model's room, the
+  // request passes 80% of it after a turn or two, and fx compacted at almost
+  // every turn: compaction can only shrink the conversation. It now starts
+  // when the conversation fills 80% of the room they leave (FXC-1376).
+  test("a model whose instructions and tools fill most of its room compacts once the conversation fills its share, not at every turn", async () => {
+    const model = "xai/grok-5";
+    const shortStep = (request: { body: Body }) => ({ kind: "final" as const, text: `Turn ${Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0)} done. ${"Some detail of the answer. ".repeat(10)}` });
+    // The first request of a fresh session: almost all of it is fixed.
+    let first = 0;
+    {
+      const { root, home, cwd } = fixture(model);
+      const probe = startProviderGateway({ models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 2048 }], defaultModel: model, step: shortStep, compaction: () => ({ kind: "block" }) });
+      try {
+        const env: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root, AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+          FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+          FX_GATEWAY_BASE_URL: probe.gateway.baseUrl, FX_GATEWAY_CHAT_URL: probe.gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: probe.gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${probe.gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        expect((await ask(env, cwd, root, "probe", [], "TURN 1 Start the work.")).code).toBe(0);
+        first = Number(trace(root).match(/event=decision .*?estimated_tokens=(\d+)/)?.[1] ?? 0);
+      } finally {
+        probe.gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+    expect(first).toBeGreaterThan(1_000);
+    // 80% of the usable room sits 300 tokens above that first request, so
+    // the request passes it within two turns.
+    const usable = Math.ceil((first + 300) / 0.8);
+    await withSession(model, {
+      models: [{ id: model, type: "language", tags: ["tool-use"], context_window: usable + 2048, max_tokens: 2048 }],
+      step: shortStep,
+    }, async (session) => {
+      const { root, cwd, env, sessionId } = session;
+      for (let turn = 7; turn <= 9; turn += 1) {
+        expect((await ask(env, cwd, root, `t${turn}`, ["--resume", sessionId], `TURN ${turn} Continue.`)).code).toBe(0);
+      }
+      const commits = (trace(root).match(/event=committed/g) ?? []).length;
+      expect(commits).toBeLessThanOrEqual(1);
+    });
+  }, 240_000);
+
   // After a provider's block, GPT-6 runs at the request's own effort plus
   // the updates sent after the block, not at the effort the replaced turns
   // set (measured live). Each turn saves the update it sent, so the kept
@@ -836,7 +879,9 @@ describe("provider compaction", () => {
   test("a second GPT-6 block keeps turns with and without their own update unchanged (D106)", async () => {
     // Block 1 replaces turns 1 and 2 and keeps 3 to 5, which went out with no
     // update; turn 6 is new after it and sends `low`. A smaller context window
-    // makes turn 7 compact again, keeping turns from both kinds.
+    // makes turn 7 compact again, keeping turns from both kinds: turn 4's long
+    // reply gives it conversation to compact once the instructions and tools
+    // fill most of that window.
     const model = FAMILIES.openai.model;
     let contextWindow = 400_000;
     const { root, home, cwd } = fixture(model);
@@ -844,7 +889,7 @@ describe("provider compaction", () => {
     const started = startProviderGateway({
       models: effortModels(() => contextWindow),
       defaultModel: model,
-      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : `Turn ${turnOf(request)} done.` }),
+      step: (request) => ({ kind: "final" as const, text: turnOf(request) === 2 ? `Turn 2 done. ${OLDER_TEXT}` : turnOf(request) === 4 ? `Turn 4 done. ${"Detail of turn four. ".repeat(800)}` : `Turn ${turnOf(request)} done.` }),
       compaction: () => ({ kind: "block" }),
     });
     const { gateway, edits, observed, counts } = started;
@@ -984,7 +1029,7 @@ describe("provider compaction", () => {
         const turn = turnOf(request);
         if (turn === 3) {
           turnThreeRequests += 1;
-          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_000) };
+          if (turnThreeRequests === 1) return { kind: "tool" as const, text: "Step detail kept with its turn. ".repeat(2_375) };
         }
         return { kind: "final" as const, text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
       },
@@ -2239,12 +2284,13 @@ describe("provider compaction", () => {
   }
 
   test("a running turn whose newest step would fit is compacted whole, with only its message after the block", async () => {
-    // At 10 % the second step crosses the threshold, and only that step fits
-    // the turns fx keeps. The provider compacts everything the request held,
-    // so no step of the turn may follow the block: the first message does.
+    // At 10 % of the room the instructions and tools leave, the second step
+    // crosses the threshold, and only that step fits the turns fx keeps. The
+    // provider compacts everything the request held, so no step of the turn
+    // may follow the block: the first message does.
     const family = FAMILIES.anthropic;
     const { root, home, cwd } = fixture(family.model);
-    const sizes = ["x".repeat(128 * 1024), "y".repeat(18 * 1024)];
+    const sizes = ["x".repeat(138 * 1024), "y".repeat(18 * 1024)];
     const { gateway, edits, observed, counts } = startProviderGateway({
       models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
       defaultModel: family.model,
