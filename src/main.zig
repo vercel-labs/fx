@@ -8126,6 +8126,42 @@ test "deferred paste settles before input from the next delivery epoch" {
     try std.testing.expect(app.input_runtime.edit_state.input.items.len > pasted_input_len);
 }
 
+test "a session switch that comes while a bracketed paste's start marker is half read keeps the marker, so the paste is neither typed nor sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // The start of a paste's marker is read before the switch begins.
+    for ("\x1b[20") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    // The rest waits for the switch. Read as keys, its carriage return
+    // would send the prompt.
+    for ("0~hello\rworld\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+}
+
 test "stalled fresh-session handoff replays Ctrl+C after timeout" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
