@@ -10,13 +10,14 @@ const question_ui = @import("../../ui/footer/question_ui.zig");
 const question_freeform_layout = @import("../../ui/footer/question_freeform_layout.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const agents = @import("../agents/agents.zig");
 
 pub fn QuestionRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const interrupt = input_interrupt_runtime.InterruptRuntime(App);
 
-        pub fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
+        fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
             return switch (try handleQuestionActionWithLimit(app, agent, action, null)) {
                 .consumed => true,
                 .ignored => false,
@@ -63,21 +64,20 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         pub fn cancelQuestionPrompt(app: *App, agent: *AppAgent) !void {
             if (comptime @hasDecl(App, "answerLentQuestion")) {
-                if (try app.answerLentQuestion(cancelQuestionPrompt)) return;
+                if (try app.answerLentQuestion(agent, cancelQuestionPrompt)) return;
             }
             const route_recovery = isRouteRecoveryPrompt(agent);
             const mcp_elicitation = isMcpElicitationPrompt(agent);
             interrupt.traceInterruptRequested(app, agent, "input_question");
+            // The turn the cancel reached, kept before the worker can end it
+            // and clear its id.
+            var cancelled_turn: ?agents.NoticeTurn = null;
             if (!route_recovery) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
-                if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                    agent.worker.requestInteractiveCancel();
-                } else {
-                    agent.worker.requestCancel();
-                }
+                cancelled_turn = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
-            if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, true);
+            if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, .{ .cancelled = cancelled_turn });
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
@@ -91,7 +91,7 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         pub fn submitQuestionBatch(app: *App, agent: *AppAgent) !void {
             if (comptime @hasDecl(App, "answerLentQuestion")) {
-                if (try app.answerLentQuestion(submitQuestionBatch)) return;
+                if (try app.answerLentQuestion(agent, submitQuestionBatch)) return;
             }
             if (comptime @hasDecl(App, "screenAgentId")) {
                 debug_trace.eventf("host", "question_answered", .{}, "agent={s} screen={s}", .{
@@ -107,7 +107,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
 
             if (!isRouteRecoveryPrompt(agent) and !isMcpElicitationPrompt(agent)) {
-                try finalizeQuestionTranscript(app, agent, false);
+                try finalizeQuestionTranscript(app, agent, .answered);
             }
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items, null);
             agent.question_prompt.resetAfterSubmission(app.alloc);
@@ -115,7 +115,19 @@ pub fn QuestionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.modal);
         }
 
-        pub fn rerenderQuestionBlock(app: *App) !void {
+        pub fn submitExternalAnswers(app: *App, agent: *AppAgent, answers: []const []const u8) !bool {
+            if (!agent.question_prompt.isActive()) return false;
+            if (answers.len != agent.question_prompt.entries.items.len) return false;
+            for (agent.question_prompt.entries.items, answers) |*entry, answer_text| {
+                entry.confirmed_freeform_buffer.clearRetainingCapacity();
+                try entry.confirmed_freeform_buffer.appendSlice(app.alloc, answer_text);
+                entry.answer = entry.confirmed_freeform_buffer.items;
+            }
+            try submitQuestionBatch(app, agent);
+            return true;
+        }
+
+        fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 
@@ -135,7 +147,34 @@ pub fn QuestionRuntime(comptime App: type) type {
             return false;
         }
 
-        fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
+        /// How a question prompt ended: answered, or cancelled, with the turn
+        /// the cancel reached, if any.
+        const QuestionEnd = union(enum) { answered, cancelled: ?agents.NoticeTurn };
+
+        fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, end: QuestionEnd) !void {
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept). A cancel that reached no turn has no mark to
+            // wait for (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
+            const cancelled = end == .cancelled;
+            if (comptime @hasField(AppAgent, "cancel_notice")) {
+                if (end == .cancelled) if (end.cancelled) |turn| if (interrupt.cancelMarkDue(agent)) {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
+                    defer app.alloc.free(text);
+                    // A pinned line of its own, which the settle changes in
+                    // place wherever later lines put it.
+                    const line: u32 = if (comptime @hasDecl(@TypeOf(app.shell), "appendPinnedLine"))
+                        try app.shell.appendPinnedLine(app.alloc, text, .question_resolution)
+                    else blk: {
+                        _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                        break :blk 0;
+                    };
+                    try app_worker_runtime.takeCancelNoticeOnScreen(app, agent, .{ .turn = turn, .shown_on = .question, .line = line });
+                    app.shell.render_requests.request(.modal);
+                    return;
+                };
+            }
             if (cancelled) {
                 const text = try question_ui.composeQuestionResolutions(
                     app.alloc,
@@ -240,4 +279,103 @@ pub fn QuestionRuntime(comptime App: type) type {
             };
         }
     };
+}
+
+test "a question's cancel in a later turn parks the notice of an earlier turn that did not settle, and names the turn it cancelled after the worker ended it (D108)" {
+    // Turn 40's cancel still says "Cancelling…" when turn 41 asks a
+    // question and the person cancels it. Turn 40's notice must wait below
+    // the later turn, not be dropped (`tests/tla/turn_cancel/TurnCancel.tla`
+    // NoticeOffLaterRows). The worker ends turn 41 before the transcript
+    // says "Cancelling…", and the notice still names turn 41, the turn the
+    // cancel reached, not "no turn" (HeldNoticesSettle).
+    const alloc = std.testing.allocator;
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        lines: usize = 0,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            question_prompt: question_prompt.QuestionPrompt = .{},
+            // A saved session, so the cancel says "Cancelling…" first.
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        } = .{},
+        shell: struct {
+            layout: struct { cols: u16 = 80 } = .{},
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn appendReplaceableTranscriptLineClassified(self: *@This(), _: []const u8, _: anytype) !void {
+            self.lines += 1;
+        }
+
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    agent.cancel_notice = .{ .turn = agents.NoticeTurn.of(40).?, .shown_on = .line };
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.worker.finishProcessing();
+    try std.testing.expectEqual(@as(u64, 0), agent.worker.activeTurnId());
+
+    try QuestionRuntime(App).finalizeQuestionTranscript(&app, agent, .{ .cancelled = agents.NoticeTurn.of(41) });
+    try std.testing.expectEqual(@as(usize, 1), app.lines);
+    try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn.id());
+    try std.testing.expect(agent.cancel_notice.?.shown_on == .question);
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notices.slice()[0].turn.id());
+}
+
+test "a question's cancel that reached no turn keeps no notice and says Cancelled at once (D108)" {
+    // No turn ran when the person cancelled the question, so no mark will
+    // keep a cancel and no notice could settle
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
+    const alloc = std.testing.allocator;
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        lines: usize = 0,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            question_prompt: question_prompt.QuestionPrompt = .{},
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        } = .{},
+        shell: struct {
+            layout: struct { cols: u16 = 80 } = .{},
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn appendReplaceableTranscriptLineClassified(self: *@This(), _: []const u8, _: anytype) !void {
+            self.lines += 1;
+        }
+
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+
+        /// Its own agent is the one on its screen (`agents.screenAgentOf`).
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = alloc };
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    defer agent.question_prompt.deinit(alloc);
+
+    try QuestionRuntime(App).finalizeQuestionTranscript(&app, agent, .{ .cancelled = null });
+    try std.testing.expectEqual(@as(usize, 1), app.lines);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
 }

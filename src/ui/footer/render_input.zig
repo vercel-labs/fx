@@ -4,9 +4,10 @@ const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
+const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
-const app_mcp_runtime = @import("../../core/app/app_mcp_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
@@ -31,11 +32,12 @@ const core_input_runtime = @import("../../core/input/runtime.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
+const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
-const interaction_state = @import("interaction_state.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
+const ActivityBlink = render_request.ActivityBlink;
 const ActivityProjection = activity_runtime.ActivityProjection;
 const InputRuntime = core_input_runtime.Runtime;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
@@ -126,8 +128,24 @@ pub const SessionMenuProjection = struct {
     rest_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
+    /// The picker asks where the session it opens works (D112).
+    folder_question: ?FolderQuestion = null,
     /// Animation phase of the opening row's loading marker.
     marker_phase: i16 = 0,
+
+    pub const FolderQuestion = struct {
+        /// The folder the session works in, which still exists.
+        folder: []const u8,
+        session_id: []const u8,
+        /// The restart would stop other work here, so the row says what to do.
+        refused: bool = false,
+    };
+
+    /// Whether a row under the list speaks for the selected session: why
+    /// its open failed, or the folder question.
+    pub fn hasFeedback(self: SessionMenuProjection) bool {
+        return self.selection_failure != null or self.folder_question != null;
+    }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
         return session_catalog.filteredCount(self.summaries, self.query);
@@ -279,7 +297,7 @@ pub const HelpMenuProjection = struct {
         return command_specs.helpCatalogCountForCategory(self.registry, self.category, self.query);
     }
 
-    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.SlashSpec {
+    pub fn itemAt(self: HelpMenuProjection, display_index: usize) ?*const command_specs.PackedSlashSpec {
         return command_specs.helpCatalogSpecAtForCategory(self.registry, self.category, self.query, display_index);
     }
 };
@@ -403,6 +421,20 @@ pub fn settingsMenuProjection(
     };
 }
 
+/// `/settings` and the model list under its Model row, for the composer
+/// text `text`. While the list is open it owns the search, so the setting
+/// rows list as for an empty one.
+pub fn settingsMenuWithModels(
+    menu: *const settings_catalog.Menu,
+    snapshot: settings_catalog.Snapshot,
+    cache: *const model_cache_runtime.Runtime,
+    text: []const u8,
+) SettingsMenuProjection {
+    var projection = settingsMenuProjection(menu, snapshot, if (cache.menu.active) "" else text);
+    projection.models = modelMenuProjection(cache, text);
+    return projection;
+}
+
 pub fn helpMenuProjection(
     menu: *const command_specs.HelpMenu,
     registry: command_specs.SlashRegistry,
@@ -418,20 +450,22 @@ pub fn helpMenuProjection(
     };
 }
 
-pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime) SkillsMenuProjection {
+/// `text` is the composer text, which holds the menu's search.
+pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime, text: []const u8) SkillsMenuProjection {
     return .{
-        .active = skills.menuVisible(),
+        .active = skills.menuVisible(text),
         .items = skills.items,
         .actual_indices = skills.menu_index.actual_indices.items,
         .index_ready = skills.menu_index_ready,
         .source_filter = skills.menu.source_filter,
         .selected_index = skills.menu.selected_index,
         .window_start = skills.menu.window_start,
-        .query = skills.menu.query(),
+        .query = skills.menu.query(text),
     };
 }
 
-pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuProjection {
+/// `query` is the menu's search, the composer text.
+pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []const u8) ModelMenuProjection {
     return .{
         .active = cache.menu.active,
         .load_state = cache.menu.load_state,
@@ -441,18 +475,29 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,
         .window_start = cache.menu.window_start,
-        .query = cache.menu.query(),
+        .query = query,
         .token_pass = cache.tokenPassStatus() == .active,
     };
 }
 
-const max_static_status_activity_rows: u16 = 3;
+pub const max_static_status_activity_rows: u16 = 3;
+
+/// The work that runs for the person while the screen shows other things:
+/// hidden subagents that work and the monitors of the agent on screen.
+pub const BackgroundWork = struct {
+    working_subagents: usize = 0,
+    monitors: usize = 0,
+};
 
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
     pending_prompt_activity: bool = false,
+    /// The wait the activity row names (`wait.shown`), in place of the turn's word.
+    shown_wait: ?wait.Wait = null,
+    /// A wait exists that has not lasted its grace yet (`wait.wait_grace_ms`).
+    wait_pending: bool = false,
     completed_assistant_presentation_tail: bool = false,
     // Pacer emitting visible text, including the post-finish tail drain.
     writing_response: bool = false,
@@ -470,6 +515,7 @@ pub const RenderContext = struct {
     shimmer_pos: i16 = -render_request.animation_padding,
     now_ms: i64 = 0,
     model_query_active: bool = false,
+    copy_query_active: bool = false,
     model_picker_stage: picker_state.ModelPickerStage = .model,
     model_completions_loading: bool = false,
     model_completions_failed: bool = false,
@@ -496,9 +542,12 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
+    /// A request waits for the sign-in fx opened for it, or for the person's
+    /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,
+    /// A request waits for the person's answer, which a provider switch
+    /// ends, so the provider picker shows while the turn is active.
+    provider_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
         .available_sources = .empty,
@@ -508,6 +557,7 @@ pub const RenderContext = struct {
     },
     skills_menu: SkillsMenuProjection = .{},
     mcp_host_menu: mcp_host_menu_presentation.Projection = .{},
+    monitor_menu: monitor_menu_presentation.Projection = .{},
     help_menu: HelpMenuProjection = .{},
     settings_menu: SettingsMenuProjection = .{},
     model_menu: ModelMenuProjection = .{},
@@ -528,9 +578,20 @@ pub const RenderContext = struct {
     waiting_note: []const u8 = "",
     /// What MCP has to say, after the notes above on the right.
     mcp_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
-    working_note: []const u8 = "",
+    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
+    hook_status: []const u8 = "",
+    /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
+    trace_status: []const u8 = "",
+    /// A short note that goes away by itself, such as "Copied to clipboard." (`status_note.zig`), shown with the
+    /// other statuses.
+    status_note: []const u8 = "",
+    /// Whether the note says something failed, so it shows in the warning style.
+    status_note_warns: bool = false,
+    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
+    gate_status: []const u8 = "",
+    /// What runs out of sight, such as "1 subagent working · 2 monitors",
+    /// shown on the right after the status above it (`input_presentation.composeHintRow`).
+    background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",
@@ -604,6 +665,14 @@ fn skipBlankLines(message: []const u8, start: usize) usize {
     }
 }
 
+/// The end of `message[start..end]` without the spaces and tabs at its end,
+/// while something is left. A row of only spaces keeps them.
+fn rowEndWithoutBreakSpaces(message: []const u8, start: usize, end: usize) usize {
+    var kept = end;
+    while (kept > start and (message[kept - 1] == ' ' or message[kept - 1] == '\t')) kept -= 1;
+    return if (kept > start) kept else end;
+}
+
 /// Borrows at most `max_message_layout_rows` visible row slices; measurement and
 /// painting share this layout. Blank lines around text take no row, so a preview
 /// never shows an empty row or a lone `…` for them. A message with no text, such
@@ -641,9 +710,13 @@ pub fn steering_message_layout(
             if (cells < layout.content_width) ellipsis_end = offset;
         }
         var end = offset;
+        // A row cut at a space ends at its last word, without the spaces
+        // before the cut.
+        var soft_wrap = false;
         const soft_separator = offset < message.len and (message[offset] == ' ' or message[offset] == '\t');
         if (soft_separator) {
             while (offset < message.len and (message[offset] == ' ' or message[offset] == '\t')) offset += 1;
+            soft_wrap = true;
         }
         const hard_break = offset < message.len and (message[offset] == '\n' or message[offset] == '\r');
         if (hard_break) {
@@ -656,9 +729,11 @@ pub fn steering_message_layout(
                 if (space > start) {
                     end = space;
                     offset = space + 1;
+                    soft_wrap = true;
                 }
             }
         }
+        if (soft_wrap) end = rowEndWithoutBreakSpaces(message, start, end);
         layout.rows[layout.row_count] = message[start..end];
         layout.row_count += 1;
         if (offset == message.len) break;
@@ -671,17 +746,107 @@ pub fn steering_message_layout(
     return layout;
 }
 
+/// How many waiting messages the banner shows, the newest ones. One row
+/// above them counts the rest, so a long list never covers the rows above
+/// it, such as a waiting prompt's card and its notices.
+pub const max_banner_messages: usize = 3;
+
+const BannerMessages = struct {
+    /// The newest messages, oldest first.
+    shown: []const []const u8,
+    /// How many older messages are past `max_banner_messages`.
+    hidden: usize,
+};
+
+fn bannerMessages(messages: []const []const u8) BannerMessages {
+    const shown_count = @min(messages.len, max_banner_messages);
+    return .{ .shown = messages[messages.len - shown_count ..], .hidden = messages.len - shown_count };
+}
+
+/// What the banner paints in its rows: the newest messages that fit and, when any message does not show, one
+/// count row above them that counts every one that does not.
+pub const BannerLayout = struct {
+    /// The number the count row shows, or null when it does not show.
+    hidden_count: ?usize,
+    /// The messages that show, oldest first. The oldest shows only its first `oldest_row_limit` rows.
+    shown: []const []const u8,
+    oldest_row_limit: u16,
+    /// The rows the count row and the messages take.
+    rows: u16,
+};
+
+/// The banner's layout in `row_budget` rows, without the composer gap. The count row shows only with room for a
+/// message row under it.
+pub fn bannerLayout(
+    messages: []const []const u8,
+    width: u16,
+    waits_for_boundary: bool,
+    row_budget: u16,
+) BannerLayout {
+    const banner = bannerMessages(messages);
+    const without_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget);
+    const hides_none = banner.hidden == 0 and without_count.start == 0;
+    if (hides_none or row_budget <= 1) return without_count.layout(banner.shown, null);
+    const under_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget - 1);
+    var layout = under_count.layout(banner.shown, banner.hidden + under_count.start);
+    layout.rows += 1;
+    return layout;
+}
+
+/// The newest of a list of messages that fit in a row budget: `messages[start..]`, the oldest of them cut to
+/// `oldest_row_limit` rows.
+const NewestMessagesFit = struct {
+    start: usize,
+    oldest_row_limit: u16,
+    rows: u16,
+
+    fn layout(fit: NewestMessagesFit, messages: []const []const u8, hidden_count: ?usize) BannerLayout {
+        return .{
+            .hidden_count = hidden_count,
+            .shown = messages[fit.start..],
+            .oldest_row_limit = fit.oldest_row_limit,
+            .rows = fit.rows,
+        };
+    }
+};
+
+fn fitNewestMessages(
+    messages: []const []const u8,
+    width: u16,
+    waits_for_boundary: bool,
+    row_budget: u16,
+) NewestMessagesFit {
+    var fit: NewestMessagesFit = .{ .start = messages.len, .oldest_row_limit = 0, .rows = 0 };
+    while (fit.start > 0 and fit.rows < row_budget) {
+        const message_rows = steering_message_layout(
+            messages[fit.start - 1],
+            width,
+            waits_for_boundary,
+            max_steering_message_rows,
+        ).row_count;
+        fit.start -= 1;
+        fit.oldest_row_limit = @min(message_rows, row_budget - fit.rows);
+        fit.rows += fit.oldest_row_limit;
+    }
+    return fit;
+}
+
+/// Room for the count row's text with any count.
+pub const hidden_count_buf_len = 48;
+
+/// The count row's text, such as `… 61 more queued`. Borrows `buf`.
+pub fn hiddenCountText(buf: *[hidden_count_buf_len]u8, hidden: usize) []const u8 {
+    return std.mem.print(buf, "… {d} more queued", .{hidden}) catch "… more queued";
+}
+
 pub fn steeringBannerRowsForMessages(
     messages: []const []const u8,
     waits_for_boundary: bool,
     width: u16,
 ) u16 {
     if (messages.len == 0 or !waits_for_boundary) return 0;
-    var rows: u16 = 0;
-    for (messages) |message| {
-        rows +|= steering_message_layout(message, width, waits_for_boundary, max_steering_message_rows).row_count;
-    }
-    return rows +| steering_composer_gap_rows;
+    const unbounded_rows = std.math.maxInt(u16);
+    return bannerLayout(messages, width, waits_for_boundary, unbounded_rows).rows +| steering_composer_gap_rows;
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
@@ -710,6 +875,51 @@ test "steering banner reserves message rows and one composer gap" {
     );
 }
 
+test "a long waiting list takes the rows of its newest few messages and one count row" {
+    const many = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten" };
+    // The newest messages, one row each, the count row, and the composer gap.
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 2), steeringBannerRowsForMessages(&many, true, 80));
+    const banner = bannerMessages(&many);
+    try std.testing.expectEqual(@as(usize, many.len - max_banner_messages), banner.hidden);
+    try std.testing.expectEqualStrings("ten", banner.shown[banner.shown.len - 1]);
+    try std.testing.expectEqual(max_banner_messages, banner.shown.len);
+    var buf: [hidden_count_buf_len]u8 = undefined;
+    try std.testing.expectEqualStrings("… 7 more queued", hiddenCountText(&buf, banner.hidden));
+    // A list that fits shows every message and no count row.
+    const few = many[0..max_banner_messages];
+    try std.testing.expectEqual(@as(usize, 0), bannerMessages(few).hidden);
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 1), steeringBannerRowsForMessages(few, true, 80));
+}
+
+test "a banner too short for its newest messages counts every message it hides" {
+    const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
+
+    // The count row and two messages of two rows each: three are hidden, one of them a newest one.
+    const short = bannerLayout(&messages, 60, true, 5);
+    try std.testing.expectEqual(@as(?usize, 3), short.hidden_count);
+    try std.testing.expectEqual(@as(usize, 2), short.shown.len);
+    try std.testing.expectEqualStrings("long-4\nmore", short.shown[0]);
+    try std.testing.expectEqual(@as(u16, 2), short.oldest_row_limit);
+    try std.testing.expectEqual(@as(u16, 5), short.rows);
+
+    // Three messages that do not fit get a count row too.
+    const three = bannerLayout(messages[2..], 60, true, 3);
+    try std.testing.expectEqual(@as(?usize, 2), three.hidden_count);
+    try std.testing.expectEqual(@as(usize, 1), three.shown.len);
+    try std.testing.expectEqual(@as(u16, 3), three.rows);
+
+    // One row leaves no room for a message under a count row.
+    const one_row = bannerLayout(&messages, 60, true, 1);
+    try std.testing.expectEqual(@as(?usize, null), one_row.hidden_count);
+    try std.testing.expectEqualStrings("long-5\nmore", one_row.shown[0]);
+    try std.testing.expectEqual(@as(u16, 1), one_row.oldest_row_limit);
+
+    // With room for all, the row count the footer reserves is the layout's, with the composer gap.
+    const roomy = bannerLayout(&messages, 60, true, std.math.maxInt(u16));
+    try std.testing.expectEqual(@as(?usize, 2), roomy.hidden_count);
+    try std.testing.expectEqual(roomy.rows + steering_composer_gap_rows, steeringBannerRowsForMessages(&messages, true, 60));
+}
+
 test "steering preview layout retains prefix slices at row boundaries" {
     const cases = [_]struct { text: []const u8, width: u16, first: []const u8, second: []const u8, truncated: bool }{
         .{ .text = "first\r\nsecond\nthird", .width = 20, .first = "first", .second = "second", .truncated = true },
@@ -727,6 +937,40 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
+    }
+}
+
+test "steering preview rows never end in the spaces of their wrap point" {
+    const cases = [_]struct { text: []const u8, width: u16, first: []const u8, second: []const u8 }{
+        // The run crosses the cut.
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+        // The run comes before the last space that fits.
+        .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .second = "bbbbbb" },
+        // The run crosses the cut and a line break follows it.
+        .{ .text = "aaaa  \nbbb", .width = 5, .first = "aaaa", .second = "bbb" },
+        // A row of only spaces keeps them, so it still takes its row.
+        .{ .text = "      bbbb", .width = 4, .first = "    ", .second = "bbbb" },
+        // A row that ends at a line break, not at a cut, keeps its spaces.
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .second = "bbb" },
+        // Tabs in the run stay off the row too, before the last space that
+        // fits and across the cut.
+        .{ .text = "aa\t bbbbbb", .width = 6, .first = "aa", .second = "bbbbbb" },
+        .{ .text = "aaaa\t\tbbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+    };
+    for (cases) |case| {
+        const layout = steering_message_layout(case.text, case.width, false, 2);
+        try std.testing.expectEqual(@as(u16, 2), layout.row_count);
+        try std.testing.expectEqualStrings(case.first, layout.rows[0]);
+        try std.testing.expectEqualStrings(case.second, layout.rows[1]);
+    }
+}
+
+test "a one-row steering preview cut at a run of spaces ends at its last word before its ellipsis" {
+    for ([_][]const u8{ "aaaa  bbbb", "aaaa\t\tbbbb" }) |text| {
+        const layout = steering_message_layout(text, 6, false, 1);
+        try std.testing.expectEqual(@as(u16, 1), layout.row_count);
+        try std.testing.expect(layout.truncated);
+        try std.testing.expectEqualStrings("aaaa", layout.rows[0]);
     }
 }
 
@@ -805,7 +1049,7 @@ pub fn activityProjectionRows(projection: ActivityProjection, cols: u16) u16 {
         .turn_thinking => |thinking| if (thinking.tone == .thinking)
             1
         else
-            wrappedStatusRowCount(thinking.label, cols, max_static_status_activity_rows),
+            shimmer_runtime.staticActivityLabelRows(thinking.label, cols, max_static_status_activity_rows),
         .none, .tool_slot => 1,
     };
 }
@@ -818,8 +1062,10 @@ pub fn frameOwnedActivityProjection(
 ) ActivityProjection {
     if (approval != null or ctx.question != null) return .none;
     const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
-    if (compaction == .none and !ctx.stream.active and ctx.pending_prompt_activity) {
-        return .{ .turn_thinking = .{ .label = "• Thinking" } };
+    switch (waitRow(ctx)) {
+        .named => |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms),
+        .grace => return .{ .turn_thinking = .{ .label = activity_status.markedTurnPhaseLabel(.working), .tone = .live } },
+        .none => {},
     }
     switch (ctx.activity) {
         .tool_slot => {},
@@ -842,10 +1088,23 @@ pub fn frameOwnedActivityProjection(
 /// row, so the action at the end of a "needs you" line is never clipped.
 fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) ActivityProjection {
     const short = thinking.short_label orelse return .{ .turn_thinking = thinking };
-    if (cols == 0 or display_width.visibleWidthIgnoringAnsi(thinking.label) <= cols) {
+    // The prefix reads the label only up to its first character past
+    // `cols`, so a long label costs a frame no more than a short one.
+    if (cols == 0 or display_width.prefixByWidthIgnoringAnsi(thinking.label, cols).len == thinking.label.len) {
         return .{ .turn_thinking = thinking };
     }
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
+}
+
+// From #5695's deep review (FXC-3984): no test pinned the status at no
+// columns, where the row draws none of either form, so it keeps the full one.
+test "a status keeps its full label at no columns" {
+    const thinking: ActivityProjection.TurnThinking = .{
+        .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
+        .short_label = "\u{26a0} Blocked \u{b7} Esc",
+        .tone = .danger,
+    };
+    try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(thinking, 0).turn_thinking.label);
 }
 
 test "a status shows its short form only when the row is narrower than its text" {
@@ -866,18 +1125,98 @@ test "a status shows its short form only when the row is narrower than its text"
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
 }
 
-pub fn frameActivityBlink(ctx: RenderContext) ?bool {
+// From #5559's deep review (FXC-3984): the check measured the whole label on
+// every frame, so a long status took longer to fit than a short one.
+test "a status reads its label only up to the columns of its row" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{26a0} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const thinking: ActivityProjection.TurnThinking = .{ .label = label.items, .short_label = "\u{26a0} short", .tone = .danger };
+        const before = display_width.unitReadsForTest();
+        try std.testing.expectEqualStrings("\u{26a0} short", fitStatusLabel(thinking, 40).turn_thinking.label);
+        reads[index] = display_width.unitReadsForTest() - before;
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
+}
+
+/// How the activity row's bullet shows in this frame: on the clock of what
+/// holds the row, or with the animation for a row with no clock.
+pub fn frameActivityBlink(ctx: RenderContext) ActivityBlink {
     if (ctx.compaction.operation) |op| {
         if (op.active() and op.visible(ctx.now_ms)) {
-            return activity_status.activityBlinkVisible(activity_status.compactionClock(op), ctx.now_ms);
+            return clockBlink(activity_status.compactionClock(op), ctx.now_ms);
         }
+    }
+    // The frame that paints a wait is no animation (`waitHoldsRow`), so the
+    // phase it has is the one the last animated row left: a wait's bullet
+    // stays lit through the grace, then blinks on the wait's own clock.
+    switch (waitRow(ctx)) {
+        .none => {},
+        .grace => return .lit,
+        .named => |shown| return .of(waitBulletLit(shown, ctx.now_ms)),
     }
     if (subagentWaitShown(ctx)) {
         // No turn clock while idle: blink on the wait's own clock, so each
         // displayed second is one on/off period.
-        return activity_status.activityBlinkVisible(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
+        return clockBlink(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
     }
-    return activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms);
+    return clockBlink(ctx.stream, ctx.now_ms);
+}
+
+/// The bullet on `clock`'s turn clock, or with the animation when it times
+/// nothing, such as "waiting on N subagents" after a turn that saved no end
+/// time.
+fn clockBlink(clock: StreamState, now_ms: i64) ActivityBlink {
+    const lit = activity_status.activityBlinkVisible(clock, now_ms) orelse return .animation;
+    return .of(lit);
+}
+
+/// A named wait's bullet: on for the first half of each of its seconds. A
+/// clock that has not started at `now_ms`, such as one read across a step
+/// back of the wall clock, keeps it lit.
+fn waitBulletLit(shown: wait.Wait, now_ms: i64) bool {
+    return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, now_ms) orelse true;
+}
+
+/// How the waits take the activity row: by name, with Working while the
+/// oldest has not lasted the grace, or not at all.
+const WaitRow = union(enum) {
+    none,
+    grace,
+    named: wait.Wait,
+};
+
+/// A compaction takes the row first, and a running turn's own status, such
+/// as a retry, says more than its wait. With no turn running, a waiting
+/// prompt's wait takes the row from a status the last turn left. In the
+/// grace, a prompt that waits to start, or a turn that has sent no request
+/// yet, keeps the row with Working, so the first frame after Enter has a word
+/// and never says Thinking before a model runs
+/// (`tests/tla/activity_row/ActivityRow.tla` NoBareDot).
+fn waitRow(ctx: RenderContext) WaitRow {
+    if (ctx.compaction.operation) |op| {
+        if (op.visible(ctx.now_ms)) return .none;
+    }
+    if (ctx.stream.active) {
+        switch (ctx.activity) {
+            .turn_thinking => |thinking| if (thinking.tone != .thinking) return .none,
+            .none, .tool_slot => {},
+        }
+    }
+    if (ctx.shown_wait) |shown| return .{ .named = shown };
+    if (ctx.wait_pending or (!ctx.stream.active and ctx.pending_prompt_activity)) return .grace;
+    return .none;
+}
+
+/// Whether a wait holds the activity row. Such a row changes only on its
+/// beat (`wait.nextChangeMs`), so the frame that paints it is no animation.
+pub fn waitHoldsRow(ctx: RenderContext) bool {
+    return waitRow(ctx) != .none;
 }
 
 /// Whether the activity row is the "waiting on N subagents" one: nothing of
@@ -894,7 +1233,16 @@ fn turnActivityProjection(
 ) ActivityProjection {
     _ = shell;
     if (!ctx.stream.active) {
-        if (!ctx.writing_response and !ctx.completed_assistant_presentation_tail) return .none;
+        if (ctx.completed_assistant_presentation_tail) {
+            var deferred_stream = ctx.stream;
+            deferred_stream.phase = .generating;
+            deferred_stream.last_activity_kind = null;
+            if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
+                return .{ .turn_thinking = .{ .label = label } };
+            }
+            return .{ .turn_thinking = .{ .label = "• Generating" } };
+        }
+        if (!ctx.writing_response) return .none;
         return .{ .turn_thinking = .{
             .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream),
             .tone = .neutral,
@@ -907,7 +1255,7 @@ fn turnActivityProjection(
         return .{ .turn_thinking = .{ .label = label } };
     }
     return .{ .turn_thinking = .{
-        .label = "• Thinking",
+        .label = activity_status.markedTurnPhaseLabel(visible_stream.phase),
     } };
 }
 
@@ -989,20 +1337,19 @@ pub fn activityProjectionLabel(projection: ActivityProjection) ?[]const u8 {
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
     runtime.menu.active = true;
-    runtime.menu.source_filter = .workspace;
+    runtime.menu.source_filter = .fx;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
-    runtime.menu.setQuery("work");
 
-    const projection = skillsMenuProjection(&runtime);
+    const projection = skillsMenuProjection(&runtime, "work");
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, projection.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, projection.source_filter);
     try std.testing.expectEqual(@as(usize, 1), projection.selected_index);
     try std.testing.expectEqual(@as(usize, 1), projection.window_start);
     try std.testing.expectEqualStrings("work", projection.query);
@@ -1014,14 +1361,12 @@ test "skillsMenuProjection hides zero-result mentions and preserves command menu
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
 
-    runtime.openMenuWithQuery(.dollar, .{ .start = 0, .end = "$missing".len }, "missing");
-    try std.testing.expect(!skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = "$missing".len }, "$missing");
+    try std.testing.expect(!skillsMenuProjection(&runtime, "$missing").active);
+    try std.testing.expect(skillsMenuProjection(&runtime, "$man").active);
 
-    runtime.menu.setQuery("man");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
-
-    runtime.openMenuWithQuery(.command, null, "missing");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.command, null, "missing");
+    try std.testing.expect(skillsMenuProjection(&runtime, "missing").active);
 }
 
 test "modelMenuProjection mirrors cache-owned catalog state" {
@@ -1035,35 +1380,10 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
         .failure = .{ .category = .transport, .retryable = true },
     };
 
-    const projection = modelMenuProjection(&cache);
+    const projection = modelMenuProjection(&cache, "");
 
     try std.testing.expectEqual(cache.menu.load_state, projection.load_state);
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);
-}
-
-fn wrappedStatusRowCount(label: []const u8, cols: u16, max_rows: u16) u16 {
-    if (max_rows <= 1 or cols == 0) return 1;
-    if (display_width.visibleWidthIgnoringAnsi(label) <= cols) return 1;
-
-    const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_end = display_width.statusPrefixEnd(label);
-    const prefix_width = display_width.visibleWidthIgnoringAnsi(label[0..prefix_end]);
-    var remaining = label[prefix_end..];
-    var row_count: u16 = 0;
-    var first = true;
-    while (remaining.len > 0 and row_count < max_rows) {
-        const indent_width = if (first) prefix_width else @max(prefix_width, 1);
-        const available = if (safe_cols > indent_width) safe_cols - indent_width else 1;
-        var chunk = display_width.wrapCutIgnoringAnsi(remaining, available);
-        if (chunk.len == 0) {
-            const unit = display_width.displayUnitAt(remaining, 0);
-            chunk = remaining[0..unit.byte_len];
-        }
-        remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
-        row_count += 1;
-        first = false;
-    }
-    return @max(row_count, 1);
 }
 
 pub fn activityFallbackLabel(buf: []u8, projection: ActivityProjection, ctx: RenderContext) []const u8 {
@@ -1094,7 +1414,7 @@ test "frame-owned thinking activity projects the thinking label" {
     var shell = TranscriptRuntime{};
     defer shell.deinit(std.testing.allocator);
     const ctx: RenderContext = .{
-        .stream = .{ .active = true },
+        .stream = .{ .active = true, .phase = .thinking },
         .has_api_key = true,
         .model = "gpt-5.1",
         .shimmer_pos = 0,
@@ -1126,7 +1446,7 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
     };
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
     try std.testing.expect(!ctx.stream.active);
     ctx.activity = .{ .tool_slot = .{ .entry_id = 1, .fallback_label = "reading", .active = true, .kind = .read } };
     try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
@@ -1168,26 +1488,26 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     shell.layout.cols = 0;
     // Without a clock, the frame phase drives the blink.
     ctx.now_ms = 10_000;
-    try std.testing.expectEqual(@as(?bool, null), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.animation, frameActivityBlink(ctx));
     // With a clock, each of its seconds starts with the bullet on.
     ctx.subagent_wait_since_ms = 10_300;
     ctx.now_ms = 10_500;
-    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.now_ms = 10_900;
-    try std.testing.expectEqual(@as(?bool, false), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
     ctx.now_ms = 11_300;
-    try std.testing.expectEqual(@as(?bool, true), frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     ctx.subagent_wait_since_ms = 0;
 
     ctx.pending_prompt_activity = true;
-    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.pending_prompt_activity = false;
 
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 }
 
-test "pending prompt projects thinking before the worker stream starts" {
+test "a pending prompt's activity row says Working before its wait shows and the worker stream starts" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1202,7 +1522,10 @@ test "pending prompt projects thinking before the worker stream starts" {
 
     var label_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&label_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
+        .turn_thinking => |thinking| {
+            try std.testing.expectEqualStrings("• Working", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
+        },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 
@@ -1212,9 +1535,142 @@ test "pending prompt projects thinking before the worker stream starts" {
         .tone = .danger,
     } };
     switch (frameOwnedActivityProjection(&label_buf, &shell, retry_ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+}
+
+test "a waiting prompt's activity row says what it waits for, with its seconds" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .pending_prompt_activity = true,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    var buf: [128]u8 = undefined;
+    const cases = [_]struct { name: wait.Name, label: []const u8 }{
+        .{ .name = .starting_turn, .label = "• Working (2s)" },
+        .{ .name = .reading_keychain, .label = "• Reading saved sign-in (2s)" },
+        .{ .name = .refreshing_sign_in, .label = "• Refreshing sign-in (2s)" },
+        .{ .name = .switching_provider, .label = "• Switching provider (2s)" },
+        .{ .name = .switching_team, .label = "• Switching team (2s)" },
+        .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
+        .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
+        .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
+    };
+    for (cases) |case| {
+        ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };
+        const row = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
+        try std.testing.expectEqualStrings(case.label, row.label);
+        try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    }
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 20_000 - 75 * std.time.ms_per_s };
+    try std.testing.expectEqualStrings("• Loading skills (1m15s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+
+    // The wait's bullet blinks on its own clock, so each of its seconds starts with the bullet on.
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 10_000 };
+    ctx.now_ms = 12_100;
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    ctx.now_ms = 12_600;
+    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
+}
+
+test "a turn that has not sent its first request says Working from its first frame, with its seconds after the grace, and once its request goes out" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
+    var ctx: RenderContext = .{
+        .stream = .{ .active = true, .turn_started_ms = 19_900 },
+        .wait_pending = true,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    // In the grace, the word with no seconds, and a bullet that does not blink yet.
+    const grace = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
+    try std.testing.expectEqualStrings("• Working", grace.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, grace.tone);
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    try std.testing.expect(waitHoldsRow(ctx));
+
+    ctx.wait_pending = false;
+    ctx.shown_wait = .{ .name = .starting_turn, .started_ms = 19_900 };
+    ctx.now_ms = 22_000;
+    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expect(waitHoldsRow(ctx));
+
+    // The request went out: the turn's own row, with the turn's clock.
+    ctx.shown_wait = null;
+    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expect(!waitHoldsRow(ctx));
+}
+
+test "a row a wait holds never leaves its bullet to the animation phase" {
+    // The frame that paints a wait is no animation (`waitHoldsRow`), so the
+    // phase it was given is whatever the last animated row left.
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const base: RenderContext = .{ .stream = .{}, .has_api_key = true, .model = "gpt-5.1", .input = &input };
+    const now_ms: i64 = 20_000;
+    var rows: [6]RenderContext = @splat(base);
+    // The grace of a prompt that waits to start, after an idle subagent wait.
+    rows[0].pending_prompt_activity = true;
+    rows[0].subagent_wait = "• waiting on 1 subagent · ↓ to view";
+    rows[0].subagent_wait_since_ms = now_ms - 2_300;
+    // The grace of a turn that has sent no request yet.
+    rows[1].stream = .{ .active = true, .turn_started_ms = now_ms - 100 };
+    rows[1].wait_pending = true;
+    // A named wait in the first and the second half of one of its seconds,
+    // one whose clock starts after the frame's, and one with no start.
+    for (rows[2..], [_]i64{ now_ms - 2_100, now_ms - 2_600, now_ms + 500, 0 }) |*row, started_ms| {
+        row.pending_prompt_activity = true;
+        row.shown_wait = .{ .name = .loading_skills, .started_ms = started_ms };
+    }
+    const expected = [_]ActivityBlink{ .lit, .lit, .lit, .dark, .lit, .lit };
+    for (rows, expected) |row, blink| {
+        var ctx = row;
+        ctx.now_ms = now_ms;
+        try std.testing.expect(waitHoldsRow(ctx));
+        try std.testing.expectEqual(blink, frameActivityBlink(ctx));
+    }
+}
+
+test "a running turn's own status keeps the row while it waits to start, and a waiting prompt's wait replaces a leftover status" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
+    const retrying: ActivityProjection.TurnThinking = .{ .label = "• Gateway error · retrying (try 2)", .tone = .live };
+    var ctx: RenderContext = .{
+        .stream = .{ .active = true, .turn_started_ms = 10_000 },
+        .activity = .{ .turn_thinking = retrying },
+        .shown_wait = .{ .name = .starting_turn, .started_ms = 18_000 },
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    // The retry's own row says more than the wait, so it stays, and its bullet keeps the turn's clock.
+    try std.testing.expectEqualStrings(retrying.label, frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), frameActivityBlink(ctx));
+    try std.testing.expect(!waitHoldsRow(ctx));
+
+    // No turn runs: the waiting prompt's wait takes the row from a status the last turn left.
+    ctx.stream = .{};
+    ctx.pending_prompt_activity = true;
+    ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 18_000 };
+    try std.testing.expectEqualStrings("• Loading skills (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {
@@ -1233,7 +1689,7 @@ test "frame-owned activity renders the thinking elapsed counter from the frame c
 
     var counter_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&counter_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking (3s)", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (3s)", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 }
@@ -1263,7 +1719,7 @@ test "frame-owned activity keeps active tools out of the turn status row" {
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking", thinking.label);
+            try std.testing.expectEqualStrings("• Working", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1325,6 +1781,7 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
 }
 
 test "minimal connected tool label clips with an ellipsis" {
+    const shared_theme = @import("../../core/shared/theme.zig");
     const alloc = std.testing.allocator;
     const projection: ActivityProjection = .{ .tool_slot = .{
         .entry_id = 123,
@@ -1338,7 +1795,7 @@ test "minimal connected tool label clips with an ellipsis" {
     defer label.deinit(alloc);
     try appendActivityToolLabel(alloc, &label, projection, 24);
 
-    try std.testing.expect(std.mem.startsWith(u8, label.items, "\x1b[38;5;245m└ Running"));
+    try std.testing.expect(std.mem.startsWith(u8, label.items, shared_theme.fx_dark.statusline_style ++ "└ Running"));
     try std.testing.expect(std.mem.find(u8, label.items, "\x1b[1m") == null);
     try std.testing.expect(std.mem.find(u8, label.items, "…") != null);
     try std.testing.expect(std.mem.findScalar(u8, label.items, '\n') == null);
@@ -1355,7 +1812,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1365,7 +1822,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1473,11 +1930,17 @@ test "frame-owned activity shows live streaming token progress" {
     var tail_buf: [256]u8 = undefined;
     switch (frameOwnedActivityProjection(&tail_buf, &shell, tail_ctx, null)) {
         .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("  (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.neutral, thinking.tone);
+            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+
+    var done_ctx = tail_ctx;
+    done_ctx.writing_response = false;
+    done_ctx.completed_assistant_presentation_tail = false;
+    var done_buf: [256]u8 = undefined;
+    try std.testing.expect(frameOwnedActivityProjection(&done_buf, &shell, done_ctx, null) == .none);
 }
 
 test "static turn status reserves wrapped activity rows" {
@@ -1537,7 +2000,7 @@ test "frame-owned activity uses clipped command activity label" {
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking (↑10 ↓20)", thinking.label);
+            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

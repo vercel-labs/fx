@@ -28,6 +28,7 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 
 export const NONE = "none";
@@ -178,65 +179,86 @@ export class World {
       { type: "tool-call", toolCallId: id, toolName: "subagent", input },
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]);
-    this.gateway = startDynamicFakeGateway(async (body: string) => {
-      const users = userTexts(body);
-      if (users.some((user) => user.includes("AM_USER"))) {
-        if ((users.at(-1) ?? "").includes('"child_id"')) return text("am_saw", "AM_MAIN_SAW");
+    try {
+      this.gateway = startDynamicFakeGateway(async (body: string) => {
+        const users = userTexts(body);
+        if (users.some((user) => user.includes("AM_USER"))) {
+          if ((users.at(-1) ?? "").includes('"child_id"')) return text("am_saw", "AM_MAIN_SAW");
+          for (const sub of this.subs) {
+            if (!body.includes(`"am_spawn_${sub}"`)) {
+              return toolCall(`am_spawn_${sub}`, { request: { action: "message", agent: sub, message: `AM_TASK_${sub} wait` } });
+            }
+          }
+          return text("am_ready", "AM_SEEN_i1");
+        }
         for (const sub of this.subs) {
-          if (!body.includes(`"am_spawn_${sub}"`)) {
-            return toolCall(`am_spawn_${sub}`, { request: { action: "message", agent: sub, message: `AM_TASK_${sub} wait` } });
+          if (users.some((user) => user.includes(`AM_TASK_${sub}`))) {
+            await this.holds.get(sub)!.promise;
+            return text(`am_done_${sub}`, `AM_DONE_${sub}`);
           }
         }
-        return text("am_ready", "AM_SEEN_i1");
-      }
-      for (const sub of this.subs) {
-        if (users.some((user) => user.includes(`AM_TASK_${sub}`))) {
-          await this.holds.get(sub)!.promise;
-          return text(`am_done_${sub}`, `AM_DONE_${sub}`);
-        }
-      }
-      return text("am_other", "AM_OTHER");
-    });
-    this.home = evals.createIsolatedTestHome();
-    this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-")));
-    mkdirSync(join(this.home, ".fx"), { recursive: true });
-    this.session = await TmuxSession.create({
-      cmd: binary,
-      cwd: this.workspace,
-      env: {
-        HOME: this.home,
-        AI_GATEWAY_API_KEY: "fake-agents-menu-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: this.tracePath,
-        ...(this.options.instances > 1 ? { FX_TEST_INSTANCES: String(this.options.instances) } : {}),
-      },
-      width: this.options.width ?? 120,
-      height: this.options.height ?? 50,
-    });
-    await this.session.waitForComposer(30_000);
-    if (this.subs.length > 0) {
-      await this.session.sendText("AM_USER start your subagents");
-      await this.session.waitForText("AM_SEEN_i1", 60_000);
+        return text("am_other", "AM_OTHER");
+      });
+      this.home = evals.createIsolatedTestHome();
+      this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-")));
+      mkdirSync(join(this.home, ".fx"), { recursive: true });
+      this.session = await TmuxSession.create({
+        cmd: binary,
+        cwd: this.workspace,
+        env: {
+          HOME: this.home,
+          AI_GATEWAY_API_KEY: "fake-agents-menu-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: this.tracePath,
+          ...(this.options.instances > 1 ? { FX_TEST_INSTANCES: String(this.options.instances) } : {}),
+        },
+        width: this.options.width ?? 120,
+        height: this.options.height ?? 50,
+      });
       await this.session.waitForComposer(30_000);
+      if (this.subs.length > 0) {
+        await this.session.sendText("AM_USER start your subagents");
+        await this.session.waitForText("AM_SEEN_i1", 60_000);
+        await this.session.waitForComposer(30_000);
+      }
+    } catch (err) {
+      await this.stop(true);
+      throw err;
     }
   }
 
-  async stop() {
+  async stop(bodyFailed = false) {
     for (const hold of this.holds.values()) hold.release();
-    try {
-      await this.session?.kill();
-    } finally {
-      this.gateway?.stop();
-      const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-      if (this.home) evals.cleanupIsolatedTestHome(this.home);
-      if (this.workspace) rmSync(this.workspace, { recursive: true, force: true });
-    }
+    const session = this.session;
+    const gateway = this.gateway;
+    const home = this.home;
+    const workspace = this.workspace;
+    this.session = undefined;
+    this.gateway = undefined;
+    this.home = "";
+    this.workspace = "";
+    await runTeardown(
+      [
+        ["session.kill", () => session?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "cleanupIsolatedTestHome",
+          async () => {
+            if (!home) return;
+            const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+            evals.cleanupIsolatedTestHome(home);
+          },
+        ],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 
   private trace(): string[] {

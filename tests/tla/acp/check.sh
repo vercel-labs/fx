@@ -14,12 +14,29 @@
 # Subagent Sessions, likewise not landed. Their Today configs show fx now, and each
 # must fail on the rule it names. The other configs must pass.
 #
+# AcpHistoryPages: paging a long chat's history back from its newest page
+# while fx appends to the log or rewrites it. Its planted bugs must each fail
+# on the rule they name.
+#
+# AcpStopReasons: ACP v1 stop reasons for fx acp, fx's own names for libfx, and
+# a stop reason that agrees with what the next prompt holds, for every cause: a
+# failed turn that fx keeps in its history ends with end_turn, one it leaves out
+# ends with refusal, and a step-limit stop ends with max_turn_requests and keeps
+# its turn.
+# AcpConfigCategories: only the model option has config category `model`.
+# AcpCommandOutput: command progress text stays valid UTF-8 when a chunk ends
+# inside a character. Their fixed configs must pass. The configs with fx's
+# behavior before the fix (Unmapped, StepLimitRefused, KeptRefused, Shared, Raw)
+# and the planted bugs (LibfxMapped, StepLimitDropped, DroppedEnded, SharedTail,
+# NoFlush) must each violate the named invariant.
+#
 # The planted bugs and the runs of the real `fx acp` binary are in
 # ../drivers/acp/:
 #   bun ../drivers/acp/permission_modes/check-spec.ts
 #   bun ../drivers/acp/permission_modes/driver.ts
 #   bun ../drivers/acp/speed/check-spec.ts
 #   bun ../drivers/acp/speed/driver.ts
+#   bun ../drivers/acp/conformance/driver.ts
 #   bun ../drivers/acp/prompt_delivery/check-spec.ts
 #   bun ../drivers/acp/prompt_delivery/driver.ts   # today's fx acp; --model rules fails until the rules land
 #   bun ../drivers/acp/follow/check-spec.ts
@@ -42,14 +59,45 @@ if [ "${1:-}" = "--ci" ]; then
     shift
 fi
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 status=0
 tlc_verdicts "$@" <<'EOF' || status=1
 MCAcpPermissionModes MCAcpPermissionModes -
+# AcpNotices: what a client with and without ACP v1 Session Notices gets for
+# each kind of text fx emits about a turn, and for the text of each cause that
+# ends a turn. MCAcpNotices must pass; Before is fx before the rule, the two
+# Head configs are fx before the turn-failure notice (the provider error exit
+# or the response-language exit still sends a system notice), and the other
+# seven are planted bugs, each caught by the invariant named.
+# ../drivers/acp/notices/driver.ts runs the real fx acp.
+AcpNotices MCAcpNotices -
+AcpNotices MCAcpNoticesBefore OperationalAsNotice
+AcpNotices MCAcpNoticesHeadProviderError NoTurnEndingNotice
+AcpNotices MCAcpNoticesHeadLanguage NoTurnEndingNotice
+AcpNotices MCAcpNoticesFailureNotice FailureReportIsMessage
+AcpNotices MCAcpNoticesSavedReplyNotice ConversationStaysMessages
+AcpNotices MCAcpNoticesFragmentNotice OneNoticePerMessage
+AcpNotices MCAcpNoticesPlainNotice NoticeNeedsCapability
+AcpNotices MCAcpNoticesNoRotate AssistantSplit
+AcpNotices MCAcpNoticesLibfxContextText LibfxShowsNoContext
+AcpNotices MCAcpNoticesLibfxHidesSession LibfxOtherwisePlain
 MCAcpSpeed MCAcpSpeed -
+AcpStopReasons MCAcpStopReasons -
+AcpStopReasons MCAcpStopReasonsUnmapped AcpStopReasonValid
+AcpStopReasons MCAcpStopReasonsLibfxMapped LibfxKeepsNames
+AcpStopReasons MCAcpStopReasonsStepLimitRefused RefusalLeavesTurnOut
+AcpStopReasons MCAcpStopReasonsStepLimitDropped TurnLimitKeepsTurn
+AcpStopReasons MCAcpStopReasonsKeptRefused RefusalLeavesTurnOut
+AcpStopReasons MCAcpStopReasonsDroppedEnded DroppedTurnRefuses
+AcpConfigCategories MCAcpConfigCategories -
+AcpConfigCategories MCAcpConfigCategoriesShared ModelPickerFirst
+AcpCommandOutput MCAcpCommandOutput -
+AcpCommandOutput MCAcpCommandOutputRaw ProgressValidUtf8
+AcpCommandOutput MCAcpCommandOutputSharedTail NothingLost
+AcpCommandOutput MCAcpCommandOutputNoFlush NothingLost
 MCAcpPromptDelivery MCAcpPromptDelivery -
 MCAcpPromptDelivery MCAcpPromptDeliveryRefusals -
 MCAcpPromptDelivery AcpPromptDeliveryToday-interrupt NoSteerWaitsOnReply
@@ -77,6 +125,14 @@ MCAcpSharedSession AcpSharedSessionToday-clients RosterCurrent
 MCAcpSharedSession AcpSharedSessionToday-cancel CancelStops
 MCAcpSharedSession AcpSharedSessionToday-stop StopEffect
 MCAcpSubagents MCAcpSubagents -
+# AcpHistoryPages: a client pages a long chat's history back from its newest
+# page while fx appends to the log or rewrites it. MCAcpHistoryPages must
+# pass; the four planted bugs must each be caught by the rule named.
+AcpHistoryPages MCAcpHistoryPages -
+AcpHistoryPages MCAcpHistoryPagesNoSeqCheck PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesAnyStart PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesPartPlusOne PagesAreTheReplay
+AcpHistoryPages MCAcpHistoryPagesCutLost TopIsWhole
 MCAcpSubagents AcpSubagentsToday-ids WorkReachesClient
 MCAcpSubagents AcpSubagentsToday-replay ReplayComplete
 MCAcpSubagents AcpSubagentsToday-stop ParentStopStopsChildren

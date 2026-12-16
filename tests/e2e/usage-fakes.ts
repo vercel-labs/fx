@@ -3,6 +3,7 @@
 // AI Gateway's /v1/report, the Vercel usage-report budget, ChatGPT's Codex
 // usage, and the Grok CLI proxy. Every name and token here is synthetic.
 
+import { generateKeyPairSync } from "crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -25,6 +26,8 @@ export type UsageRequest = {
   team: string | null;
   chatgptAccount: string | null;
   grokUser: string | null;
+  dpop: string | null;
+  apiKey: string | null;
 };
 
 type Answer = object | Response;
@@ -35,6 +38,7 @@ export type UsageFakeOptions = {
   budget?: Answer;
   codex?: { usage?: Answer; profile?: Answer; breakdown?: Answer };
   grok?: { billing?: Answer; settings?: Answer };
+  google?: { usage?: Answer | (() => Answer | Promise<Answer>) };
 };
 
 export function usageFake(options: UsageFakeOptions = {}) {
@@ -61,6 +65,10 @@ export function usageFake(options: UsageFakeOptions = {}) {
         reply(options.codex?.breakdown),
       "/billing": () => reply(options.grok?.billing),
       "/settings": () => reply(options.grok?.settings),
+      "/v1alpha:getUsagePerUserQuota": async () => {
+        const answer = options.google?.usage;
+        return reply(typeof answer === "function" ? await answer() : answer);
+      },
     };
     const route = routes[url.pathname];
     if (!route) return null;
@@ -71,6 +79,8 @@ export function usageFake(options: UsageFakeOptions = {}) {
       team: request.headers.get("x-vercel-ai-gateway-team"),
       chatgptAccount: request.headers.get("chatgpt-account-id"),
       grokUser: request.headers.get("x-userid"),
+      dpop: request.headers.get("dpop"),
+      apiKey: request.headers.get("x-goog-api-key"),
     });
     return route();
   };
@@ -94,6 +104,7 @@ export function usageEnv(baseUrl: string, clockFile: string) {
     FX_GATEWAY_BASE_URL: baseUrl,
     FX_TEST_CHATGPT_ORIGIN: baseUrl,
     FX_TEST_GROK_ORIGIN: baseUrl,
+    FX_TEST_GEMINI_BASE_URL: baseUrl,
     FX_TEST_USAGE_CLOCK_FILE: clockFile,
     FX_DISABLE_KEYCHAIN: "1",
   };
@@ -137,6 +148,32 @@ export function writeGrokLogin(home: string, accountId = "acct_grok_e2e"): void 
     refresh_token: "grok-refresh",
     expires_at_ms: Date.now() + 60 * 60 * 1000,
     account_id: accountId,
+  });
+}
+
+export function writeGoogleLogin(
+  home: string,
+  accountSub = "acct_google_e2e",
+  accessToken = "ya29.google-e2e",
+): void {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const nowS = Math.floor(Date.now() / 1000);
+  writePrivate(home, "google-auth.json", {
+    schema_version: 1,
+    active_account_sub: accountSub,
+    accounts: {
+      [accountSub]: {
+        subject: accountSub,
+        email: `${accountSub}@example.com`,
+        client_id: "test-google-client-id",
+        refresh_token: "1//google-refresh-e2e",
+        refresh_token_expires_at_s: nowS + 86400,
+        access_token: accessToken,
+        access_token_expires_at_s: nowS + 3600,
+        dpop_private_key: privateKey.export({ format: "jwk" }).d,
+        granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+      },
+    },
   });
 }
 
@@ -232,5 +269,17 @@ export function grokSettingsBody() {
     subscription_tier: "supergrok_heavy",
     subscription_tier_display: "SuperGrok Heavy",
     on_demand_enabled: true,
+  };
+}
+
+export function googleUsageBody(nowMs = USAGE_NOW_MS) {
+  const resetTime = new Date(nowMs + 19 * DAY_MS + 16 * 60 * 60 * 1000).toISOString().replace(".000Z", "Z");
+  return {
+    remainingPercentage: 94.9,
+    resetTime,
+    modelUsages: [
+      { modelId: "gemini-4-hydrogen", usedPercentage: 30.0 },
+      { modelId: "gemini-4-neon", usedPercentage: 70.0 },
+    ],
   };
 }

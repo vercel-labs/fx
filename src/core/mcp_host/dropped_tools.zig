@@ -11,9 +11,10 @@
 //! `repeated_name`. A list from an owner that predates `judge` can hold a refused tool: `reading` and `copyTools` still
 //! refuse it.
 //!
-//! One skip is not counted. `Catalog.build` also leaves out a tool whose name no longer fits the session's full alias
-//! registry (`McpToolNameLimitExceeded`, 65,536 names): that needs the session's name registry, which the runtime that
-//! counts does not have, so it is only traced.
+//! Two skips are not counted. `Catalog.build` also leaves out a tool whose name no longer fits the session's full alias
+//! registry (`McpToolNameLimitExceeded`, 65,536 names), and one whose name would be another tool's or a built-in's
+//! (`McpToolNameTaken`): those need the session's name registry, which the runtime that counts does not have, so they
+//! are traced, and the second is also told once to the person (`Notice.tool_left_out`).
 
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");

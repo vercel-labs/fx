@@ -15,7 +15,12 @@ const provider_set = @import("core/gateway/provider_set.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const host = @import("core/hosts/host.zig");
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
+const js_host_session_store = @import("core/session/js_host_session_store.zig");
+const js_host_journal = @import("core/hosts/js_host_journal.zig");
+const session_sink = @import("core/session/session_sink.zig");
 const io_mod = @import("core/shared/io.zig");
+const types = @import("core/shared/types.zig");
+const config_runtime = @import("core/config/config_runtime.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -52,6 +57,20 @@ pub fn main(init: std.process.Init) !void {
         providers.configured_fn = host_chat_completions.bundle;
         providers.configured_context = &custom_context.?;
     }
+    const provider_override = try providerOverrideFromEnv(config_runtime.providerEnvOverride(), if (custom_context) |*context| context else null);
+    const google_plan = try googlePlanOverrideFromEnv(io_mod.getenv("FX_GOOGLE_PLAN"), provider_override);
+    var google_context = host_google_gemini.Context{
+        .transport = js_host_stream_provider.transport,
+        .route = if (google_plan orelse false) .plan else .api_key,
+    };
+    providers.google.agent_stream = host_google_gemini.provider(&google_context);
+    // The CLI's reader, which startup refuses an invalid value of, as it
+    // refuses an FX_PROVIDER this core does not know.
+    const ultrafast_override: ?bool = switch (config_runtime.ultrafastModeEnvOverride()) {
+        .value => |enabled| enabled,
+        .unset => null,
+        .invalid => return types.RefusedEnvOverride.ultrafast_mode.startupError(),
+    };
     try acp_server.run(alloc, .{
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = agent_steps.default_max_agent_steps,
@@ -73,16 +92,19 @@ pub fn main(init: std.process.Init) !void {
         .context_registry = .{ .default_provider = context_contract.empty_provider },
         .mode_registry = builtin_modes.registry,
         .credential_override = io_mod.getenv("AI_GATEWAY_API_KEY"),
-        .provider_override = try providerOverrideFromEnv(io_mod.getenv("FX_PROVIDER"), if (custom_context) |*context| context else null),
+        // The CLI's readers: trimmed, and a blank value is unset.
+        .provider_override = provider_override,
         // The JS host adds provider credentials at its fetch edge.
         .provider_auth_mode = .host_managed,
         .configured_providers_json = configured_providers,
-        .model_override = io_mod.getenv("FX_MODEL"),
+        .model_override = config_runtime.modelEnvOverride(),
         .effort_override = io_mod.getenv("FX_EFFORT"),
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
-        .ultrafast_override = fastOverrideFromEnv(io_mod.getenv("FX_ULTRAFAST")),
+        .ultrafast_override = ultrafast_override,
         .workspace_root_override = "/",
         .host_attachments = js_host_attachments.store,
+        .snapshot_door = session_sink.snapshotDoor(&js_host_session_store.wire),
+        .journal_flush = js_host_journal.flush,
     });
 }
 
@@ -94,11 +116,10 @@ const js_host_gateway_provider = gateway_provider.Provider{
 const codex_context = host_openai_codex.Context{ .transport = js_host_stream_provider.transport };
 // Mutable: it remembers the Grok client version between requests.
 var grok_context = host_xai_grok.Context{ .transport = js_host_stream_provider.transport };
-const google_context = host_google_gemini.Context{ .transport = js_host_stream_provider.transport };
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
-        .capabilities = .{ .gateway_prompt_caching = true, .declares_effort_levels = true },
+        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,
@@ -123,13 +144,27 @@ const js_host_provider_set = set: {
     providers.google = .{
         .capabilities = google_gemini.bundle_capabilities,
         .presentation = provider_catalog.find(.google),
-        .agent_stream = host_google_gemini.provider(@constCast(&google_context)),
         .model_catalog = host_google_gemini.model_catalog_provider,
     };
     break :set providers;
 };
 
-/// libfx engines run Gateway, Codex, Grok, Google, or the configured provider, bound to
+/// Explicit Google plan route selection for libfx WebAssembly hosts. Fails
+/// closed on an invalid value or when paired with another provider.
+fn googlePlanOverrideFromEnv(
+    value: ?[]const u8,
+    provider: ?model_provider.ProviderId,
+) error{InvalidGooglePlan}!?bool {
+    const raw = value orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const enabled = types.parseEnvBool(trimmed) orelse return error.InvalidGooglePlan;
+    const is_google = if (provider) |selected| selected == .google else false;
+    if (!is_google) return error.InvalidGooglePlan;
+    return enabled;
+}
+
+/// libfx engines run Gateway, Google, Codex, Grok, or the configured provider, bound to
 /// its definition so saved sessions record it. Null keeps the startup provider.
 fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_completions.Context) error{InvalidProvider}!?model_provider.ProviderId {
     const raw = value orelse return null;
@@ -186,11 +221,10 @@ fn fetchCredits(
     return .{};
 }
 
-/// Parses an FX_FAST or FX_ULTRAFAST host toggle: "true"/"1" enable the
-/// lane, "false"/"0" disable it, and anything else leaves the default in place.
+/// Reads the FX_FAST host toggle with the CLI's words (`types.parseEnvBool`).
+/// Blank text and any other text leave the default in place: the SDK writes
+/// only "true" or "false".
 fn fastOverrideFromEnv(value: ?[]const u8) ?bool {
     const raw = value orelse return null;
-    if (std.ascii.eqlIgnoreCase(raw, "true") or std.mem.eql(u8, raw, "1")) return true;
-    if (std.ascii.eqlIgnoreCase(raw, "false") or std.mem.eql(u8, raw, "0")) return false;
-    return null;
+    return types.parseEnvBool(std.mem.trim(u8, raw, " \t\r\n"));
 }

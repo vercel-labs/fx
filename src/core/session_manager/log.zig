@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
+const testing_corpus = @import("testing_corpus.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -27,11 +28,32 @@ const crc_field = ",\"crc\":\"";
 /// `,"crc":"` plus 8 hex digits plus `"}` plus the newline.
 const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 
-/// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), the same values
-/// as `std.hash.crc.Crc32Iscsi`, computed eight bytes per step with eight
-/// tables instead of one byte per step ("slicing by 8"). Every line of a
-/// resume and every page read is checked, so this is on the hot path.
+/// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), matching
+/// `std.hash.crc.@"CRC-32/ISCSI"`. Uses ARMv8 `crc32cx`/`crc32cb` instructions on
+/// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
+/// 8") on other targets. Every line of a resume and every page read is
+/// checked, so this is on the hot path.
 pub fn crc32c(bytes: []const u8) u32 {
+    if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
+        var c: u32 = 0xFFFF_FFFF;
+        var i: usize = 0;
+        while (i + 8 <= bytes.len) : (i += 8) {
+            const word = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            c = asm ("crc32cx %[out:w], %[in:w], %[w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [w] "r" (word),
+            );
+        }
+        for (bytes[i..]) |byte| {
+            c = asm ("crc32cb %[out:w], %[in:w], %[b:w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [b] "r" (@as(u32, byte)),
+            );
+        }
+        return ~c;
+    }
     const t = &crc_tables;
     var c: u32 = 0xFFFF_FFFF;
     var i: usize = 0;
@@ -74,6 +96,7 @@ pub const FrameError = error{ OutOfMemory, TooLarge };
 pub fn appendLine(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    v: u32,
     seq: u64,
     ts_ms: u64,
     kind: schema.Kind,
@@ -82,8 +105,23 @@ pub fn appendLine(
     std.debug.assert(body.len == 0 or body[0] == ',');
     const start = out.items.len;
     errdefer out.shrinkRetainingCapacity(start);
-    try schema.appendHeader(gpa, out, seq, ts_ms, kind);
+    try schema.appendHeader(gpa, out, v, seq, ts_ms, kind);
     try out.appendSlice(gpa, body);
+    try sealFrame(gpa, out, start);
+}
+
+/// Appends `line`, a complete line, with format version `v` in its header and
+/// its checksum computed again. Every other byte stays as it was.
+/// On error, `out` is left as it was.
+pub fn appendWithVersion(gpa: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, v: u32) (FrameError || error{BadLine})!void {
+    const header = try checkLine(line);
+    const payload = line[0 .. line.len - crc_suffix_len];
+    const after_version = std.mem.findScalar(u8, payload, ',') orelse return error.BadLine;
+    std.debug.assert(after_version < header.len);
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    try out.print(gpa, "{{\"v\":{d}", .{v});
+    try out.appendSlice(gpa, payload[after_version..]);
     try sealFrame(gpa, out, start);
 }
 
@@ -147,7 +185,7 @@ fn parseHex32(digits: *const [8]u8) ?u32 {
 // ---------------------------------------------------------------------------
 // Pure core: scanning
 
-pub const Verdict = union(enum) {
+const Verdict = union(enum) {
     /// Every line is good and the file ends with a newline.
     clean,
     /// The final line is incomplete or fails a check. It never counted:
@@ -163,7 +201,7 @@ pub const Verdict = union(enum) {
 /// Feed complete lines in file order, then `finish` with the length of any
 /// bytes after the last newline. This is the one place that decides torn
 /// versus corrupt.
-pub const Scanner = struct {
+const Scanner = struct {
     /// Expected seq of the next line; null until the first good line when
     /// the scan starts in the middle of a file.
     next_seq: ?u64,
@@ -172,16 +210,19 @@ pub const Scanner = struct {
     /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
     good_lines: u64 = 0,
+    /// The newest version this reader understands; a test sets an older
+    /// one to read as an older fx does.
+    known_version: u32 = schema.version,
     /// A complete line that failed its checks: torn if nothing follows it.
     suspect: ?u64 = null,
     stopped: ?Verdict = null,
 
-    pub fn init(offset: u64, next_seq: ?u64) Scanner {
+    fn init(offset: u64, next_seq: ?u64) Scanner {
         return .{ .next_seq = next_seq, .good_end = offset };
     }
 
     /// Returns false once a verdict is reached; later lines are ignored.
-    pub fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
+    fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
         if (sc.stopped != null) return false;
         if (sc.suspect) |at| {
             sc.stopped = .{ .corrupt = .{ .at = at } };
@@ -191,7 +232,7 @@ pub const Scanner = struct {
             sc.suspect = offset;
             return true;
         };
-        if (header.v > schema.version) {
+        if (header.v > sc.known_version) {
             sc.stopped = .{ .newer_version = .{ .at = offset, .v = header.v } };
             return false;
         }
@@ -206,7 +247,7 @@ pub const Scanner = struct {
         return true;
     }
 
-    pub fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
+    fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
         if (sc.stopped) |verdict| return verdict;
         if (sc.suspect) |at| {
             return if (trailing_bytes == 0) .{ .torn = .{ .cut_at = at } } else .{ .corrupt = .{ .at = at } };
@@ -217,7 +258,7 @@ pub const Scanner = struct {
 };
 
 /// Pure: scans a whole byte range that starts at a line boundary.
-pub fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
+fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
     var sc: Scanner = .init(base_offset, next_seq);
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| {
@@ -231,23 +272,32 @@ pub fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { s
 // ---------------------------------------------------------------------------
 // Effectful shell: the log
 
-pub const Status = enum { open, writing, down };
+const Status = enum { open, writing, down };
 
-/// Test hooks, compiled only with `-Dhooks=true`.
+/// Test hooks, compiled only with `-Dhooks=true`. Kept `pub` for the
+/// standalone trace driver and crash matrix outside this repo
+/// (`tests/tla/session_manager/trace/README.md`).
 pub const Hook = if (hooks) struct {
     tracer: ?*trace.SessionLogTracer = null,
     planted: trace.Planted = .none,
 } else struct {};
 
-pub const OpenError = storage.Error || error{OutOfMemory};
+const OpenError = storage.Error || error{OutOfMemory};
 pub const AppendError = storage.Error || error{NotWritable};
 
-pub const Opened = struct {
+const Opened = struct {
     log: Log,
     verdict: Verdict,
     /// Bytes cut from a torn tail, when a writable open cut one.
     cut_bytes: u64,
 };
+
+/// Bytes a log keeps held past each append, more than a `turn_cancelling`
+/// line takes, so the open turn's mark lands on a full disk (D117).
+pub const reserve_bytes = 4096;
+/// How much more a log asks to hold at a time, so most appends ask for
+/// nothing (`tests/tla/turn_cancel/design/SPACE.md`).
+const reserve_step = 64 * 1024;
 
 pub const Log = struct {
     s: storage.Storage,
@@ -262,6 +312,25 @@ pub const Log = struct {
     synced_lines: u64,
     status: Status,
     hook: Hook = .{},
+    /// How far the blocks this log holds past `end` are known to reach: an
+    /// append first makes sure of `reserve_bytes` past its own end, so the
+    /// open turn's cancel mark fits there on a full disk (D117). 0 until the
+    /// first reserve.
+    reserved_end: u64 = 0,
+    /// False once the file system turned a reserve down for any reason but
+    /// space: the log then writes as it did before D117.
+    reserving: bool = true,
+
+    /// What an append may take of the reserve.
+    pub const Room = enum {
+        /// Keeps `reserve_bytes` past the batch: refused when the disk
+        /// cannot hold them.
+        keep_reserve,
+        /// The open turn's cancel mark: lands in the reserve when the disk
+        /// cannot hold more (`tests/tla/turn_cancel/TurnCancel.tla`
+        /// MarkDisk).
+        may_use_reserve,
+    };
 
     /// Creates an empty log. Nothing is synced until the caller syncs.
     pub fn create(s: storage.Storage, dir: storage.Dir, name: []const u8, hook: Hook) storage.Error!Log {
@@ -323,10 +392,16 @@ pub const Log = struct {
     /// Appends a batch of complete lines framed by `appendLine`, with seqs
     /// starting at `next_seq`. Release builds write the batch with one call.
     /// A failed write leaves the log down: the next open repairs the tail.
-    pub fn append(log: *Log, batch: []const u8, line_count: u64) AppendError!void {
+    /// A batch the disk has no room for is refused with `NoSpace` before
+    /// it touches the file, and the log stays open (D117).
+    pub fn append(log: *Log, batch: []const u8, line_count: u64, room: Room) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
+        // The batch's last seq is `next_seq - 1`, so a sum that fits keeps
+        // it at most `schema.max_seq`: past it, a reader would refuse the log.
+        const next_seq = std.math.add(u64, log.next_seq, line_count) catch return error.NotWritable;
         std.debug.assert(batch.len > 0 and batch[batch.len - 1] == '\n');
         if (builtin.optimize.runtimeSafety()) std.debug.assert(log.seqsMatch(batch, line_count));
+        try log.makeRoom(batch.len, room);
         const traced = if (hooks) log.hook.tracer != null else false;
         if (traced) {
             try log.appendTraced(batch);
@@ -337,10 +412,64 @@ pub const Log = struct {
             };
         }
         log.end += batch.len;
-        log.next_seq += line_count;
+        log.next_seq = next_seq;
     }
 
-    /// A durability point: every line appended so far survives a crash.
+    /// After a failed `append`: cuts the file back to the log's end, where the
+    /// batch began, so no torn bytes stay for the next line to land before,
+    /// and opens the log again. False, with the log still down, when the cut
+    /// fails too (D114, D123).
+    pub fn cutBack(log: *Log) bool {
+        if (log.status != .down) return false;
+        log.s.setLength(log.file, log.end) catch return false;
+        // The cut freed every block past the end, the reserve's too.
+        log.reserved_end = log.end;
+        log.status = .open;
+        return true;
+    }
+
+    /// Gives back the blocks held past the end once the session is done
+    /// with the log: a cut to the log's own length frees them, so a closed
+    /// log holds no reserve (D117). A log with torn bytes past its end keeps
+    /// them for the next open to repair. Best effort: a failed cut leaves
+    /// the reserve held, which no reader sees.
+    pub fn releaseReserve(log: *Log) void {
+        if (log.status != .open or log.access != .read_write or log.reserved_end <= log.end) return;
+        log.s.setLength(log.file, log.end) catch return;
+        log.reserved_end = log.end;
+    }
+
+    /// Makes sure the file holds the blocks for `len` more bytes and
+    /// `reserve_bytes` past them, asking for them a step at a time, so most
+    /// appends ask for nothing. When the disk cannot hold them, a lone
+    /// cancel mark still lands in the reserve if it fits there, and any
+    /// other batch is refused with `NoSpace` before it touches the file
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` WriteDisk, MarkDisk).
+    fn makeRoom(log: *Log, len: usize, room: Room) AppendError!void {
+        if (!log.reserving) return;
+        const batch_end = std.math.add(u64, log.end, len) catch return error.TooBig;
+        const need = std.math.add(u64, batch_end, reserve_bytes) catch return error.TooBig;
+        if (need <= log.reserved_end) return;
+        const target = std.mem.alignForward(u64, need, reserve_step);
+        const reserved = log.s.reserve(log.file, log.end, target - log.end) catch |err| switch (err) {
+            error.NoSpace => {
+                if (room == .may_use_reserve and batch_end <= log.reserved_end) return;
+                return error.NoSpace;
+            },
+            else => {
+                log.reserving = false;
+                return;
+            },
+        };
+        switch (reserved) {
+            .reserved => log.reserved_end = target,
+            .unsupported => log.reserving = false,
+        }
+    }
+
+    /// A durability point: every line appended so far survives a crash. Kept
+    /// `pub` for the standalone trace driver (`SessionLog.tla` `Fsync`,
+    /// `tests/tla/session_manager/trace/README.md`).
     pub fn sync(log: *Log) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         log.s.sync(log.file) catch |err| {
@@ -663,7 +792,7 @@ const testing = std.testing;
 const Fault = storage.Fault;
 
 fn frameOne(out: *std.ArrayList(u8), seq: u64, kind: schema.Kind, body: []const u8) !void {
-    try appendLine(testing.allocator, out, seq, 1000 + seq, kind, body);
+    try appendLine(testing.allocator, out, schema.first_version, seq, 1000 + seq, kind, body);
 }
 
 fn validLog(out: *std.ArrayList(u8), lines: u64) !void {
@@ -711,7 +840,7 @@ test "a line over the cap is refused when framed" {
     defer testing.allocator.free(big);
     @memset(big, 'a');
     big[0] = ',';
-    try testing.expectError(error.TooLarge, appendLine(testing.allocator, &out, 1, 0, .item, big));
+    try testing.expectError(error.TooLarge, appendLine(testing.allocator, &out, schema.first_version, 1, 0, .item, big));
     try testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
@@ -754,6 +883,62 @@ test "scanner verdicts" {
     try testing.expect(scanBytes(gap.items, 0, 1).verdict == .corrupt);
 }
 
+/// The verdict on the last lines of `bytes` from a reader that knows only
+/// format version `known`, as `inspectTail` reads them.
+fn tailVerdict(bytes: []const u8, known: u32) Verdict {
+    var newlines: usize = 0;
+    var skip: usize = 0;
+    var i = bytes.len;
+    while (i > 0) {
+        i -= 1;
+        if (bytes[i] != '\n') continue;
+        newlines += 1;
+        if (newlines == 3) {
+            skip = i + 1;
+            break;
+        }
+    }
+    var sc: Scanner = .init(skip, null);
+    sc.known_version = known;
+    var at = skip;
+    while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+        if (!sc.line(bytes[at .. nl + 1], at)) break;
+    }
+    return sc.finish(0);
+}
+
+test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (R3.5)" {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    try validLog(&bytes, 2);
+    try appendLine(testing.allocator, &bytes, 2, 3, 1003, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(scanBytes(bytes.items, 0, 1).verdict == .clean);
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .newer_version);
+    try frameOne(&bytes, 4, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .newer_version);
+    try frameOne(&bytes, 5, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .clean);
+    try testing.expect(scanBytes(bytes.items, 0, 1).verdict == .clean);
+}
+
+test "a line framed again with another version keeps every other byte and a valid checksum" {
+    var raised: std.ArrayList(u8) = .empty;
+    defer raised.deinit(testing.allocator);
+    try appendLine(testing.allocator, &raised, 2, 7, 1007, .compacted, ",\"data\":{\"summary\":\"s\"}");
+    var first: std.ArrayList(u8) = .empty;
+    defer first.deinit(testing.allocator);
+    try appendLine(testing.allocator, &first, schema.first_version, 7, 1007, .compacted, ",\"data\":{\"summary\":\"s\"}");
+    var framed: std.ArrayList(u8) = .empty;
+    defer framed.deinit(testing.allocator);
+    try appendWithVersion(testing.allocator, &framed, raised.items, schema.first_version);
+    try testing.expectEqualStrings(first.items, framed.items);
+    const header = try checkLine(framed.items);
+    try testing.expectEqual(schema.first_version, header.v);
+    raised.items[raised.items.len - 4] ^= 1;
+    try testing.expectError(error.BadLine, appendWithVersion(testing.allocator, &framed, raised.items, schema.first_version));
+    try testing.expectEqualStrings(first.items, framed.items);
+}
+
 test "any prefix of a valid log scans to its last complete line" {
     var good: std.ArrayList(u8) = .empty;
     defer good.deinit(testing.allocator);
@@ -776,8 +961,15 @@ test "scanning never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzScan, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_log_scan.*) });
 }
 
+test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_log_scan, log_scan_buffer_bytes);
+}
+
+/// The most bytes of log bytes `fuzzScan` reads. A longer one reads as empty.
+const log_scan_buffer_bytes = 512;
+
 fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [log_scan_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const result = scanBytes(buffer[0..len], 0, 1);
     try testing.expect(result.scanner.good_end <= len);
@@ -816,7 +1008,31 @@ fn appendItems(log: *Log, count: u64) !void {
     defer batch.deinit(testing.allocator);
     var i: u64 = 0;
     while (i < count) : (i += 1) try frameOne(&batch, log.next_seq + i, .item, ",\"turn\":1");
-    try log.append(batch.items, count);
+    try log.append(batch.items, count, .keep_reserve);
+}
+
+test "append refuses a line past the largest seq a reader accepts, and does not crash (R3.1)" {
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    log.next_seq = schema.max_seq;
+    // Framed with a fixed time: `frameOne` derives the time from the seq.
+    const Items = struct {
+        fn append(l: *Log, count: u64) !void {
+            var batch: std.ArrayList(u8) = .empty;
+            defer batch.deinit(testing.allocator);
+            var i: u64 = 0;
+            while (i < count) : (i += 1) try appendLine(testing.allocator, &batch, schema.first_version, l.next_seq +| i, 1000, .item, ",\"turn\":1");
+            try l.append(batch.items, count, .keep_reserve);
+        }
+    };
+    try testing.expectError(error.NotWritable, Items.append(&log, 2));
+    try Items.append(&log, 1);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), log.next_seq);
+    try testing.expectError(error.NotWritable, Items.append(&log, 1));
+    try log.sync();
 }
 
 test "append, sync and reopen continue the seq" {
@@ -834,6 +1050,125 @@ test "append, sync and reopen continue the seq" {
     try appendItems(&opened.log, 2);
     try opened.log.sync();
     try testing.expectEqual(@as(u64, 5), opened.log.lineCount());
+}
+
+/// Frames one item line of exactly `len` bytes, padded in its data.
+fn frameSized(out: *std.ArrayList(u8), seq: u64, len: usize) !void {
+    const gpa = testing.allocator;
+    const prefix = ",\"turn\":1,\"data\":\"";
+    var probe: std.ArrayList(u8) = .empty;
+    defer probe.deinit(gpa);
+    try frameOne(&probe, seq, .item, prefix ++ "\"");
+    std.debug.assert(len >= probe.items.len);
+    const pad = len - probe.items.len;
+    const body = try gpa.alloc(u8, prefix.len + pad + 1);
+    defer gpa.free(body);
+    @memcpy(body[0..prefix.len], prefix);
+    @memset(body[prefix.len .. prefix.len + pad], 'x');
+    body[body.len - 1] = '"';
+    const start = out.items.len;
+    try frameOne(out, seq, .item, body);
+    try testing.expectEqual(len, out.items.len - start);
+}
+
+test "on a full disk, a log refuses a batch that would reach into its reserve before the batch touches the file, and a lone cancel mark lands there, once (D117)" {
+    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    try appendItems(&log, 1);
+    try log.sync();
+    try testing.expect(log.reserved_end >= log.end + reserve_bytes);
+    t.fault.disk_full = true;
+
+    // One byte into the reserve: refused, and the file and the log are as
+    // they were (`tests/tla/turn_cancel/TurnCancel.tla` WriteDisk).
+    var batch: std.ArrayList(u8) = .empty;
+    defer batch.deinit(testing.allocator);
+    const end = log.end;
+    try frameSized(&batch, log.next_seq, @intCast(log.reserved_end - end - reserve_bytes + 1));
+    try testing.expectError(error.NoSpace, log.append(batch.items, 1, .keep_reserve));
+    try testing.expectEqual(Status.open, log.status);
+    try testing.expectEqual(end, log.end);
+    try testing.expectEqual(end, try s.length(log.file));
+
+    // A batch that leaves the whole reserve lands without asking for more.
+    batch.clearRetainingCapacity();
+    try frameSized(&batch, log.next_seq, @intCast(log.reserved_end - end - reserve_bytes));
+    try log.append(batch.items, 1, .keep_reserve);
+    try testing.expectEqual(log.reserved_end, log.end + reserve_bytes);
+
+    // The mark: refused as any batch, but it may use the reserve.
+    batch.clearRetainingCapacity();
+    try frameOne(&batch, log.next_seq, .turn_cancelling, ",\"turn\":1");
+    try testing.expectError(error.NoSpace, log.append(batch.items, 1, .keep_reserve));
+    try log.append(batch.items, 1, .may_use_reserve);
+    try log.sync();
+
+    // The reserve it left is too short for another line of its size.
+    batch.clearRetainingCapacity();
+    try frameSized(&batch, log.next_seq, @intCast(log.reserved_end - log.end + 1));
+    try testing.expectError(error.NoSpace, log.append(batch.items, 1, .may_use_reserve));
+    try testing.expectEqual(Status.open, log.status);
+    log.close();
+    // The log reads whole: the item, the batch that landed, and the mark.
+    var opened = try Log.open(testing.allocator, s, t.dir(), "log.jsonl", .read_write, .{});
+    defer opened.log.close();
+    try testing.expectEqual(Verdict.clean, opened.verdict);
+    try testing.expectEqual(@as(u64, 3), opened.log.lineCount());
+}
+
+test "a file system that turns the reserve down for a reason other than space gets no reserve, and the log writes as before (D117)" {
+    if (!hooks) return error.SkipZigTest;
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    t.fault.reserve_error = error.Io;
+    try appendItems(&log, 1);
+    try testing.expect(!log.reserving);
+    try testing.expectEqual(@as(u64, 0), log.reserved_end);
+    // It does not ask again.
+    t.fault.reserve_error = error.NoSpace;
+    try appendItems(&log, 1);
+    try log.sync();
+    try testing.expectEqual(@as(u64, 2), log.lineCount());
+}
+
+test "a log gives back its reserve when the session is done with it, and keeps its lines (D117)" {
+    if (!storage.reserve_supported) return error.SkipZigTest;
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    try appendItems(&log, 2);
+    try log.sync();
+    try testing.expect(log.reserved_end >= log.end + reserve_bytes);
+    try testing.expect(try storage.heldBytes(log.file) >= log.reserved_end);
+    log.releaseReserve();
+    try testing.expectEqual(log.end, log.reserved_end);
+    try testing.expectEqual(log.end, try s.length(log.file));
+    try testing.expect(try storage.heldBytes(log.file) < log.end + reserve_bytes);
+}
+
+test "a cut back frees the reserve with the torn bytes, and the next append holds it again (D117)" {
+    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    try appendItems(&log, 1);
+    t.fault.next_write = .{ .keep = 10, .then = .fail };
+    try testing.expectError(error.Io, appendItems(&log, 1));
+    try testing.expect(log.cutBack());
+    try testing.expectEqual(log.end, log.reserved_end);
+    try appendItems(&log, 1);
+    try testing.expect(log.reserved_end >= log.end + reserve_bytes);
+    try log.sync();
 }
 
 test "a writable open cuts a torn tail and reports the bytes" {
@@ -1007,12 +1342,12 @@ const log_model_tests = struct {
             defer batch.deinit(gpa);
             var i: u64 = 0;
             while (i < count) : (i += 1) {
-                try log_mod.appendLine(gpa, &batch, log.next_seq + i, 1, .item, ",\"turn\":1,\"data\":{}");
+                try log_mod.appendLine(gpa, &batch, schema.first_version, log.next_seq + i, 1, .item, ",\"turn\":1,\"data\":{}");
             }
             // Recorded first: after a death part of the batch may be on disk,
             // and recovery checks the file against a prefix of the history.
             try h.history.appendSlice(gpa, batch.items);
-            log.append(batch.items, count) catch |err| switch (err) {
+            log.append(batch.items, count, .keep_reserve) catch |err| switch (err) {
                 // An injected death: the harness records the crash.
                 error.Io => return h.crashed(),
                 else => return err,

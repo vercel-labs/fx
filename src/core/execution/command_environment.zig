@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const host_target = @import("../hosts/target.zig");
 const types = @import("../shared/types.zig");
 
@@ -48,6 +49,14 @@ const isolated_placement_tag = "isolated/";
 pub const default_profile_name = "default";
 /// The longest profile name fx accepts. The error texts that name the rule use it too.
 pub const max_profile_name_len: usize = 40;
+
+/// Whether a captured command runs once, as a background streaming monitor, or
+/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+pub const MonitorKind = enum {
+    none,
+    stream,
+    scheduled,
+};
 
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
@@ -216,29 +225,70 @@ pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
     return rest[shell_len + 2 ..];
 }
 
+/// The environment lines `formatApprovalCommand` writes. Their bytes are the
+/// approval's identity: the control hash, a subagent approval's
+/// fingerprint, and a child's grant read them, so they never change. A
+/// person reads them through `writeApprovalDisplay`.
+const approval_legacy_line = "# shell.run profile=omitted (legacy)";
+const approval_workspace_clean_line = "# shell.run profile=clean workspace=root-fixed";
+const approval_clean_prefix = "# shell.run profile=clean shell=";
+const approval_user_prefix = "# shell.run profile=user shell=";
+
+/// The command an approval names, after a line that binds its environment.
+/// The caller owns the result.
 pub fn formatApprovalCommand(
     alloc: std.mem.Allocator,
     environment: Environment,
     command: []const u8,
 ) ![]u8 {
     return switch (environment) {
-        .legacy => alloc.print(
-            "# shell.run profile=omitted (legacy)\n{s}",
-            .{command},
-        ),
-        .workspace_clean => alloc.print(
-            "# shell.run profile=clean workspace=root-fixed\n{s}",
-            .{command},
-        ),
-        .clean => |path| alloc.print(
-            "# shell.run profile=clean shell={s}\n{s}",
-            .{ path, command },
-        ),
-        .user => |path| alloc.print(
-            "# shell.run profile=user shell={s}\n{s}",
-            .{ path, command },
-        ),
+        .legacy => fmt_rt.allocPrint(alloc, approval_legacy_line ++ "\n{s}", .{command}),
+        .workspace_clean => fmt_rt.allocPrint(alloc, approval_workspace_clean_line ++ "\n{s}", .{command}),
+        .clean => |path| fmt_rt.allocPrint(alloc, approval_clean_prefix ++ "{s}\n{s}", .{ path, command }),
+        .user => |path| fmt_rt.allocPrint(alloc, approval_user_prefix ++ "{s}\n{s}", .{ path, command }),
     };
+}
+
+/// The environment line an approval command starts with, as
+/// `formatApprovalCommand` wrote it, and where that line ends.
+const ApprovalEnvironmentLine = struct {
+    environment: union(enum) {
+        legacy,
+        workspace_clean,
+        clean: []const u8,
+        user: []const u8,
+    },
+    line_end: usize,
+};
+
+fn approvalEnvironmentLine(approval_command: []const u8) ?ApprovalEnvironmentLine {
+    const line_end = std.mem.findScalar(u8, approval_command, '\n') orelse return null;
+    const line = approval_command[0..line_end];
+    if (std.mem.eql(u8, line, approval_legacy_line)) return .{ .environment = .legacy, .line_end = line_end };
+    if (std.mem.eql(u8, line, approval_workspace_clean_line)) return .{ .environment = .workspace_clean, .line_end = line_end };
+    if (std.mem.cutPrefix(u8, line, approval_clean_prefix)) |shell| return .{ .environment = .{ .clean = shell }, .line_end = line_end };
+    if (std.mem.cutPrefix(u8, line, approval_user_prefix)) |shell| return .{ .environment = .{ .user = shell }, .line_end = line_end };
+    return null;
+}
+
+/// Whether `approval_command` starts with an environment line, which
+/// `writeApprovalDisplay` shows in words above the command itself.
+pub fn hasApprovalEnvironmentLine(approval_command: []const u8) bool {
+    return approvalEnvironmentLine(approval_command) != null;
+}
+
+/// Writes `approval_command` as a person reads it: its environment line in
+/// words, such as "# runs in your shell (/bin/bash)", then the command. Text
+/// without such a line is written as it is.
+pub fn writeApprovalDisplay(writer: *std.Io.Writer, approval_command: []const u8) std.Io.Writer.Error!void {
+    const line = approvalEnvironmentLine(approval_command) orelse return writer.writeAll(approval_command);
+    switch (line.environment) {
+        .legacy => try writer.writeAll("# runs in the default shell"),
+        .workspace_clean => try writer.writeAll("# runs in a clean shell at the workspace root"),
+        .clean => |shell| try writer.print("# runs in a clean shell ({s})", .{shell}),
+        .user => |shell| try writer.print("# runs in your shell ({s})", .{shell}),
+    }
+    try writer.writeAll(approval_command[line.line_end..]);
 }
 
 pub const Host = enum {
@@ -373,4 +423,32 @@ test "placement identities keep local grants and separate sandbox grants" {
         "@fx-placement:elsewhere:ls",
         commandFromPermissionIdentity("@fx-placement:elsewhere:ls"),
     );
+}
+
+test "an approval's command text keeps its bytes, which grants and hashes read, and its display reads in words" {
+    const alloc = std.testing.allocator;
+    const Case = struct { environment: Environment, canonical: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .environment = .{ .user = "/bin/bash" }, .canonical = "# shell.run profile=user shell=/bin/bash\ntouch x", .shown = "# runs in your shell (/bin/bash)\ntouch x" },
+        .{ .environment = .{ .clean = "/bin/sh" }, .canonical = "# shell.run profile=clean shell=/bin/sh\ntouch x", .shown = "# runs in a clean shell (/bin/sh)\ntouch x" },
+        .{ .environment = .workspace_clean, .canonical = "# shell.run profile=clean workspace=root-fixed\ntouch x", .shown = "# runs in a clean shell at the workspace root\ntouch x" },
+        .{ .environment = .legacy, .canonical = "# shell.run profile=omitted (legacy)\ntouch x", .shown = "# runs in the default shell\ntouch x" },
+    }) |case| {
+        const canonical = try formatApprovalCommand(alloc, case.environment, "touch x");
+        defer alloc.free(canonical);
+        try std.testing.expectEqualStrings(case.canonical, canonical);
+
+        var shown: std.Io.Writer.Allocating = .init(alloc);
+        defer shown.deinit();
+        try writeApprovalDisplay(&shown.writer, canonical);
+        try std.testing.expectEqualStrings(case.shown, shown.written());
+        try std.testing.expect(hasApprovalEnvironmentLine(canonical));
+    }
+    // A command with no environment line shows as it is.
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    try writeApprovalDisplay(&plain.writer, "# shell.run is a comment\ntouch x");
+    try std.testing.expectEqualStrings("# shell.run is a comment\ntouch x", plain.written());
+    try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run is a comment\ntouch x"));
+    try std.testing.expect(!hasApprovalEnvironmentLine("# shell.run profile=user shell=/bin/bash"));
 }

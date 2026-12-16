@@ -13,14 +13,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { FX_BIN, REPO_ROOT, fxPaneEnvArgs } from "../../evals/eval-helpers";
+import { execFxSync } from "../fx-spawn";
+import { endPending, untilStopped } from "../fixtures/held-replies";
 import {
-  DEFAULT_UNSET_ENV_KEYS,
   fakeGatewayTitleDefault,
   fxChildEnv,
   isVolatileTokenStatusRow,
+  shellQuote,
   TITLE_GENERATION_MARKER,
   TMUX_NO_CONFIG,
+  tmux as testTmux,
 } from "../tmux-helpers";
 import {
   ACTIVE_TOOL_MARKER,
@@ -28,6 +31,7 @@ import {
   commandMoreCount,
   findFooters,
   readQuiescence,
+  OBSERVABILITY_TOOL_MARKER,
   TERMINAL_TOOL_MARKER,
   PROMPT_TEXT,
   traceCountersFromTrace,
@@ -41,6 +45,7 @@ import {
   waitForStableProbe,
   writeRuntimeEvidence,
 } from "./evidence";
+import { freshFxExitPath, fxExitWritten } from "./fx-exit";
 import {
   isNativeScenario,
   nativeScenarioHelpLines,
@@ -81,7 +86,19 @@ type ScenarioContext = {
   fixture: Fixture;
   manifest: RenderLabManifest;
   binarySha256: string;
+  /// Where the shell writes the exit status of the fx it launched last,
+  /// until a wait sees it (`waitForFxExit`).
+  fxExitPath: string | null;
 };
+
+/// How long `waitForFxExit` waits for fx to end after `/quit`.
+const FX_EXIT_TIMEOUT_MS = 20_000;
+
+/// The pane's names for the run's artifact folder and the fx binary. The
+/// launch line names both through them, so the rows it wraps to do not grow
+/// with the length of `--out` or of the checkout's path.
+export const PANE_RUN_VARIABLE = "RENDER_LAB_RUN";
+export const PANE_FX_VARIABLE = "RENDER_LAB_FX";
 
 type FxLaunchOptions = {
   stderrPath?: string;
@@ -274,7 +291,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
         `SHELL_A_BEFORE_FIRST_${runId}`,
         `SHELL_A_BETWEEN_LAUNCHES_${runId}`,
       ],
-      submitted: ["permission_mode", "* version:", "/help"],
+      submitted: ["permission_mode", "» version:", "/help"],
     },
     frames: [],
     failures: [],
@@ -291,7 +308,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await capture(context, session, "shell-started");
     await runShellCommand(context, session, "pwd", fixture.work, "shell-pwd");
@@ -305,13 +322,13 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "first"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "first"))}`,
       "first-11",
       "shell-long-line-before-first",
     );
 
     await launchFx(context, session, "first");
-    await submitSlashCommand(context, session, "/allowlist", "* allowlist: effective", "first-notice-visible");
+    await submitSlashCommand(context, session, "/allowlist", "» allowlist: effective", "first-notice-visible");
     await quitFx(context, session, "first");
 
     await runShellCommand(
@@ -324,13 +341,13 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "second"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "second"))}`,
       "second-11",
       "shell-long-line-between-launches",
     );
 
     await launchFx(context, session, "second");
-    await submitSlashCommand(context, session, "/version", "* version:", "second-version-visible");
+    await submitSlashCommand(context, session, "/version", "» version:", "second-version-visible");
     await resize(context, session, 72, 24, "second-resize-narrow");
     await resize(context, session, 132, 42, "second-resize-wide");
     await resize(context, session, 120, 40, "second-resize-restored");
@@ -440,7 +457,7 @@ async function runActiveToolPlacement(
       width: 100,
       height: 52,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "active-tool", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -683,7 +700,7 @@ async function runUserCardResizeReplayScrollback(
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "user-card", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -807,7 +824,7 @@ async function runTuiObservabilityGauntlet(
         "Run /help for commands",
         OBSERVABILITY_TRANSCRIPT_HEAD,
         OBSERVABILITY_TRANSCRIPT_TAIL,
-        "OBSERVABILITY_TOOL_OUTPUT",
+        OBSERVABILITY_TOOL_MARKER,
         OBSERVABILITY_FINAL_MARKER,
       ],
     },
@@ -827,12 +844,12 @@ async function runTuiObservabilityGauntlet(
       width: 120,
       height: 36,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(shellMarker)}`,
+      `printf '%s\\n' ${shellQuote(shellMarker)}`,
       shellMarker,
       "observability-shell-seed",
     );
@@ -880,8 +897,9 @@ async function runTuiObservabilityGauntlet(
       20_000,
     );
     await session.waitForPane(
-      (pane) => pane.includes("OBSERVABILITY_TOOL_OUTPUT"),
+      (pane) => pane.includes(OBSERVABILITY_TOOL_MARKER),
       10_000,
+      `the approved command's folded row ${JSON.stringify(OBSERVABILITY_TOOL_MARKER)}`,
     );
     await capture(context, session, "observability-tool-completed");
     if (!existsSync(join(fixture.work, "render-lab-observability-approved.txt"))) {
@@ -1086,12 +1104,12 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
       width: 88,
       height: 20,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(manifest.markers.shell[0]!)}`,
+      `printf '%s\\n' ${shellQuote(manifest.markers.shell[0]!)}`,
       manifest.markers.shell[0]!,
       "overflow-shell-start",
     );
@@ -1105,7 +1123,7 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n%s\\n' ${shQuote(manifest.markers.shell[1]!)} ${shQuote(manifest.markers.shell[2]!)}`,
+      `printf '%s\\n%s\\n' ${shellQuote(manifest.markers.shell[1]!)} ${shellQuote(manifest.markers.shell[2]!)}`,
       manifest.markers.shell[2]!,
       "overflow-shell-end",
     );
@@ -1116,7 +1134,14 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
       gatewayChatUrl: gateway.chatUrl,
       gatewayModelsUrl: gateway.modelsUrl,
     });
-    await capture(context, session, "overflow-initial-bottom-anchored-frame");
+    const anchoredFrame = await capture(context, session, "overflow-initial-bottom-anchored-frame");
+    // The shell-marker checks read only the rows on the grid, so a marker
+    // that the launch line pushed off would pass them unseen.
+    for (const marker of manifest.markers.shell.slice(1)) {
+      if (!anchoredFrame.grid.some((row) => row.trim() === marker)) {
+        throw new Error(`${marker} is not on the grid when fx starts, so the shell-marker checks cannot see it`);
+      }
+    }
 
     await session.sendLiteral("/");
     await capture(context, session, "overflow-slash-menu-expanded");
@@ -1616,20 +1641,41 @@ async function launchFx(
   label: string,
   options: FxLaunchOptions = {},
 ): Promise<void> {
-  const environment = [
-    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shQuote(options.gatewayApiKey)}` : null,
-    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shQuote(options.gatewayChatUrl)}` : null,
-    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shQuote(options.gatewayModelsUrl)}` : null,
-    options.permissionMode ? `FX_PERMISSION_MODE=${shQuote(options.permissionMode)}` : null,
-  ].filter((entry): entry is string => entry !== null).join(" ");
-  const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
-  const stderrRedirect = options.stderrPath ? ` 2>${shQuote(options.stderrPath)}` : "";
-  await session.sendText(
-    `${environmentPrefix}FX_RECORD=${shQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shQuote(FX_BIN)}${stderrRedirect}`,
-  );
+  await session.sendText(fxLaunchLine(context, label, options));
   await capture(context, session, `${label}-fx-launch-requested`);
   await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
   await capture(context, session, `${label}-fx-prompt-visible`);
+}
+
+/// The line `launchFx` types to start fx under `label`, after which the shell
+/// writes fx's exit status to the file `waitForFxExit` reads. It deletes the
+/// status an earlier launch under the same label left there first
+/// (`freshFxExitPath`).
+export function fxLaunchLine(
+  context: { manifest: Pick<RenderLabManifest, "artifactDir" | "tapePath">; fxExitPath: string | null },
+  label: string,
+  options: FxLaunchOptions = {},
+): string {
+  const environment = [
+    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shellQuote(options.gatewayApiKey)}` : null,
+    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shellQuote(options.gatewayChatUrl)}` : null,
+    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shellQuote(options.gatewayModelsUrl)}` : null,
+    options.permissionMode ? `FX_PERMISSION_MODE=${shellQuote(options.permissionMode)}` : null,
+  ].filter((entry): entry is string => entry !== null).join(" ");
+  const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
+  const runPath = (path: string) => runPathWord(context.manifest, path);
+  const stderrRedirect = options.stderrPath ? ` 2>${runPath(options.stderrPath)}` : "";
+  const exitPath = freshFxExitPath(context.manifest.artifactDir, label);
+  context.fxExitPath = exitPath;
+  return `${environmentPrefix}FX_RECORD=${runPath(context.manifest.tapePath)} FX_RECORD_INPUT=1 "$${PANE_FX_VARIABLE}"${stderrRedirect}; echo "$?" > ${runPath(exitPath)}`;
+}
+
+/// `path` as a word of a typed launch line: a path in the run's artifact
+/// folder through the pane's `PANE_RUN_VARIABLE`, any other path as it is.
+function runPathWord(manifest: Pick<RenderLabManifest, "artifactDir">, path: string): string {
+  const runPrefix = `${manifest.artifactDir}/`;
+  if (!path.startsWith(runPrefix)) return shellQuote(path);
+  return `"$${PANE_RUN_VARIABLE}"/${shellQuote(path.slice(runPrefix.length))}`;
 }
 
 function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixture {
@@ -1639,11 +1685,13 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
   const responseGate = new Promise<void>((resolve) => {
     releaseResponseGate = resolve;
   });
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       // Title generation side calls never count as scenario gateway traffic.
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
@@ -1694,7 +1742,7 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
       }
 
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1708,8 +1756,29 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
+}
+
+/// The reply after the command: its first line comes at once, so the
+/// command's group closes and its row reads as ran, and its end waits for
+/// `gate`, so the turn stays live until the scenario lets it finish.
+function heldCompletionResponse(gate: Promise<void>): Response {
+  const encoder = new TextEncoder();
+  const event = (value: object) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(event({ type: "text-delta", id: "render-lab", delta: `${LOCAL_GATEWAY_COMPLETION}\n` }));
+      // Comments keep the held stream alive past the server's idle timeout.
+      const keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 1_000);
+      await gate;
+      clearInterval(keepAlive);
+      controller.enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
 }
 
 function startActiveToolGatewayFixture(): LocalGatewayFixture {
@@ -1720,10 +1789,12 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
   const responseGate = new Promise<void>((resolve) => {
     releaseResponseGate = resolve;
   });
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
@@ -1740,7 +1811,7 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
         }
         requests.push(`${request.method} ${url.pathname}`);
         chatRequestCount += 1;
-        if (chatRequestCount === 2) await responseGate;
+        if (chatRequestCount === 2) return heldCompletionResponse(responseGate);
         const sse = chatRequestCount === 1
           ? [
               `data: ${JSON.stringify({ type: "tool-input-start", id: "active_tool_1", toolName: "shell" })}`,
@@ -1763,7 +1834,7 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
         return new Response(sse, { headers: { "content-type": "text/event-stream" } });
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1775,7 +1846,10 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
       responseReleased = true;
       releaseResponseGate();
     },
-    stop() { server.stop(true); },
+    stop() {
+      server.stop(true);
+      endPending(pending);
+    },
   };
 }
 
@@ -1800,11 +1874,13 @@ function startObservabilityGatewayFixture(
   ].join("\n");
   const command =
     `printf '\\117\\102\\123\\105\\122\\126\\101\\102\\111\\114\\111\\124\\131\\137\\124\\117\\117\\114\\137\\117\\125\\124\\120\\125\\124\\n'; ${OBSERVABILITY_TOOL_COMMAND}`;
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       if (request.method === "POST" && url.pathname === LOCAL_GATEWAY_CHAT_PATH) {
         const bodyPeek = await request.clone().text();
@@ -1878,7 +1954,7 @@ function startObservabilityGatewayFixture(
         return gatewaySse(events);
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fixture stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -1892,6 +1968,7 @@ function startObservabilityGatewayFixture(
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -1950,8 +2027,27 @@ async function quitFx(context: ScenarioContext, session: RenderLabTmux, label: s
   await session.sendKeys("Enter");
   await session.sendKeys("Enter");
   await capture(context, session, `${label}-fx-quit-requested`);
+  await waitForFxExit(context);
   await session.waitForPane((pane) => pane.includes(PROMPT_TEXT), 15_000);
   await capture(context, session, `${label}-post-quit-shell-prompt`);
+}
+
+/// Waits until the shell has written the exit status of the fx it launched
+/// last, which it does only once fx has exited. The shell's prompt is no
+/// sign of that: the line that launched fx already shows it.
+async function waitForFxExit(context: ScenarioContext): Promise<void> {
+  const exitPath = context.fxExitPath;
+  if (exitPath === null) return;
+  const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
+  while (!fxExitWritten(exitPath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so the next command could reach fx`,
+      );
+    }
+    await sleep(100);
+  }
+  context.fxExitPath = null;
 }
 
 async function resize(
@@ -2057,8 +2153,7 @@ function writeFrame(manifest: RenderLabManifest, frame: RenderLabFrame): void {
 
 async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   try {
-    const output = execFileSync(
-      FX_BIN,
+    const output = execFxSync(
       ["replay", manifest.tapePath, "--json", "--golden", manifest.finalGridPath],
       { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -2082,11 +2177,13 @@ async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
 /// tmux server's environment, so `env` first drops every name TmuxSession
 /// drops, then sets `assignments`, which therefore keep their values.
 export function renderLabPaneCommand(shell: string, assignments: Record<string, string>): string {
+  // The pane takes its environment from the tmux server, which can run
+  // already with the developer's values, so the command itself carries what
+  // every test's fx gets (`fxPaneEnvArgs`), FX_SOUND=0 among it.
   return [
     "env",
-    ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
-    ...Object.entries(assignments).map(([key, value]) => `${key}=${shQuote(value)}`),
-    shQuote(shell),
+    ...fxPaneEnvArgs(assignments),
+    shellQuote(shell),
     // The fixture owns ZDOTDIR, so runner-global startup files must not run.
     "-d",
     "-i",
@@ -2130,6 +2227,8 @@ class RenderLabTmux {
       SHELL_A_BEFORE_FIRST: opts.manifest.markers.shell[0] ?? "",
       SHELL_A_BETWEEN_LAUNCHES: opts.manifest.markers.shell[1] ?? "",
       SHELL_A_BEFORE_THIRD: opts.manifest.markers.shell[2] ?? "",
+      [PANE_RUN_VARIABLE]: opts.manifest.artifactDir,
+      [PANE_FX_VARIABLE]: FX_BIN,
     });
 
     tmux(renderLabSessionArgs(name, opts.width, opts.height, opts.fixture.work, command), env);
@@ -2200,14 +2299,14 @@ class RenderLabTmux {
     };
   }
 
-  async waitForPane(predicate: (pane: string) => boolean, timeoutMs: number): Promise<string> {
+  async waitForPane(predicate: (pane: string) => boolean, timeoutMs: number, waitingFor = "pane predicate"): Promise<string> {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const pane = this.capturePane();
       if (predicate(pane)) return pane;
       await sleep(250);
     }
-    throw new Error(`timed out waiting for pane predicate\n${this.capturePane()}`);
+    throw new Error(`timed out waiting for ${waitingFor}\n${this.capturePane()}`);
   }
 
   async waitForEnd(timeoutMs: number): Promise<void> {
@@ -2400,8 +2499,8 @@ function writeReproScript(manifest: RenderLabManifest): void {
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    `cd ${shQuote(join(REPO_ROOT, "tests", "e2e"))}`,
-    `${shQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shQuote).join(" ")} --out ${shQuote(dirname(manifest.artifactDir))}`,
+    `cd ${shellQuote(join(REPO_ROOT, "tests", "e2e"))}`,
+    `${shellQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shellQuote).join(" ")} --out ${shellQuote(dirname(manifest.artifactDir))}`,
     "",
   ].join("\n");
   writeFileSync(join(manifest.artifactDir, "repro.sh"), script, { mode: 0o755 });
@@ -2603,16 +2702,13 @@ function pad(value: number): string {
   return String(value).padStart(4, "0");
 }
 
+/// Runs tmux on this process's own test server (tmux-helpers.ts TEST_TMUX_SERVER).
 function tmux(args: string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync("tmux", args, {
+  return testTmux(args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     env: env ?? process.env,
   });
-}
-
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

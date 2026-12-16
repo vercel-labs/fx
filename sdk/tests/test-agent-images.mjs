@@ -147,6 +147,73 @@ function fileParts(body) {
   await agent.close();
 }
 
+// Each prompt block is read once, so what is checked is what is sent: an
+// accessor can answer one way when checked and another way after.
+{
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model" });
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const result = await runPrompt(agent, [
+    Object.defineProperties({}, { type: once("text.type", "text", "image"), text: once("text", "first text", "later text") }),
+    Object.defineProperties({}, {
+      type: once("resource.type", "resource", "text"),
+      resource: once("resource", Object.defineProperties({}, {
+        uri: once("uri", "file:///first.md", "file:///later.md"),
+        text: once("resource.text", "first resource", "later resource"),
+      }), undefined),
+    }),
+    Object.defineProperties({}, {
+      type: once("image.type", "image", "text"),
+      data: once("data", pngData, resizedPng),
+      mimeType: once("mimeType", "image/png", "image/webp"),
+      sourceRef: once("sourceRef", undefined, "uploads:later"),
+    }),
+  ]);
+  assert.equal(result.stopReason, "end_turn");
+  const sent = JSON.stringify(gateway.state.chatBodies[0].prompt);
+  for (const word of ["first text", "file:///first.md", "first resource"]) assert.ok(sent.includes(word), `the request holds ${word}`);
+  assert.ok(!sent.includes("later"), "nothing read after the check was sent");
+  assert.deepEqual(fileParts(gateway.state.chatBodies[0]), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.ok(Object.values(reads).every((count) => count === 1), `each property was read once: ${JSON.stringify(reads)}`);
+  await agent.close();
+}
+
+// Prompt blocks are walked by index: an Array subclass can make its own map()
+// return anything, and a hole is not a block.
+{
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model" });
+  class Remapped extends Array { map() { return [{ type: "text", text: "from map" }]; } }
+  assert.equal((await runPrompt(agent, Remapped.from([{ type: "text", text: "walked by index" }]))).stopReason, "end_turn");
+  const sent = JSON.stringify(gateway.state.chatBodies[0].prompt);
+  assert.ok(sent.includes("walked by index"), "the request holds the caller's block");
+  assert.ok(!sent.includes("from map"), "map() is never called");
+  assert.throws(() => agent.prompt(Remapped.from([{ type: "image", data: pngData, mimeType: "text/plain" }])), /mimeType/);
+  assert.throws(() => agent.prompt([, { type: "text", text: "after a hole" }]), /^TypeError: prompt block 0 must be an object$/);
+  await agent.close();
+}
+
+// The instructions are read once, by index, so what is checked is what is
+// sent: an Array subclass's every() can't vouch for entries that are not text.
+{
+  class Agreeable extends Array { every() { return true; } }
+  await assert.rejects(createAgent(mockGateway(), { instructions: Agreeable.from([{ toString: () => "not text" }]) }), /^TypeError: instructions must be a string or an array of strings$/);
+  let reads = 0;
+  const instructions = ["First rule."];
+  Object.defineProperty(instructions, 1, { enumerable: true, get() { reads += 1; return reads === 1 ? "Second rule." : 5; } });
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model", instructions });
+  assert.equal((await runPrompt(agent, "hello")).stopReason, "end_turn");
+  const system = JSON.stringify(gateway.state.chatBodies[0].prompt.filter((message) => message.role === "system"));
+  assert.ok(system.includes("First rule.\\n\\nSecond rule."), "the request holds the instructions that were checked");
+  assert.equal(reads, 1);
+  await agent.close();
+}
+
 // Blob and File use their own media types and share the base64 wire format
 // and the kernel's byte-sniffing path on both backends.
 {
@@ -304,6 +371,21 @@ for (const resizeImage of [undefined, (image) => image]) {
   await agent.close();
 }
 
+// What resizeImage returns is read once, so the media type that was checked
+// is the one sent.
+{
+  const gateway = mockGateway();
+  let reads = 0;
+  const agent = await createAgent(gateway, {
+    model: "sdk/vision-model",
+    resizeImage: ({ bytes }) => ({ bytes, get mimeType() { reads += 1; return reads === 1 ? "image/png" : 42; } }),
+  });
+  assert.equal((await runPrompt(agent, [{ type: "image", data: pngData, mimeType: "image/png" }])).stopReason, "end_turn");
+  assert.deepEqual(fileParts(gateway.state.chatBodies[0]), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.equal(reads, 1);
+  await agent.close();
+}
+
 // A pure-image prompt is valid; the placeholder keeps the turn non-empty.
 {
   const gateway = mockGateway();
@@ -364,6 +446,22 @@ for (const resizeImage of [undefined, (image) => image]) {
 
   await assert.rejects(createAgent(mockGateway(), { modelCatalog: [{ name: "no id" }] }), /needs a string id/);
   await assert.rejects(createAgent(mockGateway(), { modelCatalog: "catalog" }), /modelCatalog must be/);
+}
+
+// A supplied catalog is read once, as JSON reads it, and its ids are checked
+// on what is sent: an id that reads differently later can't reach the core.
+{
+  const model = "sdk/catalog-vision-model";
+  let reads = 0;
+  const entry = { get id() { reads += 1; return reads === 1 ? model : 42; }, type: "language", tags: ["tool-use", "vision", "file-input"] };
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model, modelCatalog: [entry] });
+  assert.equal(reads, 1, "each entry's id is read once");
+  const result = await runPrompt(agent, [{ type: "image", data: pngData, mimeType: "image/png" }]);
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(fileParts(gateway.state.chatBodies[0]).length, 1, "the model the catalog names takes images");
+  await agent.close();
+  await assert.rejects(createAgent(mockGateway(), { modelCatalog: [{ id: { toJSON: () => 42 } }] }), /needs a string id/);
 }
 
 // Checkpoint/restore round-trips prompt images inside the checkpoint bound:
@@ -1235,7 +1333,7 @@ for (const [index, mimeType] of mediaTypes.entries()) {
 }
 
 // A host tool's image reaches a model the catalog lists with vision but not
-// file-input, as it lists the default spacexai/grok-4.7: file-input covers
+// file-input, as it lists spacexai/grok-4.7: file-input covers
 // documents such as PDFs, and image input needs only vision.
 {
   const model = "sdk/vision-only-model";
@@ -1254,6 +1352,41 @@ for (const [index, mimeType] of mediaTypes.entries()) {
   assert.deepEqual(fileParts(followup), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
   assert.doesNotMatch(JSON.stringify(followup.prompt), /Tool images were retained but not sent/);
   assert.ok(!followup.tools.some((item) => item.name === "vision"), "a native image model is not offered the vision tool");
+  await agent.close();
+}
+
+// A typed tool result is read once, by index, so what is checked is what the
+// model gets: an accessor can answer one way when checked and another way
+// after, and an Array subclass can make its own map() return anything.
+{
+  const model = "sdk/vision-only-model";
+  const modelCatalog = [{ id: model, type: "language", tags: ["tool-use", "vision"] }];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  class Remapped extends Array { map() { return []; } }
+  const result = () => Object.defineProperties({ type: "libfx.tool-result" }, {
+    text: once("text", "first text", 42),
+    images: once("images", Remapped.from([Object.defineProperties({ type: "image" }, {
+      data: once("data", pngData, "later data"),
+      mimeType: once("mimeType", "image/png", ""),
+    })]), []),
+  });
+  const gateway = mockGateway((body, step) => {
+    if (step === 1) return toolResponse("load_image", {});
+  });
+  const agent = await createAgent(gateway, {
+    model,
+    modelCatalog,
+    tools: [{ name: "load_image", description: "Load the host image", inputSchema: { type: "object" }, execute: result }],
+  });
+  assert.equal((await runPrompt(agent, "load the image")).stopReason, "end_turn");
+  const followup = gateway.state.chatBodies[1];
+  assert.ok(JSON.stringify(followup.prompt).includes("first text"), "the model gets the text that was checked");
+  assert.deepEqual(fileParts(followup), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.deepEqual(reads, { text: 1, images: 1, data: 1, mimeType: 1 });
   await agent.close();
 }
 

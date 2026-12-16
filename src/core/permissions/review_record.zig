@@ -1,10 +1,12 @@
 //! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const local_time = @import("../shared/local_time.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 
 const testing = std.testing;
@@ -124,11 +126,12 @@ fn ensureReviewRecordsDir(io: std.Io, path: []const u8) !void {
 /// The record file for `at_ms`'s UTC day and process `pid`: `YYYY-MM-DD-<pid>.jsonl`.
 /// The caller frees the result.
 fn fileNameFor(alloc: std.mem.Allocator, at_ms: i64, pid: i64) ![]u8 {
+    if (at_ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@max(@divFloor(at_ms, 1000), 0));
     const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}-{d}.jsonl", .{
+    return fmt_rt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2}-{d}.jsonl", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,
@@ -301,4 +304,9 @@ test "review record file names carry the UTC day and the process id" {
     const last_ms_of_epoch = try fileNameFor(alloc, 86_399_999, 42);
     defer alloc.free(last_ms_of_epoch);
     try testing.expectEqualStrings("1970-01-01-42.jsonl", last_ms_of_epoch);
+}
+
+test "review record file name refuses a time past 9999 instead of panicking" {
+    try testing.expectError(error.TimestampOutOfRange, fileNameFor(testing.allocator, std.math.maxInt(i64), 42));
+    try testing.expectError(error.TimestampOutOfRange, fileNameFor(testing.allocator, 253_402_300_800_000, 42));
 }

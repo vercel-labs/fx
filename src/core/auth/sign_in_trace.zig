@@ -1,7 +1,8 @@
 //! Bounded, always-on sign-in breadcrumbs for the user-initiated `/trace`
 //! report: each wait for the fx login's `auth.lock`, each refresh of the
-//! saved login and its request to the issuer, and each prompt that stopped
-//! for its credential. A shared trace then shows why a prompt waits for a
+//! saved login and its request to the issuer, each prompt that stopped for
+//! its credential, and each team list with the teams fx cannot use and the
+//! team sign-ins it started. A shared trace then shows why a prompt waits for a
 //! sign-in even when FX_TRACE is off. Callers supply enum and error names,
 //! counts, and durations only, never a token, an account, or a prompt. A
 //! second ring keeps only the newest failed events, so a failure stays in the
@@ -26,6 +27,14 @@ pub const Kind = enum {
     issuer,
     /// A prompt that stopped for its credential, or went on after a sign-in.
     prompt,
+    /// A loaded team list: how many teams, pages, and `limited` teams.
+    team_list,
+    /// A team fx cannot use as it is, with why (`team_readiness`).
+    team_check,
+    /// A step-up sign-in for one team, and how it ended.
+    team_sso,
+    /// A sign-in the person asked to open that fx refused, and why.
+    sign_in_start,
 };
 
 pub const Event = struct {
@@ -234,34 +243,57 @@ test "sign-in events from several threads at once are all counted, in order" {
         fn write(index: usize) void {
             for (0..per_writer) |n| record(.lock_wait, n % 4 == 0, "writer={d} n={d}", .{ index, n });
         }
+        /// Reads both rings in turn. Its buffer has one slot past the larger
+        /// ring, so a ring that held more than its capacity shows it.
         fn read(done: *std.atomic.Value(bool), ordered: *std.atomic.Value(bool)) void {
-            var events: [ring_capacity]Event = undefined;
+            var events: [@max(ring_capacity, failure_ring_capacity) + 1]Event = undefined;
             while (!done.load(.acquire)) {
-                const count = snapshot(&events);
-                if (count < 2) continue;
-                for (1..count) |i| {
-                    if (events[i].sequence <= events[i - 1].sequence) ordered.store(false, .release);
+                if (!holdsInOrder(events[0..snapshot(&events)], ring_capacity)) ordered.store(false, .release);
+                const kept = events[0..snapshotFailures(&events)];
+                if (!holdsInOrder(kept, failure_ring_capacity)) ordered.store(false, .release);
+                for (kept[0..@min(kept.len, failure_ring_capacity)]) |event| {
+                    if (!event.failed) ordered.store(false, .release);
                 }
             }
+        }
+        /// Whether a snapshot of a ring of `capacity` holds at most that
+        /// many events, each newer than the one before it.
+        fn holdsInOrder(events: []const Event, capacity: usize) bool {
+            if (events.len > capacity) return false;
+            if (events.len < 2) return true;
+            for (1..events.len) |i| {
+                if (events[i].sequence <= events[i - 1].sequence) return false;
+            }
+            return true;
         }
     };
     var done: std.atomic.Value(bool) = .init(false);
     var ordered: std.atomic.Value(bool) = .init(true);
-    const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
-    var threads: [writers]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.write, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    {
+        // Joins every thread on each exit, a failed spawn included, before the
+        // stack values they point at go away.
+        const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
+        defer reader.join();
+        defer done.store(true, .release);
+        var threads: [writers]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
+        while (spawned < writers) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, Worker.write, .{spawned});
+        }
+    }
 
     try std.testing.expect(ordered.load(.acquire));
     // The ring is the process's own, and a refresh thread that an earlier test
     // left running can add its events, so the counts are lower bounds.
     try std.testing.expect(total() >= writers * per_writer);
     try std.testing.expect(failureCount() >= writers * per_writer / 4);
-    var events: [ring_capacity]Event = undefined;
+    // One slot past the larger ring, as the reader's.
+    var events: [@max(ring_capacity, failure_ring_capacity) + 1]Event = undefined;
     try std.testing.expectEqual(@as(usize, ring_capacity), snapshot(&events));
     try std.testing.expect(events[ring_capacity - 1].sequence >= writers * per_writer);
+    try std.testing.expectEqual(@as(usize, failure_ring_capacity), snapshotFailures(&events));
+    for (events[0..failure_ring_capacity]) |event| try std.testing.expect(event.failed);
 }
 
 test "sign-in events cut a long detail on a character boundary" {

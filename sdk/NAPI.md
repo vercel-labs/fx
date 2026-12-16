@@ -63,6 +63,8 @@ shared engine logic in sdk/engine.js
 - `setLineHandler(handler)` receives parsed ACP messages.
 - `exited` settles when the native runtime exits.
 - `abort()` aborts Node fetch and closes native input.
+- `cancelHostFetch()` aborts the host's HTTP fetch for a turn's `cancel()` and leaves the core's side of the request open. The core ends that side itself when it takes the turn's `session/cancel`, after it marks the turn cancelling and sets its cancel flags, so the turn always ends cancelled. The WebAssembly host has no such method, so there `cancel()` calls `abortHostEffects()`, which also ends the core's side.
+- `abortHostEffects()` aborts the host's HTTP fetch and the core's side of the request.
 
 Each core has one nonblocking Unix socketpair for readiness. The adapter takes ownership of the reader with `takeCoreReadyFd()` and watches it through `node:net`; Bun adopts the descriptor through `connect()`. The native writer signals when a fetch request becomes pending, output changes from empty to non-empty, semantic consumption completes, or the core exits. Wake bytes carry no state: JavaScript drains the bounded fetch and output queues to quiescence and then checks exit state. ACP output is accumulated to newline boundaries and parsed as JSON. Gateway requests are transferred to Node as a bounded JSON metadata record plus the raw request body; Node runs the configured `fetch`, streams bounded response chunks back to Zig, and owns the `AbortController`. This matches the WebAssembly host-fetch boundary and ensures the N-API core never uses the native `std.http` Gateway transport.
 
@@ -171,7 +173,7 @@ Accepted endpoints are:
 
 URLs with embedded credentials or fragments are rejected. Arbitrary HTTPS hosts, non-loopback HTTP hosts, and other schemes are rejected. Loopback HTTP exists only for local development and deterministic tests.
 
-Keep the validation in `sdk/engine.js`, `src/napi_core_main.zig`, and `streamable_http.validateEndpoint()` aligned. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
+Keep the gateway rules in `sdk/engine.js` and `src/napi_core_main.zig` aligned. The native check first applies `http_config.validateEndpoint()`, the shared MCP endpoint rule, and then its own gateway rules: only the canonical URL over HTTPS, and an explicit port on loopback HTTP. The MCP rule accepts loopback HTTP with no port, so both gateway checks keep the explicit-port rule themselves, separate from `http_config.validateEndpoint()`. Loosening only one layer creates inconsistent behavior and may create a server-side request forgery path for callers using the low-level addon directly.
 
 ## Resource limits and backpressure
 
@@ -228,7 +230,7 @@ Do not replace the tagged wrapped object with a numeric pointer, externalized ad
 
 The API key is copied from the JavaScript string into native heap memory and passed as an in-memory credential override. It is not read from process-global environment state, written into generated package artifacts, or intentionally logged. Per-runtime overrides also avoid mutating environment variables shared by concurrent runtimes and workers.
 
-The copied key remains resident for the runtime lifetime and is freed during destruction. The allocation is not currently zeroized before free. Code handling diagnostics, crash reports, heap inspection, or allocator changes must treat this memory as sensitive. A future zeroization change should cover all destruction and partial-construction paths and must not be optimized away.
+The copied key remains resident for the runtime lifetime. Runtime destruction, and every construction failure after the key is copied, overwrite it with `secret.zeroAndFree` before freeing it, through volatile writes the compiler cannot remove. Until then, code handling diagnostics, crash reports, heap inspection, or allocator changes must treat this memory as sensitive.
 
 ## Native code trust boundary
 
@@ -272,12 +274,14 @@ assembly. Building against the CI host's glibc can introduce imports such as
 The build is enabled with:
 
 ```sh
-zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+zig build libfx-napi -Dnapi-surface=core
 ```
 
 `addNapiArtifact()` builds `src/napi_core_main.zig` as a stripped dynamic library, links libc, includes `node_api.h`, allows unresolved shared-library symbols for Node to resolve, and installs the artifact as `zig-out/lib/libfx.node`.
 
-The N-API artifact currently forces `ReleaseSafe` in `build.zig`; the command-line optimization value does not change that module's mode. Retaining safety checks is intentional for code processing untrusted JavaScript and protocol input.
+The addon always builds `ReleaseSafe` (`napi_optimize` in `build.zig`); `-Doptimize` does not change it. Retaining safety checks is intentional for code processing untrusted JavaScript and protocol input.
+
+The published Linux addons keep those checks and are smaller. `python3 -m scripts.pgso.addon build` builds the `ReleaseSafe` addon as the control, trains an instrumented build on the native SDK lane and the libfx benchmarks, and compiles the functions that the profile finds cold for size, with the fx PGSO flags (`scripts/pgso/README.md`). It trains on the host, so each platform builds on a runner of its own. `python3 -m scripts.pgso.addon measure` times both in alternating rounds and fails when, in the median round, the candidate is more than 10% slower than the control on any p50 or p95 of `benchmarks/libfx/bench-runtime.mjs` and `bench-capacity.mjs`. The publish workflow runs both, and the native SDK lane, before it ships each Linux addon, and CI does the same, so its package size checks measure the shipped Linux addons. The macOS addons ship the `ReleaseSafe` build: on Intel Macs profile use left the bulk stream more than 10% slower, and on the Apple silicon runner the speed check measured two copies of one addon more than 10% apart.
 
 Each supported tuple has one platform package:
 
@@ -317,8 +321,9 @@ CI and publication also run the package resilience matrix with a bounded
 lifecycle, tool, and concurrent workload. CI's SDK package guards job also
 checks which of libfx's modules Node.js loads with and without the native
 addon, what agent-only and terminal browser bundles carry, the package sizes
-against `sdk/tests/package-size-budgets.json`, and the manifest and types with
-publint and attw. Longer soak runs remain manual.
+against the ceilings in `sdk/tests/package-size-ceilings.json` and against the
+sizes measured on the base commit (`sdk/tests/package-size-rules.mjs`), and the
+manifest and types with publint and attw. Longer soak runs remain manual.
 The Next and Vercel harnesses retain completed scenarios and structured errors
 when qualification fails, and report success only after cleanup succeeds.
 
@@ -374,7 +379,7 @@ The JavaScript loader adds `LIBFX_NATIVE_UNAVAILABLE` for forced-native selectio
 Build and run the focused native lane from the repository root:
 
 ```sh
-zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+zig build libfx-napi -Dnapi-surface=core
 npm run --prefix sdk test:node-napi
 ```
 
@@ -405,4 +410,4 @@ For changes to this surface, verify that:
 7. Destruction closes input before joining and cannot free a running runtime.
 8. Multiple workers, concurrent runtimes, garbage collection, and worker termination still pass.
 9. Secrets are not logged, serialized, or moved into process-global environment state.
-10. The exact ReleaseSafe addon is built and exercised through `sdk/node.js` before shipping.
+10. The exact profile-guided ReleaseSafe addon is built and exercised through `sdk/node.js` before shipping.

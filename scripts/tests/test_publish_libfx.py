@@ -11,16 +11,22 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.git_env import run_git
+from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
+WAIT_STEP_LINE = f"      - name: {WAIT_STEP}\n"
+VERIFY_STEP_LINE = f"      - name: {VERIFY_STEP}\n"
 VERSION = "1.2.3"
-# The wait step must ask npm past its cache, give up on one stalled request
-# within its deadline, and ask the public registry. The fake npm refuses a
-# call that lacks any of these.
+# The wait step must read npm's answer as JSON, ask npm past its cache, give
+# up on one stalled request within its deadline, and ask the public registry.
+# The fake npm refuses a call that lacks any of these.
 REQUIRED_NPM_FLAGS = (
+    "--json",
     "--prefer-online",
     "--fetch-timeout=30000",
     "--fetch-retries=0",
@@ -48,8 +54,8 @@ args = sys.argv[1:]
 
 
 def refuse(message: str) -> None:
-    # The step sends npm's stderr to a shared file, so the refusal is also kept
-    # in this test's own folder for the test to read.
+    # The refusal is kept in this test's own folder, so a test reads it the
+    # same way however the step captures npm's stderr.
     with open(os.environ["FAKE_NPM_REFUSALS"], "a", encoding="utf-8") as refusals:
         refusals.write(message + "\n")
     raise SystemExit(message)
@@ -63,8 +69,6 @@ def refuse(message: str) -> None:
 options = args[:args.index("--")] if "--" in args else args
 if args[0] != "view":
     raise SystemExit(f"unexpected npm arguments: {args}")
-if "--json" not in options:
-    refuse(f"npm view lacks --json: {args}")
 required = json.loads(os.environ["FAKE_NPM_REQUIRED_FLAGS"])
 guarded = [flag[2:].split("=", 1)[0] for flag in required] + ["offline", "prefer-offline", "cache-min", "userconfig"]
 for index, arg in enumerate(options):
@@ -112,12 +116,29 @@ path.write_text(str(count + 1))
 '''
 
 
-def verify_job() -> str:
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    job = workflow.split("\n  verify-published:\n", 1)
-    if len(job) != 2:
-        raise AssertionError("publish-libfx.yml has no verify-published job")
-    return job[1]
+def verify_job(workflow: str | None = None) -> str:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8") if workflow is None else workflow
+    return workflow_job(workflow, "verify-published")
+
+
+def view_call(script: str) -> str:
+    lines = [line for line in script.splitlines() if 'npm view "${name}@' in line]
+    if len(lines) != 1:
+        raise AssertionError(f"the wait step must call npm view once, found {len(lines)}")
+    return lines[0]
+
+
+def edit_view_call(script: str, edit) -> str:
+    line = view_call(script)
+    edited = edit(line)
+    if edited == line:
+        raise AssertionError("the edit did not change the npm view call")
+    return script.replace(line, edited, 1)
+
+
+def add_to_view_call(script: str, options: str) -> str:
+    """Adds options at the end of the npm view call, before its stderr redirect."""
+    return edit_view_call(script, lambda line: line.replace(" 2>", f" {options} 2>", 1))
 
 
 def step_script(job: str, step: str) -> str:
@@ -130,12 +151,29 @@ def step_script(job: str, step: str) -> str:
     return textwrap.dedent(match.group(1))
 
 
-def wait_step_sets_npm_config(job: str) -> bool:
-    """The whole wait step, up to the next step: env: can follow run: |, and run: | can export it."""
-    start = job.index(f"- name: {WAIT_STEP}\n")
-    end = job.find("\n      - name: ", start + 1)
-    step = job[start:] if end == -1 else job[start:end]
-    return "npm_config_" in step.lower()
+def wait_step_sets_npm_config(workflow: str) -> bool:
+    """npm reads npm_config_ variables from the workflow's env:, the job's env:,
+    and the whole wait step up to the next step (an env: can follow run: |, and
+    run: | can export one)."""
+    top = top_level_block(workflow, "env") if header_line("", "env").search(workflow) else ""
+    job = verify_job(workflow)
+    steps = header_line("    ", "steps").search(job)
+    if steps is None:
+        raise AssertionError("verify-published has no steps: line")
+    header = job[: steps.start()]
+    start = step_index(job, WAIT_STEP_LINE)
+    step = job[start : step_end(job, start + len(WAIT_STEP_LINE))]
+    parts = (top, header, step)
+    return any("npm_config_" in part.lower() for part in parts)
+
+
+def keeps_every_waiting_publish(workflow: str) -> bool:
+    """Whether the workflow's top-level `concurrency:` block keeps every
+    waiting run: `cancel-in-progress: false` and `queue: max`, each a whole
+    line at two spaces, so a deeper copy does not count. The block is read
+    with top_level_block, so a header with a comment after it is read as one."""
+    block = top_level_block(workflow, "concurrency")
+    return has_line(block, "cancel-in-progress: false", indent="  ") and has_line(block, "queue: max", indent="  ")
 
 
 def add_package(path: pathlib.Path, name: str) -> None:
@@ -152,11 +190,23 @@ class PublishQueueTests(unittest.TestCase):
         # newer commit's dev publish could be replaced by an older one's, and
         # the forward-only check would then hold the dev tag until the next
         # run.
+        self.assertTrue(keeps_every_waiting_publish(WORKFLOW_PATH.read_text(encoding="utf-8")))
+
+    def test_a_deeper_queue_line_does_not_count(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
-        self.assertIsNotNone(block)
-        self.assertIn("cancel-in-progress: false", block.group(1))
-        self.assertRegex(block.group(1), r"(?m)^  queue: max$")
+        deeper = workflow.replace("\n  queue: max", "\n    queue: max", 1)
+        self.assertNotEqual(deeper, workflow)
+        self.assertFalse(keeps_every_waiting_publish(deeper))
+
+    def test_the_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so a workflow GitHub reads well failed. A `#`
+        # glued to the colon is no such key, as YAML reads it.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("\nconcurrency:\n", workflow)
+        self.assertTrue(keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency: # one queue\n", 1)))
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency:#one queue\n", 1))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):
@@ -217,7 +267,7 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         return json.loads((self.root / "calls.json").read_text())
 
     def test_the_wait_runs_before_the_registry_comparison(self) -> None:
-        self.assertLess(self.job.index(f"- name: {WAIT_STEP}\n"), self.job.index(f"- name: {VERIFY_STEP}\n"))
+        self.assertLess(step_index(self.job, WAIT_STEP_LINE), step_index(self.job, VERIFY_STEP_LINE))
         self.assertRegex(self.script, r"\bdeadline_seconds=600\n")
 
     def test_passes_at_once_when_npm_shows_every_package(self) -> None:
@@ -260,8 +310,8 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
     def test_the_wait_fails_when_it_drops_any_required_npm_flag(self) -> None:
         for flag in REQUIRED_NPM_FLAGS:
             with self.subTest(flag=flag):
-                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
-                self.assertEqual(count, 1, f"the wait must pass {flag} to npm view once")
+                self.assertEqual(view_call(self.script).count(f" {flag} "), 1, f"the wait must pass {flag} to npm view once")
+                script = edit_view_call(self.script, lambda line: line.replace(f" {flag} ", " ", 1))
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view lacks {flag}", self.refusals())
@@ -269,9 +319,8 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
     def test_the_wait_fails_when_a_required_npm_flag_comes_after_the_end_of_options(self) -> None:
         for flag in REQUIRED_NPM_FLAGS:
             with self.subTest(flag=flag):
-                script, count = re.subn(rf" {re.escape(flag)}(?= )", "", self.script)
-                self.assertEqual(count, 1)
-                script = script.replace(" 2>/tmp/npm-view.err", f" -- {flag} 2>/tmp/npm-view.err", 1)
+                script = edit_view_call(self.script, lambda line: line.replace(f" {flag} ", " ", 1))
+                script = add_to_view_call(script, f"-- {flag}")
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view lacks {flag}", self.refusals())
@@ -281,69 +330,93 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
             name = flag.split("=", 1)[0]
             override = f"--no-{name[2:]}" if name == flag else f"{name}=other"
             with self.subTest(flag=flag):
-                script = self.script.replace(" 2>/tmp/npm-view.err", f" {override} 2>/tmp/npm-view.err", 1)
-                self.assertNotEqual(script, self.script)
+                script = add_to_view_call(self.script, override)
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view overrides the wait with {override}", self.refusals())
 
     def test_the_wait_fails_when_another_option_changes_how_npm_asks(self) -> None:
-        tail = " 2>/tmp/npm-view.err"
         edits = {
-            "--prefer-offline": self.script.replace(tail, f" --prefer-offline{tail}", 1),
-            "--offline": self.script.replace(tail, f" --offline{tail}", 1),
-            "--cache-min=9999": self.script.replace(tail, f" --cache-min=9999{tail}", 1),
-            "--userconfig=/tmp/npmrc": self.script.replace(tail, f" --userconfig=/tmp/npmrc{tail}", 1),
-            "--no-prefer-on": self.script.replace(tail, f" --no-prefer-on{tail}", 1),
-            "--reg=https://example.invalid/": self.script.replace(tail, f" --reg=https://example.invalid/{tail}", 1),
-            "--fetch-time=1": self.script.replace(tail, f" --fetch-time=1{tail}", 1),
-            "--prefer-online false": self.script.replace("--prefer-online ", "--prefer-online false ", 1),
+            option: add_to_view_call(self.script, option)
+            for option in (
+                "--prefer-offline", "--offline", "--cache-min=9999", "--userconfig=/tmp/npmrc",
+                "--no-prefer-on", "--reg=https://example.invalid/", "--fetch-time=1", "--json=false",
+            )
         }
+        for option in ("--prefer-online", "--json"):
+            edits[f"{option} false"] = edit_view_call(self.script, lambda line: line.replace(f"{option} ", f"{option} false ", 1))
         for option, script in edits.items():
             with self.subTest(option=option):
-                self.assertNotEqual(script, self.script)
                 result = self.run_wait({}, script=script)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view overrides the wait with {option.split()[0]}", self.refusals())
                 self.assertNotIn("npm shows", result.stdout)
 
     def test_the_wait_step_sets_no_npm_config_in_its_environment(self) -> None:
-        self.assertFalse(wait_step_sets_npm_config(self.job))
-        start = self.job.index(f"- name: {WAIT_STEP}\n")
-        end = self.job.find("\n      - name: ", start + 1)
-        end = len(self.job) if end == -1 else end + 1
-        env_after_run = self.job[:end] + '        env:\n          NPM_CONFIG_PREFER_OFFLINE: "true"\n' + self.job[end:]
-        self.assertTrue(wait_step_sets_npm_config(env_after_run), "an env: after run: | counts")
-        marker = "set -euo pipefail\n"
-        inside = self.job.index(marker, start) + len(marker)
-        export_in_run = self.job[:inside] + "          export npm_config_prefer_offline=true\n" + self.job[inside:]
-        self.assertTrue(wait_step_sets_npm_config(export_in_run), "an npm_config_ inside run: | counts")
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertFalse(wait_step_sets_npm_config(workflow))
+        start = step_index(workflow, WAIT_STEP_LINE)
+        end = step_end(workflow, start + len(WAIT_STEP_LINE))
+        setting = 'NPM_CONFIG_PREFER_OFFLINE: "true"\n'
+        run_start = workflow.index("set -euo pipefail\n", start) + len("set -euo pipefail\n")
+        planted = {
+            "an env: after run: |": workflow[:end] + "        env:\n          " + setting + workflow[end:],
+            "an export inside run: |": workflow[:run_start] + "          export npm_config_prefer_offline=true\n" + workflow[run_start:],
+            "the job's env:": workflow.replace("\n  verify-published:\n", "\n  verify-published:\n    env:\n      " + setting, 1),
+            "the workflow's env:": workflow.replace("\njobs:\n", "\nenv:\n  " + setting + "\njobs:\n", 1),
+            "the workflow's env: with a comment": workflow.replace(
+                "\njobs:\n", "\nenv:  # shared\n  " + setting + "\njobs:\n", 1
+            ),
+        }
+        for where, text in planted.items():
+            with self.subTest(where=where):
+                self.assertNotEqual(text, workflow)
+                self.assertTrue(wait_step_sets_npm_config(text), f"{where} counts")
+        later_steps = {
+            "an unnamed step": "      - uses: actions/setup-node@v4\n",
+            "a bare-dash step": "      -\n        uses: actions/setup-node@v4\n",
+        }
+        for kind, step in later_steps.items():
+            with self.subTest(later_step=kind):
+                planted_later = workflow[:end] + step + "        env:\n          " + setting + workflow[end:]
+                self.assertFalse(wait_step_sets_npm_config(planted_later), f"{kind}'s env: does not count")
+        # When the wait step is the last step of its job, what follows it is not part of it.
+        after_the_job = {
+            "a job header": "  later-job:\n    env:\n      " + setting,
+            "a job header with a trailing space": "  later-job: \n    env:\n      " + setting,
+            "a job header with a comment": "  later-job:  # note\n    env:\n      " + setting,
+            "a top-level key": "concurrency:\n  group: npm_config_prefer_offline\n",
+        }
+        for kind, text in after_the_job.items():
+            with self.subTest(after_the_job=kind):
+                planted_after = workflow[:end] + text + workflow[end:]
+                self.assertFalse(wait_step_sets_npm_config(planted_after), f"{kind} after the wait step does not count")
 
-    def test_the_wait_fails_when_json_comes_after_the_end_of_options(self) -> None:
-        tail = " 2>/tmp/npm-view.err"
-        script, count = re.subn(r"(?<= version) --json(?= )", "", self.script)
-        self.assertEqual(count, 1)
-        result = self.run_wait({}, script=script.replace(tail, f" -- --json{tail}", 1))
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("npm view lacks --json", self.refusals())
+    def test_the_wait_step_keeps_npm_errors_in_its_own_temp_file(self) -> None:
+        self.assertNotIn("/tmp/", self.script, "a fixed /tmp path is shared with every other run on the machine")
+        own_tmp = self.root / "own-tmp"
+        own_tmp.mkdir()
+        self.env["TMPDIR"] = str(own_tmp)
+        result = self.run_wait({"@libfx/libfx-darwin-arm64": {"error": "E401"}})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("npm error code E401", result.stderr)
+        self.assertEqual(list(own_tmp.iterdir()), [], "the step removes its temp file")
 
     def test_the_wait_fails_on_any_dash_form_npm_reads(self) -> None:
-        tail = " 2>/tmp/npm-view.err"
         for option in (
             "-offline", "-prefer-offline", "-registry=https://example.invalid/", "-fetch-timeout=1",
             "-fetch-retries=5", "-no-prefer-online", "---registry=https://example.invalid/",
             "--no-no-no-prefer-online", "--no-no-prefer-offline",
         ):
             with self.subTest(option=option):
-                result = self.run_wait({}, script=self.script.replace(tail, f" {option}{tail}", 1))
+                result = self.run_wait({}, script=add_to_view_call(self.script, option))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view overrides the wait with {option}", self.refusals())
 
     def test_the_wait_fails_when_it_repeats_a_required_flag(self) -> None:
-        tail = " 2>/tmp/npm-view.err"
         for flag in REQUIRED_NPM_FLAGS:
             with self.subTest(flag=flag):
-                result = self.run_wait({}, script=self.script.replace(tail, f" {flag}{tail}", 1))
+                result = self.run_wait({}, script=add_to_view_call(self.script, flag))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"npm view repeats {flag}", self.refusals())
 
@@ -366,3 +439,83 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+RESOLVE_STEP = "      - name: Resolve channel and version\n"
+
+
+def checkout_reads_requested_tag(job: str) -> bool:
+    """Whether a line before the step that resolves the channel, and so in
+    the checkout, names `inputs.tag`. The step is read from its whole name
+    line, and a comment that names the input is not the checkout's ref."""
+    return first_code_line(job, "inputs.tag", 0, step_index(job, RESOLVE_STEP)) != -1
+
+
+class StableTagDispatchTests(unittest.TestCase):
+    """A stable publish can run by hand from a release tag that is no longer
+    main's newest commit, as when main moves on before libfx is published."""
+
+    source_file = ("src", "version.zig")
+
+    def setUp(self) -> None:
+        self.job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "metadata")
+        self.script = step_script(self.job, "Resolve channel and version")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = pathlib.Path(temp.name)
+        git = lambda *args: run_git(self.repo, *args)
+        git("init", "-q")
+        (self.repo / "src").mkdir()
+        self.repo.joinpath(*self.source_file).write_text(f'pub const version = "{VERSION}";\n')
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "version")
+        git("tag", f"v{VERSION}")
+        # `git fetch origin refs/tags/...` must succeed against the repo itself.
+        git("remote", "add", "origin", str(self.repo))
+
+    def run_script(self, channel: str, tag: str) -> subprocess.CompletedProcess[str]:
+        output = self.repo / "out"
+        env = {
+            **os.environ,
+            "EVENT_NAME": "workflow_dispatch",
+            "REQUESTED_CHANNEL": channel,
+            "REQUESTED_TAG": tag,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_RUN_NUMBER": "7",
+        }
+        return subprocess.run(["bash", "-c", self.script], cwd=self.repo, env=env, capture_output=True, text=True)
+
+    def test_the_checkout_uses_the_requested_tag(self) -> None:
+        self.assertTrue(checkout_reads_requested_tag(self.job))
+
+    def test_a_comment_that_names_the_tag_is_not_the_checkout_ref(self) -> None:
+        # The deep review of #6122: the checkout's ref lost the input, and a
+        # comment before the step still named it.
+        resolve = step_index(self.job, RESOLVE_STEP)
+        before, after = self.job[:resolve], self.job[resolve:]
+        broken = before.replace("inputs.tag", "github.ref") + "      # The checkout reads inputs.tag.\n" + after
+        self.assertNotIn("inputs.tag", before.replace("inputs.tag", "github.ref"))
+        self.assertFalse(checkout_reads_requested_tag(broken))
+
+    def test_a_stable_publish_from_its_own_tag_passes(self) -> None:
+        result = self.run_script("stable", f"v{VERSION}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"version={VERSION}", (self.repo / "out").read_text())
+
+    def test_a_tag_on_the_dev_channel_is_refused(self) -> None:
+        result = self.run_script("dev", f"v{VERSION}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only for the stable channel", result.stdout + result.stderr)
+
+    def test_a_tag_that_is_not_the_checked_out_version_is_refused(self) -> None:
+        result = self.run_script("stable", "v9.9.9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stdout + result.stderr)
+
+
+class StableTagBeforeVersionFileTests(StableTagDispatchTests):
+    """A tag made before src/version.zig existed, such as v0.0.19, keeps the
+    version in src/main.zig, and a manual stable publish from it still runs."""
+
+    source_file = ("src", "main.zig")

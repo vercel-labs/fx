@@ -1,7 +1,6 @@
 const std = @import("std");
 const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
-const skill_contract = @import("../../skills/skill_contract.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -11,11 +10,16 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
+const close_latch = @import("../../shared/close_latch.zig");
+const debug_trace = @import("../../shared/debug_trace.zig");
+const turn_marks = @import("../../session/turn_marks.zig");
+
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -29,7 +33,7 @@ const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
-const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
+const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const TransportPublicationOutcome = tool_contracts.TransportPublicationOutcome;
@@ -109,6 +113,17 @@ pub const LiveToolAuthorityProvider = struct {
         []const u8,
         tool_dispatch.PermissionTargetKind,
     ) anyerror!ResolvedLiveToolAuthority,
+    /// The child's permission mode as its tool calls resolve it now, for what
+    /// its hooks report. Null leaves the host's root mode in its place.
+    permission_mode_fn: ?*const fn (*anyopaque, Allocator) anyerror!PermissionMode = null,
+
+    /// The child's live permission mode, or null when the provider cannot say.
+    /// Only hooks read it, so a lookup that fails reports like a host without
+    /// one instead of failing the turn.
+    pub fn livePermissionMode(self: LiveToolAuthorityProvider, alloc: Allocator) ?PermissionMode {
+        const permission_mode = self.permission_mode_fn orelse return null;
+        return permission_mode(self.context, alloc) catch null;
+    }
 
     pub fn resolve(
         self: LiveToolAuthorityProvider,
@@ -167,6 +182,9 @@ pub const OutOfCreditsChoice = enum {
     /// "Switch to another model": end the turn with the prompt back in the
     /// composer and the model picker open.
     switch_model,
+    /// "Switch provider": open the provider picker while the request waits.
+    /// A switch ends the turn with the prompt back in the composer.
+    switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
 };
@@ -179,6 +197,9 @@ pub const DailyLimitChoice = enum {
     /// "Use a Gemini API key": end the turn with the prompt back in the
     /// composer and `/provider google api-key` open.
     use_api_key,
+    /// "Switch provider": open the provider picker while the request waits.
+    /// A switch ends the turn with the prompt back in the composer.
+    switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
 };
@@ -192,7 +213,26 @@ pub const TextEmission = union(enum) {
     assistant_source: []const u8,
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
+    /// The next assistant text starts a new answer, as after a tool row,
+    /// though no row may show: a reply ended and another may follow, from
+    /// steering, a Stop hook, a later turn, a failed turn, or a cut reply that
+    /// fx answered with new work rather than the rest of its text. It also
+    /// comes after a provider-run tool in the middle of a reply; there the
+    /// text after the tool brings its own paragraph break. A host that draws
+    /// a separator or a tool row has already ended the answer and can ignore it.
+    answer_break,
+    /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
+    /// Operational text that says why the turn failed, sent as the turn
+    /// ends. A host shows it as `operational` text; ACP keeps it an agent
+    /// message even for a client that shows notices, since a client may
+    /// ignore notices (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
+    turn_failure: []const u8,
+    /// Operational text fx saves as the assistant's reply, such as "Done."
+    /// for a reply with no text. A host shows it as `operational` text; ACP
+    /// keeps it an agent message so the turn matches what session/load
+    /// replays (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
+    saved_reply: []const u8,
 };
 
 /// Accent colors for diff add/remove markers. Named fields so the two styles
@@ -215,6 +255,15 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team_label: ?[]u8 = null,
 };
 
+/// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
+pub const HookNoticeTone = enum { neutral, warning };
+
+/// One hook notice with the tone it shows with.
+pub const HookNotice = struct {
+    tone: HookNoticeTone,
+    text: []const u8,
+};
+
 /// The provider and model a waiting request continues with, as the worker
 /// holds them: its own copy, set under that worker's lock.
 pub const CurrentSelection = struct {
@@ -223,6 +272,18 @@ pub const CurrentSelection = struct {
 };
 
 pub const AgentRuntimeDeps = struct {
+    /// One turn in its host's record of cancels (`turn_cancel`).
+    pub const TurnCancel = struct {
+        marks: *const turn_marks.TurnMarks,
+        turn: u64,
+
+        /// Whether this turn's cancel mark was asked for: the person or a
+        /// parent cancelled this turn, and no other.
+        pub fn kept(self: TurnCancel) bool {
+            return self.marks.requested(self.turn);
+        }
+    };
+
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
 
@@ -264,6 +325,20 @@ pub const AgentRuntimeDeps = struct {
     /// same way through the prompt's `attached_files`.
     image_folder_rules: bool = false,
     live_tool_authority: ?LiveToolAuthorityProvider = null,
+    /// Whether admission allows this agent's `read_file` of `path` with no
+    /// prompt and no review (`tool_admission.instructionReadAllowed`), under
+    /// the mode, grants, and live authority the agent loop resolved for it, as
+    /// for the agent's own read. A context selection asks it before it touches
+    /// an `AGENTS.md` outside the workspace; a host that leaves it null loads
+    /// none of them.
+    instruction_read_allowed: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        permission_mode: PermissionMode,
+        grants: []const PermissionGrant,
+        live_authority: ?LiveToolAuthority,
+    ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
@@ -276,6 +351,19 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
+    /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
+    admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Asked each time one of the turn's model requests is about to send its first byte
+    /// (`WorkerRuntime.deliverModelRequest`). False refuses it as `admit_model_request` does; true lets it go,
+    /// from when it may reach the provider.
+    deliver_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Told when the client judges that the latest attempt never reached the provider and sends the request
+    /// again (`WorkerRuntime.withdrawModelRequest`).
+    withdraw_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Told when a response byte of one of the turn's model requests comes back
+    /// (`WorkerRuntime.confirmModelRequest`).
+    confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -289,6 +377,12 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// True only when steering ended this turn to run the next prompt.
+    turn_handed_off: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// What the "Cancelled" line of turn `turn_id` asked, which its saved
+    /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
+    /// leave it unset, and the turn asks.
+    cancel_question: ?*const fn (ctx: *anyopaque, turn_id: u64) types.CancelQuestion = null,
     /// Stops the commands that steering moved to the background during turn
     /// `turn_id`, after the user cancelled it (`turn_ends_by_explicit_cancel`).
     /// Called once the turn is reported. It starts the stops and returns
@@ -298,7 +392,7 @@ pub const AgentRuntimeDeps = struct {
     stop_steering_detached_commands: ?*const fn (ctx: *anyopaque, turn_id: u64) anyerror!void = null,
     append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) anyerror!void,
     append_static_context: ?*const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void = null,
-    validate_tool_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationResult = null,
+    validate_tool_call_texts: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationTexts = null,
     snapshot_mcp_definition: ?*const fn (*anyopaque, Allocator, []const u8, types.McpToolBinding) anyerror!@import("../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot = null,
     /// Resolves a model call naming a live MCP tool that this step did not
     /// advertise. A returned definition is advertised before admission, so
@@ -315,6 +409,10 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// The names of the MCP tool `call` runs, directly or through a toolbox
+    /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
+    /// null for any other call. A host with no MCP leaves it null.
+    mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -333,6 +431,23 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// Returns once every line the session wrote is on disk. The turn calls
+    /// it right before each request leaves fx, so the prompt the request
+    /// carries is never only in memory when the model has it (`RULES.md`
+    /// R3.4). Null on hosts that keep no session log.
+    sync_session_log: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    /// This turn, in the host's record of the turns whose cancel their log
+    /// keeps (D108). A close writes no clean record for the request of a
+    /// turn whose mark was asked for: its mark decides the next launch
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
+    /// hosts that keep no cancel mark.
+    turn_cancel: ?TurnCancel = null,
+    /// `append_turn_piece` writes to a session log, which keeps the turn
+    /// open until its end is written: a failure that ends the turn with no
+    /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
+    /// EndFail). False on a host whose store ends such a turn itself, as the
+    /// libfx journal does with `turn_progress_cleared`.
+    session_log_turns: bool = false,
     /// Marks the open turn as one that stopped between steps for its host,
     /// after its record was saved clean, so the next launch continues it as
     /// the same turn (`tests/tla/recovery/Resume.tla` Hold). Null on
@@ -342,10 +457,11 @@ pub const AgentRuntimeDeps = struct {
     /// goes ahead or is cancelled (`WorkerRuntime.holdForRestart`). Null: the
     /// turn returns `error.TurnYielded` at once.
     hold_for_restart: ?*const fn (ctx: *anyopaque) RestartHoldEnd = null,
-    /// Called once with each main-model completion's provider usage, as soon
-    /// as it arrives, so a saved session keeps the usage of every reply even
-    /// when the turn never ends. A failure is traced and never fails the turn.
-    record_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) anyerror!void = null,
+    /// Called once with each main-model completion's provider usage, and the
+    /// provider, billing mode, and request id behind it, as soon as it
+    /// arrives, so a saved session keeps the usage of every reply even when
+    /// the turn never ends. A failure is traced and never fails the turn.
+    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
@@ -386,15 +502,29 @@ pub const AgentRuntimeDeps = struct {
     push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
     push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
     push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
+    /// The text that ends a turn on an error, such as a provider's error
+    /// event. A host that sets no hook shows it as a system notice. ACP sets
+    /// one to keep it an agent message, since a client may ignore a notice
+    /// and this text is then the only reason the turn ended
+    /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+    push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Set to true when the turn shows the text that ends it on an error, so
+    /// the host adds no closing line of its own that only repeats it, such as
+    /// "Request failed: model error". The host clears it before each turn.
+    turn_failure_told: ?*bool = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    skill_description_notices: enum { show, trace } = .show,
+    /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
-    /// no session to remember it in, and the notice is not shown.
-    push_session_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// no session to remember it in, and the notice is not shown. The topic
+    /// labels the notice where the host shows it, such as `effort`.
+    push_session_notice: ?*const fn (ctx: *anyopaque, topic: []const u8, text: []const u8) anyerror!void = null,
     push_route_recovery_status: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = discardRouteRecoveryStatus,
     /// Saves a recovery status in the session log's open turn, as a
     /// `model_recovery` item. `RequestRecovery` calls it when the status's
@@ -421,7 +551,7 @@ pub const AgentRuntimeDeps = struct {
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer. Only the TUI sets it.
-    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, on_google_plan: bool) anyerror!DailyLimitChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.
@@ -432,6 +562,15 @@ pub const AgentRuntimeDeps = struct {
     stored_sign_in_resumed: ?*const fn (ctx: *anyopaque) void = null,
     available_model_capabilities: *const fn (ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities = localAvailableModelCapabilities,
     resolve_model_capabilities: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities = localModelCapabilities,
+    /// Reads `model`'s capabilities for a turn that starts with a launch
+    /// effort no turn checked yet (`Config.effort_if_unlisted`), waiting a
+    /// bounded time for a catalog load that is due or running, and says
+    /// whether the catalog was read. Null: the host sets no launch effort.
+    read_capabilities_for_launch_effort: ?*const fn (ctx: *anyopaque, model: []const u8) anyerror!model_capabilities.CatalogRead = null,
+    /// Tells the host the effort the turn that checked the launch effort
+    /// runs at, so its later turns run at it too, and whether the model
+    /// refused the launch effort.
+    settle_launch_effort: ?*const fn (ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void = null,
     /// The failure that keeps the model catalog down, so capability drops are
     /// provenance-attributed instead of silent and the notice can name the
     /// cause. Returns null while the catalog loads, after it loaded, or when a
@@ -439,12 +578,13 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    /// `trace` is the step whose model reply asked for the call, for its trace rows.
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.
@@ -452,9 +592,18 @@ pub const AgentRuntimeDeps = struct {
     // colors never change after startup (they are theme-independent).
     diff_marker_styles: DiffMarkerStyles = .{},
 
-    pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_context_notice) |push| return push(self.ctx, text);
+    /// Shows a hook's notice with its tone. Without `push_hook_notice`, the text goes out as a system notice.
+    pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
+        if (self.push_hook_notice) |push| return push(self.ctx, tone, text);
         return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        // A host ends a notice's line itself, so a notice written as a line,
+        // such as the skill description one, does not end it twice.
+        const line = std.mem.trimEnd(u8, text, "\n");
+        if (self.push_context_notice) |push| return push(self.ctx, line);
+        return self.push_system_notice(self.ctx, line);
     }
 
     /// A warning in the transcript where the host shows one, else the plain system notice.
@@ -463,7 +612,27 @@ pub const AgentRuntimeDeps = struct {
         return self.push_system_notice(self.ctx, text);
     }
 
+    /// A plain notice about the context in the transcript where the host shows one, else the plain system notice.
+    pub fn pushContextInformation(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "context", .tone = .neutral, .body = text });
+        return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.push_system_notice(self.ctx, text);
+        if (self.turn_failure_told) |told| told.* = true;
+    }
+
+    /// A turn failure that a host without a turn-failure hook shows as a warning.
+    pub fn pushTurnFailureWarning(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.pushWarningNotice(text);
+        if (self.turn_failure_told) |told| told.* = true;
+    }
+
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
+        // No tool starts once a close has saved the turn
+        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        close_latch.holdWhileClosing("tool_start");
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
@@ -471,6 +640,7 @@ pub const AgentRuntimeDeps = struct {
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
+            close_latch.holdToolEnd();
             if (self.observer) |observer| observer.emit(.{ .tool_end = .{
                 .call = request.call,
                 .status = if (err == error.Cancelled) "cancelled" else "failure",
@@ -478,6 +648,10 @@ pub const AgentRuntimeDeps = struct {
             } });
             return err;
         };
+        // Nor is its end saved once the close stopped the process it may
+        // have waited on (`tests/tla/recovery/HeadlessClose.tla`
+        // StoppedToolUnsaved).
+        close_latch.holdToolEnd();
         if (self.observer) |observer| observer.emit(.{ .tool_end = .{
             .call = request.call,
             .output = result.model_output,
@@ -512,4 +686,14 @@ test "a reached directory comes only from a command's or a mutation's typed auth
     try std.testing.expectEqualStrings("/repo/sub", reachedDirectory(.{ .run_command = .{ .shell_allowed = .{ .fingerprint = fingerprint, .source = .auto_mode } } }).?);
     try std.testing.expect(reachedDirectory(.ordinary) == null);
     try std.testing.expect(reachedDirectory(.{ .vision_paths = .{ .targets = &.{} } }) == null);
+}
+
+/// The permission mode an action runs under: a child's live mode, else the
+/// host's live root mode, else the mode the turn captured.
+pub fn permissionModeForAction(
+    captured: PermissionMode,
+    root_live: ?PermissionMode,
+    child_live: ?PermissionMode,
+) PermissionMode {
+    return child_live orelse root_live orelse captured;
 }

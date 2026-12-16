@@ -25,7 +25,7 @@ export type FxWasmModule = typeof globalThis extends { WebAssembly: { Module: ab
 /** The `fetch` libfx calls: always with a URL string and an init object. The global `fetch` fits. */
 export type FxFetch = (input: string, init: RequestInit) => Promise<Response>;
 
-/** An error as libfx reports it in results and events. */
+/** An error as libfx reports it in results and events. Its `code` is `crash_loop` when a turn crashed fx three times and fx stopped it. */
 export interface FxErrorSummary {
   name: string;
   message: string;
@@ -40,7 +40,7 @@ export type FxEffort = "default" | "low" | "medium" | "high" | "xhigh" | (string
 
 /** Model configuration: the model ID and model-specific options. */
 export interface FxModelOptions {
-  /** The model ID, such as `"anthropic/claude-haiku-4.5"`. */
+  /** The model ID, such as `"anthropic/claude-haiku-4.5"`. Spaces around it are trimmed, and an ID of only spaces names no model. */
   id: string;
   /** The reasoning effort, for models that advertise effort levels. A named level is validated at creation. */
   effort?: FxEffort;
@@ -60,7 +60,7 @@ export type FxModelChoice =
     ultrafast?: never;
   }
   | {
-    /** The model ID. On AI Gateway it defaults to fx's built-in model; Codex, Grok, and custom providers need one. */
+    /** The model ID. On AI Gateway it defaults to fx's built-in model; Google, Codex, Grok, and custom providers need one. Spaces around it are trimmed, and an ID of only spaces names no model. */
     model?: string | undefined;
     /** @deprecated Use `model: { id, effort }`. */
     effort?: FxEffort;
@@ -80,7 +80,7 @@ export interface FxModelCatalogEntry {
 export interface FxListModelsOptions {
   /** The AI Gateway credential. */
   apiKey: string;
-  /** Replaces the global `fetch` for the catalog request. */
+  /** Replaces the global `fetch` for the catalog request. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
 }
 
@@ -144,7 +144,7 @@ export interface FxToolContext {
   sessionId: string;
   /** The JSON passed as `context` to the `session()` call whose prompt or steer started the turn. */
   context?: JsonValue;
-  /** Present when hooks are installed. Observe host-owned input waits and child engines. */
+  /** Present when `observe` is installed. Observes host-owned input waits and child engines. */
   observation?: FxToolObservation;
 }
 
@@ -168,7 +168,9 @@ export interface FxToolObservation {
   wait<T>(request: FxWaitRequest, run: () => FxWaitResponse<T> | Promise<FxWaitResponse<T>>): Promise<FxWaitResponse<T>>;
   /** Used by the MCP adapter to bind a remote call to this tool invocation. */
   mcp<T>(identity: { server: string | null; tool: string; correlationId?: string | undefined }, run: (request: { correlationId: string | undefined }) => T | Promise<T>): Promise<T>;
-  /** Install these hooks on a host-created child engine to retain the parent tool relationship. */
+  /** Pass this as `observe` to a host-created child engine to retain the parent tool relationship. */
+  childObserve(): FxObserve;
+  /** @deprecated Use `childObserve()`. */
   childHooks(): FxHooks;
 }
 
@@ -245,11 +247,23 @@ export type FxAgentTools = readonly FxAgentTool[] | { readonly [name: string]: F
 export type FxTurnEvent =
   | { type: "text_delta"; delta: string }
   | { type: "reasoning_delta"; delta: string }
-  /** Steering entering the turn as its model request carries it; `id` is the steer's id. */
-  | { type: "user_message"; text: string; id?: string }
+  | {
+      /** `user_message`: steering entering the turn as its model request carries it. */
+      type: "user_message";
+      text: string;
+      /** The steer's id. */
+      id?: string;
+    }
   | { type: "tool_start"; id: string; name: string; input?: JsonValue; inputTruncated?: undefined; inputPreview?: undefined }
-  /** A tool input over 64 KiB of JSON arrives as a prefix. The tool still receives complete arguments. */
-  | { type: "tool_start"; id: string; name: string; input?: undefined; inputTruncated: true; inputPreview: string }
+  | {
+      type: "tool_start";
+      id: string;
+      name: string;
+      input?: undefined;
+      /** A tool input over 64 KiB of JSON arrives as a prefix in `inputPreview`. The tool still receives complete arguments. */
+      inputTruncated: true;
+      inputPreview: string;
+    }
   | { type: "tool_end"; id: string; name: string; content?: string; isError: boolean };
 
 /** Token usage. Each count is present when the provider reported it. */
@@ -299,18 +313,33 @@ export type FxEngineEvent = FxEventBase & (
   }
   | { type: "transport.error"; attempt: number; elapsedMs: number; error: string }
   | { type: "transport.retry"; attempt: number; nextAttempt: number; elapsedMs: number; error: string }
-  /** Liveness while a response body streams, at most once per 250 ms. */
-  | { type: "transport.activity"; attempt: number; chunkBytes: number; totalBytes: number }
+  | {
+      /** `transport.activity`: liveness while a response body streams, at most once per 250 ms. */
+      type: "transport.activity";
+      attempt: number;
+      chunkBytes: number;
+      totalBytes: number;
+    }
   | { type: "permission.request"; request: unknown }
   | { type: "permission.resolve"; optionId: unknown }
   | { type: "journal.open"; events: number; checkpoint: boolean; turns: unknown; resumable: boolean }
-  /** `barrier`: the record's `barrier`, as `Persistence.append` receives it. */
-  | { type: "journal.append"; events: number; barrier: boolean }
+  | {
+      type: "journal.append";
+      events: number;
+      /** The record's `barrier`, as `Persistence.append` receives it. */
+      barrier: boolean;
+    }
   | { type: "journal.error"; error: string }
   | { type: "checkpoint.save"; through: string; bytes: number }
   | { type: "checkpoint.error"; error: string; message: string }
-  /** A checkpoint saved under a different libfx version, tool set, or model still loaded. */
-  | { type: "checkpoint.mismatch"; sessionId: string; changed: Array<keyof FxCheckpointMeta>; saved: unknown; current: FxCheckpointMeta }
+  | {
+      /** `checkpoint.mismatch`: a checkpoint saved under a different libfx version, tool set, or model still loaded. */
+      type: "checkpoint.mismatch";
+      sessionId: string;
+      changed: Array<keyof FxCheckpointMeta>;
+      saved: unknown;
+      current: FxCheckpointMeta;
+    }
   | { type: "output.backpressure"; bufferedBytes: number; bufferedEvents: number }
   | { type: "output.discarded"; reason: "cancelled"; bytes: number }
 );
@@ -319,12 +348,26 @@ export type FxEngineEvent = FxEventBase & (
 export type FxSessionEvent = FxEventBase & (
   | { type: "session.error"; sessionId: string; error: FxErrorSummary }
   | { type: "session.fenced"; sessionId: string; epoch: number }
-  /** A message for a session of the agent `agent` reached this one, which sent it on. */
-  | { type: "session.forwarded"; sessionId: string; agent: string }
-  /** A queue delivery named an input the session's log does not hold, or none at all, so it ran nothing. */
-  | { type: "session.refused"; sessionId?: string; messageId?: string; reason: "unknown message" | "malformed message" }
-  /** `cutoffs`: the times in a row the deadline cut off the same step, this one included. */
-  | { type: "session.deadline"; sessionId: string; epoch: number; cutoffs: number }
+  | {
+      /** `session.forwarded`: a message for a session of the agent `agent` reached this one, which sent it on. */
+      type: "session.forwarded";
+      sessionId: string;
+      agent: string;
+    }
+  | {
+      /** `session.refused`: a queue delivery named an input the session's log does not hold, or none at all, so it ran nothing. */
+      type: "session.refused";
+      sessionId?: string;
+      messageId?: string;
+      reason: "unknown message" | "malformed message";
+    }
+  | {
+      type: "session.deadline";
+      sessionId: string;
+      epoch: number;
+      /** The times in a row the deadline cut off the same step, this one included. */
+      cutoffs: number;
+    }
   | { type: "session.handoff"; sessionId: string; epoch: number; cutoffs: number }
   | { type: "ui.error"; sessionId: string; error: string }
 );
@@ -336,8 +379,8 @@ export type FxAgentEvent = FxEngineEvent | FxSessionEvent;
 // Options shared by agents and engines
 
 /** Semantic observation, independent of diagnostics, UI events, permissions, and tracing libraries. */
-export interface FxHooks {
-  /** Parent of a host-created child engine. Normally supplied by `context.observation.childHooks()`. */
+export interface FxObserve {
+  /** Parent of a host-created child engine. Normally supplied by `context.observation.childObserve()`. */
   parent?: { rootSessionId: string; sessionId: string; turnId: string; callId: string };
   /** Include bounded messages, instructions, tool arguments/results, and schemas. Default false. */
   captureContent?: boolean;
@@ -346,6 +389,9 @@ export interface FxHooks {
   /** Receives callback throws and rejected promises. Errors here are contained too. */
   onError?(error: unknown): void | Promise<void>;
 }
+
+/** @deprecated Use `FxObserve`. `hooks` is the old name of the `observe` option. */
+export type FxHooks = FxObserve;
 
 /** An authoritative model call identity, with no provider replay or credentials. */
 export interface FxHookToolCall {
@@ -416,32 +462,53 @@ export type FxHookEvent = FxHookEnvelope & (
     call: FxHookToolCall; output?: string | null; status: "success" | "failure" | "cancelled"; error: string | null;
     usage?: { inputTokens: number; outputTokens: number; webSearchRequests: number };
   } }
-  /** Acceptance into conversation memory, not proof of durable storage. */
-  | { type: "tool.result"; data: { call: FxHookToolCall; output?: string | null; status: "success" | "failure" } }
-  /** Permission evaluation can complete without a human prompt. */
-  | { type: "permission.end"; data: { call: FxHookToolCall; decision: "once" | "always" | "deny" | "policy_denied" | "permission_required" | null; error: string | null } }
+  | {
+      /** `tool.result`: acceptance into conversation memory, not proof of durable storage. */
+      type: "tool.result";
+      data: { call: FxHookToolCall; output?: string | null; status: "success" | "failure" };
+    }
+  | {
+      /** `permission.end`: permission evaluation can complete without a human prompt. */
+      type: "permission.end";
+      data: { call: FxHookToolCall; decision: "once" | "always" | "deny" | "policy_denied" | "permission_required" | null; error: string | null };
+    }
   | { type: "wait.start"; data: { requestId: number | string; kind: FxWaitRequest["kind"]; callId: string | null; externalId: string | number | null; server: string | null; prompt?: string | null; schemaJson?: string | null; questionCount: number; questions?: { question: string; submission?: "none" | "input" | "choice"; options: { label: string; description?: string | null }[] }[] } }
   | { type: "wait.end"; data: { requestId: number | string; outcome: FxWaitResponse["outcome"]; error: string | null; answers?: string[] } }
   | { type: "mcp.start"; data: { operationId: number | string; callId: string | null; server: string | null; tool: string; transport: string | null } }
   | { type: "mcp.request"; data: { operationId: number | string; requestId: number | string; requestIdKind: "jsonrpc" | "engine" | "correlation" } }
-  /** The `status` value `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself. The value stays in this type only so that existing checks still compile. */
-  | { type: "mcp.end"; data: { operationId: number | string; status: "success" | "failure" | "cancelled" | "input_required" | "unavailable" | "unknown"; error: string | null } }
-  /** Work the subagent tool starts: its dispatch, outcome, and feedback. A session made by `createFxAgent()` or `createFxEngine()` isn't offered that tool and never emits this event; ACP sessions that set `_meta.fx.hooks` emit it when the model delegates work. */
-  | { type: "delegation"; data: { callId: string; childSessionId: string; workId: string; operationId: string | null; phase: "dispatched" | "completed" | "replayed" | "failed" | "cancelled" | "feedback_queued" | "feedback_applied" | "feedback_not_applied" } }
-  /** Emitted only after append resolves and its cursor validates. */
-  | { type: "journal.commit"; data: { cursor: string; firstSeq: number | null; lastSeq: number | null; eventCount: number } }
+  | {
+      type: "mcp.end";
+      data: {
+        operationId: number | string;
+        /** The value `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself. The value stays in this type only so that existing checks still compile. */
+        status: "success" | "failure" | "cancelled" | "input_required" | "unavailable" | "unknown";
+        error: string | null;
+      };
+    }
+  | {
+      /** `delegation`: the dispatch, outcome, and feedback of work that the subagent tool starts. A session made by `createFxAgent()` or `createFxEngine()` isn't offered that tool and never emits this event; ACP sessions that set `_meta.fx.hooks` emit it when the model delegates work. */
+      type: "delegation";
+      data: { callId: string; childSessionId: string; workId: string; operationId: string | null; phase: "dispatched" | "completed" | "replayed" | "failed" | "cancelled" | "feedback_queued" | "feedback_applied" | "feedback_not_applied" };
+    }
+  | {
+      /** `journal.commit`: emitted only after append resolves and its cursor validates. */
+      type: "journal.commit";
+      data: { cursor: string; firstSeq: number | null; lastSeq: number | null; eventCount: number };
+    }
   | { type: "journal.restore"; data: { cursor: string | null; lastSeq: number; resumable: boolean; openTurnId: string | null; lastTurnId: string | null } }
   | { type: "journal.error"; data: { error: string; fenced: boolean } }
 );
 
 /** Options `createFxAgent()` and `createFxEngine()` share. */
 export interface FxSharedOptions<Event> {
-  /** Host-owned instrumentation of native and Wasm execution. Disabled by default. */
-  hooks?: FxHooks;
+  /** Host-owned observation of native and Wasm execution. Disabled by default. */
+  observe?: FxObserve;
+  /** @deprecated Use `observe`. It has the same shape and behavior. */
+  hooks?: FxObserve;
   /** The complete host-owned system context, up to 64 KiB of UTF-8. An array is joined with blank lines. */
   instructions?: string | readonly string[];
   tools?: FxTools;
-  /** Replaces the global `fetch` for model and catalog requests. */
+  /** Replaces the global `fetch` for model and catalog requests. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   /** The Gateway model catalog, as the response's `{ data }` or the entries alone, so the agent makes no catalog request. */
   modelCatalog?: readonly FxModelCatalogEntry[] | { readonly data: readonly FxModelCatalogEntry[] };
@@ -576,7 +643,12 @@ export interface FxEngineTurnResult {
   usage: FxUsage;
 }
 
-/** A steer: resolves to `{ id }` once accepted, and carries the same `id` at once. */
+/**
+ * A steer, which carries its `id` at once. It resolves to `{ id }` once the turn takes it at a boundary, and in a
+ * session with persistence once its acceptance is stored too, or to `{ id, withdrawn: true }` after `withdraw()`. It
+ * rejects with "the turn ended before it took the steer" when the turn ends first, as a cancel or an abort ends it,
+ * so the model never saw it. A steer sent while a tool runs waits for that tool, so don't await it inside the tool.
+ */
 export type FxSteer = Promise<{ id: string; withdrawn?: true }> & { readonly id: string };
 
 /** One engine turn: an async iterable of its events with one consumer. Breaking out of the iterator cancels the turn. */
@@ -586,7 +658,11 @@ export interface FxEngineTurn {
   readonly result: Promise<FxEngineTurnResult>;
   /** Stops the turn. `{ reason: "handoff" }` stores nothing more, so the next agent continues it; it needs persistence. */
   cancel(options?: { reason?: "handoff" }): void;
-  /** Appends guidance at the next safe model boundary. */
+  /**
+   * Appends guidance at the next safe model boundary. An `id` names one steer of the turn: a steer with the `id` of an
+   * earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id". One the
+   * turn refused before accepting it, such as when its queue is full, holds no `id`. The next turn takes the `id` again.
+   */
   steer(input: FxSteeringInput, id?: string): FxSteer;
   /** Takes a steer back before the model sees it. */
   withdraw(id: string): Promise<"withdrawn" | "already_placed">;
@@ -606,7 +682,11 @@ export interface FxEngine {
   prompt(input: FxPromptInput, options?: FxEnginePromptOptions): FxEngineTurn;
   /** Continues the turn the last process left open, or the next held follow-up; null when there is none. */
   resume(options?: FxResumeOptions): FxEngineTurn | null;
-  /** Queues text to run as its own turn once the current turn ends, or at once when none is running. */
+  /**
+   * Queues text to run as its own turn once the current turn ends, or at once when none is running. When no turn can
+   * start for it, because `close()` began, the core exited, or a journal write failed, it rejects with that error, and
+   * so does `accepted` unless a journal stored it already.
+   */
   followUp(input: FxSteeringInput): FxFollowUp;
   /** The conversation as opaque, bounded, versioned bytes, when no prompt is running. */
   checkpoint(): Promise<Uint8Array>;
@@ -642,6 +722,7 @@ export interface FxProviderCredentials {
 /** Runs on AI Gateway, the default. */
 export interface FxGatewayProvider {
   provider?: "gateway" | undefined;
+  googlePlan?: undefined;
   credentials?: undefined;
   onCredentials?: undefined;
   refreshLock?: undefined;
@@ -650,6 +731,7 @@ export interface FxGatewayProvider {
 /** Runs on a user's plan instead of AI Gateway. */
 interface FxSubscriptionProvider<Provider extends "codex" | "grok"> {
   provider: Provider;
+  googlePlan?: undefined;
   /** Credentials for the provider's requests, asked for in whichever process runs the turn. `sessionId` is set for model requests and absent for the model list. */
   credentials: (request: { provider: Provider; sessionId?: string }) => FxProviderCredentials | Promise<FxProviderCredentials>;
   /** Receives credentials libfx refreshed, so the host can save them. */
@@ -668,11 +750,36 @@ export type FxCodexProvider = FxSubscriptionProvider<"codex">;
 /** Runs on a Grok plan instead of AI Gateway. */
 export type FxGrokProvider = FxSubscriptionProvider<"grok">;
 
+/** A short-lived Google AI Ultra plan access token supplied by a local host. */
+export interface FxGooglePlanCredentials {
+  accessToken: string;
+  apiKey?: never;
+  refreshToken?: never;
+}
+
 /** Runs on Google's Gemini API with a Gemini API key instead of AI Gateway. */
 export interface FxGoogleProvider {
   provider: "google";
+  googlePlan?: false | undefined;
   /** The Gemini API key for the provider's requests, asked for in whichever process runs the turn. */
   credentials: (request: { provider: "google"; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>;
+  onCredentials?: undefined;
+  refreshLock?: undefined;
+}
+
+/**
+ * Runs on a user's Google AI Ultra plan with a short-lived access token
+ * supplied by a local host. The host owns user consent, account selection,
+ * renewal, and sign-out; libfx never runs Google OAuth, never reads fx's saved
+ * login, and never switches to an API key. Do not ship Google's desktop OAuth
+ * client secret to a browser.
+ */
+export interface FxGooglePlanProvider {
+  provider: "google";
+  /** Explicitly selects Google's per-user quota plan endpoint instead of the Gemini API key route. */
+  googlePlan: true;
+  /** The short-lived Google OAuth access token for plan requests, asked for in whichever process runs the turn. */
+  credentials: (request: { provider: "google"; sessionId?: string }) => FxGooglePlanCredentials | Promise<FxGooglePlanCredentials>;
   onCredentials?: undefined;
   refreshLock?: undefined;
 }
@@ -694,7 +801,7 @@ export interface FxCustomProviderModel {
 
 /** A server that speaks OpenAI Chat Completions, such as a local model server or a router. */
 export interface FxCustomProviderDefinition {
-  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex`, `grok` or `google`. */
+  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `google`, `codex` or `grok`. */
   name: string;
   /** The API prefix: requests go to `{baseUrl}/chat/completions`. HTTPS, or HTTP on localhost. */
   baseUrl: string;
@@ -716,6 +823,7 @@ export interface FxApiKeyCredentials {
 /** Runs on a custom provider instead of AI Gateway. */
 export interface FxCustomProvider {
   provider: FxCustomProviderDefinition;
+  googlePlan?: undefined;
   /** The API key for the provider's requests, asked for in whichever process runs the turn. Omit it for a server that needs no key. */
   credentials?: ((request: { provider: string; sessionId?: string }) => FxApiKeyCredentials | Promise<FxApiKeyCredentials>) | undefined;
   onCredentials?: undefined;
@@ -728,10 +836,10 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+  | ((FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
-    /** The provider's own model. Required: fx's built-in model is an AI Gateway id. */
+    /** The provider's own model. Required: fx's built-in model is an AI Gateway id. Spaces around an ID are trimmed, and an ID of only spaces names no model. */
     model: string | FxModelOptions;
   })
 ) & {
@@ -764,7 +872,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxGooglePlanProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */
@@ -785,7 +893,7 @@ export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxMo
 export interface FxSessionOptions {
   /** JSON every tool call of those turns receives as `context`, copied when `session()` is called. */
   context?: JsonValue;
-  /** The model for those turns instead of the agent's whole model choice: a model ID, or a model object. */
+  /** The model for those turns instead of the agent's whole model choice: a model ID, or a model object. Spaces around an ID are trimmed, as for the agent's. */
   model?: string | FxModelOptions;
   /** The system context for those turns instead of the agent's. An array is joined with blank lines. */
   instructions?: string | readonly string[];
@@ -814,7 +922,7 @@ export interface FxSteered {
   messageId: string;
 }
 
-/** What `turn.accepted` resolves to once the prompt is stored. */
+/** The ids `turn.accepted` resolves to. */
 export interface FxAccepted {
   messageId: string;
   sessionId: string;
@@ -830,7 +938,11 @@ export interface FxTurnResult {
   error?: FxErrorSummary;
   /** The lease epoch of the worker that wrote the turn's end. */
   epoch?: number;
-  /** Set when a `prompt()` with an already accepted `messageId` reports that turn's outcome. */
+  /**
+   * Set when a `prompt()` reports the outcome of a turn that an earlier send of its `messageId` started. A retry sent
+   * while that turn still waits to start, behind another turn or before its start is stored, follows the same turn
+   * without it.
+   */
   repeated?: true;
 }
 
@@ -845,7 +957,10 @@ export type FxSessionTurnEvent = FxTurnEvent & { epoch?: number };
 
 /** A view of one durable turn. It reads the session stream only once its events, `readable` or `result` are used. Dropping it cancels nothing; call `session.cancel()` to stop the turn. */
 export interface FxTurnView<Result> {
-  /** Resolves once the prompt is stored, or at once for a prompt whose signal had already aborted. */
+  /**
+   * Resolves once the prompt is stored. A prompt whose signal aborts before its send begins is never stored: `accepted`
+   * resolves with its ids all the same, and `result` resolves with `stopReason: "cancelled"`.
+   */
   readonly accepted: Promise<FxAccepted>;
   /** Resolves when the turn ends. */
   readonly result: Promise<Result>;
@@ -878,6 +993,7 @@ export type FxStreamLine = (
     stopReason: Exclude<FxStopReason, "yielded"> | "error" | "unknown";
     usage?: FxUsage;
     error?: FxErrorSummary;
+    /** Set on a turn view's `readable` as on its `result`; see `FxTurnResult.repeated`. */
     repeated?: true;
   }
   | { type: "idle"; requestId: string }
@@ -890,12 +1006,12 @@ export type FxStreamLine = (
 
 /** One durable conversation. Opening a session reads nothing; its first prompt does. */
 export interface FxSession {
-  /** The session's id; for a new session, null until its first prompt is accepted. */
+  /** The session's id; for a new session, null until the session is first used, as by its first prompt. */
   readonly id: string | null;
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
    * TypeError or RangeError for an input libfx refuses, and stores nothing. A prompt whose
-   * `signal` aborts before it is stored is never stored, and ends `cancelled`.
+   * `signal` aborts before its send begins is never stored, and ends `cancelled`.
    */
   prompt(input: FxSessionPromptInput, options?: FxPromptOptions): FxTurn;
   /** Continues a turn a stopped process left open; its result has the stop reason `idle` when there was none. */
@@ -905,10 +1021,14 @@ export interface FxSession {
   /**
    * Steers the running turn the way the fx CLI does: it cuts a streaming reply short, waits for a running tool, and
    * joins a turn waiting to start. When no turn runs or waits, it starts one. A steer with images or resources cannot
-   * join a turn: the running one ends at its next safe point and the steer runs next.
+   * join a turn: the running one ends at its next safe point and the steer runs next. A steer is guidance for the
+   * model, whatever it says: one such as "stop it" does not cancel the turn.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
+  /**
+   * Cancels the turn that runs when the cancel is stored, and only that turn: a prompt waiting behind it still runs
+   * next, once. A prompt's `signal` cancels that prompt whether it runs or waits.
+   */
   cancel(): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;
@@ -918,7 +1038,7 @@ export interface FxSession {
 export interface FxAgent {
   /** The agent's name, `"default"` unless `createFxAgent()` gave one. */
   readonly name: string;
-  /** Opens the session `id`, or starts a new one without it. Any other value, `null` included, throws. */
+  /** Opens the session `id`, or starts a new one without it. Opening does no I/O; the session's first use does. Any other value, `null` included, throws. */
   session(id?: string, options?: FxSessionOptions): FxSession;
   /** An id for a new session, before its first prompt. */
   newSessionId(): Promise<string>;
@@ -932,7 +1052,10 @@ export interface FxAgent {
   wakeHandler(): (request: Request) => Promise<Response>;
   /** Stops every turn this process runs at its next safe point, so another process continues it, and sends new work to other processes. A turn that reaches no safe point within `within` milliseconds, from 0 to 2147483647, is cut off as at its deadline; when several calls give a bound, the earliest cut-off holds. Resolves once this process let go of its sessions. */
   handOff(options?: { within?: number }): Promise<void>;
-  /** Waits for the turns this process is running, then lets their sessions go. */
+  /**
+   * Waits for the turns this process is running, then lets their sessions go. From the call on, the agent and every
+   * session it opened refuse new calls with "agent is closed".
+   */
   close(): Promise<void>;
 }
 
@@ -1030,6 +1153,7 @@ export interface FxTerminalOptions {
   args?: readonly string[];
   /** Input that aborts host effects. Default Ctrl+C (`"\x03"`). */
   interruptKey?: string;
+  /** Replaces the global `fetch` for the terminal's sign-in, model and usage requests. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   onEvent?: (event: FxTerminalEvent) => void;
   workspace?: FxWorkspace;
@@ -1089,7 +1213,7 @@ export declare function encodeXtermKeyEvent(event: FxKeyEventLike): string | nul
 /** Whether this JavaScript runtime provides JavaScript Promise Integration (JSPI). */
 export declare function supportsJspi(): boolean;
 
-/** Sorted, unique language-model IDs from one bounded Gateway request. */
+/** Sorted, unique chat model IDs, language models, routers, and virtual models, from one bounded Gateway request. */
 export declare function listModels(options: FxListModelsOptions): Promise<string[]>;
 
 /** The version of the WebAssembly SDK API. */

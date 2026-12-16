@@ -8,7 +8,9 @@ import unittest
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
+    SCENARIO_NAME,
     bytes_to_mib,
+    is_scenario_name,
     profile_evidence,
     require_empty_stderr,
     sha256_file,
@@ -18,6 +20,21 @@ from scripts.pgso.model import (
 
 
 class PgsoModelTests(unittest.TestCase):
+    def test_a_scenario_name_is_one_plain_folder_name(self) -> None:
+        # The deep review of #5175: corpus, distributed and pipeline each
+        # wrote this rule out; model holds it now, and they read it there.
+        for name in ("a", "tui-real", "0", "a-b-1"):
+            with self.subTest(name=name):
+                self.assertTrue(is_scenario_name(name))
+        for name in ("", "-a", "A", "a_b", "a b", ".", "..", "a/b", "/a", "a\0b", "a\n", "é", None, 1, b"a"):
+            with self.subTest(name=name):
+                self.assertFalse(is_scenario_name(name))
+
+    def test_the_scenario_name_rule_is_written_only_in_model(self) -> None:
+        package = pathlib.Path(__file__).resolve().parents[1]
+        written = [path.name for path in sorted(package.glob("*.py")) if path.name != "model.py" and SCENARIO_NAME.pattern in path.read_text(encoding="utf-8")]
+        self.assertEqual([], written)
+
     def identity(self) -> BuildIdentity:
         return BuildIdentity(
             source_sha="a" * 40,

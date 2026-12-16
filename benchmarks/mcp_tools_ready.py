@@ -43,9 +43,17 @@ def summarize(values):
     }
 
 
+# How long `ps` may take to list the processes (RULES.md R2.3).
+PS_TIMEOUT_SECONDS = 10
+
+
 def owner_pids_for(fx_home):
-    target = str(fx_home)
-    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
+    # The owner runs as `fx --fx-internal-mcp-owner <fx_home>` and takes no later
+    # argument, so its command line ends with the flag and the whole path. The path
+    # can hold spaces.
+    marker = f"--fx-internal-mcp-owner {os.fsdecode(fx_home)}"
+    # A ps that hangs raises TimeoutExpired: "no owner" would end a wait early.
+    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True, timeout=PS_TIMEOUT_SECONDS)
     if ps.returncode != 0:
         return []
     pids = []
@@ -60,8 +68,8 @@ def owner_pids_for(fx_home):
             continue
         if pid == self_pid:
             continue
-        tokens = parts[1].split()
-        if "--fx-internal-mcp-owner" in tokens and target in tokens:
+        args = parts[1]
+        if args.endswith(" " + marker):
             pids.append(pid)
     return pids
 
@@ -111,9 +119,9 @@ def kill_process_group(proc):
             pass
 
 
-def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S):
-    # Use a short path under /tmp because Unix domain socket paths are limited to 103 bytes on macOS.
-    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir="/tmp"))
+def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S, base_dir="/tmp"):
+    # Use a short path under /tmp by default because Unix domain socket paths are limited to 103 bytes on macOS.
+    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir=os.fspath(base_dir)))
     fx_home = root / "home" / ".fx"
     server = None
     proc = None

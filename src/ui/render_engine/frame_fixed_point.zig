@@ -87,6 +87,9 @@ pub fn solve(
             .effective_transcript_rows = candidate_input.transcript.natural_visual_rows,
         };
         if (projection_is_shorter) {
+            // The projection starts at the live view, so the source rows it
+            // leaves out are the ones above it.
+            candidate_input.transcript.rows_above_projection = true;
             candidate_input.transcript.natural_visual_rows = resolution.occupied_transcript_rows;
         }
         release_floor_rows = scroll_plan.preserved_release_rows;
@@ -200,6 +203,22 @@ test "frame fixed point compacts a same-owner prepared projection" {
     try std.testing.expectEqual(frame_layout.FrameRect{ .top = 1, .bottom = 9 }, fixed_point.layout.transcript_area);
     try std.testing.expectEqual(@as(u16, 10), fixed_point.layout.footer_area.top);
     try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.requested_inline_advance_rows);
+}
+
+test "frame fixed point keeps a filled frame on the bottom row when rows above the projection are in scrollback" {
+    var filled = fixedPointTestInput(24, 1, 40, 3, .transcript);
+    filled.activity = .{ .thinking = .{ .gap_above_activity = 1, .footer_gap_after_activity = 1 } };
+    const full = frame_layout.solve(filled);
+    try std.testing.expectEqual(@as(u16, 24), full.footer_area.bottom);
+
+    var ctx = FixedPointTestContext{ .prepared_occupied_rows = 17 };
+    var input = filled;
+    input.prior = frame_layout.CommittedLayoutSnapshot.fromLayout(full);
+    const fixed_point = try solveFixedPointForTest(&ctx, input);
+
+    try std.testing.expectEqual(frame_layout.FrameRect{ .top = 1, .bottom = 17 }, fixed_point.layout.transcript_area);
+    try std.testing.expectEqual(full.activity_row, fixed_point.layout.activity_row);
+    try std.testing.expectEqual(full.footer_area, fixed_point.layout.footer_area);
 }
 
 test "frame fixed point resolves final extent after merging scroll plan" {

@@ -8,6 +8,7 @@ const std = @import("std");
 const wait_card = @import("../../core/agent/wait_card.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const row_text = @import("row_text.zig");
@@ -37,6 +38,7 @@ pub fn composeRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const choice_count: u16 = @intCast(card.choices().len);
     if (row_index == 0) {
         const line = try alloc.print("  {s}{s}: {s}", .{ warning_sign, card.nameText(), card.reasonText() });
@@ -147,4 +149,24 @@ test "wait card: the rows name the subagent and the reason, number every choice,
     try std.testing.expect(text_utils.isTerminalSafe(text.items));
     try std.testing.expect(display_width.visibleWidth(text.items) > 0);
     try std.testing.expect(std.mem.find(u8, text.items, "evil") != null);
+}
+
+fn composeEveryWaitCardRowAndFree(alloc: Allocator, card: *const wait_card.WaitCardPrompt) !void {
+    var row_index: u16 = 0;
+    while (row_index < rowCount(card, 40)) : (row_index += 1) {
+        var row = try composeRow(alloc, card, row_index, 80);
+        row.deinit(alloc);
+    }
+}
+
+test "wait card rows that run out of memory while they grow are freed" {
+    var card: wait_card.WaitCardPrompt = .{};
+    card.kind = .sign_in;
+    card.name_len = 6;
+    @memcpy(card.name[0..6], "signer");
+    card.reason_len = 15;
+    @memcpy(card.reason[0..15], "Sign-in expired");
+    card.detail_len = 10;
+    @memcpy(card.detail[0..10], "waiting 1s");
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeEveryWaitCardRowAndFree, .{@as(*const wait_card.WaitCardPrompt, &card)});
 }

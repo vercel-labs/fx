@@ -1,13 +1,13 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const skill_invocation = @import("../../core/skills/skill_invocation.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const skill_contract = @import("../../core/skills/skill_contract.zig");
-const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
@@ -27,7 +27,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = try ctx.allocator.dupe(u8, "skill arguments must be valid JSON") },
     };
@@ -135,7 +135,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const result = loadInput(ctx, input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .failure = try ctx.allocator.print("skill failed: {s}", .{@errorName(err)}) },
+        else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "skill failed: {s}", .{@errorName(err)}), err),
     };
     errdefer skill_invocation.freeExecuteResult(ctx.allocator, result);
     if (result.contextNotice()) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
@@ -181,7 +181,7 @@ fn prepareForTest(ctx: tool_dispatch.DispatchContext, args_json: []const u8) too
     return prepareInput(ctx, input.as(Input)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .failure = .{ .model_output = try ctx.allocator.print("skill failed: {s}. Refresh available skills and retry with an exact advertised location.", .{@errorName(err)}) } },
+        else => return .{ .failure = .{ .model_output = try fmt_rt.allocPrint(ctx.allocator, "skill failed: {s}. Refresh available skills and retry with an exact advertised location.", .{@errorName(err)}) } },
     };
 }
 
@@ -223,6 +223,34 @@ test "skill tool does not rebind an advertised location to a renamed skill" {
     defer skill_invocation.freeExecuteResult(alloc, result);
     try std.testing.expect(result == .failure);
     try std.testing.expect(std.mem.find(u8, result.modelOutput(), "WRONG_IDENTITY_BODY") == null);
+}
+
+test "a skill that fails says why in words for a person, and keeps the error's name for the model" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "skills/workflow");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "skills/workflow/SKILL.md", .{});
+    defer file.close(io_mod.getIo());
+    try file.writeStreamingAll(io_mod.getIo(), "---\nname: workflow\ndescription: workflow steps\n---\nBODY\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(skills_dir);
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills/workflow");
+    defer alloc.free(path);
+    const skills = [_]skill_contract.Skill{.{ .name = "workflow", .description = "workflow steps", .path = path, .source = .global_fx }};
+    const locations: skill_contract.Locations = .{ .namespace = 1, .roots = &.{skills_dir}, .skills = &skills };
+    const decoded = try decode(.{ .allocator = alloc }, "{\"location\":\"skill:0000000000000001:0/workflow\",\"resource\":\"notes.md\"}");
+    const input = decoded.input;
+    defer input.deinit(alloc);
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const result = try call(.{ .allocator = alloc, .workspace_root = root, .skills_dir = skills_dir, .skill_locations = &locations, .display_output_sink = &display }, input);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .failure);
+    try std.testing.expect(std.mem.find(u8, result.failure, "FileNotFound") != null);
+    try std.testing.expectEqualStrings("The file was not found.", display orelse return error.TestExpectedDisplayOutput);
 }
 
 test "skill preparation binds retained aliases and canonical paths before reading" {
@@ -405,4 +433,18 @@ test "skill presentation distinguishes the initial document from resource reads"
             try std.testing.expect(resolved == null);
         }
     }
+}
+
+test "skill decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const lines = text_utils.repeat("a line\\n", 4096);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, "{\"name\":\"" ++ lines ++ "\"}")) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.name.?, "a line\n"));
+    // The turn keeps the input's copy. The parse, another copy, went back
+    // when decode returned.
+    try std.testing.expect(turn.requested_bytes < input.name.?.len + 4096);
 }

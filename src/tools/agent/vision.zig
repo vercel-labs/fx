@@ -1,6 +1,9 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -10,9 +13,10 @@ pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const request = vision_contracts.parse_vision_request(ctx.allocator, args_json) catch |err| switch (err) {
+    const request = vision_contracts.parse_vision_request_with_scratch(ctx.allocator, ctx.scratch_allocator, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |invalid| return .{ .failure = try ctx.allocator.print(
+        else => |invalid| return .{ .failure = try fmt_rt.allocPrint(
+            ctx.allocator,
             "vision arguments are invalid: {s}. {s}",
             .{ @errorName(invalid), requestFix(invalid) },
         ) },
@@ -84,4 +88,18 @@ test "vision decode failure says how to fix the call" {
             );
         },
     }
+}
+
+test "vision decode leaves only its failure text in the turn when a padded call is refused" {
+    const arguments = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => return error.TestUnexpectedResult,
+        .failure => |failure| try std.testing.expectEqualStrings(
+            "vision arguments are invalid: InvalidVisionRequest. Send focus and exactly one of paths or image_ids, each a list.",
+            failure,
+        ),
+    }
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

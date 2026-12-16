@@ -15,10 +15,12 @@ import json
 import os
 import pathlib
 import re
+import sys
 from collections.abc import Sequence
 
+from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, copy_notes
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -31,9 +33,13 @@ from scripts.pgso.pipeline import (
     candidate_object_argv,
     cleanup_outlined_ir_argv,
     emit_bitcode,
+    emit_candidate_object,
     rewrite_sparse_constants,
+    run_with_outliner_suffix_fallback,
+    run_with_zeroext_i16,
+    zeroext_i16_evidence,
 )
-from scripts.pgso.runner import run_checked
+from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -49,11 +55,18 @@ OPTIMIZE_FLAGS = (
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
-# These passes skip a module they cannot rewrite. The tests must run through
-# them, so a skip fails the step.
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names")
+# These passes must run on the unit tests and must not skip the module.
+REQUIRED_PASSES = (
+    "zero-fill-globals",
+    "compact-error-names",
+    "tail-merge-strings",
+    "cold-memops",
+    "merge-similar-cold",
+    "compress-cold-rodata",
+)
 
-# CI gives `zig build test`, compile included, 1,500 seconds.
+# This bounds only the run of the prebuilt test binary, which takes about
+# six minutes in CI, so it stays well under CI's limit for compile and run.
 RUN_TIMEOUT_S = 1500
 # The runner prints a line per test, about 1.2 MB in all, past run_checked's
 # default capture, and the retry names failures from the whole log.
@@ -64,6 +77,20 @@ _COUNTS = re.compile(r"(\d+) passed; (\d+) skipped; (\d+) failed\.")
 # One line per test when stderr is not a terminal: `3/12 name...OK`. A test's
 # own output can come between its name and its result.
 _TEST_LINE = re.compile(r"^\d+/\d+ (.+?)\.\.\.(.*)$")
+_RCRT1_ADDRSIG_WARNING = re.compile(
+    r".*warning: .*/rcrt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
+)
+
+
+def check_link_stderr(stderr: str) -> None:
+    """Allow only lld's expected rcrt1.o SHT_LLVM_ADDRSIG warning under --icf=safe."""
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _RCRT1_ADDRSIG_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"unexpected unit test linker stderr: {unexpected[0]}")
 
 
 def optimize_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
@@ -88,7 +115,13 @@ def object_argv(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
 
 
 def link_argv(toolchain: Toolchain, paths: PipelinePaths) -> list[str]:
-    return linux.relink_argv(toolchain, paths, paths.profile_use_object, paths.candidate_binary)
+    return linux.relink_argv(
+        toolchain,
+        paths,
+        paths.profile_use_object,
+        paths.candidate_binary,
+        flags=("--icf=safe",),
+    )
 
 
 def split_ir_argv(
@@ -235,25 +268,51 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
-    run_checked(
-        object_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "unit-tests-object.json",
-        require_empty_stderr=True,
+    run_with_zeroext_i16(
+        toolchain,
+        paths,
+        lambda staged: run_with_outliner_suffix_fallback(
+            staged,
+            lambda enable: _link_transformed(toolchain, staged, enable_outliner_suffix=enable),
+        ),
     )
-    _require_nonempty_file(paths.profile_use_object, "unit test object")
-    run_checked(
-        link_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-unit-tests.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
+    zeroext = zeroext_i16_evidence(paths)["fx"]
+    if zeroext is not None:
+        passes["zeroext-i16"] = zeroext
     return passes
+
+
+def _link_transformed(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    enable_outliner_suffix: bool = True,
+) -> None:
+    if enable_outliner_suffix and toolchain.target == linux.ARM64.TARGET and getattr(toolchain, "llvm_mc", None) is not None:
+        run_checked(
+            (str(toolchain.opt), "-S", str(paths.profile_use_bitcode), "-o", str(paths.profile_use_ir)),
+            cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-ir.json", require_empty_stderr=True,
+        )
+        emit_candidate_object(
+            toolchain, dataclasses.replace(paths, selector="fx"),
+            production_flags=True, enable_outliner_suffix=True,
+            extra_llc_flags=("-relocation-model=pic",), log_stem="unit-tests-object",
+        )
+    else:
+        run_checked(
+            object_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-object.json", require_empty_stderr=True,
+        )
+        _require_nonempty_file(paths.profile_use_object, "unit test object")
+    link_result = run_checked(
+        link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+        log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
+    )
+    if link_result.stderr_truncated:
+        raise PgsoError("unit test linker stderr exceeded the capture limit")
+    check_link_stderr(link_result.stderr)
+    _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:
@@ -290,18 +349,61 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     try:
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:
-        first = {"error": str(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
+        first_error = error
+        first = {"error": error_with_notes(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
     retry_log = log_path.with_name(f"{log_path.stem}-retry{log_path.suffix}")
     try:
         summary = _run_once(binary, repo_root, retry_log)
     except PgsoError as error:
-        raise PgsoError(
-            f"unit tests failed twice: {first['error']}, failed {first['failed_tests']}; "
+        # Both runs' notes go with the error, which is made from their text.
+        failed_twice = PgsoError(
+            f"unit tests failed twice: {first_error}, failed {first['failed_tests']}; "
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
-        ) from error
-    print(f"::warning title=Unit tests passed only on retry::{', '.join(first['failed_tests']) or first['error']}")
+        )
+        raise copy_notes(error, copy_notes(first_error, failed_twice)) from error
+    # The test names come from the run's stderr and the error from a child,
+    # so both are outside text; display_line() keeps the annotation one line
+    # and starts no "##[" command in it.
+    # The first run's notes follow the test names, or its error when no name
+    # was read, so a note such as a log that stayed is not lost.
+    names = ", ".join(first["failed_tests"])
+    detail = "\n".join([names, *getattr(first_error, "__notes__", ())]) if names else first["error"]
+    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
+
+
+MAX_SHARD_DIGITS = unit_test_shards.MAX_SHARD_DIGITS
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    """Parse a 1-based `<index>/<count>` shard spec, such as `1/3`."""
+    preview = unit_test_shards.error_preview(text)
+    parts = text.split("/")
+    if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
+        raise PgsoError(f"invalid --shard {preview!r}: expected <index>/<count> such as 1/3")
+    if any(len(part) > MAX_SHARD_DIGITS for part in parts):
+        raise PgsoError(f"invalid --shard {preview!r}: shard numbers exceed {MAX_SHARD_DIGITS} digits")
+    index, count = int(parts[0]), int(parts[1])
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid --shard {preview!r}: index must be from 1 to count")
+    return (index, count)
+
+
+def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str, ...]:
+    """Test-name filters for one shard of fx's unit tests, via scripts/unit_test_shards.py."""
+    index, count = shard
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid shard {index}/{count}: index must be from 1 to count")
+    src = repo_root / "src"
+    names = unit_test_shards.test_names(src)
+    files = {namespace: len(found) for namespace, found in names.items()}
+    # The same answer `unit_test_shards check` gives CI on every pull request.
+    issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    if issues:
+        detail = "; ".join(issues[:5])
+        raise PgsoError(f"unit test sharding check failed: {detail}")
+    return tuple(unit_test_shards.filters(files, index - 1, count))
 
 
 def transformed_unit_tests(
@@ -310,18 +412,24 @@ def transformed_unit_tests(
     output_dir: pathlib.Path,
     *,
     update_channel: str = "stable",
+    shard: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     if toolchain.target not in TARGETS:
         raise PgsoError(f"transformed unit tests run only on Linux, not {toolchain.target}")
+    filters = shard_filters(repo_root, shard) if shard is not None else ()
     spec = ArtifactSpec(
         repo_root=repo_root,
         target=toolchain.target,
         update_channel=update_channel,
         selector=SELECTOR,
+        test_filters=filters,
     )
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
     build_control(toolchain, spec, paths)
     emit_bitcode(toolchain, spec, paths)
     passes = build_transformed(toolchain, paths)
     tests = run_tests(paths.candidate_binary, repo_root, paths.logs / "unit-tests.json")
-    return {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    if shard is not None:
+        summary["shard"] = f"{shard[0]}/{shard[1]}"
+    return summary

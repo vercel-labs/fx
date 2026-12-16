@@ -2,12 +2,12 @@
 // model, tests/tla/managed_execution/QuietWait.tla.
 //
 // TLC writes the model's state graph. Three of its variables (`under`,
-// `outDuring`, `spellCrosses`) and the last result are history the code does not
-// keep. Edges that look the same to the code, the same action from the same
-// visible state to the same visible state, are walked once: the driver walks to
-// each such edge along a shortest path, so every transition the code can tell
-// apart is checked at least once, and then follows seeded random paths. Each
-// model step becomes operations for lab.zig, which runs the real module at
+// `outDuring`, `spellCrosses`) and the last result are history the code does
+// not keep. Edges that look the same to the code, the same action from
+// the same visible state to the same visible state, are walked once: the driver
+// walks to each such edge along a shortest path, so every transition the code
+// can tell apart is checked at least once, and then follows seeded random paths.
+// Each model step becomes operations for lab.zig, which runs the real module at
 // the times the driver's clock gives. After every step the lab's state, and
 // the end, crossing, arm, and notice of every wait that ends, must match the
 // model.
@@ -140,7 +140,7 @@ async function loadGraph(out: string): Promise<Graph> {
 
 // What the code can see of a model state: everything but the ghosts and the
 // last result.
-const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled]);
+const codeView = (s: Model) => JSON.stringify([s.cmd, s.quiet, s.waiting, s.ceil, s.waitAge, s.armed, s.polled, s.steerDue]);
 
 // The operations one model step becomes, at the driver's clock `now` after
 // the step's time has passed.
